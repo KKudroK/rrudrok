@@ -6,7 +6,7 @@ use crate::heap_glibc::extract_printable_runs;
 use crate::identify::RuntimeIdentity;
 use crate::{
     make_code_records, make_identity_observation, CapabilityRecord, EvidenceRecordItem,
-    GoroutineRowRecord, TargetAnalysisResult, TargetObservationRecord,
+    GoroutineRowRecord, RuntimeObjectRecord, TargetAnalysisResult, TargetObservationRecord,
 };
 use rrudrok_core::elf_core::{ElfCore, MappingInfo, PodTarget};
 use rrudrok_core::elf_image::ElfAnalysisContext;
@@ -186,8 +186,133 @@ pub fn analyze_go(
         });
     }
 
-    // Extract string/URL artifacts from RW segments + Go goroutine stacks
-    let artifacts = extract_go_artifacts(core);
+    // Go runtime type catalog & recursive object recovery (structs, SwissMaps, channels, slices)
+    let mut runtime_objects: Vec<RuntimeObjectRecord> = Vec::new();
+    let go_recovery = if let Some(ref meta) = mod_meta {
+        let g_stacks: Vec<(u64, u64, u64, u64)> = goroutines
+            .iter()
+            .map(|g| {
+                let active_sp = g
+                    .frames
+                    .iter()
+                    .map(|f| f.sp)
+                    .filter(|&sp| sp >= g.stack_lo && sp < g.stack_hi)
+                    .min()
+                    .unwrap_or(g.stack_hi);
+                (g.goid, g.stack_lo, g.stack_hi, active_sp)
+            })
+            .collect();
+        crate::go_objects::recover_go_objects(core, meta.mod_va, is_go127, &g_stacks)
+    } else {
+        crate::go_objects::GoObjectRecovery::default()
+    };
+
+    for (t_idx, gty) in go_recovery.types.iter().enumerate() {
+        let rec_id = format!("{prefix}:type:{t_idx}");
+        records.push(EvidenceRecordItem {
+            record_id: rec_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.clone(),
+            kind: "types".to_string(),
+            detail_file: None,
+            json_pointer: None,
+            payload: serde_json::json!({
+                "type_name": gty.name,
+                "language": "go",
+                "kind": gty.kind,
+                "size": gty.size,
+                "type_address": format!("{:#x}", gty.type_addr),
+                "fields": gty.fields,
+                "basis": "runtime.moduledata abi.Type descriptor",
+            }),
+        });
+        observations.push(TargetObservationRecord {
+            target_id: target.target_id.clone(),
+            section: "types".to_string(),
+            record_id: rec_id,
+            status: "available".to_string(),
+        });
+    }
+
+    for (o_idx, obj) in go_recovery.objects.iter().enumerate() {
+        let obj_id = format!("{prefix}:object:go:{o_idx}:{:x}", obj.address);
+        let mut payload = serde_json::json!({
+            "id": format!("go_{o_idx}"),
+            "address": format!("{:#x}", obj.address),
+            "holder": obj.holder,
+            "kind": obj.kind,
+            "go_kind": obj.kind,
+            "type": obj.type_name,
+            "type_name": obj.type_name,
+            "value": obj.value,
+            "basis": "abi.Type catalog + eface/iface/hchan root decode",
+        });
+        if let Some(m) = payload.as_object_mut() {
+            if let Some(ref fields) = obj.fields {
+                m.insert("fields".to_string(), fields.clone());
+            }
+            if let Some(ref entries) = obj.entries {
+                m.insert("entries".to_string(), entries.clone());
+            }
+            if let Some(ref cs) = obj.channel_state {
+                m.insert("channel_state".to_string(), cs.clone());
+            }
+            if let Some(ref summary) = obj.semantic_summary {
+                m.insert("semantic_summary".to_string(), serde_json::json!(summary));
+            }
+            if let Some(cnt) = obj.elem_count {
+                m.insert("elem_count".to_string(), serde_json::json!(cnt));
+            }
+        }
+        records.push(EvidenceRecordItem {
+            record_id: obj_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.clone(),
+            kind: "go_object".to_string(),
+            detail_file: Some("runtime-state.json".to_string()),
+            json_pointer: Some(format!("/go_objects/{o_idx}")),
+            payload,
+        });
+        runtime_objects.push(RuntimeObjectRecord {
+            object_id: obj_id,
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.clone(),
+            address: Some(obj.address),
+            type_name: obj.type_name.clone(),
+            object_kind: "go_value".to_string(),
+            status: "observed".to_string(),
+        });
+    }
+
+    // Extract string/URL artifacts from RW segments + Go decoded objects
+    let mut artifacts = extract_go_artifacts(core);
+    let mut seen_art_vals: HashSet<String> = artifacts
+        .iter()
+        .filter_map(|a| {
+            a.get("value")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .collect();
+    let url_re_go =
+        regex::Regex::new(r"(?i)\b(?:https?|wss?|ftp|grpc)://[^\s\x00<>'\x22]+").unwrap();
+    for obj in &go_recovery.objects {
+        let s = obj.value.to_string();
+        for um in url_re_go.find_iter(&s) {
+            let u = um
+                .as_str()
+                .trim_end_matches(&['\\', '"', '\'', ',', ']', '}'][..])
+                .to_string();
+            if !u.is_empty() && seen_art_vals.insert(u.clone()) {
+                artifacts.push(serde_json::json!({
+                    "kind": "url_candidate",
+                    "value": u,
+                    "source": format!("go_object:{}", obj.type_name),
+                    "status": "observed",
+                }));
+            }
+        }
+    }
     for (idx, art) in artifacts.iter().enumerate() {
         let rec_id = format!("{prefix}:artifacts:{idx}");
         records.push(EvidenceRecordItem {
@@ -221,7 +346,8 @@ pub fn analyze_go(
         },
         CapabilityRecord {
             feature: "objects".to_string(),
-            status: crate::availability(state_status, 0, &issues).to_string(),
+            status: crate::availability(state_status, go_recovery.objects.len(), &issues)
+                .to_string(),
             target_id: target.target_id.clone(),
         },
         CapabilityRecord {
@@ -236,7 +362,7 @@ pub fn analyze_go(
         },
         CapabilityRecord {
             feature: "types".to_string(),
-            status: crate::availability(state_status, 0, &issues).to_string(),
+            status: crate::availability(state_status, go_recovery.types.len(), &issues).to_string(),
             target_id: target.target_id.clone(),
         },
     ];
@@ -252,7 +378,7 @@ pub fn analyze_go(
         code_units,
         code_reps,
         blobs,
-        runtime_objects: Vec::new(),
+        runtime_objects,
         goroutines: goroutines_rows,
         capabilities,
         runtime_issues: crate::build_warnings(&target.target_id, "go_analysis_incomplete", &issues),
@@ -328,6 +454,7 @@ struct GoFuncEntry {
 }
 
 struct GoModuleMeta {
+    mod_va: u64,
     funcnames_base: u64,
     pctab_base: u64,
     text_base: u64,
@@ -434,6 +561,7 @@ fn recover_go_moduledata(core: &ElfCore, is_go127: bool) -> Option<GoModuleMeta>
     }
 
     Some(GoModuleMeta {
+        mod_va,
         funcnames_base: funcname_base,
         pctab_base,
         text_base: text,

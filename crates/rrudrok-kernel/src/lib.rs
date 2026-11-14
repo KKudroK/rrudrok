@@ -1,15 +1,19 @@
+pub mod carve;
 pub mod dcache;
 pub mod network;
 pub mod page_cache;
 pub mod printk;
 pub mod processes;
 pub mod slab;
+pub mod tty;
+pub mod vma;
 
 use anyhow::Result;
 use rrudrok_core::capture::DumpCase;
 use rrudrok_core::isf::Isf;
 use rrudrok_core::linux::LinuxKernel;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct KernelAnalysisReport {
@@ -18,6 +22,7 @@ pub struct KernelAnalysisReport {
     pub boot_id: String,
     pub kernel_release: String,
     pub capture_policy: String,
+    pub policy_summary: carve::CapturePolicySummary,
     pub root_pgt_physical: u64,
     pub kaslr_slide: u64,
     pub processes: Vec<processes::ProcessRecord>,
@@ -25,10 +30,14 @@ pub struct KernelAnalysisReport {
     pub threads: Vec<processes::KernelThreadRecord>,
     pub thread_activities: Vec<processes::KernelThreadActivityRecord>,
     pub syscall_buffers: Vec<processes::KernelSyscallBufferRecord>,
+    pub vmas: Vec<vma::KernelVmaEntry>,
+    pub code_anomalies: Vec<vma::KernelCodeAnomalyRecord>,
     pub dcache_files: Vec<dcache::DcacheFileRecord>,
     pub network: network::NetworkScanResult,
     pub printk_events: Vec<printk::PrintkEventRecord>,
     pub slab: slab::SlabScanResult,
+    pub tty_buffers: Vec<tty::KernelTtyBufferRecord>,
+    pub carved_artifacts: Vec<carve::CarvedForensicArtifact>,
 }
 
 pub fn analyze_kernel(
@@ -36,12 +45,22 @@ pub fn analyze_kernel(
     isf: Arc<Isf>,
     target_pids: &HashSet<i64>,
 ) -> Result<KernelAnalysisReport> {
+    analyze_kernel_with_options(case, isf, target_pids, &[])
+}
+
+pub fn analyze_kernel_with_options(
+    case: Arc<DumpCase>,
+    isf: Arc<Isf>,
+    target_pids: &HashSet<i64>,
+    daemon_cores: &[PathBuf],
+) -> Result<KernelAnalysisReport> {
     #[allow(clippy::arc_with_non_send_sync)]
     let kernel = Arc::new(LinuxKernel::initialize(
         Arc::clone(&case),
         Arc::clone(&isf),
     )?);
 
+    let policy_summary = carve::summarize_capture_policy(&case);
     let banner = case.kernel_banner().unwrap_or("");
     let parts: Vec<&str> = banner.split_whitespace().collect();
     let kernel_release = if parts.len() >= 3
@@ -103,12 +122,28 @@ pub fn analyze_kernel(
         }
     }
 
+    let tty_buffers = tty::scan_tty_buffers(
+        &kernel,
+        &proc_res.processes,
+        &proc_res.fds,
+        &slab_res.dead_tasks,
+    );
+    let carved_artifacts = carve::scan_carved_artifacts(
+        &kernel,
+        &proc_res.processes,
+        &dcache_res.files,
+        &slab_res.vfs_residuals,
+        &printk_events,
+        daemon_cores,
+    );
+
     Ok(KernelAnalysisReport {
         kernel: Arc::clone(&kernel),
         node_name: case.source_node_name().to_string(),
         boot_id: case.source_boot_id().to_string(),
         kernel_release,
         capture_policy: case.capture_policy().to_string(),
+        policy_summary,
         root_pgt_physical: kernel.root_pgt_physical,
         kaslr_slide: kernel.relocation,
         processes: proc_res.processes,
@@ -116,9 +151,13 @@ pub fn analyze_kernel(
         threads: proc_res.threads,
         thread_activities: proc_res.thread_activities,
         syscall_buffers: proc_res.syscall_buffers,
+        vmas: proc_res.vmas,
+        code_anomalies: proc_res.code_anomalies,
         dcache_files: dcache_res.files,
         network: network_res,
         printk_events,
         slab: slab_res,
+        tty_buffers,
+        carved_artifacts,
     })
 }

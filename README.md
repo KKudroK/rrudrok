@@ -47,10 +47,10 @@ rrudrok/
 ├── .github/workflows/          # CI(fmt/clippy/test) 및 태그 릴리스 자동 빌드
 └── crates/
     ├── rrudrok-core/           # LiME 물리 메모리 mmap 읽기, x86-64 4단계 페이지 테이블 변환, ISF 로더, ELF Core 파서
-    ├── rrudrok-kernel/         # 커널 프로세스·스레드·FD·소켓·conntrack·TIME_WAIT·ARP·dmesg·page cache·SLAB 스캐너
-    ├── rrudrok-runtime/        # 런타임 판별, iced-x86 역어셈블/CFG/의사코드, C++ RTTI/glibc tcache·Rust·Go 분석기
-    ├── rrudrok-storage/        # Schema v4 기록, Schema v2/v4 읽기, 다중 노드 병합·상관, 페이지 캐시 파일 복구
-    └── rrudrok-cli/            # `analyze`, `show`, `inspect`, `read-memory` CLI 및 표/트리/JSON 출력
+    ├── rrudrok-kernel/         # 커널 프로세스·스레드·FD·소켓·conntrack·TIME_WAIT·ARP·dmesg·VMA·TTY 링 버퍼·메모리 잔여 아티팩트 카빙·page cache·SLAB 스캐너
+    ├── rrudrok-runtime/        # 런타임 판별, iced-x86 역어셈블/CFG/경계 의사코드 리프팅, C++ RTTI/glibc tcache·Rust(&dyn/HashMap/Box<dyn>/Arc<dyn>/Tokio)·Go(go_value 구조체·SwissMap·채널) 분석기
+    ├── rrudrok-storage/        # Schema v4 기록, Schema v2/v4 읽기, 종료 Pod 4-상태(SANDBOX_ALIVE/OOM_KILL_CANDIDATE/RESTART_STAGED/POLICY_BOUNDARY_ONLY) 분류, 다중 노드 병합·상관, 페이지 캐시 파일 복구
+    └── rrudrok-cli/            # `analyze`, `show`(`cases`, `pod`, `between` 등 `[01]`–`[08]` 사건 요약 도시에), `inspect`, `read-memory` CLI 및 표/트리/JSON 출력
 ```
 
 ---
@@ -79,10 +79,11 @@ rrudrok analyze \
   --kernel-dump /path/to/kerneldump \
   --isf /path/to/kernel.isf.json \
   --pod-manifest /path/to/poddump/manifest.json \
+  --daemon-core /path/to/daemon.core \
   --out /path/to/output_dir
 ```
 
-PodDump 없이 커널만 먼저 조사할 때는 `--pod-manifest`를 생략할 수 있으며, 커널 덤프가 `memory.lime.partial`인 부분 수집본도 정책 범위 안에서 분석합니다. 입력 해시 검증이 필요하면 `--verify-hashes`를 추가합니다.
+PodDump 없이 커널만 먼저 조사할 때는 `--pod-manifest`를 생략할 수 있고, 상주 데몬 코어까지 함께 대조할 때는 `--daemon-core`를 추가할 수 있습니다. 커널 덤프가 `memory.lime.partial`인 부분 수집본도 정책 범위 안에서 분석하며, 입력 해시 검증이 필요하면 `--verify-hashes`를 추가합니다.
 
 ### 2. 다중 노드 클러스터 분석 (`analyze`, 2개 이상의 `--kernel-dump`)
 
@@ -109,9 +110,11 @@ rrudrok analyze \
 ```bash
 rrudrok show --out /path/to/output_dir
 rrudrok show nodes --out /path/to/output_dir
+rrudrok show cases --out /path/to/output_dir
 rrudrok show pods --out /path/to/output_dir
-rrudrok show pod <POD_UID_OR_NAME> --out /path/to/output_dir
+rrudrok show pod <POD_UID_OR_NAME> --section <1..8> --out /path/to/output_dir
 rrudrok show between --out /path/to/output_dir
+rrudrok show between --all --out /path/to/output_dir
 rrudrok show processes --tree --out /path/to/output_dir
 rrudrok show process <PID_OR_TARGET_ID> --out /path/to/output_dir
 rrudrok show net --out /path/to/output_dir

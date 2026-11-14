@@ -1,6 +1,6 @@
 //! Native (C / C++) runtime state, stack unwinding, glibc heap/RTTI recovery, and artifacts.
 
-use crate::code_recon::{reconstruct_code, CodeReport};
+use crate::code_recon::{discover_eh_less_functions, reconstruct_code, CodeReport};
 use crate::heap_glibc::{extract_printable_runs, recover_heap, HeapReport};
 use crate::identify::RuntimeIdentity;
 use crate::{
@@ -36,7 +36,8 @@ pub fn analyze_native(
     core: &ElfCore,
     identity: &RuntimeIdentity,
 ) -> TargetAnalysisResult {
-    let ctx = ElfAnalysisContext::build(core);
+    let mut ctx = ElfAnalysisContext::build(core);
+    discover_eh_less_functions(core, &mut ctx);
     let prefix = format!("runtime:core:{}", target.target_id);
     let core_input_id = format!("core:{}", target.target_id);
     let mut issues: Vec<String> = Vec::new();

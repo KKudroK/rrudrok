@@ -234,7 +234,8 @@ CREATE TABLE capture_nodes (
  capture_policy TEXT,
  atomic INTEGER NOT NULL DEFAULT 0,
  poddump_count INTEGER NOT NULL DEFAULT 0,
- sub_output_dir TEXT
+ sub_output_dir TEXT,
+ policy_summary_json TEXT
 );
 CREATE INDEX idx_capture_nodes_name ON capture_nodes(node_name, boot_id);
 
@@ -326,6 +327,77 @@ CREATE TABLE horizontal_relations (
  observed_clock_domain TEXT,
  observed_at TEXT,
  confidence TEXT NOT NULL,
- basis_json TEXT NOT NULL
+ basis_json TEXT NOT NULL,
+ flow_category TEXT DEFAULT 'workload'
 );
 CREATE INDEX idx_horiz_pods ON horizontal_relations(src_pod_uid, dst_pod_uid);
+
+CREATE TABLE kernel_vmas (
+ id INTEGER PRIMARY KEY,
+ node_name TEXT NOT NULL,
+ process_key TEXT NOT NULL,
+ host_pid INTEGER NOT NULL,
+ start_va TEXT NOT NULL,
+ end_va TEXT NOT NULL,
+ flags INTEGER NOT NULL,
+ perms TEXT NOT NULL,
+ file_path TEXT,
+ inode_address TEXT,
+ unlinked INTEGER NOT NULL DEFAULT 0,
+ is_anon_exec INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_kernel_vmas_proc ON kernel_vmas(process_key);
+
+CREATE TABLE kernel_code_anomalies (
+ id INTEGER PRIMARY KEY,
+ node_name TEXT NOT NULL,
+ process_key TEXT NOT NULL,
+ host_pid INTEGER NOT NULL,
+ comm TEXT NOT NULL,
+ pod_uid TEXT,
+ kind TEXT NOT NULL,
+ vma_start TEXT NOT NULL,
+ vma_end TEXT NOT NULL,
+ perms TEXT NOT NULL,
+ backing_path TEXT,
+ modified_pages INTEGER NOT NULL DEFAULT 0,
+ preview_hex TEXT,
+ detail_json TEXT
+);
+CREATE INDEX idx_code_anomalies_pod ON kernel_code_anomalies(pod_uid, host_pid);
+
+CREATE TABLE kernel_tty_buffers (
+ id INTEGER PRIMARY KEY,
+ node_name TEXT NOT NULL,
+ tty_address TEXT NOT NULL,
+ tty_name TEXT NOT NULL,
+ driver_name TEXT,
+ index_num INTEGER,
+ pgrp_pid INTEGER,
+ session_pid INTEGER,
+ owner_pids_json TEXT,
+ pod_uid TEXT,
+ source TEXT NOT NULL,
+ read_buf_utf8 TEXT,
+ echo_buf_utf8 TEXT,
+ flip_active_utf8 TEXT,
+ flip_free_residual_utf8 TEXT,
+ recovered_bytes INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_tty_pod ON kernel_tty_buffers(pod_uid);
+
+CREATE TABLE carved_artifacts (
+ id INTEGER PRIMARY KEY,
+ node_name TEXT NOT NULL,
+ kind TEXT NOT NULL,
+ source TEXT NOT NULL,
+ pod_uid TEXT,
+ pod_name TEXT,
+ pod_namespace TEXT,
+ container_id TEXT,
+ host_pid INTEGER,
+ address_or_path TEXT,
+ text_preview TEXT,
+ detail_json TEXT
+);
+CREATE INDEX idx_carved_pod ON carved_artifacts(pod_uid, kind);

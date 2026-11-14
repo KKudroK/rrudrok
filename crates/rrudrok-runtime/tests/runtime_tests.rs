@@ -374,3 +374,528 @@ fn rust_runtime_identifies_and_recovers_heap_string_objects() {
         "expected String record payload containing 'rust-synthetic-secret-value-42'"
     );
 }
+
+#[test]
+fn go_126_recovers_struct_swissmap_and_hchan_objects() {
+    fn write_u16(buf: &mut [u8], off: usize, v: u16) {
+        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    fn write_u32(buf: &mut [u8], off: usize, v: u32) {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn write_i32(buf: &mut [u8], off: usize, v: i32) {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn write_u64(buf: &mut [u8], off: usize, v: u64) {
+        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    fn write_abi_name(buf: &mut [u8], off: usize, exported: bool, s: &str) {
+        buf[off] = u8::from(exported);
+        buf[off + 1] = s.len() as u8;
+        buf[off + 2..off + 2 + s.len()].copy_from_slice(s.as_bytes());
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn write_abi_type_hdr(
+        buf: &mut [u8],
+        off: usize,
+        size: u64,
+        ptr_bytes: u64,
+        tflag: u8,
+        align: u8,
+        kind: u8,
+        str_off: u32,
+    ) {
+        write_u64(buf, off, size);
+        write_u64(buf, off + 8, ptr_bytes);
+        buf[off + 20] = tflag;
+        buf[off + 21] = align;
+        buf[off + 22] = align;
+        buf[off + 23] = kind;
+        write_u32(buf, off + 40, str_off);
+    }
+
+    // Part 1: Standalone synthetic Go 1.26.10 ELF Core (always runs, CI-safe).
+    let td = TempDir::new("go126_synth");
+    let text_base: u64 = 0x40_0000;
+    let mut text_seg = vec![0u8; 0x1000];
+    text_seg[0x100..0x10e].copy_from_slice(b"\xff Go buildinf:");
+    text_seg[0x10e] = 8; // ptrSize = 8
+    text_seg[0x10f] = 2; // flags = 2 (inline varint version)
+    let go_ver = b"go1.26.10";
+    text_seg[0x120] = go_ver.len() as u8;
+    text_seg[0x121..0x121 + go_ver.len()].copy_from_slice(go_ver);
+    // Function body stub (`main.main`): ret
+    text_seg[0x200] = 0xc3;
+
+    let types_base: u64 = 0x48_0000;
+    let mut rodata_seg = vec![0u8; 0x2000];
+    // AbiNames inside `.types`
+    let str_order_off = 0x080usize;
+    let str_string_off = 0x0a0usize;
+    let str_map_off = 0x0c0usize;
+    let str_chan_off = 0x0f0usize;
+    let str_f_id_off = 0x110usize;
+    let str_f_tags_off = 0x120usize;
+    let str_f_queue_off = 0x130usize;
+    write_abi_name(&mut rodata_seg, str_order_off, true, "main.Order");
+    write_abi_name(&mut rodata_seg, str_string_off, true, "string");
+    write_abi_name(&mut rodata_seg, str_map_off, false, "map[string]string");
+    write_abi_name(&mut rodata_seg, str_chan_off, false, "chan string");
+    write_abi_name(&mut rodata_seg, str_f_id_off, true, "ID");
+    write_abi_name(&mut rodata_seg, str_f_tags_off, true, "Tags");
+    write_abi_name(&mut rodata_seg, str_f_queue_off, true, "Queue");
+
+    let ty_string_off = 0x200usize;
+    let ty_string_va = types_base + ty_string_off as u64;
+    write_abi_type_hdr(
+        &mut rodata_seg,
+        ty_string_off,
+        16,
+        8,
+        0x07,
+        8,
+        24, // KIND_STRING
+        str_string_off as u32,
+    );
+
+    let ty_map_off = 0x280usize;
+    let ty_map_va = types_base + ty_map_off as u64;
+    write_abi_type_hdr(
+        &mut rodata_seg,
+        ty_map_off,
+        8,
+        8,
+        0x20, // TFLAG_DIRECT_IFACE
+        8,
+        21, // KIND_MAP
+        str_map_off as u32,
+    );
+    write_u64(&mut rodata_seg, ty_map_off + 48, ty_string_va); // Key
+    write_u64(&mut rodata_seg, ty_map_off + 56, ty_string_va); // Elem
+    write_u64(&mut rodata_seg, ty_map_off + 64, ty_string_va); // Group (unused for decode)
+    write_u64(&mut rodata_seg, ty_map_off + 80, 264); // GroupSize: 8 + 8 * 32
+    write_u64(&mut rodata_seg, ty_map_off + 88, 32); // SlotSize (go1.26)
+    write_u64(&mut rodata_seg, ty_map_off + 96, 16); // ElemOff (go1.26)
+    write_u32(&mut rodata_seg, ty_map_off + 104, 1); // Flags (NeedKeyUpdate, direct k/v)
+
+    let ty_chan_off = 0x320usize;
+    let ty_chan_va = types_base + ty_chan_off as u64;
+    write_abi_type_hdr(
+        &mut rodata_seg,
+        ty_chan_off,
+        8,
+        8,
+        0x20, // TFLAG_DIRECT_IFACE
+        8,
+        18, // KIND_CHAN
+        str_chan_off as u32,
+    );
+    write_u64(&mut rodata_seg, ty_chan_off + 48, ty_string_va);
+
+    let fields_off = 0x400usize;
+    let fields_va = types_base + fields_off as u64;
+    // Field 0: ID string (+0)
+    write_u64(
+        &mut rodata_seg,
+        fields_off,
+        types_base + str_f_id_off as u64,
+    );
+    write_u64(&mut rodata_seg, fields_off + 8, ty_string_va);
+    write_u64(&mut rodata_seg, fields_off + 16, 0);
+    // Field 1: Tags map[string]string (+16)
+    write_u64(
+        &mut rodata_seg,
+        fields_off + 24,
+        types_base + str_f_tags_off as u64,
+    );
+    write_u64(&mut rodata_seg, fields_off + 32, ty_map_va);
+    write_u64(&mut rodata_seg, fields_off + 40, 16);
+    // Field 2: Queue chan string (+24)
+    write_u64(
+        &mut rodata_seg,
+        fields_off + 48,
+        types_base + str_f_queue_off as u64,
+    );
+    write_u64(&mut rodata_seg, fields_off + 56, ty_chan_va);
+    write_u64(&mut rodata_seg, fields_off + 64, 24);
+
+    let ty_order_off = 0x3a0usize;
+    let ty_order_va = types_base + ty_order_off as u64;
+    write_abi_type_hdr(
+        &mut rodata_seg,
+        ty_order_off,
+        712,
+        32,
+        0x07,
+        8,
+        25, // KIND_STRUCT
+        str_order_off as u32,
+    );
+    write_u64(&mut rodata_seg, ty_order_off + 56, fields_va);
+    write_u64(&mut rodata_seg, ty_order_off + 64, 3);
+
+    // typelinks array at +0xf00
+    let typelinks_off = 0xf00usize;
+    let typelinks_va = types_base + typelinks_off as u64;
+    for (idx, &t_off) in [ty_order_off, ty_map_off, ty_chan_off, ty_string_off]
+        .iter()
+        .enumerate()
+    {
+        write_i32(&mut rodata_seg, typelinks_off + idx * 4, t_off as i32);
+    }
+
+    // Minimal go1.26 pcHeader at +0x1000
+    let pch_off = 0x1000usize;
+    let pch_va = types_base + pch_off as u64;
+    rodata_seg[pch_off..pch_off + 8]
+        .copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0x00, 0x00, 0x01, 0x08]);
+    write_u64(&mut rodata_seg, pch_off + 8, 1); // nfunc = 1
+    write_u64(&mut rodata_seg, pch_off + 32, 0x100); // funcnameOffset
+    write_u64(&mut rodata_seg, pch_off + 56, 0x140); // pctabOffset
+    write_u64(&mut rodata_seg, pch_off + 64, 0x180); // pclnOffset
+    rodata_seg[pch_off + 0x100..pch_off + 0x10a].copy_from_slice(b"main.main\0");
+    // ftab[0] = (0, 0x20), ftab[1] = (0x10, 0)
+    write_u32(&mut rodata_seg, pch_off + 0x180, 0);
+    write_u32(&mut rodata_seg, pch_off + 0x184, 0x20);
+    write_u32(&mut rodata_seg, pch_off + 0x188, 0x10);
+    write_u32(&mut rodata_seg, pch_off + 0x18c, 0);
+    // _func at pcln_base + 0x20: nameOff = 0 at +4
+
+    // Segment 2 (.data + .bss): moduledata + allspans + mspan
+    let data_base: u64 = 0x54_0000;
+    let mut data_seg = vec![0u8; 0x2000];
+    let mod_va = data_base;
+    write_u64(&mut data_seg, 0, pch_va);
+    write_u64(&mut data_seg, 176, text_base + 0x200);
+    write_u64(&mut data_seg, 184, text_base + 0x210);
+    write_u64(&mut data_seg, 208, data_base);
+    write_u64(&mut data_seg, 216, data_base + 0x400);
+    write_u64(&mut data_seg, 224, data_base + 0x400);
+    write_u64(&mut data_seg, 232, data_base + 0x2000);
+    write_u64(&mut data_seg, 296, types_base);
+    write_u64(&mut data_seg, 304, types_base + 0x1000);
+    write_u64(&mut data_seg, 312, types_base);
+    write_u64(&mut data_seg, 320, pch_va);
+    write_u64(&mut data_seg, 360, typelinks_va);
+    write_u64(&mut data_seg, 368, 4);
+
+    // mheap.allspans slice header in .bss at +0x500 -> [0x54_0600] -> mspan at 0x54_0700
+    let aslr_heap_va: u64 = 0x0290_0000_0000;
+    write_u64(&mut data_seg, 0x500, data_base + 0x600);
+    write_u64(&mut data_seg, 0x508, 1);
+    write_u64(&mut data_seg, 0x510, 1);
+    write_u64(&mut data_seg, 0x600, data_base + 0x700);
+    let mspan_off = 0x700usize;
+    write_u64(&mut data_seg, mspan_off + 24, aslr_heap_va); // startAddr
+    write_u64(&mut data_seg, mspan_off + 32, 1); // npages = 1 (8192 B)
+    write_u16(&mut data_seg, mspan_off + 48, 1); // freeindex = 1
+    write_u16(&mut data_seg, mspan_off + 50, 10); // nelems = 10
+    data_seg[mspan_off + 98] = 30 << 1; // spanclass = cls 30, !noscan
+    data_seg[mspan_off + 99] = 1; // state = mSpanInUse
+    data_seg[mspan_off + 101] = 0; // isUserArenaChunk = 0
+    write_u64(&mut data_seg, mspan_off + 104, 768); // elemsize = 768 (> 512)
+    write_u64(&mut data_seg, mspan_off + 112, aslr_heap_va + 7680); // limit
+
+    // Segment 3: ASLR Go heap mapping at 0x0290_0000_0000 (malloc_header + Order + SwissMap + hchan)
+    let mut go_heap = vec![0u8; 0x2000];
+    let order_id_va = aslr_heap_va + 0x1000;
+    let map_key_va = aslr_heap_va + 0x1020;
+    let map_val_va = aslr_heap_va + 0x1040;
+    let chan_msg_va = aslr_heap_va + 0x1060;
+    go_heap[0x1000..0x1008].copy_from_slice(b"ORD-9001");
+    go_heap[0x1020..0x1025].copy_from_slice(b"route");
+    go_heap[0x1040..0x1048].copy_from_slice(b"exfil-gw");
+    go_heap[0x1060..0x106a].copy_from_slice(b"queued-msg");
+
+    let map_va = aslr_heap_va + 0x1100;
+    let group_va = aslr_heap_va + 0x1200;
+    let hchan_va = aslr_heap_va + 0x1300;
+    let chbuf_va = aslr_heap_va + 0x1400;
+
+    // Slot 0: 8-byte malloc_header (ty_order_va), payload starts at +8
+    write_u64(&mut go_heap, 0, ty_order_va);
+    // ID string @ payload+0 = go_heap+8
+    write_u64(&mut go_heap, 8, order_id_va);
+    write_u64(&mut go_heap, 16, 8);
+    // Tags *Map @ payload+16 = go_heap+24
+    write_u64(&mut go_heap, 24, map_va);
+    // Queue *hchan @ payload+24 = go_heap+32
+    write_u64(&mut go_heap, 32, hchan_va);
+
+    // Small SwissMap header at +0x1100
+    write_u64(&mut go_heap, 0x1100, 1); // used = 1
+    write_u64(&mut go_heap, 0x1110, group_va); // dirPtr = single group
+    write_u64(&mut go_heap, 0x1118, 0); // dirLen = 0 (small map)
+
+    // SwissMap group at +0x1200: ctrl[0] = 0x11 (h2 match), ctrl[1..8] = 0x80 (empty)
+    go_heap[0x1200] = 0x11;
+    go_heap[0x1201..0x1208].fill(0x80);
+    // slot 0 key string at +0x1208, value string at +0x1208+16 = +0x1218
+    write_u64(&mut go_heap, 0x1208, map_key_va);
+    write_u64(&mut go_heap, 0x1210, 5);
+    write_u64(&mut go_heap, 0x1218, map_val_va);
+    write_u64(&mut go_heap, 0x1220, 8);
+
+    // hchan at +0x1300
+    write_u64(&mut go_heap, 0x1300, 1); // qcount = 1
+    write_u64(&mut go_heap, 0x1308, 4); // dataqsiz = 4
+    write_u64(&mut go_heap, 0x1310, chbuf_va); // buf
+    write_u16(&mut go_heap, 0x1318, 16); // elemsize
+    write_u32(&mut go_heap, 0x131c, 0); // closed = 0
+    write_u64(&mut go_heap, 0x1328, ty_string_va); // elemtype
+    write_u64(&mut go_heap, 0x1330, 1); // sendx = 1
+    write_u64(&mut go_heap, 0x1338, 0); // recvx = 0
+                                        // channel buffer slot 0 at +0x1400: string("queued-msg")
+    write_u64(&mut go_heap, 0x1400, chan_msg_va);
+    write_u64(&mut go_heap, 0x1408, 10);
+
+    let core_bytes = build_synthetic_elf_core(&[
+        SegSpec {
+            vaddr: text_base,
+            flags: 5,
+            path: "/app/go_app",
+            data: text_seg,
+        },
+        SegSpec {
+            vaddr: types_base,
+            flags: 4,
+            path: "/app/go_app",
+            data: rodata_seg,
+        },
+        SegSpec {
+            vaddr: data_base,
+            flags: 6,
+            path: "/app/go_app",
+            data: data_seg,
+        },
+        SegSpec {
+            vaddr: aslr_heap_va,
+            flags: 6,
+            path: "",
+            data: go_heap,
+        },
+    ]);
+    let target = make_target(&td, "go126_synth.core", &core_bytes);
+    let core = ElfCore::open(&target.core_path).unwrap();
+    let ident = identify_runtime(&core);
+    assert_eq!(ident.kind, "go");
+    assert_eq!(ident.version.as_deref(), Some("go1.26.10"));
+    assert_eq!(ident.routing_status, "selected");
+
+    let res = analyze_target(&target);
+    assert_ne!(res.status, "unsupported");
+    assert!(
+        res.runtime_objects
+            .iter()
+            .any(|o| o.object_kind == "go_value" && o.type_name == "main.Order"),
+        "expected main.Order go_value in runtime_objects, got {:?}",
+        res.runtime_objects
+            .iter()
+            .map(|o| (&o.object_kind, &o.type_name))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        res.runtime_objects
+            .iter()
+            .any(|o| o.object_kind == "go_value" && o.type_name == "map[string]string"),
+        "expected promoted SwissMap go_value"
+    );
+    assert!(
+        res.runtime_objects
+            .iter()
+            .any(|o| o.object_kind == "go_value" && o.type_name.contains("chan string")),
+        "expected hchan go_value"
+    );
+    let rec_dump = serde_json::to_string(&res.records).unwrap();
+    assert!(
+        rec_dump.contains("ORD-9001"),
+        "expected ORD-9001 in records"
+    );
+    assert!(
+        rec_dump.contains("exfil-gw"),
+        "expected exfil-gw in SwissMap records"
+    );
+    assert!(
+        rec_dump.contains("queued-msg"),
+        "expected queued-msg in hchan records"
+    );
+    let _ = mod_va;
+
+    // Part 2: Compiler-emitted Go 1.26.10 ELF (`go_order_12610`) if present on D:
+    let real_bin = PathBuf::from(
+        r"D:\BoB\Project\KKudroK\experiments\advanced_slides_full_20261114\assets\go_order_12610",
+    );
+    if real_bin.exists() {
+        let elf = fs::read(&real_bin).unwrap();
+        let phoff = u64::from_le_bytes(elf[32..40].try_into().unwrap()) as usize;
+        let phentsize = u16::from_le_bytes(elf[54..56].try_into().unwrap()) as usize;
+        let phnum = u16::from_le_bytes(elf[56..58].try_into().unwrap()) as usize;
+        let mut specs = Vec::new();
+        for idx in 0..phnum {
+            let p = phoff + idx * phentsize;
+            let p_type = u32::from_le_bytes(elf[p..p + 4].try_into().unwrap());
+            if p_type != 1 {
+                continue;
+            }
+            let p_flags = u32::from_le_bytes(elf[p + 4..p + 8].try_into().unwrap());
+            let p_offset = u64::from_le_bytes(elf[p + 8..p + 16].try_into().unwrap()) as usize;
+            let p_vaddr = u64::from_le_bytes(elf[p + 16..p + 24].try_into().unwrap());
+            let p_filesz = u64::from_le_bytes(elf[p + 32..p + 40].try_into().unwrap()) as usize;
+            let p_memsz = u64::from_le_bytes(elf[p + 40..p + 48].try_into().unwrap()) as usize;
+            let mut seg_data = vec![0u8; p_memsz];
+            let copy_len = p_filesz
+                .min(elf.len().saturating_sub(p_offset))
+                .min(p_memsz);
+            seg_data[..copy_len].copy_from_slice(&elf[p_offset..p_offset + copy_len]);
+            specs.push(SegSpec {
+                vaddr: p_vaddr,
+                flags: p_flags,
+                path: "/app/go_order_12610",
+                data: seg_data,
+            });
+        }
+
+        // Inject one real `main.Order` (`0x49fd00`) + `map[string]*main.Order` (`0x495aa0`) into an ASLR mspan.
+        let rw_seg = specs.iter_mut().find(|s| (s.flags & 2) != 0).unwrap();
+        let rw_base = rw_seg.vaddr;
+        let inject_off = rw_seg.data.len().saturating_sub(0x2000) & !7;
+        let span_va = rw_base + inject_off as u64 + 0x100;
+        let heap_va: u64 = 0x0290_0000_0000;
+        // Slice header in .bss -> 1-element array -> mspan
+        write_u64(
+            &mut rw_seg.data,
+            inject_off,
+            rw_base + inject_off as u64 + 0x20,
+        );
+        write_u64(&mut rw_seg.data, inject_off + 8, 1);
+        write_u64(&mut rw_seg.data, inject_off + 16, 1);
+        write_u64(&mut rw_seg.data, inject_off + 0x20, span_va);
+        let mo = inject_off + 0x100;
+        write_u64(&mut rw_seg.data, mo + 24, heap_va); // startAddr
+        write_u64(&mut rw_seg.data, mo + 32, 1); // npages = 1
+        write_u16(&mut rw_seg.data, mo + 48, 1); // freeindex = 1
+        write_u16(&mut rw_seg.data, mo + 50, 10); // nelems = 10
+        rw_seg.data[mo + 98] = 30 << 1; // spanclass
+        rw_seg.data[mo + 99] = 1; // state = mSpanInUse
+        rw_seg.data[mo + 101] = 0; // user_arena = 0
+        write_u64(&mut rw_seg.data, mo + 104, 768); // elemsize = 768
+        write_u64(&mut rw_seg.data, mo + 112, heap_va + 7680);
+
+        let mut heap = vec![0u8; 0x2000];
+        let real_ty_order: u64 = 0x49_fd00;
+        let real_ty_str_ptr_order_elem: u64 = 0x49_3620;
+        write_u64(&mut heap, 0, real_ty_order); // malloc_header
+        heap[0x1000..0x1009].copy_from_slice(b"REAL-ORD1");
+        heap[0x1010..0x1019].copy_from_slice(b"alice-bob");
+        heap[0x1020..0x1024].copy_from_slice(b"OPEN");
+        // Order fields at payload = heap_va + 8
+        write_u64(&mut heap, 8, heap_va + 0x1000); // ID.ptr
+        write_u64(&mut heap, 16, 9); // ID.len
+        write_u64(&mut heap, 24, heap_va + 0x1010); // Customer.ptr
+        write_u64(&mut heap, 32, 9); // Customer.len
+        write_u64(&mut heap, 40, heap_va + 0x1020); // Status.ptr
+        write_u64(&mut heap, 48, 4); // Status.len
+        write_u64(&mut heap, 56, 777); // Total = 777
+        write_u64(&mut heap, 64, heap_va + 0x1100); // ByID *Map
+        write_u64(&mut heap, 72, heap_va + 0x1300); // Pending *hchan
+                                                    // SwissMap at +0x1100 (gsz=200, slotSz=24, elemOff=16): key=string, val=*main.Order
+        write_u64(&mut heap, 0x1100, 1);
+        write_u64(&mut heap, 0x1110, heap_va + 0x1200);
+        write_u64(&mut heap, 0x1118, 0);
+        heap[0x1200] = 0x22;
+        heap[0x1201..0x1208].fill(0x80);
+        write_u64(&mut heap, 0x1208, heap_va + 0x1000);
+        write_u64(&mut heap, 0x1210, 9);
+        write_u64(&mut heap, 0x1218, heap_va + 8); // *main.Order -> Order payload
+                                                   // hchan at +0x1300: elemtype = *main.Order (0x493620), qcount=1, dataqsiz=2
+        write_u64(&mut heap, 0x1300, 1);
+        write_u64(&mut heap, 0x1308, 2);
+        write_u64(&mut heap, 0x1310, heap_va + 0x1400);
+        write_u16(&mut heap, 0x1318, 8);
+        write_u64(&mut heap, 0x1328, real_ty_str_ptr_order_elem);
+        write_u64(&mut heap, 0x1330, 1);
+        write_u64(&mut heap, 0x1400, heap_va + 8);
+
+        specs.push(SegSpec {
+            vaddr: heap_va,
+            flags: 6,
+            path: "",
+            data: heap,
+        });
+
+        let td2 = TempDir::new("go126_real");
+        let core2_bytes = build_synthetic_elf_core(&specs);
+        let target2 = make_target(&td2, "go_order_12610.core", &core2_bytes);
+        let res2 = analyze_target(&target2);
+        assert_eq!(res2.runtime, "go");
+        assert_ne!(res2.status, "unsupported");
+        assert!(
+            res2.runtime_objects
+                .iter()
+                .any(|o| o.object_kind == "go_value" && o.type_name == "main.Order"),
+            "expected main.Order from real go_order_12610 ELF descriptors, got {:?}",
+            res2.runtime_objects
+                .iter()
+                .map(|o| (&o.object_kind, &o.type_name))
+                .collect::<Vec<_>>()
+        );
+        let rec2 = serde_json::to_string(&res2.records).unwrap();
+        assert!(
+            rec2.contains("REAL-ORD1"),
+            "expected REAL-ORD1 decoded from real descriptors"
+        );
+        assert!(
+            rec2.contains("alice-bob"),
+            "expected alice-bob decoded from real descriptors"
+        );
+    }
+}
+
+#[test]
+fn pseudocode_lifter_materializes_deep_straight_line_arithmetic_without_oom() {
+    // 100 chained iterations of cross-register arithmetic + scaled lea in one basic block
+    // without intermediate branches previously grew Expr::text as O(2^n) until OOM.
+    let mut code = Vec::with_capacity(100 * 10 + 1);
+    for _ in 0..100 {
+        code.extend_from_slice(&[0x48, 0x01, 0xc8]); // add rax, rcx
+        code.extend_from_slice(&[0x48, 0x31, 0xc1]); // xor rcx, rax
+        code.extend_from_slice(&[0x48, 0x8d, 0x04, 0x48]); // lea rax, [rax + rcx*2]
+    }
+    code.push(0xc3); // ret
+
+    let core_bytes = build_synthetic_elf_core(&[SegSpec {
+        vaddr: 0x400_000,
+        flags: 5,
+        path: "/app/sample_bin",
+        data: code.clone(),
+    }]);
+    let td = TempDir::new("deep_expr_bound");
+    let core_path = td.path.join("deep.core");
+    fs::write(&core_path, &core_bytes).unwrap();
+    let core = ElfCore::open(&core_path).unwrap();
+
+    let mut ctx = rrudrok_core::elf_image::ElfAnalysisContext::build(&core);
+    ctx.functions.push((
+        0x400_000,
+        0x400_000 + code.len() as u64,
+        "unrolled_hash_block".to_string(),
+        "/app/sample_bin".to_string(),
+    ));
+
+    let report = rrudrok_runtime::code_recon::reconstruct_code(&core, &ctx, false, &[]);
+    assert_eq!(report.functions.len(), 1);
+    let pseudo = report.functions[0]
+        .pseudocode
+        .as_ref()
+        .expect("expected structured pseudocode");
+    assert_eq!(pseudo.mode, "structured");
+    assert!(
+        pseudo.text.contains("rax = "),
+        "expected materialized rax assignment in bounded pseudocode"
+    );
+    assert!(
+        pseudo.text.len() < 65_536,
+        "expected bounded pseudocode output, got {} bytes",
+        pseudo.text.len()
+    );
+}

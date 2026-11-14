@@ -2,13 +2,14 @@
 
 use rrudrok_core::elf_image::safe_text;
 use rrudrok_storage::reader::{
-    ArtifactsView, BetweenView, CodeUnitView, DcacheFileView, DiagnosticView, FdView, FindView,
-    GoroutinesView, MemoryReadArtifactView, NetView, NodeView, PodDetailView, PodView, PrintkView,
-    ProcessDetailView, ProcessView, RuntimeObjectView, SlabView, SummaryView, ThreadsView,
-    TimelineEntry, VfsView,
+    ArtifactsView, BetweenView, CaseProcessEntry, CodeUnitView, DcacheFileView, DiagnosticView,
+    FdView, FindView, GoroutinesView, MemoryReadArtifactView, NetView, NodeView, PodCaseView,
+    PodDetailView, PodView, PrintkView, ProcessDetailView, ProcessView, RuntimeObjectView,
+    SlabDecayEntry, SlabView, SummaryView, ThreadsView, TimelineEntry, VfsView,
 };
 use rrudrok_storage::{ClusterWriteSummary, SaveFileResult, SingleNodeWriteSummary};
-use std::collections::HashMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
 use unicode_width::UnicodeWidthStr;
 
 use crate::read_mem::ReadMemoryResult;
@@ -36,9 +37,58 @@ impl Colorizer {
         }
     }
 
+    pub fn dim(&self, s: &str) -> String {
+        if self.enabled {
+            format!("\x1b[2m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    }
+
     pub fn cyan(&self, s: &str) -> String {
         if self.enabled {
             format!("\x1b[36m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    }
+
+    pub fn green(&self, s: &str) -> String {
+        if self.enabled {
+            format!("\x1b[32m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    }
+
+    pub fn yellow(&self, s: &str) -> String {
+        if self.enabled {
+            format!("\x1b[33m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    }
+
+    pub fn red(&self, s: &str) -> String {
+        if self.enabled {
+            format!("\x1b[31m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    }
+
+    pub fn magenta(&self, s: &str) -> String {
+        if self.enabled {
+            format!("\x1b[35m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn blue(&self, s: &str) -> String {
+        if self.enabled {
+            format!("\x1b[34m{s}\x1b[0m")
         } else {
             s.to_string()
         }
@@ -49,20 +99,79 @@ impl Colorizer {
             return s.to_string();
         }
         let u = s.to_ascii_uppercase();
-        if u == "HIGH" || u == "COMPLETE" || u == "LINKED" || u == "RECOVERED" {
+        if matches!(
+            u.as_str(),
+            "HIGH"
+                | "COMPLETE"
+                | "LINKED"
+                | "RECOVERED"
+                | "RECOVERED_FULL"
+                | "SANDBOX_ALIVE"
+                | "LIVE"
+        ) {
             format!("\x1b[32m{s}\x1b[0m")
-        } else if u == "MEDIUM" || u == "PARTIAL" || u == "UNSUPPORTED" || u == "NO_CROSS_LINK" {
+        } else if matches!(
+            u.as_str(),
+            "MEDIUM"
+                | "PARTIAL"
+                | "UNSUPPORTED"
+                | "NO_CROSS_LINK"
+                | "SANDBOX_EMPTY_OR_RESTARTING"
+                | "POLICY_BOUNDARY_ONLY"
+                | "POLICY_EXCLUDED"
+                | "BOUNDARY"
+                | "WARN"
+                | "WARNING"
+        ) {
             format!("\x1b[33m{s}\x1b[0m")
-        } else if u == "FAILED" || u == "ERROR" {
+        } else if matches!(
+            u.as_str(),
+            "FAILED"
+                | "ERROR"
+                | "SANDBOX_DEAD_RESIDUAL"
+                | "DEAD"
+                | "OOM_KILL"
+                | "OOM_KILLED"
+                | "SIGKILL"
+        ) || u.starts_with("OOM_KILL")
+            || u.starts_with("SIGKILL")
+            || u.starts_with("EXIT_SIGNAL")
+        {
             format!("\x1b[31m{s}\x1b[0m")
+        } else if u == "PEER_RAM_PAYLOAD" || u.starts_with("TIER_") {
+            format!("\x1b[35m{s}\x1b[0m")
         } else {
             s.to_string()
         }
     }
 }
 
+/// Strip ANSI CSI escape sequences so column alignment reflects visible glyph width.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for n in chars.by_ref() {
+                if n.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Compute terminal display column width ignoring ANSI CSI color codes.
+pub fn visible_width(s: &str) -> usize {
+    UnicodeWidthStr::width(strip_ansi(s).as_str())
+}
+
 fn pad_display(s: &str, target_w: usize) -> String {
-    let w = UnicodeWidthStr::width(s);
+    let w = visible_width(s);
     if w >= target_w {
         s.to_string()
     } else {
@@ -94,11 +203,11 @@ pub fn print_table(headers: &[&str], rows: &[Vec<String>], col: &Colorizer) {
         println!("(no rows)");
         return;
     }
-    let mut widths: Vec<usize> = headers.iter().map(|h| UnicodeWidthStr::width(*h)).collect();
+    let mut widths: Vec<usize> = headers.iter().map(|h| visible_width(h)).collect();
     for row in rows {
         for (i, cell) in row.iter().enumerate() {
             if i < widths.len() {
-                widths[i] = widths[i].max(UnicodeWidthStr::width(cell.as_str()));
+                widths[i] = widths[i].max(visible_width(cell.as_str()));
             }
         }
     }
@@ -223,12 +332,12 @@ pub fn render_summary(v: &SummaryView, col: &Colorizer) {
         c.sockets, c.conntrack, c.timewait_sockets, c.fds, c.dcache_files
     );
     println!(
-        "  slab_dead_tasks={}  vfs_residuals={}  goroutines={}  code_units={}  runtime_objects={}",
-        c.slab_dead_tasks, c.vfs_residuals, c.goroutines, c.code_units, c.runtime_objects
+        "  slab_dead_tasks={}  vfs_residuals={}  tty_buffers={}  code_anomalies={}  carved={}",
+        c.slab_dead_tasks, c.vfs_residuals, c.tty_buffers, c.code_anomalies, c.carved_artifacts
     );
     println!(
-        "  horizontal_relations={}  diagnostics={}",
-        c.horizontal_relations, c.diagnostics
+        "  goroutines={}  code_units={}  runtime_objects={}  horizontal_relations={}  diagnostics={}",
+        c.goroutines, c.code_units, c.runtime_objects, c.horizontal_relations, c.diagnostics
     );
     if !v.engines.is_empty() {
         println!();
@@ -286,17 +395,21 @@ pub fn render_pods(pods: &[PodView], col: &Colorizer) {
     let rows: Vec<Vec<String>> = pods
         .iter()
         .map(|p| {
+            let sandbox = p.sandbox_status.as_deref().unwrap_or("-");
+            let cause = p.death_cause.as_deref().unwrap_or("-");
             vec![
                 p.node_name.clone(),
                 p.pod_namespace.clone().unwrap_or_else(|| "-".to_string()),
                 p.pod_name.clone().unwrap_or_else(|| "-".to_string()),
                 p.pod_uid.clone(),
                 p.pod_ip.clone().unwrap_or_else(|| "-".to_string()),
-                p.state.clone(),
+                col.badge(&p.state),
+                col.badge(sandbox),
                 p.live_proc_count.to_string(),
                 p.dead_slab_count.to_string(),
                 p.target_dump_count.to_string(),
-                p.confidence.clone(),
+                truncate_display(cause, 32),
+                col.badge(&p.confidence),
             ]
         })
         .collect();
@@ -308,9 +421,11 @@ pub fn render_pods(pods: &[PodView], col: &Colorizer) {
             "POD_UID",
             "POD_IP",
             "STATE",
+            "SANDBOX",
             "LIVE",
             "DEAD_SLAB",
             "DUMPS",
+            "DEATH_CAUSE",
             "CONFIDENCE",
         ],
         &rows,
@@ -318,6 +433,7 @@ pub fn render_pods(pods: &[PodView], col: &Colorizer) {
     );
 }
 
+#[allow(dead_code)]
 pub fn render_pod_detail(v: &PodDetailView, col: &Colorizer) {
     println!("{}", col.bold("Pod Overview"));
     println!("  node       : {}", v.pod.node_name);
@@ -345,6 +461,7 @@ pub fn render_pod_detail(v: &PodDetailView, col: &Colorizer) {
             relations: v.relations.clone(),
             no_cross_link_nodes: vec![],
             no_cross_link_pods: vec![],
+            hidden_infra_count: 0,
         };
         render_between(&bv, col);
     }
@@ -377,7 +494,10 @@ pub fn render_between(v: &BetweenView, col: &Colorizer) {
             );
             vec![
                 r.relation_kind.clone(),
-                r.confidence.clone().unwrap_or_else(|| "-".to_string()),
+                r.flow_category
+                    .clone()
+                    .unwrap_or_else(|| "workload".to_string()),
+                col.badge(r.confidence.as_deref().unwrap_or("-")),
                 src,
                 dst,
                 r.service_vip.clone().unwrap_or_else(|| "-".to_string()),
@@ -392,6 +512,7 @@ pub fn render_between(v: &BetweenView, col: &Colorizer) {
     print_table(
         &[
             "KIND",
+            "CATEGORY",
             "CONFIDENCE",
             "SOURCE",
             "DESTINATION",
@@ -401,12 +522,570 @@ pub fn render_between(v: &BetweenView, col: &Colorizer) {
         &rows,
         col,
     );
+    if v.hidden_infra_count > 0 {
+        println!(
+            "{}",
+            col.dim(&format!(
+                "  ({} cni_infra relations hidden by default; pass --all to include)",
+                v.hidden_infra_count
+            ))
+        );
+    }
     if !v.no_cross_link_nodes.is_empty() {
         println!();
         println!("NO_CROSS_LINK nodes: {}", v.no_cross_link_nodes.join(", "));
     }
     if !v.no_cross_link_pods.is_empty() {
         println!("NO_CROSS_LINK pods : {}", v.no_cross_link_pods.join(", "));
+    }
+}
+
+fn section_enabled(sections: &[String], num: &str, aliases: &[&str]) -> bool {
+    if sections.is_empty() {
+        return true;
+    }
+    let short = num.trim_start_matches('0');
+    sections.iter().any(|s| {
+        let low = s.trim().to_ascii_lowercase();
+        low == "all" || low == num || low == short || aliases.iter().any(|a| *a == low)
+    })
+}
+
+fn section_header(num: &str, title: &str, col: &Colorizer) {
+    println!();
+    println!(
+        "{}",
+        col.cyan(&format!(
+            "[{num}] {title} {}",
+            "─".repeat(48usize.saturating_sub(title.len()))
+        ))
+    );
+}
+
+fn format_slab_decay_bar(entry: &SlabDecayEntry, col: &Colorizer) -> String {
+    let mut cells = String::new();
+    for f in &entry.fields {
+        if f.intact {
+            cells.push_str(&col.green("■"));
+        } else {
+            cells.push_str(&col.red("□"));
+        }
+    }
+    let names: Vec<String> = entry
+        .fields
+        .iter()
+        .map(|f| {
+            if f.intact {
+                col.green(&f.name)
+            } else {
+                col.dim(&f.name)
+            }
+        })
+        .collect();
+    format!(
+        "[{cells}] ({}/9 intact: {})",
+        entry.intact_count,
+        names.join(" ")
+    )
+}
+
+pub fn render_cases(cases: &[PodCaseView], sections: &[String], col: &Colorizer) {
+    if cases.is_empty() {
+        println!("(no pod cases matched)");
+        return;
+    }
+    for (idx, c) in cases.iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        render_pod_case(c, sections, col);
+    }
+}
+
+pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
+    let ns = v.pod.pod_namespace.as_deref().unwrap_or("-");
+    let name = v.pod.pod_name.as_deref().unwrap_or("-");
+    let sandbox = v.pod.sandbox_status.as_deref().unwrap_or("UNSPECIFIED");
+    let bar = "═".repeat(78);
+    println!("{}", col.bold(&bar));
+    println!(
+        " {}  {}/{}   uid:{}   node:{}   [{}]",
+        col.cyan("POD CASE"),
+        col.bold(ns),
+        col.bold(name),
+        v.pod.pod_uid,
+        v.pod.node_name,
+        col.badge(sandbox)
+    );
+    println!("{}", col.bold(&bar));
+
+    if section_enabled(sections, "01", &["boundary", "header", "capture"]) {
+        section_header("01", "Capture Window & Policy Boundary", col);
+        println!(
+            "  pod_state     : {}   ip: {}   pause_pid: {}   netns: {}   mntns: {}",
+            col.badge(&v.pod.state),
+            v.pod.pod_ip.as_deref().unwrap_or("-"),
+            v.pod
+                .pause_pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            v.pod
+                .netns_inum
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            v.pod
+                .mntns_inum
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+        );
+        println!(
+            "  counts        : live_procs={}  dead_slab={}  target_dumps={}  confidence={}",
+            v.pod.live_proc_count,
+            v.pod.dead_slab_count,
+            v.pod.target_dump_count,
+            col.badge(&v.pod.confidence)
+        );
+        if let Some(ref cause) = v.pod.death_cause {
+            println!("  death_cause   : {}", col.badge(cause));
+        }
+        println!(
+            "  clock_window  : {}  {} -> {}",
+            v.clock_domain.as_deref().unwrap_or("UNSPECIFIED"),
+            v.capture_window_start.as_deref().unwrap_or("-"),
+            v.capture_window_end.as_deref().unwrap_or("-")
+        );
+        let b = &v.capture_boundary;
+        println!(
+            "  policy        : {}  (excl_anon_pages={}  excl_free_pages={}  slab_pages={}  pagecache_pages={})",
+            col.badge(&b.policy_mode),
+            b.excluded_anon_pages,
+            b.excluded_buddy_free_pages,
+            b.captured_slab_pages,
+            b.captured_pagecache_pages
+        );
+        println!(
+            "  daemon_cores  : supplied={}  matched_cores={}  carved_artifacts={}",
+            b.daemon_core_supplied, b.matched_cores, b.carved_count
+        );
+        if let Some(ref note) = b.policy_note {
+            println!("  policy_note   : {}", col.dim(note));
+        }
+    }
+
+    if section_enabled(sections, "02", &["slab", "decay"]) {
+        section_header("02", "SLAB Dead-Task Decay & Namespace Audit", col);
+        if v.slab_decay.is_empty() && v.slab_namespaces.is_empty() {
+            println!("  (no SLAB dead tasks or namespace proxies matched this pod)");
+        } else {
+            for sd in &v.slab_decay {
+                let spoof = if sd.spoofed_kthread != 0 {
+                    format!(" {}", col.red("SPOOFED_KTHREAD"))
+                } else {
+                    String::new()
+                };
+                println!(
+                    "  task {}  pid={} tgid={} comm={} state={} parent={}{}",
+                    sd.task_address,
+                    sd.host_pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    sd.host_tgid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    col.bold(sd.comm.as_deref().unwrap_or("-")),
+                    sd.state.as_deref().unwrap_or("-"),
+                    sd.parent_comm.as_deref().unwrap_or("-"),
+                    spoof
+                );
+                println!("    decay       : {}", format_slab_decay_bar(sd, col));
+                println!(
+                    "    exit        : exit_code={} term_signal={} exit_status={} oom_score_adj={}",
+                    sd.exit_code
+                        .map(|x| x.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    sd.term_signal
+                        .map(|x| x.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    sd.exit_status
+                        .map(|x| x.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    sd.oom_score_adj
+                        .map(|x| x.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                );
+                if let Some(ref cg) = sd.cgroup_path {
+                    println!("    cgroup      : {}", col.dim(cg));
+                }
+            }
+            for ns_entry in &v.slab_namespaces {
+                println!(
+                    "  nsproxy {}  nodename={}  netns={}  mntns={}  status={}",
+                    ns_entry.nsproxy_address,
+                    ns_entry.nodename.as_deref().unwrap_or("-"),
+                    ns_entry
+                        .netns_inum
+                        .map(|x| x.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    ns_entry
+                        .mntns_inum
+                        .map(|x| x.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    ns_entry.status.as_deref().unwrap_or("-")
+                );
+            }
+        }
+    }
+
+    if section_enabled(sections, "03", &["tree", "process", "processes", "env"]) {
+        section_header(
+            "03",
+            "Process Tree, Execution Context & Code Anomalies",
+            col,
+        );
+        if v.processes.is_empty() {
+            println!("  (no matched live/core processes)");
+        } else {
+            for cp in &v.processes {
+                render_case_process(cp, col);
+            }
+        }
+    }
+
+    if section_enabled(sections, "04", &["tty", "pty", "syscall"]) {
+        section_header("04", "PTY/TTY Ring Buffers & Syscall Buffers", col);
+        if v.tty_buffers.is_empty() && v.syscall_buffers.is_empty() {
+            println!("  (no TTY/PTY or syscall buffer payloads captured for this pod)");
+        } else {
+            for tty in &v.tty_buffers {
+                println!(
+                    "  TTY {} ({}) driver={} pgrp={:?} sid={:?} bytes={} src={}",
+                    col.bold(&tty.tty_name),
+                    tty.tty_address,
+                    tty.driver_name.as_deref().unwrap_or("-"),
+                    tty.pgrp_pid,
+                    tty.session_pid,
+                    tty.recovered_bytes,
+                    tty.source
+                );
+                if let Some(ref s) = tty.read_buf_utf8 {
+                    if !s.is_empty() {
+                        println!("    read_buf    : {}", col.green(s));
+                    }
+                }
+                if let Some(ref s) = tty.echo_buf_utf8 {
+                    if !s.is_empty() {
+                        println!("    echo_buf    : {s}");
+                    }
+                }
+                if let Some(ref s) = tty.flip_active_utf8 {
+                    if !s.is_empty() {
+                        println!("    flip_active : {}", col.yellow(s));
+                    }
+                }
+                if let Some(ref s) = tty.flip_free_residual_utf8 {
+                    if !s.is_empty() {
+                        println!("    flip_free   : {}", col.magenta(s));
+                    }
+                }
+            }
+            for sb in &v.syscall_buffers {
+                println!(
+                    "  SYSCALL_BUF tid={} fd={:?} arg={} role={} bytes={:?}/{:?} :: {}",
+                    sb.tid,
+                    sb.fd,
+                    sb.argument.as_deref().unwrap_or("-"),
+                    sb.role.as_deref().unwrap_or("-"),
+                    sb.recovered_bytes,
+                    sb.requested_bytes,
+                    sb.preview_utf8.as_deref().unwrap_or("")
+                );
+            }
+        }
+    }
+
+    if section_enabled(sections, "05", &["runtime", "objects", "go", "rust"]) {
+        section_header("05", "Runtime Decoded State (Go / Rust / Native)", col);
+        let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
+        for obj in &v.runtime_objects {
+            *by_kind.entry(obj.object_kind.as_str()).or_default() += 1;
+        }
+        let kind_summary: Vec<String> = by_kind
+            .iter()
+            .map(|(k, cnt)| format!("{k}={cnt}"))
+            .collect();
+        println!(
+            "  goroutines={}  code_units={}  runtime_objects={} ({})",
+            v.goroutines_total,
+            v.code_units_total,
+            v.runtime_objects.len(),
+            if kind_summary.is_empty() {
+                "none".to_string()
+            } else {
+                kind_summary.join(", ")
+            }
+        );
+        let mut structured_shown = 0usize;
+        let mut raw_shown = 0usize;
+        let mut omitted = 0usize;
+        for obj in &v.runtime_objects {
+            let is_structured = matches!(
+                obj.object_kind.as_str(),
+                "go_value"
+                    | "rust_hashmap"
+                    | "rust_box_dyn"
+                    | "rust_arc_dyn"
+                    | "rust_ref_dyn"
+                    | "rust_tokio_task"
+                    | "cpp_vtable_instance"
+            );
+            if is_structured {
+                if structured_shown >= 40 {
+                    omitted += 1;
+                    continue;
+                }
+                structured_shown += 1;
+            } else {
+                if raw_shown >= 15 {
+                    omitted += 1;
+                    continue;
+                }
+                raw_shown += 1;
+            }
+            println!(
+                "  [{}] {} @ {} type={} ({}) -> {}",
+                col.cyan(&obj.object_kind),
+                obj.comm.as_deref().unwrap_or(&obj.target_id),
+                obj.address.as_deref().unwrap_or("-"),
+                obj.type_name.as_deref().unwrap_or("-"),
+                obj.status,
+                truncate_display(&obj.summary_text, 140)
+            );
+        }
+        if omitted > 0 {
+            println!(
+                "  {}",
+                col.dim(&format!(
+                    "... +{omitted} additional runtime objects (pass --json for full inventory)"
+                ))
+            );
+        }
+    }
+
+    if section_enabled(sections, "06", &["net", "network", "peer", "between"]) {
+        section_header(
+            "06",
+            "Network Sockets, TIME_WAIT & Peer RAM Correlation",
+            col,
+        );
+        println!(
+            "  sockets={}  timewait_sockets={}  relations={}",
+            v.sockets.len(),
+            v.timewait_sockets.len(),
+            v.relations.len()
+        );
+        for sk in v.sockets.iter().take(20) {
+            let local = format!(
+                "{}:{}",
+                sk.src_ip.as_deref().unwrap_or("*"),
+                sk.src_port
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "*".to_string())
+            );
+            let remote = format!(
+                "{}:{}",
+                sk.dst_ip.as_deref().unwrap_or("*"),
+                sk.dst_port
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "*".to_string())
+            );
+            println!(
+                "  SOCK {:5} {:11} {} -> {} netns={:?} pids={:?}{}",
+                sk.protocol,
+                sk.state.as_deref().unwrap_or("-"),
+                local,
+                remote,
+                sk.netns_inum,
+                sk.owner_pids,
+                sk.payload_preview
+                    .as_deref()
+                    .map(|p| format!(" payload={}", truncate_display(p, 60)))
+                    .unwrap_or_default()
+            );
+        }
+        for tw in v.timewait_sockets.iter().take(12) {
+            println!(
+                "  TIME_WAIT  {}:{} -> {}:{} netns={:?}",
+                tw.src_ip.as_deref().unwrap_or("*"),
+                tw.src_port.unwrap_or(0),
+                tw.dst_ip.as_deref().unwrap_or("*"),
+                tw.dst_port.unwrap_or(0),
+                tw.netns_inum
+            );
+        }
+        for rel in &v.relations {
+            let tier = rel.tier.as_deref().unwrap_or("-");
+            let cat = rel.flow_category.as_deref().unwrap_or("workload");
+            println!(
+                "  REL {} [{} / {} / {}] {}:{} ({}) -> {}:{} ({}){}",
+                rel.relation_kind,
+                col.badge(tier),
+                cat,
+                col.badge(rel.confidence.as_deref().unwrap_or("-")),
+                rel.src_node.as_deref().unwrap_or("-"),
+                rel.src_pod_name.as_deref().unwrap_or("-"),
+                rel.src_endpoint.as_deref().unwrap_or("-"),
+                rel.dst_node.as_deref().unwrap_or("-"),
+                rel.dst_pod_name.as_deref().unwrap_or("-"),
+                rel.dst_endpoint.as_deref().unwrap_or("-"),
+                rel.service_vip
+                    .as_deref()
+                    .map(|vip| format!(" via_vip={vip}"))
+                    .unwrap_or_default()
+            );
+            render_relation_basis(&rel.basis, col);
+        }
+    }
+
+    if section_enabled(sections, "07", &["vfs", "dcache", "carved", "oom"]) {
+        section_header("07", "VFS Residuals & Carved Artifacts", col);
+        if v.vfs_residuals.is_empty() && v.carved_artifacts.is_empty() {
+            println!("  (no VFS residuals or carved artifacts matched this pod)");
+        } else {
+            for vf in v.vfs_residuals.iter().take(20) {
+                println!(
+                    "  VFS [{} / {}] unlinked={} size={:?} path={} {}",
+                    vf.fs_kind.as_deref().unwrap_or("-"),
+                    vf.vfs_state.as_deref().unwrap_or("-"),
+                    vf.unlinked,
+                    vf.size_bytes,
+                    vf.path.as_deref().unwrap_or("-"),
+                    vf.preview
+                        .as_deref()
+                        .map(|p| format!("| {}", truncate_display(p, 70)))
+                        .unwrap_or_default()
+                );
+            }
+            for ca in v.carved_artifacts.iter().take(25) {
+                println!(
+                    "  CARVED [{} / {}] pid={:?} addr={} :: {}",
+                    col.magenta(&ca.kind),
+                    ca.source,
+                    ca.host_pid,
+                    ca.address_or_path.as_deref().unwrap_or("-"),
+                    truncate_display(ca.text_preview.as_deref().unwrap_or(""), 120)
+                );
+            }
+        }
+    }
+
+    if section_enabled(sections, "08", &["gaps", "provenance", "boundary_gaps"]) {
+        section_header("08", "Provenance & Evidence Gaps", col);
+        if v.evidence_gaps.is_empty() {
+            println!("  (no explicit evidence boundaries or diagnostics recorded)");
+        } else {
+            for gap in &v.evidence_gaps {
+                println!(
+                    "  [{}] {}: {}",
+                    col.badge(&gap.severity),
+                    col.badge(&gap.code),
+                    gap.message
+                );
+            }
+        }
+    }
+}
+
+fn render_case_process(cp: &CaseProcessEntry, col: &Colorizer) {
+    let p = &cp.process;
+    let rt = match (p.runtime_family.as_deref(), p.runtime_version.as_deref()) {
+        (Some(f), Some(v)) => format!("{f} {v}"),
+        (Some(f), None) => f.to_string(),
+        _ => "unknown".to_string(),
+    };
+    println!(
+        "  PID {} (ppid={:?}) {}  runtime=[{}]  match={}",
+        p.host_pid,
+        p.ppid,
+        col.bold(&p.comm),
+        rt,
+        col.badge(&p.match_status)
+    );
+    if let Some(ref exe) = cp.exe_path {
+        println!("    exe     : {exe}");
+    }
+    if !cp.cmdline.is_empty() {
+        println!("    cmdline : {}", cp.cmdline.join(" "));
+    }
+    if !cp.environ.is_empty() {
+        println!("    environ : {}", cp.environ.join("  "));
+    }
+    for act in cp.active_syscalls.iter().take(8) {
+        println!(
+            "    tid {:<6} syscall={} ({}) fd={:?} vma={} backing={}",
+            act.tid,
+            act.syscall_name.as_deref().unwrap_or("-"),
+            act.syscall_status.as_deref().unwrap_or("-"),
+            act.target_fd,
+            act.vma_path.as_deref().unwrap_or("-"),
+            act.backing_status.as_deref().unwrap_or("-")
+        );
+    }
+    for anom in &cp.code_anomalies {
+        println!(
+            "    ANOMALY {} [{}..{}] perms={} pages={} backing={}",
+            col.red(&anom.kind),
+            anom.vma_start,
+            anom.vma_end,
+            anom.perms,
+            anom.modified_pages,
+            anom.backing_path.as_deref().unwrap_or("ANONYMOUS")
+        );
+    }
+}
+
+fn render_relation_basis(basis: &Value, col: &Colorizer) {
+    if let Some(seq) = basis.get("tcp_seq_check") {
+        let avail = seq
+            .get("available")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let matched = seq
+            .get("matched")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if avail {
+            println!(
+                "    tcp_seq_check     : matched={} src_snd_nxt={} dst_rcv_nxt={} fwd_delta={} dst_snd_nxt={} src_rcv_nxt={} rev_delta={}",
+                matched,
+                seq.get("src_snd_nxt").and_then(|v| v.as_i64()).map(|v| v.to_string()).unwrap_or_else(|| "-".to_string()),
+                seq.get("dst_rcv_nxt").and_then(|v| v.as_i64()).map(|v| v.to_string()).unwrap_or_else(|| "-".to_string()),
+                seq.get("fwd_delta_bytes").and_then(|v| v.as_i64()).map(|v| v.to_string()).unwrap_or_else(|| "-".to_string()),
+                seq.get("dst_snd_nxt").and_then(|v| v.as_i64()).map(|v| v.to_string()).unwrap_or_else(|| "-".to_string()),
+                seq.get("src_rcv_nxt").and_then(|v| v.as_i64()).map(|v| v.to_string()).unwrap_or_else(|| "-".to_string()),
+                seq.get("rev_delta_bytes").and_then(|v| v.as_i64()).map(|v| v.to_string()).unwrap_or_else(|| "-".to_string()),
+            );
+        }
+    }
+    if let Some(arr) = basis
+        .get("peer_ram_payload_matches")
+        .and_then(|v| v.as_array())
+    {
+        for m in arr.iter().take(6) {
+            if let Some(tok) = m.as_str() {
+                println!(
+                    "    {}  token={}",
+                    col.badge("PEER_RAM_PAYLOAD"),
+                    truncate_display(tok, 110)
+                );
+            } else {
+                let preview = m.get("preview").and_then(|v| v.as_str()).unwrap_or("-");
+                println!(
+                    "    {}  {}",
+                    col.badge("PEER_RAM_PAYLOAD"),
+                    truncate_display(preview, 110)
+                );
+            }
+        }
     }
 }
 
@@ -1155,5 +1834,34 @@ pub fn render_read_memory(res: &ReadMemoryResult, col: &Colorizer) {
     );
     for line in &res.hexdump_lines {
         println!("{line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ansi_stripping_and_visible_width_preserve_table_column_alignment() {
+        let plain = "SANDBOX_DEAD_RESIDUAL";
+        let colored = Colorizer { enabled: true }.badge(plain);
+        assert_ne!(colored, plain);
+        assert_eq!(strip_ansi(&colored), plain);
+        assert_eq!(visible_width(&colored), plain.len());
+
+        let padded_plain = pad_display(plain, 28);
+        let padded_colored = pad_display(&colored, 28);
+        assert_eq!(visible_width(&padded_plain), 28);
+        assert_eq!(visible_width(&padded_colored), 28);
+        assert_eq!(strip_ansi(&padded_colored), padded_plain);
+    }
+
+    #[test]
+    fn section_filter_matches_numbers_and_aliases() {
+        let f = vec!["01".to_string(), "tty".to_string()];
+        assert!(section_enabled(&f, "01", &["boundary"]));
+        assert!(section_enabled(&f, "04", &["tty", "pty"]));
+        assert!(!section_enabled(&f, "02", &["slab"]));
+        assert!(section_enabled(&[], "08", &["gaps"]));
     }
 }

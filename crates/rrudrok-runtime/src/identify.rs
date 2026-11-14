@@ -21,6 +21,10 @@ pub struct RustProfileData {
     pub release: String,
     pub layouts: HashMap<String, usize>,
     #[serde(default)]
+    pub layout_sources: HashMap<String, String>,
+    #[serde(default)]
+    pub sizes: HashMap<String, usize>,
+    #[serde(default)]
     pub signatures: HashMap<String, String>,
     #[serde(default)]
     pub missing: Vec<String>,

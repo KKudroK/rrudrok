@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub const MAX_PSEUDOCODE_INSTRUCTIONS: usize = 4000;
+pub const MAX_INLINE_EXPR_LEN: usize = 256;
 pub const MAX_FUNCTION_SPAN: usize = 256 << 10;
 pub const MAX_DECODED_FUNCTIONS: usize = 8000;
 
@@ -352,37 +353,34 @@ pub fn reconstruct_code(
     }
 
     // 3. Fallback call-following discovery for main images lacking FDEs (e.g., static musl).
-    if worklist.is_empty() {
-        for &(start, end, flags) in &core
-            .mappings
-            .iter()
-            .filter(|m| m.is_executable() && !m.path.starts_with('['))
-            .map(|m| (m.start, m.end, m.flags))
-            .collect::<Vec<_>>()
-        {
-            if let Some(main_img) = main_path.is_empty().then_some(()).or_else(|| {
-                core.mappings
-                    .iter()
-                    .find(|m| m.start == start && m.path == main_path)
-                    .map(|_| ())
-            }) {
-                let _ = (main_img, flags);
-                let discovered = discover_via_calls(core, start, end);
-                for (fs, fe) in discovered {
-                    if worklist.len() >= MAX_DECODED_FUNCTIONS || seen_starts.contains(&fs) {
-                        continue;
-                    }
-                    seen_starts.insert(fs);
-                    worklist.push((
-                        fs,
-                        fe,
-                        format!("sub_{fs:x}"),
-                        main_path.to_string(),
-                        "call_discovery".to_string(),
-                        "none".to_string(),
-                    ));
-                }
+    if worklist.len() < 4 {
+        let mut fallback_ctx = ElfAnalysisContext {
+            images: ctx.images.clone(),
+            symbols_by_addr: ctx.symbols_by_addr.clone(),
+            got_slots: ctx.got_slots.clone(),
+            functions: ctx.functions.clone(),
+        };
+        discover_eh_less_functions(core, &mut fallback_ctx);
+        for &(fs, fe, ref raw_name, ref img_path) in &fallback_ctx.functions {
+            if worklist.len() >= MAX_DECODED_FUNCTIONS || seen_starts.contains(&fs) {
+                continue;
             }
+            if ctx.functions.iter().any(|&(s, e, _, _)| s <= fs && fs < e) {
+                continue;
+            }
+            seen_starts.insert(fs);
+            worklist.push((
+                fs,
+                fe,
+                raw_name.clone(),
+                img_path.clone(),
+                "call_discovery".to_string(),
+                if raw_name.starts_with("sub_") {
+                    "none".to_string()
+                } else {
+                    "dynsym".to_string()
+                },
+            ));
         }
     }
 
@@ -437,29 +435,306 @@ pub fn reconstruct_code(
     }
 }
 
-fn discover_via_calls(core: &ElfCore, code_start: u64, code_end: u64) -> Vec<(u64, u64)> {
-    let span = (code_end.saturating_sub(code_start)).min(2 << 20);
-    let Some(bytes) = core.read_virt(code_start, span as usize) else {
-        return Vec::new();
-    };
-    let mut targets = BTreeSet::new();
-    targets.insert(code_start);
-    let mut decoder = Decoder::with_ip(64, &bytes, code_start, DecoderOptions::NONE);
+fn clean_image_path(p: &str) -> &str {
+    p.strip_suffix(" (deleted)").unwrap_or(p)
+}
+
+/// Discover functions in executable segments that lack `.eh_frame` FDEs (e.g., static musl
+/// `busybox` / `pause` or stripped binaries) using ELF entrypoints, `.rodata` code pointers,
+/// direct `CALL` targets, and post-terminator prologue scanning.
+pub fn discover_eh_less_functions(core: &ElfCore, ctx: &mut ElfAnalysisContext) {
+    let main_path = core.main_image_path().unwrap_or("");
+    let main_clean = clean_image_path(main_path);
+    let at_entry = core.auxv_value(9);
+
+    let mut exec_segs: Vec<(u64, u64, String)> = core
+        .mappings
+        .iter()
+        .filter(|m| m.is_executable() && m.is_readable() && !m.path.starts_with('['))
+        .map(|m| (m.start, m.end, m.path.clone()))
+        .collect();
+    // Prioritize the main executable segment first.
+    exec_segs.sort_by_key(|s| {
+        let is_main = (!main_clean.is_empty() && clean_image_path(&s.2) == main_clean)
+            || at_entry.map(|e| e >= s.0 && e < s.1).unwrap_or(false);
+        if is_main {
+            (0u8, s.0)
+        } else {
+            (1u8, s.0)
+        }
+    });
+
+    let mut added = false;
+    for (seg_start, seg_end, seg_path) in exec_segs {
+        let existing_in_seg = ctx
+            .functions
+            .iter()
+            .filter(|&&(fs, _, _, _)| fs >= seg_start && fs < seg_end)
+            .count();
+        // Binaries/libs with `.eh_frame` FDEs or dense symbol tables already have >= 8 entries.
+        if existing_in_seg >= 8 {
+            continue;
+        }
+        let seg_clean = clean_image_path(&seg_path);
+        let span = (seg_end.saturating_sub(seg_start)).min(4 << 20);
+        if span < 16 {
+            continue;
+        }
+
+        let mut targets: BTreeSet<u64> = BTreeSet::new();
+
+        // 1. Seed AT_ENTRY, ELF e_entry, thread RIPs, and existing dynamic/local symbols.
+        if let Some(entry) = at_entry {
+            if entry >= seg_start && entry < seg_end {
+                targets.insert(entry);
+            }
+        }
+        for pr in &core.prstatus {
+            if pr.rip >= seg_start && pr.rip < seg_end {
+                targets.insert(pr.rip);
+            }
+        }
+        for (&sym_addr, sym) in &ctx.symbols_by_addr {
+            if sym_addr >= seg_start && sym_addr < seg_end && !sym.is_plt {
+                targets.insert(sym_addr);
+            }
+        }
+        for &(fs, _, _, _) in &ctx.functions {
+            if fs >= seg_start && fs < seg_end {
+                targets.insert(fs);
+            }
+        }
+
+        // Check lowest mapping for this image to extract e_entry if ELF header is resident.
+        let mut elf_hdr_skip = 0u64;
+        if let Some(base_map) = core
+            .mappings
+            .iter()
+            .filter(|m| {
+                m.is_readable() && !seg_clean.is_empty() && clean_image_path(&m.path) == seg_clean
+            })
+            .min_by_key(|m| m.start)
+        {
+            if let Some(hdr) = core.read_virt(base_map.start, 64) {
+                if hdr.starts_with(b"\x7fELF") && hdr.len() >= 64 {
+                    let e_type = u16::from_le_bytes([hdr[16], hdr[17]]);
+                    let e_entry_raw = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+                    let entry = if e_type == 3 {
+                        base_map.start.wrapping_add(e_entry_raw)
+                    } else {
+                        e_entry_raw
+                    };
+                    if entry >= seg_start && entry < seg_end {
+                        targets.insert(entry);
+                    }
+                    if base_map.start == seg_start {
+                        let e_phoff = u64::from_le_bytes(hdr[32..40].try_into().unwrap());
+                        let e_phentsize = u16::from_le_bytes([hdr[54], hdr[55]]) as u64;
+                        let e_phnum = u16::from_le_bytes([hdr[56], hdr[57]]) as u64;
+                        elf_hdr_skip = e_phoff.saturating_add(e_phentsize * e_phnum).min(4096);
+                    }
+                }
+            }
+        }
+
+        // 2. Scan readable data mappings of the same binary for function pointer tables (e.g. busybox applets).
+        if !seg_clean.is_empty() {
+            for dm in &core.mappings {
+                if dm.is_executable()
+                    || !dm.is_readable()
+                    || clean_image_path(&dm.path) != seg_clean
+                {
+                    continue;
+                }
+                let dspan = (dm.end.saturating_sub(dm.start)).min(2 << 20) as usize;
+                let Some(dbytes) = core.read_virt(dm.start, dspan) else {
+                    continue;
+                };
+                for chunk in dbytes.chunks_exact(8) {
+                    let ptr = u64::from_le_bytes(chunk.try_into().unwrap());
+                    if ptr < seg_start.saturating_add(elf_hdr_skip) || ptr >= seg_start + span {
+                        continue;
+                    }
+                    if let Some(probe) = core.read_virt(ptr, 16) {
+                        if looks_like_x64_prologue(&probe, ptr) {
+                            targets.insert(ptr);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Linear disassembly scan in page-tolerant chunks for CALL targets and post-terminator prologues.
+        let scan_end = seg_start + span;
+        let mut cursor = seg_start.saturating_add(elf_hdr_skip);
+        let chunk_sz: u64 = 256 << 10;
+        while cursor < scan_end {
+            let cur_len = ((scan_end - cursor).min(chunk_sz)) as usize;
+            if let Some(bytes) = core.read_virt(cursor, cur_len) {
+                scan_chunk_for_functions(&bytes, cursor, seg_start, scan_end, &mut targets);
+                cursor += cur_len as u64;
+            } else {
+                // Step by 4 KiB page if a chunk contains uncaptured/zero-fill holes.
+                let page_end = (cursor + chunk_sz).min(scan_end);
+                while cursor < page_end {
+                    let plen = ((page_end - cursor).min(4096)) as usize;
+                    if let Some(pbytes) = core.read_virt(cursor, plen) {
+                        scan_chunk_for_functions(
+                            &pbytes,
+                            cursor,
+                            seg_start,
+                            scan_end,
+                            &mut targets,
+                        );
+                    }
+                    cursor += plen as u64;
+                }
+            }
+        }
+
+        if elf_hdr_skip == 0 && targets.is_empty() {
+            targets.insert(seg_start);
+        }
+
+        let sorted: Vec<u64> = targets.into_iter().collect();
+        for idx in 0..sorted.len() {
+            let fs = sorted[idx];
+            // Never split or duplicate an already known function interval.
+            if ctx
+                .functions
+                .iter()
+                .any(|&(es, ee, _, _)| es <= fs && fs < ee)
+            {
+                continue;
+            }
+            let next_bound = sorted
+                .get(idx + 1)
+                .copied()
+                .unwrap_or(scan_end)
+                .min(scan_end);
+            let mut fe = next_bound.min(fs.saturating_add(MAX_FUNCTION_SPAN as u64));
+            if fe <= fs {
+                continue;
+            }
+            if let Some(body) = core.read_virt(fs, (fe - fs) as usize) {
+                let mut trimmed = body.len();
+                while trimmed > 16
+                    && matches!(body[trimmed - 1], 0x90 | 0xcc)
+                    && matches!(body[trimmed - 2], 0x90 | 0xcc | 0xc3 | 0xeb | 0xe9)
+                {
+                    trimmed -= 1;
+                }
+                fe = fs + trimmed as u64;
+            }
+            let name = ctx
+                .symbols_by_addr
+                .get(&fs)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| format!("sub_{fs:x}"));
+            ctx.functions.push((fs, fe, name, seg_path.clone()));
+            added = true;
+        }
+    }
+
+    if added {
+        ctx.functions.sort_by_key(|f| f.0);
+    }
+}
+
+fn looks_like_x64_prologue(probe: &[u8], ip: u64) -> bool {
+    if probe.len() < 4
+        || probe.starts_with(&[0x00, 0x00])
+        || probe.starts_with(&[0xcc, 0xcc])
+        || probe.starts_with(&[0x90, 0x90])
+    {
+        return false;
+    }
+    // `endbr64`, `push rbp; mov rbp, rsp`, `sub rsp, imm`, or callee-saved `push`.
+    if probe.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa]) || probe.starts_with(&[0x55, 0x48, 0x89, 0xe5])
+    {
+        return true;
+    }
+    let mut decoder = Decoder::with_ip(64, probe, ip, DecoderOptions::NONE);
     let mut insn = Instruction::default();
-    while decoder.can_decode() {
+    if !decoder.can_decode() {
+        return false;
+    }
+    decoder.decode_out(&mut insn);
+    if insn.is_invalid() {
+        return false;
+    }
+    matches!(insn.mnemonic(), Mnemonic::Endbr64)
+        || (insn.mnemonic() == Mnemonic::Push
+            && matches!(
+                insn.op0_register(),
+                iced_x86::Register::RBP
+                    | iced_x86::Register::RBX
+                    | iced_x86::Register::R12
+                    | iced_x86::Register::R13
+                    | iced_x86::Register::R14
+                    | iced_x86::Register::R15
+            ))
+        || (insn.mnemonic() == Mnemonic::Sub && insn.op0_register() == iced_x86::Register::RSP)
+}
+
+fn scan_chunk_for_functions(
+    bytes: &[u8],
+    chunk_va: u64,
+    seg_start: u64,
+    scan_end: u64,
+    targets: &mut BTreeSet<u64>,
+) {
+    let mut decoder = Decoder::with_ip(64, bytes, chunk_va, DecoderOptions::NONE);
+    let mut insn = Instruction::default();
+    let mut after_term = false;
+    let mut insn_count = 0usize;
+    while decoder.can_decode() && insn_count < 1_000_000 {
+        insn_count += 1;
         decoder.decode_out(&mut insn);
+        if insn.is_invalid() {
+            after_term = false;
+            continue;
+        }
+        let off = (insn.ip() - chunk_va) as usize;
+        if insn.len() == 2 && bytes.get(off..off + 2) == Some(&[0x00, 0x00]) {
+            after_term = true;
+            continue;
+        }
         if insn.flow_control() == FlowControl::Call && insn.op0_kind() == OpKind::NearBranch64 {
             let t = insn.near_branch_target();
-            if t >= code_start && t < code_start + span {
+            if t >= seg_start && t < scan_end {
                 targets.insert(t);
             }
         }
+        if after_term {
+            let slice = &bytes[off..bytes.len().min(off + 16)];
+            if matches!(
+                insn.mnemonic(),
+                Mnemonic::Endbr64 | Mnemonic::Int3 | Mnemonic::Nop
+            ) {
+                if insn.mnemonic() == Mnemonic::Endbr64 {
+                    targets.insert(insn.ip());
+                    after_term = false;
+                }
+                // keep `after_term = true` across int3/nop padding
+            } else if looks_like_x64_prologue(slice, insn.ip()) {
+                targets.insert(insn.ip());
+                after_term = false;
+            } else {
+                after_term = false;
+            }
+        }
+        if matches!(
+            insn.flow_control(),
+            FlowControl::Return
+                | FlowControl::UnconditionalBranch
+                | FlowControl::IndirectBranch
+                | FlowControl::Interrupt
+                | FlowControl::Exception
+        ) {
+            after_term = true;
+        }
     }
-    let sorted: Vec<u64> = targets.into_iter().collect();
-    sorted
-        .windows(2)
-        .map(|w| (w[0], w[1].min(w[0] + MAX_FUNCTION_SPAN as u64)))
-        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1111,9 +1386,28 @@ impl<'a> LiftState<'a> {
             .unwrap_or_else(|| Expr::atom(reg.name()))
     }
 
-    fn set_reg(&mut self, reg: CanonReg, val: Expr) {
+    fn set_reg(
+        &mut self,
+        reg: CanonReg,
+        val: Expr,
+        pc: u64,
+        body_lines: &mut Vec<(String, Vec<u64>)>,
+    ) {
         self.assigned.insert(reg.clone());
-        self.env.insert(reg, val);
+        if val.literal.is_none() && val.text.len() > MAX_INLINE_EXPR_LEN {
+            body_lines.push((format!("{} = {};", reg.name(), val.text), vec![pc]));
+            self.env.insert(
+                reg.clone(),
+                Expr {
+                    text: reg.name().to_string(),
+                    value: val.value,
+                    literal: None,
+                    prec: 0,
+                },
+            );
+        } else {
+            self.env.insert(reg, val);
+        }
     }
 
     fn clear_caller_saved(&mut self) {
@@ -1471,12 +1765,12 @@ fn lift_and_render(
                     }
                     if let Some((dreg, _, _)) = CanonReg::from_iced(dst) {
                         let sval = state.eval_op(insn, 1, pc);
-                        state.set_reg(dreg, sval);
+                        state.set_reg(dreg, sval, pc, &mut body_lines);
                     }
                 } else if insn.op0_kind() == OpKind::Register {
                     if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
                         let sval = state.eval_op(insn, 1, pc);
-                        state.set_reg(dreg, sval);
+                        state.set_reg(dreg, sval, pc, &mut body_lines);
                     }
                 } else if insn.op0_kind() == OpKind::Memory {
                     let (slot, addr_e) = state.eval_mem_addr(insn, pc);
@@ -1493,7 +1787,7 @@ fn lift_and_render(
                     if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
                         if dreg != CanonReg::Rsp {
                             let (_, addr_e) = state.eval_mem_addr(insn, pc);
-                            state.set_reg(dreg, addr_e);
+                            state.set_reg(dreg, addr_e, pc, &mut body_lines);
                         }
                     }
                 }
@@ -1504,7 +1798,7 @@ fn lift_and_render(
                     && insn.op0_register() == insn.op1_register()
                 {
                     if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
-                        state.set_reg(dreg, Expr::imm(0));
+                        state.set_reg(dreg, Expr::imm(0), pc, &mut body_lines);
                     }
                 } else if insn.op0_kind() == OpKind::Register {
                     if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
@@ -1518,6 +1812,8 @@ fn lift_and_render(
                                 literal: None,
                                 prec: 6,
                             },
+                            pc,
+                            &mut body_lines,
                         );
                     }
                 }
@@ -1551,6 +1847,8 @@ fn lift_and_render(
                                 literal: None,
                                 prec: 3,
                             },
+                            pc,
+                            &mut body_lines,
                         );
                     }
                 }

@@ -99,7 +99,7 @@ pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
 
         let inodes_head = sb_va + s_inodes_off;
         if let Ok(mut cur_ino_list) = kernel.layer.read_u64(inodes_head) {
-            for _ in 0..16384 {
+            for _ in 0..262_144 {
                 if cur_ino_list == inodes_head || !is_kvaddr(cur_ino_list) {
                     break;
                 }
@@ -147,7 +147,7 @@ pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
                 let mut cached_pages = 0i64;
                 let mut cached_bytes = 0i64;
                 let mut extents = Vec::new();
-                if is_kvaddr(mapping_va) && (nrpages > 0 || i_size > 0) && files.len() < 16384 {
+                if is_kvaddr(mapping_va) && nrpages > 0 && files.len() < 262_144 {
                     let walk = xa_helper.walk_mapping(kernel, mapping_va, i_size);
                     cached_pages = walk.cached_pages;
                     cached_bytes = walk.cached_bytes;
@@ -158,6 +158,8 @@ pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
                     || path.contains("memfd:")
                     || path.contains("/var/log/pods/")
                     || path.contains("/dev/shm/")
+                    || path.contains("/io.containerd.runtime.v2.task/")
+                    || path.contains("/overlayfs/")
                     || ((fs_type == "tmpfs" || fs_type == "ramfs")
                         && (nrpages > 0 || cached_pages > 0)
                         && !path.is_empty());

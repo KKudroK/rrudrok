@@ -12,7 +12,7 @@ pub use cluster::{
     ClusterWriteSummary, ConntrackRow, CorrelatedRelation, NodeInputSpec, NodeNetworkEvidence,
     NodeRunSummary, PodRow, SocketRow, TimewaitRow,
 };
-pub use reader::{AnalysisReader, QueryFilter, SummaryView};
+pub use reader::{AnalysisReader, BetweenView, PodCaseView, QueryFilter, SummaryView};
 pub use recovery::{save_file, SaveFileResult};
 pub use writer::{
     new_run_id, resolve_isf_for_kernel, write_analysis_outputs, SingleNodeWriteSummary, WriteParams,

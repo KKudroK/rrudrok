@@ -28,11 +28,24 @@ struct PodAccum {
     mntns_inum: Option<i64>,
     pod_ip: Option<String>,
     live_proc_count: i64,
+    non_pause_live_count: i64,
     dead_slab_count: i64,
     target_dump_count: i64,
     containers: HashSet<String>,
     oom_killed: bool,
+    dead_signals: Vec<i64>,
+    dead_exit_statuses: Vec<i64>,
+    has_tty_or_carved: bool,
     sources: HashSet<String>,
+}
+
+fn table_exists(tx: &Transaction<'_>, name: &str) -> bool {
+    tx.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
+        params![name],
+        |_| Ok(()),
+    )
+    .is_ok()
 }
 
 fn fill_opt(dst: &mut Option<String>, cand: Option<String>) {
@@ -97,6 +110,7 @@ pub fn populate_pod_inventory_and_backfill(
     let mut pods: HashMap<String, PodAccum> = HashMap::new();
     let mut cid_to_uid: HashMap<String, String> = HashMap::new();
     let mut netns_to_uid: HashMap<i64, String> = HashMap::new();
+    let mut pid_to_uid: HashMap<i64, String> = HashMap::new();
     let mut target_pids_seen: HashSet<String> = HashSet::new();
 
     // Index kernel netns / mntns / exe_path by host_pid for enrichment
@@ -164,9 +178,19 @@ pub fn populate_pod_inventory_and_backfill(
                 entry.target_dump_count += 1;
             }
         }
+        let is_pause = comm == "pause"
+            || kproc_by_pid
+                .get(host_pid)
+                .and_then(|kp| kp.exe_path.as_deref())
+                .map(|p| p == "/pause" || p.ends_with("/pause"))
+                .unwrap_or(false);
+        pid_to_uid.entry(*host_pid).or_insert_with(|| uid.clone());
         if match_status.as_deref() != Some("core_only") {
             entry.has_live = true;
             entry.live_proc_count += 1;
+            if !is_pause {
+                entry.non_pause_live_count += 1;
+            }
             entry.sources.insert("kernel_task".to_string());
         }
         if let Some(kp) = kproc_by_pid.get(host_pid) {
@@ -179,16 +203,10 @@ pub fn populate_pod_inventory_and_backfill(
             if entry.mntns_inum.is_none() {
                 entry.mntns_inum = kp.mntns_inum;
             }
-            let is_pause = comm == "pause"
-                || kp
-                    .exe_path
-                    .as_deref()
-                    .map(|p| p == "/pause" || p.ends_with("/pause"))
-                    .unwrap_or(false);
             if is_pause && entry.pause_pid.is_none() {
                 entry.pause_pid = Some(*host_pid);
             }
-        } else if comm == "pause" && entry.pause_pid.is_none() {
+        } else if is_pause && entry.pause_pid.is_none() {
             entry.pause_pid = Some(*host_pid);
         }
         if let Some(c) = normalize_container_id(cid.as_deref()) {
@@ -266,31 +284,33 @@ pub fn populate_pod_inventory_and_backfill(
     #[allow(clippy::type_complexity)]
     let dead_rows: Vec<(
         String,
-        i64,
+        Option<i64>,
+        Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
     )> = {
         let mut stmt = tx.prepare(
-            "SELECT task_address, host_pid, pod_uid, pod_name, container_id, cgroup_path FROM slab_dead_tasks",
+            "SELECT task_address, host_pid, pod_uid, pod_name, container_id, cgroup_path, fields_json FROM slab_dead_tasks",
         )?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(1)?,
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         rows
     };
 
-    for (_taddr, _pid, d_uid, d_name, d_cid, d_cg) in &dead_rows {
+    for (_taddr, pid_opt, d_uid, d_name, d_cid, d_cg, fjson) in &dead_rows {
         let cid_norm = normalize_container_id(d_cid.as_deref());
         let uid_opt = d_uid
             .as_deref()
@@ -298,10 +318,28 @@ pub fn populate_pod_inventory_and_backfill(
             .or_else(|| d_cg.as_deref().and_then(extract_pod_uid_from_cgroup))
             .or_else(|| cid_norm.as_deref().and_then(|c| cid_to_uid.get(c).cloned()));
         if let Some(uid_raw) = uid_opt {
-            if let Some((_, entry)) = get_or_init_pod(&mut pods, &uid_raw, default_node) {
+            if let Some((uid, entry)) = get_or_init_pod(&mut pods, &uid_raw, default_node) {
+                if let Some(pid) = pid_opt {
+                    pid_to_uid.entry(*pid).or_insert_with(|| uid.clone());
+                }
                 fill_opt(&mut entry.pod_name, d_name.clone());
                 if let Some(c) = cid_norm {
                     entry.containers.insert(c);
+                }
+                if let Some(fj) = fjson
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                {
+                    if let Some(sig) = fj.get("term_signal").and_then(|v| v.as_i64()) {
+                        if sig > 0 && !entry.dead_signals.contains(&sig) {
+                            entry.dead_signals.push(sig);
+                        }
+                    }
+                    if let Some(es) = fj.get("exit_status").and_then(|v| v.as_i64()) {
+                        if !entry.dead_exit_statuses.contains(&es) {
+                            entry.dead_exit_statuses.push(es);
+                        }
+                    }
                 }
                 entry.has_dead = true;
                 entry.dead_slab_count += 1;
@@ -481,6 +519,174 @@ pub fn populate_pod_inventory_and_backfill(
                     }
                 }
             }
+            if let Some(kp_idx) = lower.find("killed process ") {
+                let after = &lower[kp_idx + "killed process ".len()..];
+                let pid_str: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(kpid) = pid_str.parse::<i64>() {
+                    if let Some(uid) = pid_to_uid.get(&kpid).cloned() {
+                        if let Some(entry) = pods.get_mut(&uid) {
+                            entry.oom_killed = true;
+                            entry.sources.insert("printk_oom".to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 7b. Ingest `carved_artifacts` (CRI/daemon payloads, containerd bundles, OOM carved events)
+    if table_exists(tx, "carved_artifacts") {
+        type CarvedRow = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+        );
+        let carved_rows: Vec<CarvedRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT kind, source, pod_uid, pod_name, pod_namespace, container_id, host_pid, detail_json FROM carved_artifacts",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (kind, src, c_uid, c_name, c_ns, c_cid, c_pid, djson) in carved_rows {
+            let cid_norm = normalize_container_id(c_cid.as_deref());
+            let resolved_uid = c_uid
+                .as_deref()
+                .and_then(|u| normalize_pod_uid(Some(u)))
+                .or_else(|| cid_norm.as_deref().and_then(|c| cid_to_uid.get(c).cloned()))
+                .or_else(|| c_pid.and_then(|pid| pid_to_uid.get(&pid).cloned()));
+            if let Some(uid_raw) = resolved_uid {
+                if let Some((uid, entry)) = get_or_init_pod(&mut pods, &uid_raw, default_node) {
+                    fill_opt(&mut entry.pod_name, c_name);
+                    fill_opt(&mut entry.pod_namespace, c_ns);
+                    if let Some(c) = cid_norm {
+                        cid_to_uid.entry(c.clone()).or_insert_with(|| uid.clone());
+                        entry.containers.insert(c);
+                    }
+                    entry.sources.insert(format!("carved:{src}"));
+                    let is_oom = kind == "oom_dmesg"
+                        || djson
+                            .as_deref()
+                            .map(|d| d.contains("OOMKilled"))
+                            .unwrap_or(false);
+                    if is_oom {
+                        entry.oom_killed = true;
+                    }
+                    let is_daemon_metadata =
+                        matches!(src.as_str(), "daemon_core" | "resident_daemon_ram")
+                            || matches!(kind.as_str(), "k8s_pod_json" | "k8s_event_json");
+                    if is_oom || !is_daemon_metadata {
+                        entry.has_tty_or_carved = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 7c. Backfill `pod_uid` onto `kernel_tty_buffers` & `kernel_code_anomalies`
+    if table_exists(tx, "kernel_tty_buffers") {
+        struct TtyBackfillRow {
+            id: i64,
+            pod_uid: Option<String>,
+            pgrp_pid: Option<i64>,
+            session_pid: Option<i64>,
+            owner_pids_json: Option<String>,
+        }
+        let tty_rows = {
+            let mut stmt = tx.prepare(
+                "SELECT id, pod_uid, pgrp_pid, session_pid, owner_pids_json FROM kernel_tty_buffers",
+            )?;
+            let iter = stmt.query_map([], |r| {
+                Ok(TtyBackfillRow {
+                    id: r.get(0)?,
+                    pod_uid: r.get(1)?,
+                    pgrp_pid: r.get(2)?,
+                    session_pid: r.get(3)?,
+                    owner_pids_json: r.get(4)?,
+                })
+            })?;
+            iter.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for TtyBackfillRow {
+            id,
+            pod_uid: puid_opt,
+            pgrp_pid: pgrp_opt,
+            session_pid: sess_opt,
+            owner_pids_json: opids_opt,
+        } in tty_rows
+        {
+            let mut uid_found = normalize_pod_uid(puid_opt.as_deref());
+            if uid_found.is_none() {
+                if let Some(pids) = opids_opt
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Vec<i64>>(s).ok())
+                {
+                    for pid in pids {
+                        if let Some(u) = pid_to_uid.get(&pid) {
+                            uid_found = Some(u.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+            if uid_found.is_none() {
+                if let Some(spid) = sess_opt {
+                    uid_found = pid_to_uid.get(&spid).cloned();
+                }
+            }
+            if uid_found.is_none() {
+                if let Some(ppid) = pgrp_opt {
+                    uid_found = pid_to_uid.get(&ppid).cloned();
+                }
+            }
+            if let Some(ref u) = uid_found {
+                if puid_opt.is_none() {
+                    tx.execute(
+                        "UPDATE kernel_tty_buffers SET pod_uid = ?1 WHERE id = ?2",
+                        params![u, id],
+                    )?;
+                }
+                if let Some(entry) = pods.get_mut(u) {
+                    entry.has_tty_or_carved = true;
+                }
+            }
+        }
+    }
+    if table_exists(tx, "kernel_code_anomalies") {
+        let anom_rows: Vec<(i64, i64, Option<String>)> = {
+            let mut stmt = tx.prepare("SELECT id, host_pid, pod_uid FROM kernel_code_anomalies")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (id, pid, puid_opt) in anom_rows {
+            if puid_opt.is_none() {
+                if let Some(u) = pid_to_uid.get(&pid) {
+                    tx.execute(
+                        "UPDATE kernel_code_anomalies SET pod_uid = ?1 WHERE id = ?2",
+                        params![u, id],
+                    )?;
+                }
+            }
         }
     }
 
@@ -523,21 +729,35 @@ pub fn populate_pod_inventory_and_backfill(
         } else {
             "dead"
         };
-        let sandbox_status = if p.pause_pid.is_some() {
-            Some("PAUSE_LIVE")
-        } else if p.has_live {
-            Some("NO_PAUSE_TASK")
-        } else if p.has_dead {
-            Some("TERMINATED")
-        } else if p.sources.contains("slab_namespace_orphan") {
-            Some("ORPHAN_NETNS")
+        let sandbox_status = if p.pause_pid.is_some()
+            && p.non_pause_live_count == 0
+            && (p.dead_slab_count > 0 || p.oom_killed)
+        {
+            Some("SANDBOX_EMPTY_OR_RESTARTING")
+        } else if p.live_proc_count > 0 || p.has_live {
+            Some("SANDBOX_ALIVE")
+        } else if p.has_dead
+            || p.dead_slab_count > 0
+            || p.sources.contains("slab_namespace_orphan")
+            || p.has_tty_or_carved
+            || p.netns_inum.is_some()
+        {
+            Some("SANDBOX_DEAD_RESIDUAL")
         } else {
-            Some("SLAB_RESIDUAL")
+            Some("POLICY_BOUNDARY_ONLY")
         };
         let death_cause = if p.oom_killed {
-            Some("oom_kill")
-        } else if p.has_dead && !p.has_live {
-            Some("terminated_slab_residual")
+            Some("oom_kill".to_string())
+        } else if let Some(&sig) = p.dead_signals.iter().find(|&&s| s > 0) {
+            Some(format!("fatal_signal_{sig}"))
+        } else if let Some(&es) = p.dead_exit_statuses.first() {
+            if es == 0 {
+                Some("clean_exit_0".to_string())
+            } else {
+                Some(format!("nonzero_exit_{es}"))
+            }
+        } else if p.has_dead || p.dead_slab_count > 0 {
+            Some("slab_task_residual".to_string())
         } else {
             None
         };
@@ -614,8 +834,9 @@ pub fn derive_intra_node_relations(
             relation_id, relation_kind, tier,
             src_node, src_pod_uid, src_pod_name, src_pid, src_endpoint,
             dst_node, dst_pod_uid, dst_pod_name, dst_pid, dst_endpoint,
-            service_vip, observed_clock_domain, observed_at, confidence, basis_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            service_vip, observed_clock_domain, observed_at, confidence, basis_json,
+            flow_category
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
     )?;
 
     type SockInvRow = (
@@ -675,6 +896,13 @@ pub fn derive_intra_node_relations(
         };
         rel_idx += 1;
         let rid = format!("intra:{node_name}:{rel_idx}");
+        let is_infra_port = matches!(dp, Some(53 | 9153 | 10250 | 10256))
+            || matches!(sp, Some(53 | 9153 | 10250 | 10256));
+        let flow_category = if is_infra_port && src_pid.is_none() {
+            "cni_infra"
+        } else {
+            "workload"
+        };
         stmt_ins.execute(params![
             rid,
             "direct_tcp_5tuple",
@@ -697,6 +925,7 @@ pub fn derive_intra_node_relations(
                 "source": "kernel_sockets",
                 "protocol": proto.as_deref().unwrap_or("TCP"),
             }))?,
+            flow_category,
         ])?;
     }
 

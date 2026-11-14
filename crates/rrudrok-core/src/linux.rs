@@ -170,6 +170,40 @@ impl LinuxKernel {
             .map(|a| a.wrapping_add(self.relocation))
     }
 
+    pub fn text_bounds(&self) -> Option<(u64, u64)> {
+        let stext = self.symbol_va("_stext")?;
+        let etext = self.symbol_va("_etext")?;
+        if etext > stext {
+            Some((stext, etext))
+        } else {
+            None
+        }
+    }
+
+    pub fn resolve_symbol(&self, va: u64) -> Option<String> {
+        let static_va = va.wrapping_sub(self.relocation);
+        let (name, delta) = self.isf.resolve_address(static_va, 0x2000)?;
+        if delta == 0 {
+            Some(name)
+        } else {
+            Some(format!("{name}+{delta:#x}"))
+        }
+    }
+
+    pub fn task_regs_offset(&self) -> u64 {
+        if let (Some(top), Some(base)) = (
+            self.isf.symbol_addr("__top_init_kernel_stack"),
+            self.isf.symbol_addr("init_stack"),
+        ) {
+            let diff = top.wrapping_sub(base);
+            if (4096..=65536).contains(&diff) {
+                return diff;
+            }
+        }
+        let pt_regs_size = self.isf.type_size("pt_regs").unwrap_or(168);
+        16384u64.saturating_sub(pt_regs_size)
+    }
+
     #[inline]
     pub fn init_task_va(&self) -> Result<u64> {
         self.symbol_va("init_task").context("Missing init_task")

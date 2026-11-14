@@ -7,10 +7,10 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use read_mem::{execute_read_memory, ReadMemoryArgs};
 use render::{
-    render_artifacts, render_between, render_cluster_analyze, render_code, render_diagnostics,
-    render_fds, render_files, render_find, render_goroutines, render_memory_reads, render_net,
-    render_nodes, render_objects, render_pod_detail, render_pods, render_printk,
-    render_process_detail, render_processes, render_read_memory, render_save_file,
+    render_artifacts, render_between, render_cases, render_cluster_analyze, render_code,
+    render_diagnostics, render_fds, render_files, render_find, render_goroutines,
+    render_memory_reads, render_net, render_nodes, render_objects, render_pod_case, render_pods,
+    render_printk, render_process_detail, render_processes, render_read_memory, render_save_file,
     render_single_analyze, render_slab, render_summary, render_threads, render_timeline,
     render_vfs, Colorizer,
 };
@@ -90,6 +90,12 @@ struct AnalyzeCmd {
         help = "Directory searched for PodDump ELF core files (repeatable)"
     )]
     pod_core_dirs: Vec<PathBuf>,
+
+    #[arg(
+        long = "daemon-core",
+        help = "Explicit containerd/shim ELF core dump path(s) for dead-pod metadata carving (repeatable)"
+    )]
+    daemon_cores: Vec<PathBuf>,
 
     #[arg(long = "out", required = true, help = "Output analysis directory")]
     out: PathBuf,
@@ -171,8 +177,25 @@ enum ShowView {
     Nodes,
     /// Reconstructed Kubernetes pod inventory
     Pods,
-    /// Detailed view for a single pod (UID or name)
-    Pod { selector: String },
+    /// Full Section 01-08 forensic case dossier for a single pod (UID, name, or namespace/name)
+    Pod {
+        selector: String,
+        #[arg(
+            long = "section",
+            value_delimiter = ',',
+            help = "Comma-separated case sections to show (01..08 or boundary,slab,tree,tty,runtime,net,vfs,gaps)"
+        )]
+        sections: Vec<String>,
+    },
+    /// Section 01-08 forensic case dossiers across pods
+    Cases {
+        #[arg(
+            long = "section",
+            value_delimiter = ',',
+            help = "Comma-separated case sections to show (01..08 or boundary,slab,tree,tty,runtime,net,vfs,gaps)"
+        )]
+        sections: Vec<String>,
+    },
     /// Cross-node and intra-node pod communication relations + NO_CROSS_LINK summary
     #[command(visible_alias = "relations")]
     Between,
@@ -332,6 +355,7 @@ fn distribute_manifests_to_nodes(cmd: &AnalyzeCmd) -> Vec<NodeInputSpec> {
             isf_candidates: cmd.isf.clone(),
             pod_manifest_paths: cmd.pod_manifests.clone(),
             pod_core_dirs: cmd.pod_core_dirs.clone(),
+            daemon_core_paths: cmd.daemon_cores.clone(),
             verify_hashes: cmd.verify_hashes,
         }];
     }
@@ -384,6 +408,21 @@ fn distribute_manifests_to_nodes(cmd: &AnalyzeCmd) -> Vec<NodeInputSpec> {
         per_node_manifests[idx].push(mp.clone());
     }
 
+    let mut per_node_daemons: Vec<Vec<PathBuf>> = vec![Vec::new(); n];
+    for dc in &cmd.daemon_cores {
+        if let Some(idx) = cmd
+            .kernel_dumps
+            .iter()
+            .position(|kd| ancestor_match(dc, kd))
+        {
+            per_node_daemons[idx].push(dc.clone());
+        } else {
+            for slot in &mut per_node_daemons {
+                slot.push(dc.clone());
+            }
+        }
+    }
+
     cmd.kernel_dumps
         .iter()
         .enumerate()
@@ -392,6 +431,7 @@ fn distribute_manifests_to_nodes(cmd: &AnalyzeCmd) -> Vec<NodeInputSpec> {
             isf_candidates: cmd.isf.clone(),
             pod_manifest_paths: per_node_manifests[i].clone(),
             pod_core_dirs: cmd.pod_core_dirs.clone(),
+            daemon_core_paths: per_node_daemons[i].clone(),
             verify_hashes: cmd.verify_hashes,
         })
         .collect()
@@ -513,12 +553,20 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 render_pods(&data, col);
             }
         }
-        ShowView::Pod { selector } => {
-            let data = reader.pod_detail(selector)?;
+        ShowView::Pod { selector, sections } => {
+            let data = reader.pod_case(selector)?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
-                render_pod_detail(&data, col);
+                render_pod_case(&data, sections, col);
+            }
+        }
+        ShowView::Cases { sections } => {
+            let data = reader.cases(&base_filter)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render_cases(&data, sections, col);
             }
         }
         ShowView::Between => {

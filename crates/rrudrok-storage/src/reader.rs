@@ -136,6 +136,9 @@ pub struct SummaryCounts {
     pub dcache_files: usize,
     pub slab_dead_tasks: usize,
     pub vfs_residuals: usize,
+    pub tty_buffers: usize,
+    pub code_anomalies: usize,
+    pub carved_artifacts: usize,
     pub goroutines: usize,
     pub code_units: usize,
     pub runtime_objects: usize,
@@ -203,6 +206,7 @@ pub struct HorizontalRelationView {
     pub relation_id: String,
     pub relation_kind: String,
     pub tier: Option<String>,
+    pub flow_category: Option<String>,
     pub src_node: Option<String>,
     pub src_pod_uid: Option<String>,
     pub src_pod_name: Option<String>,
@@ -225,6 +229,7 @@ pub struct BetweenView {
     pub relations: Vec<HorizontalRelationView>,
     pub no_cross_link_nodes: Vec<String>,
     pub no_cross_link_pods: Vec<String>,
+    pub hidden_infra_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -558,6 +563,158 @@ pub struct FindView {
     pub diagnostics: Vec<DiagnosticView>,
 }
 
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct CaptureBoundarySummary {
+    pub policy_mode: String,
+    pub excluded_namespaces: Vec<String>,
+    pub excluded_anon_pages: i64,
+    pub excluded_buddy_free_pages: i64,
+    pub captured_slab_pages: i64,
+    pub captured_pagecache_pages: i64,
+    pub daemon_core_supplied: bool,
+    pub matched_cores: usize,
+    pub carved_count: usize,
+    pub policy_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SlabDecayField {
+    pub name: String,
+    pub intact: bool,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SlabDecayEntry {
+    pub node_name: String,
+    pub task_address: String,
+    pub host_pid: Option<i64>,
+    pub host_tgid: Option<i64>,
+    pub comm: Option<String>,
+    pub state: Option<String>,
+    pub exit_code: Option<i64>,
+    pub term_signal: Option<i64>,
+    pub exit_status: Option<i64>,
+    pub oom_score_adj: Option<i64>,
+    pub start_boottime_ns: Option<i64>,
+    pub parent_comm: Option<String>,
+    pub cgroup_path: Option<String>,
+    pub spoofed_kthread: i64,
+    pub live_fields_mask: i64,
+    pub intact_count: usize,
+    pub fields: Vec<SlabDecayField>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ThreadActivityDetail {
+    pub tid: i64,
+    pub syscall_name: Option<String>,
+    pub syscall_status: Option<String>,
+    pub vma_path: Option<String>,
+    pub backing_status: Option<String>,
+    pub target_fd: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CodeAnomalyEntry {
+    pub host_pid: i64,
+    pub comm: String,
+    pub kind: String,
+    pub vma_start: String,
+    pub vma_end: String,
+    pub perms: String,
+    pub backing_path: Option<String>,
+    pub modified_pages: i64,
+    pub preview_hex: Option<String>,
+    pub detail: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CaseProcessEntry {
+    pub process: ProcessView,
+    pub exe_path: Option<String>,
+    pub cmdline: Vec<String>,
+    pub environ: Vec<String>,
+    pub active_syscalls: Vec<ThreadActivityDetail>,
+    pub code_anomalies: Vec<CodeAnomalyEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TtyRecoveryEntry {
+    pub node_name: String,
+    pub tty_address: String,
+    pub tty_name: String,
+    pub driver_name: Option<String>,
+    pub pgrp_pid: Option<i64>,
+    pub session_pid: Option<i64>,
+    pub owner_pids: Vec<i64>,
+    pub source: String,
+    pub read_buf_utf8: Option<String>,
+    pub echo_buf_utf8: Option<String>,
+    pub flip_active_utf8: Option<String>,
+    pub flip_free_residual_utf8: Option<String>,
+    pub recovered_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CaseRuntimeObjectEntry {
+    pub target_id: String,
+    pub comm: Option<String>,
+    pub runtime_family: Option<String>,
+    pub object_id: String,
+    pub address: Option<String>,
+    pub type_name: Option<String>,
+    pub object_kind: String,
+    pub status: String,
+    pub summary_text: String,
+    pub detail: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CarvedArtifactView {
+    pub node_name: String,
+    pub kind: String,
+    pub source: String,
+    pub pod_uid: Option<String>,
+    pub pod_name: Option<String>,
+    pub pod_namespace: Option<String>,
+    pub container_id: Option<String>,
+    pub host_pid: Option<i64>,
+    pub address_or_path: Option<String>,
+    pub text_preview: Option<String>,
+    pub detail: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EvidenceGapEntry {
+    pub code: String,
+    pub severity: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PodCaseView {
+    pub pod: PodView,
+    pub capture_window_start: Option<String>,
+    pub capture_window_end: Option<String>,
+    pub clock_domain: Option<String>,
+    pub capture_boundary: CaptureBoundarySummary,
+    pub slab_decay: Vec<SlabDecayEntry>,
+    pub slab_namespaces: Vec<SlabNamespaceView>,
+    pub processes: Vec<CaseProcessEntry>,
+    pub tty_buffers: Vec<TtyRecoveryEntry>,
+    pub syscall_buffers: Vec<SyscallBufferView>,
+    pub runtime_objects: Vec<CaseRuntimeObjectEntry>,
+    pub goroutines_total: usize,
+    pub code_units_total: usize,
+    pub sockets: Vec<SocketView>,
+    pub timewait_sockets: Vec<TimewaitView>,
+    pub relations: Vec<HorizontalRelationView>,
+    pub vfs_residuals: Vec<VfsView>,
+    pub carved_artifacts: Vec<CarvedArtifactView>,
+    pub evidence_gaps: Vec<EvidenceGapEntry>,
+}
+
 pub struct SubNodeHandle {
     pub node_id: String,
     pub node_name: String,
@@ -841,6 +998,9 @@ impl AnalysisReader {
                 c.dcache_files += self.count_table(&sub.conn, &sub.caps, "kernel_files_dcache");
                 c.slab_dead_tasks += self.count_table(&sub.conn, &sub.caps, "slab_dead_tasks");
                 c.vfs_residuals += self.count_table(&sub.conn, &sub.caps, "vfs_residual_files");
+                c.tty_buffers += self.count_table(&sub.conn, &sub.caps, "kernel_tty_buffers");
+                c.code_anomalies += self.count_table(&sub.conn, &sub.caps, "kernel_code_anomalies");
+                c.carved_artifacts += self.count_table(&sub.conn, &sub.caps, "carved_artifacts");
                 c.goroutines += self.count_table(&sub.conn, &sub.caps, "goroutines");
                 c.code_units += self.count_table(&sub.conn, &sub.caps, "code_units");
                 c.runtime_objects += self.count_table(&sub.conn, &sub.caps, "runtime_objects");
@@ -869,6 +1029,9 @@ impl AnalysisReader {
                 dcache_files: self.count_table(&self.conn, &self.caps, "kernel_files_dcache"),
                 slab_dead_tasks: self.count_table(&self.conn, &self.caps, "slab_dead_tasks"),
                 vfs_residuals: self.count_table(&self.conn, &self.caps, "vfs_residual_files"),
+                tty_buffers: self.count_table(&self.conn, &self.caps, "kernel_tty_buffers"),
+                code_anomalies: self.count_table(&self.conn, &self.caps, "kernel_code_anomalies"),
+                carved_artifacts: self.count_table(&self.conn, &self.caps, "carved_artifacts"),
                 goroutines: self.count_table(&self.conn, &self.caps, "goroutines"),
                 code_units: self.count_table(&self.conn, &self.caps, "code_units"),
                 runtime_objects: self.count_table(&self.conn, &self.caps, "runtime_objects"),
@@ -1161,12 +1324,18 @@ impl AnalysisReader {
     pub fn between(&self, filter: &QueryFilter) -> Result<BetweenView> {
         let mut relations = Vec::new();
         if self.caps.has_table("horizontal_relations") {
-            let mut stmt = self.conn.prepare(
+            let flow_col = if self.caps.has_col("horizontal_relations", "flow_category") {
+                "flow_category"
+            } else {
+                "NULL"
+            };
+            let sql = format!(
                 "SELECT relation_id, relation_kind, tier, src_node, src_pod_uid, src_pod_name, src_pid, src_endpoint,
                         dst_node, dst_pod_uid, dst_pod_name, dst_pid, dst_endpoint, service_vip,
-                        observed_clock_domain, observed_at, confidence, basis_json
-                 FROM horizontal_relations ORDER BY confidence, relation_kind, relation_id",
-            )?;
+                        observed_clock_domain, observed_at, confidence, basis_json, {flow_col}
+                 FROM horizontal_relations ORDER BY confidence, relation_kind, relation_id"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
                 let basis_s: Option<String> = r.get(17)?;
@@ -1178,6 +1347,7 @@ impl AnalysisReader {
                     relation_id: r.get(0)?,
                     relation_kind: r.get(1)?,
                     tier: r.get(2)?,
+                    flow_category: r.get(18)?,
                     src_node: r.get(3)?,
                     src_pod_uid: r.get(4)?,
                     src_pod_name: r.get(5)?,
@@ -1263,10 +1433,18 @@ impl AnalysisReader {
             });
         }
 
+        let mut hidden_infra_count = 0usize;
+        if !filter.all {
+            let before = relations.len();
+            relations.retain(|r| r.flow_category.as_deref() != Some("cni_infra"));
+            hidden_infra_count = before.saturating_sub(relations.len());
+        }
+
         Ok(BetweenView {
             relations: slice_vec(relations, filter),
             no_cross_link_nodes,
             no_cross_link_pods,
+            hidden_infra_count,
         })
     }
 
@@ -2634,4 +2812,1070 @@ impl AnalysisReader {
             self.out_dir.display()
         )
     }
+
+    /// Return structured Section 01-08 forensic case dossier for a single pod.
+    pub fn pod_case(&self, selector: &str) -> Result<PodCaseView> {
+        let sel = selector.trim().to_ascii_lowercase();
+        let all_pods = self.pods(&QueryFilter {
+            all: true,
+            ..Default::default()
+        })?;
+        let pod = all_pods
+            .into_iter()
+            .find(|p| {
+                let ns_name = p
+                    .pod_namespace
+                    .as_deref()
+                    .zip(p.pod_name.as_deref())
+                    .map(|(ns, n)| format!("{ns}/{n}").to_ascii_lowercase());
+                p.pod_uid.to_ascii_lowercase() == sel
+                    || p.pod_name
+                        .as_deref()
+                        .map(|n| n.to_ascii_lowercase() == sel)
+                        .unwrap_or(false)
+                    || ns_name.as_deref() == Some(sel.as_str())
+                    || p.pod_uid.to_ascii_lowercase().contains(&sel)
+                    || matches_q(p.pod_name.as_deref(), &sel)
+            })
+            .with_context(|| format!("No pod found matching '{selector}'"))?;
+        self.build_pod_case(pod, None)
+    }
+
+    /// Return Section 01-08 forensic case dossiers for all pods matching `filter`.
+    pub fn cases(&self, filter: &QueryFilter) -> Result<Vec<PodCaseView>> {
+        let pods = self.pods(filter)?;
+        let shared = PodCaseShared::load(self)?;
+        let mut out = Vec::with_capacity(pods.len());
+        for pod in pods {
+            out.push(self.build_pod_case(pod, Some(&shared))?);
+        }
+        Ok(out)
+    }
+
+    fn scope_for_node<'a>(
+        &'a self,
+        node_name: &str,
+    ) -> (&'a Path, &'a Connection, &'a DbCapabilities) {
+        if let Some(sub) = self.sub_nodes.iter().find(|s| s.node_name == node_name) {
+            (sub.dir.as_path(), &sub.conn, &sub.caps)
+        } else {
+            (self.out_dir.as_path(), &self.conn, &self.caps)
+        }
+    }
+
+    fn bare_process_key<'a>(&self, process_key: &'a str) -> &'a str {
+        process_key
+            .split_once(':')
+            .and_then(|(slug, rest)| {
+                if self.sub_nodes.iter().any(|s| s.node_id == slug) {
+                    Some(rest)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(process_key)
+    }
+
+    fn bare_target_id<'a>(&self, target_id: &'a str) -> &'a str {
+        target_id
+            .split_once(':')
+            .and_then(|(slug, rest)| {
+                if self.sub_nodes.iter().any(|s| s.node_id == slug) {
+                    Some(rest)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(target_id)
+    }
+
+    fn build_pod_case(&self, pod: PodView, shared: Option<&PodCaseShared>) -> Result<PodCaseView> {
+        let owned_shared;
+        let sh = match shared {
+            Some(s) => s,
+            None => {
+                owned_shared = PodCaseShared::load(self)?;
+                &owned_shared
+            }
+        };
+
+        let (base_dir, conn, caps) = self.scope_for_node(&pod.node_name);
+
+        // [01] Capture window & policy boundary
+        let (capture_window_start, capture_window_end, clock_domain, mut capture_boundary) =
+            read_capture_boundary(conn, caps, &self.conn, &self.caps, &pod);
+
+        let pod_procs: Vec<ProcessView> = sh
+            .processes
+            .iter()
+            .filter(|pr| {
+                pr.node_name == pod.node_name && pr.pod_uid.as_deref() == Some(pod.pod_uid.as_str())
+            })
+            .cloned()
+            .collect();
+
+        let pod_pids: HashSet<i64> = pod_procs.iter().map(|p| p.host_pid).collect();
+        let pod_pkeys: HashSet<String> = pod_procs
+            .iter()
+            .map(|p| self.bare_process_key(&p.process_key).to_string())
+            .collect();
+        let pod_tids: HashMap<String, (String, Option<String>)> = pod_procs
+            .iter()
+            .filter_map(|p| {
+                p.target_id.as_deref().map(|t| {
+                    (
+                        self.bare_target_id(t).to_string(),
+                        (p.comm.clone(), p.runtime_family.clone()),
+                    )
+                })
+            })
+            .collect();
+        let pod_containers: HashSet<String> = pod_procs
+            .iter()
+            .filter_map(|p| p.container_id.clone())
+            .collect();
+
+        // Check kernel_thread_activities and kernel_code_anomalies for pod processes
+        let mut activities_by_pk: HashMap<String, Vec<ThreadActivityDetail>> = HashMap::new();
+        if caps.has_table("kernel_thread_activities") {
+            let has_ext = caps.has_col("kernel_thread_activities", "vma_path");
+            let sql = if has_ext {
+                "SELECT process_key, tid, syscall_name, syscall_status, vma_path, backing_status, target_fd
+                 FROM kernel_thread_activities ORDER BY tid"
+            } else {
+                "SELECT process_key, tid, syscall_name, syscall_status, NULL, NULL, target_fd
+                 FROM kernel_thread_activities ORDER BY tid"
+            };
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                if let Ok(mut rows) = stmt.query([]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        let pk: String = r.get(0).unwrap_or_default();
+                        if !pod_pkeys.contains(&pk) {
+                            continue;
+                        }
+                        activities_by_pk
+                            .entry(pk)
+                            .or_default()
+                            .push(ThreadActivityDetail {
+                                tid: r.get(1).unwrap_or(0),
+                                syscall_name: r.get(2).unwrap_or(None),
+                                syscall_status: r.get(3).unwrap_or(None),
+                                vma_path: r
+                                    .get::<_, Option<String>>(4)
+                                    .unwrap_or(None)
+                                    .map(|s| safe_text(&s)),
+                                backing_status: r.get(5).unwrap_or(None),
+                                target_fd: r.get(6).unwrap_or(None),
+                            });
+                    }
+                }
+            }
+        }
+
+        let mut anomalies_by_pid: HashMap<i64, Vec<CodeAnomalyEntry>> = HashMap::new();
+        if caps.has_table("kernel_code_anomalies") {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT host_pid, comm, pod_uid, kind, vma_start, vma_end, perms, backing_path, COALESCE(modified_pages, 0), preview_hex, detail_json
+                 FROM kernel_code_anomalies ORDER BY host_pid, vma_start",
+            ) {
+                if let Ok(mut rows) = stmt.query([]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        let hpid: i64 = r.get(0).unwrap_or(0);
+                        let row_uid: Option<String> = r.get(2).unwrap_or(None);
+                        let matches = row_uid.as_deref() == Some(pod.pod_uid.as_str())
+                            || pod_pids.contains(&hpid);
+                        if !matches {
+                            continue;
+                        }
+                        let detail_s: Option<String> = r.get(10).unwrap_or(None);
+                        anomalies_by_pid.entry(hpid).or_default().push(CodeAnomalyEntry {
+                            host_pid: hpid,
+                            comm: safe_text(&r.get::<_, String>(1).unwrap_or_default()),
+                            kind: r.get(3).unwrap_or_default(),
+                            vma_start: r.get(4).unwrap_or_default(),
+                            vma_end: r.get(5).unwrap_or_default(),
+                            perms: r.get(6).unwrap_or_default(),
+                            backing_path: r.get::<_, Option<String>>(7).unwrap_or(None).map(|s| safe_text(&s)),
+                            modified_pages: r.get(8).unwrap_or(0),
+                            preview_hex: r.get(9).unwrap_or(None),
+                            detail: detail_s.as_deref().and_then(|s| serde_json::from_str(s).ok()),
+                        });
+                    }
+                }
+            }
+        }
+
+        // [03] Processes with unmasked (control-char escaped) cmdline / environ / syscalls / anomalies
+        let mut case_processes = Vec::with_capacity(pod_procs.len());
+        for pr in pod_procs {
+            let bare_pk = self.bare_process_key(&pr.process_key).to_string();
+            let id_rec = if caps.has_table("record_refs") {
+                let rid = format!("kernel:proc:{bare_pk}:identity");
+                conn.query_row(
+                    "SELECT path, byte_offset, byte_length FROM record_refs WHERE record_id = ?1 LIMIT 1",
+                    params![rid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+                )
+                .ok()
+                .and_then(|(p, o, l)| read_record_at(base_dir, &p, Some(o), Some(l)))
+            } else {
+                None
+            };
+
+            let exe_path = id_rec
+                .as_ref()
+                .and_then(|v| v.get("exe_path"))
+                .and_then(|v| v.as_str())
+                .map(safe_text);
+            let cmdline = id_rec
+                .as_ref()
+                .and_then(|v| v.get("argv"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(safe_text))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let environ = id_rec
+                .as_ref()
+                .and_then(|v| v.get("environ"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(safe_text))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let active_syscalls = activities_by_pk.remove(&bare_pk).unwrap_or_default();
+            let code_anomalies = anomalies_by_pid.remove(&pr.host_pid).unwrap_or_default();
+            case_processes.push(CaseProcessEntry {
+                process: pr,
+                exe_path,
+                cmdline,
+                environ,
+                active_syscalls,
+                code_anomalies,
+            });
+        }
+
+        // [02] SLAB Decay Audit
+        let slab_decay = load_pod_slab_decay(conn, caps, &pod, &pod_pids, &pod_containers);
+        let mut all_dead_pids: HashSet<i64> = pod_pids.clone();
+        for sd in &slab_decay {
+            if let Some(pid) = sd.host_pid {
+                all_dead_pids.insert(pid);
+            }
+        }
+
+        let slab_namespaces: Vec<SlabNamespaceView> = sh
+            .slab_namespaces
+            .iter()
+            .filter(|ns| {
+                ns.node_name == pod.node_name
+                    && ((pod.netns_inum.is_some() && ns.netns_inum == pod.netns_inum)
+                        || (pod.mntns_inum.is_some() && ns.mntns_inum == pod.mntns_inum)
+                        || pod
+                            .pod_name
+                            .as_deref()
+                            .map(|pn| ns.nodename.as_deref() == Some(pn))
+                            .unwrap_or(false))
+            })
+            .cloned()
+            .collect();
+
+        // [04] PTY / TTY + Syscall buffers
+        let mut tty_buffers = Vec::new();
+        if caps.has_table("kernel_tty_buffers") {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT tty_address, tty_name, driver_name, pgrp_pid, session_pid, owner_pids_json, pod_uid,
+                        source, read_buf_utf8, echo_buf_utf8, flip_active_utf8, flip_free_residual_utf8, COALESCE(recovered_bytes, 0)
+                 FROM kernel_tty_buffers ORDER BY id",
+            ) {
+                if let Ok(mut rows) = stmt.query([]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        let owner_json: Option<String> = r.get(5).unwrap_or(None);
+                        let owner_pids: Vec<i64> = owner_json
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str(s).ok())
+                            .unwrap_or_default();
+                        let pgrp: Option<i64> = r.get(3).unwrap_or(None);
+                        let sid: Option<i64> = r.get(4).unwrap_or(None);
+                        let row_uid: Option<String> = r.get(6).unwrap_or(None);
+                        let matches = row_uid.as_deref() == Some(pod.pod_uid.as_str())
+                            || owner_pids.iter().any(|p| all_dead_pids.contains(p))
+                            || pgrp.map(|p| all_dead_pids.contains(&p)).unwrap_or(false)
+                            || sid.map(|p| all_dead_pids.contains(&p)).unwrap_or(false);
+                        if !matches {
+                            continue;
+                        }
+                        tty_buffers.push(TtyRecoveryEntry {
+                            node_name: pod.node_name.clone(),
+                            tty_address: r.get(0).unwrap_or_default(),
+                            tty_name: safe_text(&r.get::<_, String>(1).unwrap_or_default()),
+                            driver_name: r.get::<_, Option<String>>(2).unwrap_or(None).map(|s| safe_text(&s)),
+                            pgrp_pid: pgrp,
+                            session_pid: sid,
+                            owner_pids,
+                            source: r.get(7).unwrap_or_default(),
+                            read_buf_utf8: r.get::<_, Option<String>>(8).unwrap_or(None).map(|s| safe_text(&s)),
+                            echo_buf_utf8: r.get::<_, Option<String>>(9).unwrap_or(None).map(|s| safe_text(&s)),
+                            flip_active_utf8: r.get::<_, Option<String>>(10).unwrap_or(None).map(|s| safe_text(&s)),
+                            flip_free_residual_utf8: r.get::<_, Option<String>>(11).unwrap_or(None).map(|s| safe_text(&s)),
+                            recovered_bytes: r.get(12).unwrap_or(0),
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut syscall_buffers = Vec::new();
+        if caps.has_table("kernel_syscall_buffers") {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT process_key, tid, fd, argument, role, requested_bytes, recovered_bytes, preview_utf8
+                 FROM kernel_syscall_buffers ORDER BY id",
+            ) {
+                if let Ok(mut rows) = stmt.query([]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        let pk: String = r.get(0).unwrap_or_default();
+                        if !pod_pkeys.contains(&pk) {
+                            continue;
+                        }
+                        syscall_buffers.push(SyscallBufferView {
+                            node_name: pod.node_name.clone(),
+                            process_key: pk,
+                            tid: r.get(1).unwrap_or(0),
+                            fd: r.get(2).unwrap_or(None),
+                            argument: r.get(3).unwrap_or(None),
+                            role: r.get(4).unwrap_or(None),
+                            requested_bytes: r.get(5).unwrap_or(None),
+                            recovered_bytes: r.get(6).unwrap_or(None),
+                            preview_utf8: r.get::<_, Option<String>>(7).unwrap_or(None).map(|s| safe_text(&s)),
+                        });
+                    }
+                }
+            }
+        }
+
+        // [05] Runtime decoded state (Go `go_value`, Rust `HashMap`/`dyn`/`Tokio`, C/C++)
+        let mut runtime_objects = Vec::new();
+        if caps.has_table("runtime_objects") && !pod_tids.is_empty() {
+            let join_records = caps.has_table("record_refs");
+            let sql = if join_records {
+                "SELECT ro.object_id, ro.target_id, ro.address, ro.type_name, ro.object_kind, ro.status, rr.path, rr.byte_offset, rr.byte_length
+                 FROM runtime_objects ro
+                 LEFT JOIN record_refs rr ON rr.record_id = ro.record_id
+                 ORDER BY ro.target_id, ro.object_kind, ro.object_id"
+            } else {
+                "SELECT object_id, target_id, address, type_name, object_kind, status, NULL, NULL, NULL
+                 FROM runtime_objects ORDER BY target_id, object_kind, object_id"
+            };
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                if let Ok(mut rows) = stmt.query([]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        let tid: String = r.get(1).unwrap_or_default();
+                        let Some((pcomm, prt_family)) = pod_tids.get(&tid) else {
+                            continue;
+                        };
+                        let okind: String = r.get(4).unwrap_or_default();
+                        let tname = r
+                            .get::<_, Option<String>>(3)
+                            .unwrap_or(None)
+                            .map(|s| safe_text(&s));
+                        let detail = if let (Ok(Some(p)), Ok(Some(o)), Ok(Some(l))) = (
+                            r.get::<_, Option<String>>(6),
+                            r.get::<_, Option<i64>>(7),
+                            r.get::<_, Option<i64>>(8),
+                        ) {
+                            read_record_at(base_dir, &p, Some(o), Some(l))
+                        } else {
+                            None
+                        };
+                        let summary_text = summarize_runtime_object_detail(
+                            &okind,
+                            tname.as_deref(),
+                            detail.as_ref(),
+                        );
+                        runtime_objects.push(CaseRuntimeObjectEntry {
+                            target_id: tid,
+                            comm: Some(pcomm.clone()),
+                            runtime_family: prt_family.clone(),
+                            object_id: r.get(0).unwrap_or_default(),
+                            address: decode_be_u64_blob(r.get(2).unwrap_or(None)),
+                            type_name: tname,
+                            object_kind: okind,
+                            status: r.get(5).unwrap_or_default(),
+                            summary_text,
+                            detail,
+                        });
+                    }
+                }
+            }
+        }
+        // Put structured recovered values first (Go `go_value` & Rust maps/dyn/tokio before raw string noise)
+        runtime_objects.sort_by_key(|o| {
+            let rank = match o.object_kind.as_str() {
+                "go_value" => 0,
+                "rust_hashmap" | "rust_box_dyn" | "rust_arc_dyn" | "rust_ref_dyn" => 1,
+                "rust_tokio_task" => 2,
+                "cpp_vtable_instance" => 3,
+                "rust_vec" => 4,
+                "rust_string" => 5,
+                _ => 6,
+            };
+            (rank, o.target_id.clone(), o.object_id.clone())
+        });
+
+        let mut goroutines_total = 0usize;
+        if caps.has_table("goroutines") && !pod_tids.is_empty() {
+            if let Ok(mut stmt) = conn.prepare("SELECT target_id FROM goroutines") {
+                if let Ok(mut rows) = stmt.query([]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let Ok(tid) = r.get::<_, String>(0) {
+                            if pod_tids.contains_key(&tid) {
+                                goroutines_total += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut code_units_total = 0usize;
+        if caps.has_table("code_units") && !pod_tids.is_empty() {
+            if let Ok(mut stmt) = conn.prepare("SELECT target_id FROM code_units") {
+                if let Ok(mut rows) = stmt.query([]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let Ok(tid) = r.get::<_, String>(0) {
+                            if pod_tids.contains_key(&tid) {
+                                code_units_total += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // [06] Network sockets, TIME_WAIT & horizontal relations
+        let sockets: Vec<SocketView> = sh
+            .sockets
+            .iter()
+            .filter(|s| {
+                s.node_name == pod.node_name
+                    && (s.owner_pids.iter().any(|p| all_dead_pids.contains(p))
+                        || (pod.netns_inum.is_some() && s.netns_inum == pod.netns_inum))
+            })
+            .cloned()
+            .collect();
+        let timewait_sockets: Vec<TimewaitView> = sh
+            .timewait_sockets
+            .iter()
+            .filter(|tw| {
+                tw.node_name == pod.node_name
+                    && ((pod.netns_inum.is_some() && tw.netns_inum == pod.netns_inum)
+                        || (pod.pod_ip.is_some() && tw.src_ip == pod.pod_ip))
+            })
+            .cloned()
+            .collect();
+        let relations: Vec<HorizontalRelationView> = sh
+            .relations
+            .iter()
+            .filter(|r| {
+                r.src_pod_uid.as_deref() == Some(pod.pod_uid.as_str())
+                    || r.dst_pod_uid.as_deref() == Some(pod.pod_uid.as_str())
+                    || (r.src_node.as_deref() == Some(pod.node_name.as_str())
+                        && r.src_pid
+                            .map(|p| all_dead_pids.contains(&p))
+                            .unwrap_or(false))
+                    || (r.dst_node.as_deref() == Some(pod.node_name.as_str())
+                        && r.dst_pid
+                            .map(|p| all_dead_pids.contains(&p))
+                            .unwrap_or(false))
+            })
+            .cloned()
+            .collect();
+
+        // [07] VFS / dcache residuals & carved artifacts (daemon core / OOM / loader)
+        let uid_underscore = pod.pod_uid.replace('-', "_");
+        let vfs_residuals: Vec<VfsView> = sh
+            .vfs_residuals
+            .iter()
+            .filter(|v| {
+                if v.node_name != pod.node_name {
+                    return false;
+                }
+                let Some(ref path) = v.path else {
+                    return false;
+                };
+                path.contains(&pod.pod_uid)
+                    || path.contains(&uid_underscore)
+                    || pod
+                        .pod_name
+                        .as_deref()
+                        .filter(|n| n.len() >= 4)
+                        .map(|n| path.contains(n))
+                        .unwrap_or(false)
+                    || pod_containers
+                        .iter()
+                        .filter(|c| c.len() >= 12)
+                        .any(|c| path.contains(&c[..12]))
+            })
+            .cloned()
+            .collect();
+
+        let mut carved_artifacts = Vec::new();
+        if caps.has_table("carved_artifacts") {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT kind, source, pod_uid, pod_name, pod_namespace, container_id, host_pid, address_or_path, text_preview, detail_json
+                 FROM carved_artifacts ORDER BY id",
+            ) {
+                if let Ok(mut rows) = stmt.query([]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        let r_uid: Option<String> = r.get(2).unwrap_or(None);
+                        let r_name: Option<String> = r.get(3).unwrap_or(None);
+                        let r_ns: Option<String> = r.get(4).unwrap_or(None);
+                        let r_cid: Option<String> = r.get(5).unwrap_or(None);
+                        let r_pid: Option<i64> = r.get(6).unwrap_or(None);
+                        let matches = r_uid.as_deref() == Some(pod.pod_uid.as_str())
+                            || r_pid.map(|p| all_dead_pids.contains(&p)).unwrap_or(false)
+                            || (pod.pod_name.is_some()
+                                && r_name == pod.pod_name
+                                && (r_ns.is_none() || r_ns == pod.pod_namespace))
+                            || r_cid
+                                .as_deref()
+                                .map(|c| pod_containers.contains(c))
+                                .unwrap_or(false);
+                        if !matches {
+                            continue;
+                        }
+                        let detail_s: Option<String> = r.get(9).unwrap_or(None);
+                        carved_artifacts.push(CarvedArtifactView {
+                            node_name: pod.node_name.clone(),
+                            kind: r.get(0).unwrap_or_default(),
+                            source: r.get(1).unwrap_or_default(),
+                            pod_uid: r_uid,
+                            pod_name: r_name.map(|s| safe_text(&s)),
+                            pod_namespace: r_ns.map(|s| safe_text(&s)),
+                            container_id: r_cid,
+                            host_pid: r_pid,
+                            address_or_path: r.get::<_, Option<String>>(7).unwrap_or(None).map(|s| safe_text(&s)),
+                            text_preview: r.get::<_, Option<String>>(8).unwrap_or(None).map(|s| safe_text(&s)),
+                            detail: detail_s.as_deref().and_then(|s| serde_json::from_str(s).ok()),
+                        });
+                    }
+                }
+            }
+        }
+        capture_boundary.carved_count = carved_artifacts.len();
+
+        // [08] Evidence gaps & provenance
+        let evidence_gaps = build_pod_evidence_gaps(
+            &pod,
+            &capture_boundary,
+            &slab_decay,
+            &tty_buffers,
+            &relations,
+            &pod_tids,
+            conn,
+            caps,
+        );
+
+        Ok(PodCaseView {
+            pod,
+            capture_window_start,
+            capture_window_end,
+            clock_domain,
+            capture_boundary,
+            slab_decay,
+            slab_namespaces,
+            processes: case_processes,
+            tty_buffers,
+            syscall_buffers,
+            runtime_objects,
+            goroutines_total,
+            code_units_total,
+            sockets,
+            timewait_sockets,
+            relations,
+            vfs_residuals,
+            carved_artifacts,
+            evidence_gaps,
+        })
+    }
+}
+
+struct PodCaseShared {
+    processes: Vec<ProcessView>,
+    relations: Vec<HorizontalRelationView>,
+    slab_namespaces: Vec<SlabNamespaceView>,
+    sockets: Vec<SocketView>,
+    timewait_sockets: Vec<TimewaitView>,
+    vfs_residuals: Vec<VfsView>,
+}
+
+impl PodCaseShared {
+    fn load(reader: &AnalysisReader) -> Result<Self> {
+        let all = QueryFilter {
+            all: true,
+            ..Default::default()
+        };
+        let net = reader.net(&all)?;
+        let slab = reader.slab(&all)?;
+        Ok(Self {
+            processes: reader.processes(&all)?,
+            relations: reader.between(&all)?.relations,
+            slab_namespaces: slab.namespaces,
+            sockets: net.sockets,
+            timewait_sockets: net.timewait_sockets,
+            vfs_residuals: reader.vfs(&all)?,
+        })
+    }
+}
+
+fn read_capture_boundary(
+    node_conn: &Connection,
+    node_caps: &DbCapabilities,
+    root_conn: &Connection,
+    root_caps: &DbCapabilities,
+    pod: &PodView,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    CaptureBoundarySummary,
+) {
+    let mut start = None;
+    let mut end = None;
+    let mut domain = None;
+    let mut summary = CaptureBoundarySummary {
+        matched_cores: pod.target_dump_count.max(0) as usize,
+        ..Default::default()
+    };
+
+    for (conn, caps) in [(node_conn, node_caps), (root_conn, root_caps)] {
+        if !caps.has_table("capture_nodes") {
+            continue;
+        }
+        let has_pol = caps.has_col("capture_nodes", "policy_summary_json");
+        let sql = if has_pol {
+            "SELECT capture_started_utc, capture_finished_utc, capture_policy, policy_summary_json
+             FROM capture_nodes WHERE node_name = ?1 LIMIT 1"
+        } else {
+            "SELECT capture_started_utc, capture_finished_utc, capture_policy, NULL
+             FROM capture_nodes WHERE node_name = ?1 LIMIT 1"
+        };
+        if let Ok((sraw, eraw, cpol, pjson)) = conn.query_row(sql, params![pod.node_name], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        }) {
+            let (dom, sdisp) = format_capture_timestamp(sraw.as_deref());
+            let (_, edisp) = format_capture_timestamp(eraw.as_deref());
+            if start.is_none() && !sdisp.is_empty() {
+                start = Some(sdisp);
+            }
+            if end.is_none() && !edisp.is_empty() {
+                end = Some(edisp);
+            }
+            if domain.is_none() {
+                domain = dom.map(str::to_string);
+            }
+            if let Some(ref pol_str) = pjson {
+                if let Ok(v) = serde_json::from_str::<Value>(pol_str) {
+                    let pstat = v
+                        .get("policy_status")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default();
+                    let prof = v
+                        .get("profile")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default();
+                    if summary.policy_mode.is_empty() {
+                        summary.policy_mode = match (pstat.is_empty(), prof.is_empty()) {
+                            (false, false) => format!("{pstat} ({prof})"),
+                            (false, true) => pstat.to_string(),
+                            (true, false) => prof.to_string(),
+                            (true, true) => cpol.unwrap_or_else(|| "UNSPECIFIED".to_string()),
+                        };
+                    }
+                    summary.excluded_anon_pages = v
+                        .get("excluded_anon_pages")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(summary.excluded_anon_pages);
+                    summary.excluded_buddy_free_pages = v
+                        .get("excluded_buddy_free_pages")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(summary.excluded_buddy_free_pages);
+                    summary.captured_slab_pages = v
+                        .get("captured_slab_pages")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(summary.captured_slab_pages);
+                    summary.captured_pagecache_pages = v
+                        .get("captured_pagecache_pages")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(summary.captured_pagecache_pages);
+                    if summary.policy_note.is_none() {
+                        summary.policy_note = v
+                            .get("policy_note")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                    }
+                }
+            } else if summary.policy_mode.is_empty() {
+                if let Some(cp) = cpol {
+                    if !cp.is_empty() {
+                        summary.policy_mode = cp;
+                    }
+                }
+            }
+            if start.is_some() && !summary.policy_mode.is_empty() {
+                break;
+            }
+        }
+    }
+
+    if summary.policy_mode.is_empty() {
+        summary.policy_mode = if pod.sandbox_status.as_deref() == Some("POLICY_BOUNDARY_ONLY") {
+            "POLICY_EXCLUDED".to_string()
+        } else if node_caps.has_table("capture_nodes") {
+            "STANDARD".to_string()
+        } else {
+            "v2_schema".to_string()
+        };
+    }
+
+    if pod.sandbox_status.as_deref() == Some("POLICY_BOUNDARY_ONLY") {
+        if let Some(ref ns) = pod.pod_namespace {
+            if !summary.excluded_namespaces.contains(ns) {
+                summary.excluded_namespaces.push(ns.clone());
+            }
+        }
+    }
+
+    if node_caps.has_table("inputs") {
+        if let Ok(cnt) = node_conn.query_row(
+            "SELECT COUNT(*) FROM inputs WHERE input_kind IN ('daemon_core', 'core_daemon')",
+            [],
+            |r| r.get::<_, i64>(0),
+        ) {
+            if cnt > 0 {
+                summary.daemon_core_supplied = true;
+            }
+        }
+    }
+    if !summary.daemon_core_supplied && node_caps.has_table("carved_artifacts") {
+        if let Ok(cnt) = node_conn.query_row(
+            "SELECT COUNT(*) FROM carved_artifacts WHERE source = 'daemon_core'",
+            [],
+            |r| r.get::<_, i64>(0),
+        ) {
+            if cnt > 0 {
+                summary.daemon_core_supplied = true;
+            }
+        }
+    }
+
+    (start, end, domain, summary)
+}
+
+fn load_pod_slab_decay(
+    conn: &Connection,
+    caps: &DbCapabilities,
+    pod: &PodView,
+    pod_pids: &HashSet<i64>,
+    pod_containers: &HashSet<String>,
+) -> Vec<SlabDecayEntry> {
+    let mut out = Vec::new();
+    if !caps.has_table("slab_dead_tasks") {
+        return out;
+    }
+    let has_fields_json = caps.has_col("slab_dead_tasks", "fields_json");
+    let sql = if has_fields_json {
+        "SELECT node_name, task_address, host_pid, host_tgid, comm, state, exit_code, start_boottime_ns,
+                parent_comm, pod_uid, pod_name, container_id, cgroup_path, COALESCE(spoofed_kthread, 0), fields_json
+         FROM slab_dead_tasks ORDER BY start_boottime_ns, host_pid"
+    } else {
+        "SELECT node_name, task_address, host_pid, host_tgid, comm, state, exit_code, start_boottime_ns,
+                parent_comm, pod_uid, pod_name, container_id, cgroup_path, COALESCE(spoofed_kthread, 0), NULL
+         FROM slab_dead_tasks ORDER BY start_boottime_ns, host_pid"
+    };
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return out;
+    };
+    let Ok(mut rows) = stmt.query([]) else {
+        return out;
+    };
+
+    const DECAY_KEYS: [&str; 9] = [
+        "mm",
+        "active_mm",
+        "fs",
+        "files",
+        "nsproxy",
+        "signal",
+        "sighand",
+        "cred",
+        "real_parent",
+    ];
+
+    while let Ok(Some(r)) = rows.next() {
+        let row_node: String = r.get(0).unwrap_or_default();
+        if row_node != pod.node_name {
+            continue;
+        }
+        let hpid: Option<i64> = r.get(2).unwrap_or(None);
+        let row_uid: Option<String> = r.get(9).unwrap_or(None);
+        let row_cid: Option<String> = r.get(11).unwrap_or(None);
+        let row_cg: Option<String> = r.get(12).unwrap_or(None);
+        let matches = row_uid.as_deref() == Some(pod.pod_uid.as_str())
+            || hpid.map(|p| pod_pids.contains(&p)).unwrap_or(false)
+            || row_cid
+                .as_deref()
+                .map(|c| pod_containers.contains(c))
+                .unwrap_or(false)
+            || row_cg
+                .as_deref()
+                .map(|cg| cg.contains(&pod.pod_uid) || cg.contains(&pod.pod_uid.replace('-', "_")))
+                .unwrap_or(false);
+        if !matches {
+            continue;
+        }
+
+        let exit_code: Option<i64> = r.get(6).unwrap_or(None);
+        let fields_raw: Option<String> = r.get(14).unwrap_or(None);
+        let fields_val = fields_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+
+        let mut fields = Vec::with_capacity(DECAY_KEYS.len());
+        let mut live_fields_mask = 0i64;
+        let mut intact_count = 0usize;
+        for (idx, k) in DECAY_KEYS.iter().enumerate() {
+            let val_str = fields_val
+                .as_ref()
+                .and_then(|v| v.get(*k))
+                .and_then(|v| v.as_str())
+                .unwrap_or("UNKNOWN")
+                .to_string();
+            let intact = !val_str.is_empty() && val_str != "ZEROED" && val_str != "UNKNOWN";
+            if intact {
+                live_fields_mask |= 1i64 << idx;
+                intact_count += 1;
+            }
+            fields.push(SlabDecayField {
+                name: (*k).to_string(),
+                intact,
+                value: val_str,
+            });
+        }
+
+        let term_signal = fields_val
+            .as_ref()
+            .and_then(|v| v.get("term_signal"))
+            .and_then(|v| v.as_i64())
+            .or_else(|| exit_code.map(|ec| ec & 0x7f).filter(|&s| s > 0));
+        let exit_status = fields_val
+            .as_ref()
+            .and_then(|v| v.get("exit_status"))
+            .and_then(|v| v.as_i64())
+            .or_else(|| exit_code.map(|ec| (ec >> 8) & 0xff));
+        let oom_score_adj = fields_val
+            .as_ref()
+            .and_then(|v| v.get("oom_score_adj"))
+            .and_then(|v| v.as_i64());
+
+        out.push(SlabDecayEntry {
+            node_name: row_node,
+            task_address: r.get(1).unwrap_or_default(),
+            host_pid: hpid,
+            host_tgid: r.get(3).unwrap_or(None),
+            comm: r
+                .get::<_, Option<String>>(4)
+                .unwrap_or(None)
+                .map(|s| safe_text(&s)),
+            state: r.get(5).unwrap_or(None),
+            exit_code,
+            term_signal,
+            exit_status,
+            oom_score_adj,
+            start_boottime_ns: r.get(7).unwrap_or(None),
+            parent_comm: r
+                .get::<_, Option<String>>(8)
+                .unwrap_or(None)
+                .map(|s| safe_text(&s)),
+            cgroup_path: row_cg.map(|s| safe_text(&s)),
+            spoofed_kthread: r.get(13).unwrap_or(0),
+            live_fields_mask,
+            intact_count,
+            fields,
+        });
+    }
+    out
+}
+
+fn summarize_runtime_object_detail(
+    object_kind: &str,
+    type_name: Option<&str>,
+    detail: Option<&Value>,
+) -> String {
+    let Some(v) = detail else {
+        return type_name.unwrap_or(object_kind).to_string();
+    };
+    if let Some(txt) = v.get("preview").and_then(|x| x.as_str()) {
+        return safe_text(txt);
+    }
+    if let Some(txt) = v.get("text").and_then(|x| x.as_str()) {
+        return safe_text(txt);
+    }
+    if let Some(txt) = v.get("value").and_then(|x| x.as_str()) {
+        return safe_text(txt);
+    }
+    if object_kind == "go_value" {
+        // Go decoded struct/map/chan/slice from `go_objects`
+        if let Some(fields) = v.get("fields").and_then(|x| x.as_object()) {
+            let parts: Vec<String> = fields
+                .iter()
+                .take(4)
+                .map(|(k, val)| format!("{k}={}", safe_text(&val.to_string())))
+                .collect();
+            if !parts.is_empty() {
+                return format!("{{ {} }}", parts.join(", "));
+            }
+        }
+        if let Some(entries) = v.get("entries").and_then(|x| x.as_array()) {
+            let parts: Vec<String> = entries
+                .iter()
+                .take(4)
+                .map(|e| safe_text(&e.to_string()))
+                .collect();
+            return format!("map[{}]({})", entries.len(), parts.join(", "));
+        }
+        if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+            return format!("len={} {:?}", items.len(), safe_text(&v.to_string()));
+        }
+    }
+    if let Some(entries) = v.get("entries").and_then(|x| x.as_array()) {
+        let preview: Vec<String> = entries
+            .iter()
+            .take(3)
+            .map(|e| safe_text(&e.to_string()))
+            .collect();
+        return format!("entries({}): {}", entries.len(), preview.join("; "));
+    }
+    if let Some(obj) = v.as_object() {
+        let mut parts = Vec::new();
+        for (k, val) in obj {
+            if matches!(
+                k.as_str(),
+                "object_id" | "target_id" | "object_kind" | "address" | "status"
+            ) {
+                continue;
+            }
+            if val.is_null() {
+                continue;
+            }
+            let vs = match val {
+                Value::String(s) => safe_text(s),
+                other => safe_text(&other.to_string()),
+            };
+            parts.push(format!("{k}={vs}"));
+            if parts.len() >= 4 {
+                break;
+            }
+        }
+        if !parts.is_empty() {
+            return parts.join(" ");
+        }
+    }
+    safe_text(&v.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pod_evidence_gaps(
+    pod: &PodView,
+    boundary: &CaptureBoundarySummary,
+    slab_decay: &[SlabDecayEntry],
+    tty_buffers: &[TtyRecoveryEntry],
+    relations: &[HorizontalRelationView],
+    pod_tids: &HashMap<String, (String, Option<String>)>,
+    conn: &Connection,
+    caps: &DbCapabilities,
+) -> Vec<EvidenceGapEntry> {
+    let mut gaps = Vec::new();
+
+    if pod.sandbox_status.as_deref() == Some("POLICY_BOUNDARY_ONLY")
+        || boundary.policy_mode.contains("POLICY_EXCLUDED")
+    {
+        let mut msg =
+            "Kernel/page capture policy excluded user-space anonymous pages for this scope"
+                .to_string();
+        if !boundary.daemon_core_supplied {
+            msg.push_str("; --daemon-core was not provided");
+        }
+        gaps.push(EvidenceGapEntry {
+            code: "POLICY_EXCLUDED".to_string(),
+            severity: "BOUNDARY".to_string(),
+            message: msg,
+        });
+    }
+
+    if pod.dead_slab_count > 0 && pod.target_dump_count == 0 {
+        gaps.push(EvidenceGapEntry {
+            code: "NO_POD_COREDUMP".to_string(),
+            severity: "WARN".to_string(),
+            message: format!(
+                "{} dead SLAB task(s) observed with 0 matched PodDump core dumps; heap/runtime objects unavailable from PodDump",
+                pod.dead_slab_count
+            ),
+        });
+    }
+
+    if !slab_decay.is_empty() && tty_buffers.is_empty() {
+        let sig_decayed = slab_decay
+            .iter()
+            .any(|s| s.fields.iter().any(|f| f.name == "signal" && !f.intact));
+        if sig_decayed {
+            gaps.push(EvidenceGapEntry {
+                code: "TTY_UNRECOVERED".to_string(),
+                severity: "INFO".to_string(),
+                message: "signal_struct pointer was ZEROED in SLAB task_struct; TTY ring buffer not directly linked via dead task".to_string(),
+            });
+        }
+    }
+
+    let has_cross_node = relations
+        .iter()
+        .any(|r| r.src_node.is_some() && r.dst_node.is_some() && r.src_node != r.dst_node);
+    if !has_cross_node {
+        gaps.push(EvidenceGapEntry {
+            code: "NO_CROSS_LINK".to_string(),
+            severity: "INFO".to_string(),
+            message: "No cross-node socket/conntrack/peer-RAM correlation found in capture windows; absence does not confirm network isolation".to_string(),
+        });
+    }
+
+    if caps.has_table("diagnostics") && !pod_tids.is_empty() {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT severity, code, target_id, message FROM diagnostics WHERE severity IN ('warning', 'error')",
+        ) {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    let tid: Option<String> = r.get(2).unwrap_or(None);
+                    if tid.as_deref().map(|t| pod_tids.contains_key(t)).unwrap_or(false) {
+                        gaps.push(EvidenceGapEntry {
+                            code: r.get::<_, String>(1).unwrap_or_else(|_| "DIAG".to_string()),
+                            severity: r.get::<_, String>(0).unwrap_or_else(|_| "WARN".to_string()).to_ascii_uppercase(),
+                            message: safe_text(&r.get::<_, String>(3).unwrap_or_default()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    gaps
 }

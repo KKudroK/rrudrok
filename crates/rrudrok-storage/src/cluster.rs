@@ -8,10 +8,11 @@ use rrudrok_core::elf_core::{load_pod_manifest_detailed, PodManifestLoaded, PodT
 use rrudrok_core::isf::Isf;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -25,12 +26,13 @@ use crate::writer::{
 };
 
 /// Explicit analysis input specification for one cluster node.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NodeInputSpec {
     pub kernel_dump_dir: PathBuf,
     pub isf_candidates: Vec<PathBuf>,
     pub pod_manifest_paths: Vec<PathBuf>,
     pub pod_core_dirs: Vec<PathBuf>,
+    pub daemon_core_paths: Vec<PathBuf>,
     pub verify_hashes: bool,
 }
 
@@ -62,7 +64,7 @@ pub struct NodeRunSummary {
     pub isolation_status: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NodeNetworkEvidence {
     pub node_name: String,
     pub capture_started_utc: Option<String>,
@@ -72,14 +74,16 @@ pub struct NodeNetworkEvidence {
     pub conntracks: Vec<ConntrackRow>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PodRow {
     pub pod_uid: String,
     pub pod_name: Option<String>,
     pub pod_ip: Option<String>,
+    pub netns_inum: Option<i64>,
+    pub ram_artifacts: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SocketRow {
     pub protocol: String,
     pub state: String,
@@ -88,17 +92,26 @@ pub struct SocketRow {
     pub dst_ip: String,
     pub dst_port: i64,
     pub first_owner_pid: Option<i64>,
+    pub netns_inum: Option<i64>,
+    pub snd_nxt: Option<i64>,
+    pub rcv_nxt: Option<i64>,
+    pub snd_una: Option<i64>,
+    pub copied_seq: Option<i64>,
+    pub payload_preview: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TimewaitRow {
     pub src_ip: String,
     pub src_port: i64,
     pub dst_ip: String,
     pub dst_port: i64,
+    pub netns_inum: Option<i64>,
+    pub tw_snd_nxt: Option<i64>,
+    pub tw_rcv_nxt: Option<i64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ConntrackRow {
     pub protocol: String,
     pub orig_src_ip: String,
@@ -112,7 +125,7 @@ pub struct ConntrackRow {
     pub status_bits: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CorrelatedRelation {
     pub relation_id: String,
     pub relation_kind: String,
@@ -132,6 +145,7 @@ pub struct CorrelatedRelation {
     pub observed_at: Option<String>,
     pub confidence: String,
     pub basis_json: String,
+    pub flow_category: String,
 }
 
 /// Analyze a single node end-to-end (Kernel + PodDump runtimes in parallel via rayon + SQLite Schema v4 write).
@@ -180,7 +194,12 @@ fn analyze_single_node_inner(
     }
     let target_pids: HashSet<i64> = pod_targets.iter().map(|t| t.host_pid).collect();
 
-    let kernel_report = rrudrok_kernel::analyze_kernel(case, isf, &target_pids)?;
+    let kernel_report = rrudrok_kernel::analyze_kernel_with_options(
+        case,
+        isf,
+        &target_pids,
+        &spec.daemon_core_paths,
+    )?;
 
     // Run PodDump ELF Core runtime analyses in parallel using rayon
     let runtime_results: Vec<rrudrok_runtime::TargetAnalysisResult> = pod_targets
@@ -303,8 +322,97 @@ pub fn correlate_existing_node_dirs(
     merge_and_correlate_node_dirs(out_dir, &run_id, &started_at, node_dirs)
 }
 
+fn ndb_has_table(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
+        params![table],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+fn ndb_has_col(conn: &Connection, table: &str, col: &str) -> bool {
+    let q = format!("PRAGMA table_info(\"{}\")", table.replace('"', "\"\""));
+    if let Ok(mut stmt) = conn.prepare(&q) {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let Ok(name) = r.get::<_, String>(1) {
+                    if name == col {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn extract_ram_tokens(text: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    if text.trim().is_empty() || out.len() >= 96 {
+        return;
+    }
+    for tok in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ',' | ';' | '{' | '}' | '[' | ']' | '<' | '>'
+            )
+    }) {
+        if out.len() >= 96 {
+            break;
+        }
+        let t = tok.trim();
+        if t.len() < 8 || t.len() > 200 {
+            continue;
+        }
+        let lower = t.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "http/1.1"
+                | "http/1.0"
+                | "http/2.0"
+                | "localhost"
+                | "application/json"
+                | "text/plain"
+                | "user-agent"
+                | "content-type"
+                | "content-length"
+                | "connection"
+                | "keep-alive"
+                | "accept-encoding"
+        ) {
+            continue;
+        }
+        let is_high_signal = lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || (t.starts_with('/')
+                && t.len() >= 6
+                && !t.starts_with("/usr/")
+                && !t.starts_with("/lib"))
+            || t.contains("://")
+            || (t.len() >= 10
+                && (t.contains('/') || t.contains('=') || t.contains(':'))
+                && t.chars().all(|c| c.is_ascii_graphic()));
+        if is_high_signal && seen.insert(t.to_string()) {
+            out.push(t.to_string());
+        }
+    }
+}
+
+fn read_json_record_slice(base_dir: &Path, rel: &str, off: i64, len: i64) -> Option<Value> {
+    if off < 0 || len <= 0 || len > 512 * 1024 {
+        return None;
+    }
+    let mut f = File::open(base_dir.join(rel)).ok()?;
+    f.seek(SeekFrom::Start(off as u64)).ok()?;
+    let mut buf = vec![0u8; len as usize];
+    f.read_exact(&mut buf).ok()?;
+    serde_json::from_slice(&buf).ok()
+}
+
 fn load_node_network_evidence(node_id: &str, db_path: &Path) -> Result<NodeNetworkEvidence> {
     let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let node_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
     let (node_name, cap_start): (String, Option<String>) = conn
         .query_row(
             "SELECT node_name, capture_started_utc FROM capture_nodes LIMIT 1",
@@ -313,26 +421,103 @@ fn load_node_network_evidence(node_id: &str, db_path: &Path) -> Result<NodeNetwo
         )
         .unwrap_or_else(|_| (node_id.to_string(), None));
 
-    let mut pods = Vec::new();
-    {
-        let mut stmt = conn.prepare("SELECT pod_uid, pod_name, pod_ip FROM pod_inventory")?;
+    let mut pid_to_uid: HashMap<i64, String> = HashMap::new();
+    let mut target_to_uid: HashMap<String, String> = HashMap::new();
+    let mut pkey_to_uid: HashMap<String, String> = HashMap::new();
+    if ndb_has_table(&conn, "processes") {
+        let mut stmt = conn.prepare(
+            "SELECT process_key, host_pid, target_id, pod_uid FROM processes WHERE pod_uid IS NOT NULL",
+        )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
-            pods.push(PodRow {
-                pod_uid: r.get(0)?,
-                pod_name: r.get(1)?,
-                pod_ip: normalize_ip(r.get::<_, Option<String>>(2)?.as_deref()),
-            });
+            let pkey: String = r.get(0)?;
+            let pid: i64 = r.get(1)?;
+            let tid: Option<String> = r.get(2)?;
+            let uid: String = r.get(3)?;
+            pkey_to_uid.insert(pkey, uid.clone());
+            pid_to_uid.entry(pid).or_insert_with(|| uid.clone());
+            if let Some(t) = tid {
+                target_to_uid.insert(t, uid);
+            }
+        }
+    }
+
+    let mut artifacts_by_uid: HashMap<String, (Vec<String>, HashSet<String>)> = HashMap::new();
+    let mut add_pod_text = |uid: &str, txt: &str| {
+        let entry = artifacts_by_uid
+            .entry(uid.to_string())
+            .or_insert_with(|| (Vec::new(), HashSet::new()));
+        extract_ram_tokens(txt, &mut entry.0, &mut entry.1);
+    };
+
+    if ndb_has_table(&conn, "kernel_syscall_buffers") {
+        let mut stmt = conn.prepare(
+            "SELECT process_key, preview_utf8 FROM kernel_syscall_buffers WHERE preview_utf8 IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let pk: String = r.get(0)?;
+            let txt: String = r.get(1)?;
+            if let Some(uid) = pkey_to_uid.get(&pk) {
+                add_pod_text(uid, &txt);
+            }
+        }
+    }
+
+    if ndb_has_table(&conn, "kernel_tty_buffers") {
+        let mut stmt = conn.prepare(
+            "SELECT pod_uid, COALESCE(read_buf_utf8, '') || ' ' || COALESCE(echo_buf_utf8, '') || ' ' || COALESCE(flip_active_utf8, '') || ' ' || COALESCE(flip_free_residual_utf8, '') FROM kernel_tty_buffers WHERE pod_uid IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let uid: String = r.get(0)?;
+            let txt: String = r.get(1)?;
+            add_pod_text(&uid, &txt);
+        }
+    }
+
+    if ndb_has_table(&conn, "runtime_objects") && ndb_has_table(&conn, "record_refs") {
+        let mut stmt = conn.prepare(
+            "SELECT ro.target_id, ro.object_kind, ro.type_name, rr.path, rr.byte_offset, rr.byte_length
+             FROM runtime_objects ro
+             JOIN record_refs rr ON rr.record_id = ro.record_id
+             WHERE ro.object_kind IN ('go_value', 'rust_string', 'rust_hashmap', 'rust_vec', 'http_request', 'url')
+             LIMIT 600",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let tid: String = r.get(0)?;
+            let Some(uid) = target_to_uid.get(&tid).cloned() else {
+                continue;
+            };
+            let rel: String = r.get(3)?;
+            let off: i64 = r.get(4)?;
+            let len: i64 = r.get(5)?;
+            if let Some(val) = read_json_record_slice(node_dir, &rel, off, len) {
+                let s = val.to_string();
+                add_pod_text(&uid, &s);
+            }
         }
     }
 
     let mut sockets = Vec::new();
     {
-        let mut stmt = conn.prepare(
-            "SELECT COALESCE(protocol, 'TCP'), COALESCE(state, ''), src_ip, COALESCE(src_port, 0), dst_ip, COALESCE(dst_port, 0), owner_pids_json
+        let has_states = ndb_has_table(&conn, "kernel_socket_states");
+        let sql = if has_states {
+            "SELECT COALESCE(s.protocol, 'TCP'), COALESCE(s.state, ''), s.src_ip, COALESCE(s.src_port, 0),
+                    s.dst_ip, COALESCE(s.dst_port, 0), s.owner_pids_json, s.netns_inum,
+                    st.snd_nxt, st.rcv_nxt, st.snd_una, st.copied_seq, st.payload_preview_utf8
+             FROM kernel_sockets s
+             LEFT JOIN kernel_socket_states st ON st.sock_address = s.sock_address
+             WHERE s.src_ip IS NOT NULL AND s.dst_ip IS NOT NULL AND s.dst_port IS NOT NULL AND s.dst_port > 0"
+        } else {
+            "SELECT COALESCE(protocol, 'TCP'), COALESCE(state, ''), src_ip, COALESCE(src_port, 0),
+                    dst_ip, COALESCE(dst_port, 0), owner_pids_json, netns_inum,
+                    NULL, NULL, NULL, NULL, NULL
              FROM kernel_sockets
-             WHERE src_ip IS NOT NULL AND dst_ip IS NOT NULL AND dst_port IS NOT NULL AND dst_port > 0",
-        )?;
+             WHERE src_ip IS NOT NULL AND dst_ip IS NOT NULL AND dst_port IS NOT NULL AND dst_port > 0"
+        };
+        let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let Some(sip) = normalize_ip(r.get::<_, Option<String>>(2)?.as_deref()) else {
@@ -346,6 +531,12 @@ fn load_node_network_evidence(node_id: &str, db_path: &Path) -> Result<NodeNetwo
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Vec<i64>>(s).ok())
                 .and_then(|v| v.into_iter().next());
+            let payload_preview: Option<String> = r.get(12)?;
+            if let (Some(pid), Some(ref prev)) = (first_pid, &payload_preview) {
+                if let Some(uid) = pid_to_uid.get(&pid).cloned() {
+                    add_pod_text(&uid, prev);
+                }
+            }
             sockets.push(SocketRow {
                 protocol: r.get(0)?,
                 state: r.get(1)?,
@@ -354,6 +545,33 @@ fn load_node_network_evidence(node_id: &str, db_path: &Path) -> Result<NodeNetwo
                 dst_ip: dip,
                 dst_port: r.get(5)?,
                 first_owner_pid: first_pid,
+                netns_inum: r.get(7)?,
+                snd_nxt: r.get(8)?,
+                rcv_nxt: r.get(9)?,
+                snd_una: r.get(10)?,
+                copied_seq: r.get(11)?,
+                payload_preview,
+            });
+        }
+    }
+
+    let mut pods = Vec::new();
+    {
+        let mut stmt =
+            conn.prepare("SELECT pod_uid, pod_name, pod_ip, netns_inum FROM pod_inventory")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let uid: String = r.get(0)?;
+            let ram_artifacts = artifacts_by_uid
+                .remove(&uid)
+                .map(|(v, _)| v)
+                .unwrap_or_default();
+            pods.push(PodRow {
+                pod_uid: uid,
+                pod_name: r.get(1)?,
+                pod_ip: normalize_ip(r.get::<_, Option<String>>(2)?.as_deref()),
+                netns_inum: r.get(3)?,
+                ram_artifacts,
             });
         }
     }
@@ -361,7 +579,7 @@ fn load_node_network_evidence(node_id: &str, db_path: &Path) -> Result<NodeNetwo
     let mut timewaits = Vec::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT src_ip, COALESCE(src_port, 0), dst_ip, COALESCE(dst_port, 0)
+            "SELECT src_ip, COALESCE(src_port, 0), dst_ip, COALESCE(dst_port, 0), netns_inum, tw_snd_nxt, tw_rcv_nxt
              FROM kernel_timewait_sockets
              WHERE src_ip IS NOT NULL AND dst_ip IS NOT NULL AND dst_port IS NOT NULL AND dst_port > 0",
         )?;
@@ -378,6 +596,9 @@ fn load_node_network_evidence(node_id: &str, db_path: &Path) -> Result<NodeNetwo
                 src_port: r.get(1)?,
                 dst_ip: dip,
                 dst_port: r.get(3)?,
+                netns_inum: r.get(4)?,
+                tw_snd_nxt: r.get(5)?,
+                tw_rcv_nxt: r.get(6)?,
             });
         }
     }
@@ -428,14 +649,137 @@ fn load_node_network_evidence(node_id: &str, db_path: &Path) -> Result<NodeNetwo
     })
 }
 
+fn tcp_seq_wrap_delta(a: i64, b: i64) -> u32 {
+    let ua = (a as u64) as u32;
+    let ub = (b as u64) as u32;
+    ua.abs_diff(ub)
+        .min(ub.wrapping_sub(ua))
+        .min(ua.wrapping_sub(ub))
+}
+
+fn check_tcp_seq_pair(
+    src_sock: Option<&SocketRow>,
+    src_tw: Option<&TimewaitRow>,
+    dst_sock: Option<&SocketRow>,
+    dst_tw: Option<&TimewaitRow>,
+) -> Value {
+    let src_snd = src_sock
+        .and_then(|s| s.snd_nxt)
+        .or_else(|| src_tw.and_then(|t| t.tw_snd_nxt));
+    let src_rcv = src_sock
+        .and_then(|s| s.rcv_nxt)
+        .or_else(|| src_tw.and_then(|t| t.tw_rcv_nxt));
+    let dst_rcv = dst_sock
+        .and_then(|s| s.rcv_nxt)
+        .or_else(|| dst_tw.and_then(|t| t.tw_rcv_nxt));
+    let dst_snd = dst_sock
+        .and_then(|s| s.snd_nxt)
+        .or_else(|| dst_tw.and_then(|t| t.tw_snd_nxt));
+
+    let fwd_delta = match (src_snd, dst_rcv) {
+        (Some(a), Some(b)) if a > 0 && b > 0 => Some(tcp_seq_wrap_delta(a, b)),
+        _ => None,
+    };
+    let rev_delta = match (dst_snd, src_rcv) {
+        (Some(a), Some(b)) if a > 0 && b > 0 => Some(tcp_seq_wrap_delta(a, b)),
+        _ => None,
+    };
+    let matched = matches!(fwd_delta, Some(d) if d <= 16 * 1024 * 1024)
+        || matches!(rev_delta, Some(d) if d <= 16 * 1024 * 1024);
+    json!({
+        "available": fwd_delta.is_some() || rev_delta.is_some(),
+        "matched": matched,
+        "src_snd_nxt": src_snd,
+        "dst_rcv_nxt": dst_rcv,
+        "fwd_delta_bytes": fwd_delta,
+        "dst_snd_nxt": dst_snd,
+        "src_rcv_nxt": src_rcv,
+        "rev_delta_bytes": rev_delta,
+    })
+}
+
+fn collect_peer_ram_matches(
+    src_pod: &PodRow,
+    src_sock: Option<&SocketRow>,
+    dst_pod: &PodRow,
+    dst_sock: Option<&SocketRow>,
+) -> Vec<String> {
+    let mut src_toks = Vec::new();
+    let mut src_seen = HashSet::new();
+    for a in &src_pod.ram_artifacts {
+        if src_seen.insert(a.clone()) {
+            src_toks.push(a.clone());
+        }
+    }
+    if let Some(prev) = src_sock.and_then(|s| s.payload_preview.as_deref()) {
+        extract_ram_tokens(prev, &mut src_toks, &mut src_seen);
+    }
+
+    let mut dst_seen: HashSet<String> = dst_pod.ram_artifacts.iter().cloned().collect();
+    if let Some(prev) = dst_sock.and_then(|s| s.payload_preview.as_deref()) {
+        let mut dummy = Vec::new();
+        extract_ram_tokens(prev, &mut dummy, &mut dst_seen);
+    }
+
+    let mut shared = Vec::new();
+    for t in &src_toks {
+        if dst_seen.contains(t) && shared.len() < 12 {
+            shared.push(t.clone());
+        }
+    }
+    shared
+}
+
+fn classify_flow_category(
+    src_port: i64,
+    dst_port: i64,
+    src_pid: Option<i64>,
+    dst_pid: Option<i64>,
+) -> String {
+    let infra_port = matches!(src_port, 53 | 9153 | 10250 | 10256)
+        || matches!(dst_port, 53 | 9153 | 10250 | 10256);
+    if infra_port && (src_pid.is_none() || dst_pid.is_none()) {
+        "cni_infra".to_string()
+    } else {
+        "workload".to_string()
+    }
+}
+
 /// Core 4-tier horizontal correlation algorithm across nodes.
 pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation> {
     let mut ip_to_pod: HashMap<String, (&NodeNetworkEvidence, &PodRow)> = HashMap::new();
+    let mut netns_to_pod: HashMap<(String, i64), (&NodeNetworkEvidence, &PodRow)> = HashMap::new();
     for n in nodes {
         for p in &n.pods {
             if let Some(ref ip) = p.pod_ip {
                 if !is_loopback_or_unspecified(Some(ip)) {
                     ip_to_pod.insert(ip.clone(), (n, p));
+                }
+            }
+            if let Some(ni) = p.netns_inum {
+                netns_to_pod.insert((n.node_name.clone(), ni), (n, p));
+            }
+        }
+    }
+    // Attribute `TIME_WAIT` & live socket IPs via netns_inum even when dead pod lost its pod_ip!
+    for n in nodes {
+        for tw in &n.timewaits {
+            if !is_loopback_or_unspecified(Some(&tw.src_ip)) && !ip_to_pod.contains_key(&tw.src_ip)
+            {
+                if let Some(ni) = tw.netns_inum {
+                    if let Some(&(pn, pp)) = netns_to_pod.get(&(n.node_name.clone(), ni)) {
+                        ip_to_pod.insert(tw.src_ip.clone(), (pn, pp));
+                    }
+                }
+            }
+        }
+        for sk in &n.sockets {
+            if !is_loopback_or_unspecified(Some(&sk.src_ip)) && !ip_to_pod.contains_key(&sk.src_ip)
+            {
+                if let Some(ni) = sk.netns_inum {
+                    if let Some(&(pn, pp)) = netns_to_pod.get(&(n.node_name.clone(), ni)) {
+                        ip_to_pod.insert(sk.src_ip.clone(), (pn, pp));
+                    }
                 }
             }
         }
@@ -598,7 +942,13 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
 
             let src_present = src_sock.is_some() || src_tw.is_some();
             let dst_present = dst_sock.is_some() || dst_tw.is_some();
-            let (rel_kind, tier, confidence) = if is_dnat && (src_present || dst_present) {
+            let tcp_seq = check_tcp_seq_pair(src_sock, src_tw, dst_sock, dst_tw);
+            let peer_matches = collect_peer_ram_matches(src_pod, src_sock, dst_pod, dst_sock);
+            let seq_ok = tcp_seq
+                .get("matched")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let (rel_kind, tier, mut confidence) = if is_dnat && (src_present || dst_present) {
                 if src_tw.is_some() || dst_tw.is_some() || !src_present || !dst_present {
                     ("conntrack_dnat_timewait", "tier1_conntrack_dnat", "HIGH")
                 } else {
@@ -613,6 +963,13 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
             } else {
                 ("conntrack_only", "tier3_conntrack", "MEDIUM")
             };
+            if seq_ok || !peer_matches.is_empty() {
+                confidence = "HIGH";
+            }
+            let src_pid = src_sock.and_then(|s| s.first_owner_pid);
+            let dst_pid = dst_sock.and_then(|s| s.first_owner_pid);
+            let flow_category =
+                classify_flow_category(ct.orig_src_port, ct.reply_src_port, src_pid, dst_pid);
 
             rel_seq += 1;
             let (dom, obs_at) = clock_for(src_node);
@@ -623,12 +980,12 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
                 src_node: src_node.node_name.clone(),
                 src_pod_uid: src_pod.pod_uid.clone(),
                 src_pod_name: src_pod.pod_name.clone(),
-                src_pid: src_sock.and_then(|s| s.first_owner_pid),
+                src_pid,
                 src_endpoint: src_ep,
                 dst_node: dst_node.node_name.clone(),
                 dst_pod_uid: dst_pod.pod_uid.clone(),
                 dst_pod_name: dst_pod.pod_name.clone(),
-                dst_pid: dst_sock.and_then(|s| s.first_owner_pid),
+                dst_pid,
                 dst_endpoint: dst_ep,
                 service_vip: is_dnat.then(|| format!("{}:{}", ct.orig_dst_ip, ct.orig_dst_port)),
                 observed_clock_domain: dom,
@@ -644,13 +1001,16 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
                     "src_timewait": src_tw.is_some(),
                     "dst_socket": dst_sock.is_some(),
                     "dst_timewait": dst_tw.is_some(),
+                    "tcp_seq_check": tcp_seq,
+                    "peer_ram_payload_matches": peer_matches,
                 }))
                 .unwrap_or_default(),
+                flow_category,
             });
         }
     }
 
-    // Tier 2: Direct TCP 5-tuple (active<->active, active<->timewait, timewait<->active) without NAT
+    // Tier 2: Direct TCP 5-tuple (active<->active, active<->timewait, timewait<->active/timewait) without NAT
     for src_node in nodes {
         for sk_a in &src_node.sockets {
             if is_loopback_or_unspecified(Some(&sk_a.src_ip))
@@ -714,6 +1074,12 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
             } else {
                 "direct_tcp_5tuple"
             };
+            let tcp_seq = check_tcp_seq_pair(Some(sk_a), None, rev_sock, rev_tw);
+            let peer_matches = collect_peer_ram_matches(src_pod, Some(sk_a), dst_pod, rev_sock);
+            let src_pid = sk_a.first_owner_pid;
+            let dst_pid = rev_sock.and_then(|s| s.first_owner_pid);
+            let flow_category =
+                classify_flow_category(sk_a.src_port, sk_a.dst_port, src_pid, dst_pid);
             rel_seq += 1;
             let (dom, obs_at) = clock_for(src_node);
             relations.push(CorrelatedRelation {
@@ -723,12 +1089,12 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
                 src_node: src_node.node_name.clone(),
                 src_pod_uid: src_pod.pod_uid.clone(),
                 src_pod_name: src_pod.pod_name.clone(),
-                src_pid: sk_a.first_owner_pid,
+                src_pid,
                 src_endpoint: src_ep,
                 dst_node: dst_node.node_name.clone(),
                 dst_pod_uid: dst_pod.pod_uid.clone(),
                 dst_pod_name: dst_pod.pod_name.clone(),
-                dst_pid: rev_sock.and_then(|s| s.first_owner_pid),
+                dst_pid,
                 dst_endpoint: dst_ep,
                 service_vip: None,
                 observed_clock_domain: dom,
@@ -738,8 +1104,106 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
                     "protocol": sk_a.protocol,
                     "state": sk_a.state,
                     "peer_in_timewait": rev_tw.is_some(),
+                    "tcp_seq_check": tcp_seq,
+                    "peer_ram_payload_matches": peer_matches,
                 }))
                 .unwrap_or_default(),
+                flow_category,
+            });
+        }
+
+        // Timewait-originated edges (when src pod died before capture)
+        for tw_a in &src_node.timewaits {
+            if is_loopback_or_unspecified(Some(&tw_a.src_ip))
+                || is_loopback_or_unspecified(Some(&tw_a.dst_ip))
+            {
+                continue;
+            }
+            let Some((_, src_pod)) = ip_to_pod.get(&tw_a.src_ip).copied() else {
+                continue;
+            };
+            let Some((dst_node, dst_pod)) = ip_to_pod.get(&tw_a.dst_ip).copied() else {
+                continue;
+            };
+            if src_pod.pod_uid == dst_pod.pod_uid || src_node.node_name == dst_node.node_name {
+                continue;
+            }
+            let rev_sock = sock_map
+                .get(&(
+                    dst_node.node_name.clone(),
+                    tw_a.dst_ip.clone(),
+                    tw_a.dst_port,
+                    tw_a.src_ip.clone(),
+                    tw_a.src_port,
+                ))
+                .copied();
+            let rev_tw = if rev_sock.is_none() {
+                tw_map
+                    .get(&(
+                        dst_node.node_name.clone(),
+                        tw_a.dst_ip.clone(),
+                        tw_a.dst_port,
+                        tw_a.src_ip.clone(),
+                        tw_a.src_port,
+                    ))
+                    .copied()
+            } else {
+                None
+            };
+            if rev_sock.is_none() && rev_tw.is_none() {
+                continue;
+            }
+            let src_ep = format!("{}:{}", tw_a.src_ip, tw_a.src_port);
+            let dst_ep = format!("{}:{}", tw_a.dst_ip, tw_a.dst_port);
+            let edge_key = (
+                src_pod.pod_uid.clone(),
+                dst_pod.pod_uid.clone(),
+                src_ep.clone(),
+                dst_ep.clone(),
+            );
+            let rev_key = (
+                dst_pod.pod_uid.clone(),
+                src_pod.pod_uid.clone(),
+                dst_ep.clone(),
+                src_ep.clone(),
+            );
+            if seen_edges.contains(&rev_key) || !seen_edges.insert(edge_key) {
+                continue;
+            }
+            let tcp_seq = check_tcp_seq_pair(None, Some(tw_a), rev_sock, rev_tw);
+            let peer_matches = collect_peer_ram_matches(src_pod, None, dst_pod, rev_sock);
+            let dst_pid = rev_sock.and_then(|s| s.first_owner_pid);
+            let flow_category = classify_flow_category(tw_a.src_port, tw_a.dst_port, None, dst_pid);
+            rel_seq += 1;
+            let (dom, obs_at) = clock_for(src_node);
+            relations.push(CorrelatedRelation {
+                relation_id: format!("cluster:rel:{rel_seq}"),
+                relation_kind: "direct_tcp_timewait".to_string(),
+                tier: "tier2_direct_tcp".to_string(),
+                src_node: src_node.node_name.clone(),
+                src_pod_uid: src_pod.pod_uid.clone(),
+                src_pod_name: src_pod.pod_name.clone(),
+                src_pid: None,
+                src_endpoint: src_ep,
+                dst_node: dst_node.node_name.clone(),
+                dst_pod_uid: dst_pod.pod_uid.clone(),
+                dst_pod_name: dst_pod.pod_name.clone(),
+                dst_pid,
+                dst_endpoint: dst_ep,
+                service_vip: None,
+                observed_clock_domain: dom,
+                observed_at: obs_at,
+                confidence: "HIGH".to_string(),
+                basis_json: serde_json::to_string(&json!({
+                    "protocol": "TCP",
+                    "state": "TIME_WAIT",
+                    "src_in_timewait": true,
+                    "peer_in_timewait": rev_tw.is_some(),
+                    "tcp_seq_check": tcp_seq,
+                    "peer_ram_payload_matches": peer_matches,
+                }))
+                .unwrap_or_default(),
+                flow_category,
             });
         }
     }
@@ -780,16 +1244,29 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
             if seen_edges.contains(&rev_key) || !seen_edges.insert(edge_key) {
                 continue;
             }
+            let peer_matches = collect_peer_ram_matches(src_pod, Some(sk_a), dst_pod, None);
+            let rel_kind = if peer_matches.is_empty() {
+                "unmatched_cross_node_active"
+            } else {
+                "peer_ram_payload"
+            };
+            let confidence = if peer_matches.is_empty() {
+                "PARTIAL"
+            } else {
+                "HIGH"
+            };
+            let src_pid = sk_a.first_owner_pid;
+            let flow_category = classify_flow_category(sk_a.src_port, sk_a.dst_port, src_pid, None);
             rel_seq += 1;
             let (dom, obs_at) = clock_for(src_node);
             relations.push(CorrelatedRelation {
                 relation_id: format!("cluster:rel:{rel_seq}"),
-                relation_kind: "unmatched_cross_node_active".to_string(),
+                relation_kind: rel_kind.to_string(),
                 tier: "tier4_unmatched_socket".to_string(),
                 src_node: src_node.node_name.clone(),
                 src_pod_uid: src_pod.pod_uid.clone(),
                 src_pod_name: src_pod.pod_name.clone(),
-                src_pid: sk_a.first_owner_pid,
+                src_pid,
                 src_endpoint: src_ep,
                 dst_node: dst_node.node_name.clone(),
                 dst_pod_uid: dst_pod.pod_uid.clone(),
@@ -799,12 +1276,14 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
                 service_vip: None,
                 observed_clock_domain: dom,
                 observed_at: obs_at,
-                confidence: "PARTIAL".to_string(),
+                confidence: confidence.to_string(),
                 basis_json: serde_json::to_string(&json!({
                     "protocol": sk_a.protocol,
                     "state": sk_a.state,
+                    "peer_ram_payload_matches": peer_matches,
                 }))
                 .unwrap_or_default(),
+                flow_category,
             });
         }
     }
@@ -897,6 +1376,18 @@ fn merge_and_correlate_node_dirs(
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )?;
+        let policy_summary_json: Option<String> =
+            if ndb_has_col(&ndb, "capture_nodes", "policy_summary_json") {
+                ndb.query_row(
+                    "SELECT policy_summary_json FROM capture_nodes LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
         let node_status: String = ndb
             .query_row(
                 "SELECT overall_status FROM analysis_runs LIMIT 1",
@@ -911,9 +1402,22 @@ fn merge_and_correlate_node_dirs(
         tx.execute(
             "INSERT OR REPLACE INTO capture_nodes(
                 node_id, node_name, boot_id, kernel_release, capture_started_utc,
-                capture_finished_utc, capture_policy, atomic, poddump_count, sub_output_dir
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![slug, node_name, boot_id, krel, cstart, cend, cpol, atomic, pd_cnt, sub_rel,],
+                capture_finished_utc, capture_policy, atomic, poddump_count, sub_output_dir,
+                policy_summary_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                slug,
+                node_name,
+                boot_id,
+                krel,
+                cstart,
+                cend,
+                cpol,
+                atomic,
+                pd_cnt,
+                sub_rel,
+                policy_summary_json,
+            ],
         )?;
 
         // Copy `inputs`
@@ -1185,12 +1689,19 @@ fn merge_and_correlate_node_dirs(
         }
 
         {
-            let mut s = ndb.prepare(
+            let has_flow_cat = ndb_has_col(&ndb, "horizontal_relations", "flow_category");
+            let sql = if has_flow_cat {
                 "SELECT relation_id, relation_kind, tier, src_node, src_pod_uid, src_pod_name, src_pid, src_endpoint,
                         dst_node, dst_pod_uid, dst_pod_name, dst_pid, dst_endpoint, service_vip,
-                        observed_clock_domain, observed_at, confidence, basis_json
-                 FROM horizontal_relations",
-            )?;
+                        observed_clock_domain, observed_at, confidence, basis_json, COALESCE(flow_category, 'workload')
+                 FROM horizontal_relations"
+            } else {
+                "SELECT relation_id, relation_kind, tier, src_node, src_pod_uid, src_pod_name, src_pid, src_endpoint,
+                        dst_node, dst_pod_uid, dst_pod_name, dst_pid, dst_endpoint, service_vip,
+                        observed_clock_domain, observed_at, confidence, basis_json, 'workload'
+                 FROM horizontal_relations"
+            };
+            let mut s = ndb.prepare(sql)?;
             let mut rows = s.query([])?;
             while let Some(r) = rows.next()? {
                 intra_count += 1;
@@ -1199,8 +1710,8 @@ fn merge_and_correlate_node_dirs(
                     "INSERT OR IGNORE INTO horizontal_relations(
                         relation_id, relation_kind, tier, src_node, src_pod_uid, src_pod_name, src_pid, src_endpoint,
                         dst_node, dst_pod_uid, dst_pod_name, dst_pid, dst_endpoint, service_vip,
-                        observed_clock_domain, observed_at, confidence, basis_json
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                        observed_clock_domain, observed_at, confidence, basis_json, flow_category
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                     params![
                         format!("{slug}:{rid}"),
                         r.get::<_, String>(1)?,
@@ -1220,6 +1731,176 @@ fn merge_and_correlate_node_dirs(
                         r.get::<_, Option<String>>(15)?,
                         r.get::<_, Option<String>>(16)?,
                         r.get::<_, Option<String>>(17)?,
+                        r.get::<_, String>(18)?,
+                    ],
+                )?;
+            }
+        }
+
+        // Copy `slab_dead_tasks`, `slab_namespaces`, `vfs_residual_files`, `kernel_code_anomalies`, `kernel_tty_buffers`, `carved_artifacts`
+        if ndb_has_table(&ndb, "slab_dead_tasks") {
+            let mut s = ndb.prepare(
+                "SELECT node_name, task_address, host_pid, host_tgid, comm, state, exit_code, start_boottime_ns,
+                        parent_comm, pod_uid, pod_name, container_id, cgroup_path, spoofed_kthread, fields_json
+                 FROM slab_dead_tasks",
+            )?;
+            let mut rows = s.query([])?;
+            while let Some(r) = rows.next()? {
+                tx.execute(
+                    "INSERT OR IGNORE INTO slab_dead_tasks(
+                        node_name, task_address, host_pid, host_tgid, comm, state, exit_code, start_boottime_ns,
+                        parent_comm, pod_uid, pod_name, container_id, cgroup_path, spoofed_kthread, fields_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    params![
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, Option<String>>(12)?,
+                        r.get::<_, i64>(13)?,
+                        r.get::<_, Option<String>>(14)?,
+                    ],
+                )?;
+            }
+        }
+        if ndb_has_table(&ndb, "slab_namespaces") {
+            let mut s = ndb.prepare(
+                "SELECT node_name, nsproxy_address, nodename, netns_inum, mntns_inum, status, live_owners_json
+                 FROM slab_namespaces",
+            )?;
+            let mut rows = s.query([])?;
+            while let Some(r) = rows.next()? {
+                tx.execute(
+                    "INSERT OR IGNORE INTO slab_namespaces(node_name, nsproxy_address, nodename, netns_inum, mntns_inum, status, live_owners_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                    ],
+                )?;
+            }
+        }
+        if ndb_has_table(&ndb, "vfs_residual_files") {
+            let mut s = ndb.prepare(
+                "SELECT node_name, inode_address, inode_number, fs_kind, path, nlink, unlinked, size_bytes, cached_pages, is_elf, vfs_state, preview
+                 FROM vfs_residual_files",
+            )?;
+            let mut rows = s.query([])?;
+            while let Some(r) = rows.next()? {
+                tx.execute(
+                    "INSERT OR IGNORE INTO vfs_residual_files(node_name, inode_address, inode_number, fs_kind, path, nlink, unlinked, size_bytes, cached_pages, is_elf, vfs_state, preview)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
+                        r.get::<_, Option<i64>>(8)?,
+                        r.get::<_, Option<i64>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                    ],
+                )?;
+            }
+        }
+        if ndb_has_table(&ndb, "kernel_code_anomalies") {
+            let mut s = ndb.prepare(
+                "SELECT node_name, process_key, host_pid, comm, pod_uid, kind, vma_start, vma_end, perms, backing_path, modified_pages, preview_hex, detail_json
+                 FROM kernel_code_anomalies",
+            )?;
+            let mut rows = s.query([])?;
+            while let Some(r) = rows.next()? {
+                let pk: String = r.get(1)?;
+                tx.execute(
+                    "INSERT INTO kernel_code_anomalies(node_name, process_key, host_pid, comm, pod_uid, kind, vma_start, vma_end, perms, backing_path, modified_pages, preview_hex, detail_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![
+                        r.get::<_, String>(0)?,
+                        format!("{slug}:{pk}"),
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, i64>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, Option<String>>(12)?,
+                    ],
+                )?;
+            }
+        }
+        if ndb_has_table(&ndb, "kernel_tty_buffers") {
+            let mut s = ndb.prepare(
+                "SELECT node_name, tty_address, tty_name, driver_name, index_num, pgrp_pid, session_pid, owner_pids_json, pod_uid, source, read_buf_utf8, echo_buf_utf8, flip_active_utf8, flip_free_residual_utf8, recovered_bytes
+                 FROM kernel_tty_buffers",
+            )?;
+            let mut rows = s.query([])?;
+            while let Some(r) = rows.next()? {
+                tx.execute(
+                    "INSERT INTO kernel_tty_buffers(node_name, tty_address, tty_name, driver_name, index_num, pgrp_pid, session_pid, owner_pids_json, pod_uid, source, read_buf_utf8, echo_buf_utf8, flip_active_utf8, flip_free_residual_utf8, recovered_bytes)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    params![
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, Option<String>>(12)?,
+                        r.get::<_, Option<String>>(13)?,
+                        r.get::<_, i64>(14)?,
+                    ],
+                )?;
+            }
+        }
+        if ndb_has_table(&ndb, "carved_artifacts") {
+            let mut s = ndb.prepare(
+                "SELECT node_name, kind, source, pod_uid, pod_name, pod_namespace, container_id, host_pid, address_or_path, text_preview, detail_json
+                 FROM carved_artifacts",
+            )?;
+            let mut rows = s.query([])?;
+            while let Some(r) = rows.next()? {
+                tx.execute(
+                    "INSERT INTO carved_artifacts(node_name, kind, source, pod_uid, pod_name, pod_namespace, container_id, host_pid, address_or_path, text_preview, detail_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
                     ],
                 )?;
             }
@@ -1268,8 +1949,8 @@ fn merge_and_correlate_node_dirs(
             "INSERT OR REPLACE INTO horizontal_relations(
                 relation_id, relation_kind, tier, src_node, src_pod_uid, src_pod_name, src_pid, src_endpoint,
                 dst_node, dst_pod_uid, dst_pod_name, dst_pid, dst_endpoint, service_vip,
-                observed_clock_domain, observed_at, confidence, basis_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                observed_clock_domain, observed_at, confidence, basis_json, flow_category
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 rel.relation_id,
                 rel.relation_kind,
@@ -1289,6 +1970,7 @@ fn merge_and_correlate_node_dirs(
                 rel.observed_at,
                 rel.confidence,
                 rel.basis_json,
+                rel.flow_category,
             ],
         )?;
     }

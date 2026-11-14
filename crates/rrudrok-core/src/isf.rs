@@ -40,6 +40,7 @@ pub struct IsfEnum {
 
 pub struct Isf {
     pub symbols: HashMap<String, IsfSymbol>,
+    pub sorted_symbols: Vec<(u64, String)>,
     pub user_types: HashMap<String, IsfUserType>,
     pub base_types: HashMap<String, IsfBaseType>,
     pub enums: HashMap<String, IsfEnum>,
@@ -124,7 +125,7 @@ impl Isf {
                 .with_context(|| format!("Failed to parse ISF: {}", path.display()))?
         };
 
-        let symbols = raw
+        let symbols: HashMap<String, IsfSymbol> = raw
             .symbols
             .into_iter()
             .map(|(k, v)| {
@@ -137,6 +138,12 @@ impl Isf {
                 )
             })
             .collect();
+        let mut sorted_symbols: Vec<(u64, String)> = symbols
+            .iter()
+            .filter(|(_, s)| s.address != 0)
+            .map(|(k, s)| (s.address, k.clone()))
+            .collect();
+        sorted_symbols.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         let mut user_types: HashMap<String, IsfUserType> = raw
             .user_types
@@ -210,6 +217,7 @@ impl Isf {
 
         Ok(Self {
             symbols,
+            sorted_symbols,
             user_types,
             base_types,
             enums,
@@ -296,6 +304,25 @@ impl Isf {
     #[inline]
     pub fn symbol_addr(&self, name: &str) -> Option<u64> {
         self.symbols.get(name).map(|s| s.address)
+    }
+
+    pub fn resolve_address(&self, static_addr: u64, max_offset: u64) -> Option<(String, u64)> {
+        if self.sorted_symbols.is_empty() {
+            return None;
+        }
+        let idx = self
+            .sorted_symbols
+            .partition_point(|(a, _)| *a <= static_addr);
+        if idx == 0 {
+            return None;
+        }
+        let (sym_addr, ref name) = self.sorted_symbols[idx - 1];
+        let delta = static_addr.saturating_sub(sym_addr);
+        if delta <= max_offset {
+            Some((name.clone(), delta))
+        } else {
+            None
+        }
     }
 
     #[inline]

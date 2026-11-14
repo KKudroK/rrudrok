@@ -1,3 +1,6 @@
+use crate::vma::{
+    inspect_exec_vmas, vma_containing, walk_mm_vmas, KernelCodeAnomalyRecord, KernelVmaEntry,
+};
 use anyhow::Result;
 use rrudrok_core::elf_core::extract_pod_uid_from_cgroup;
 use rrudrok_core::linux::LinuxKernel;
@@ -7,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ProcessRecord {
     pub process_key: String,
     pub task_address: String,
@@ -22,6 +25,9 @@ pub struct ProcessRecord {
     pub mm_address: u64,
     pub mm_pgd_phys: Option<u64>,
     pub exe_path: Option<String>,
+    pub exe_inode_addr: Option<String>,
+    pub exe_unlinked: bool,
+    pub spoofed_comm: bool,
     pub argv: Vec<String>,
     pub environ: Vec<String>,
     pub uts_nodename: Option<String>,
@@ -29,7 +35,7 @@ pub struct ProcessRecord {
     pub mntns_inum: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct KernelThreadActivityRecord {
     pub process_key: String,
     pub tid: i64,
@@ -37,9 +43,16 @@ pub struct KernelThreadActivityRecord {
     pub syscall_name: Option<String>,
     pub wait_channel: Option<String>,
     pub fd_hint: Option<i64>,
+    pub vma_path: Option<String>,
+    pub vma_perms: Option<String>,
+    pub is_anonymous_exec: bool,
+    pub target_fd: Option<i64>,
+    pub target_file_address: Option<String>,
+    pub target_path: Option<String>,
+    pub kernel_frames: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct KernelSyscallBufferRecord {
     pub process_key: String,
     pub tid: i64,
@@ -85,6 +98,8 @@ pub struct ProcessScanResult {
     pub threads: Vec<KernelThreadRecord>,
     pub thread_activities: Vec<KernelThreadActivityRecord>,
     pub syscall_buffers: Vec<KernelSyscallBufferRecord>,
+    pub vmas: Vec<KernelVmaEntry>,
+    pub code_anomalies: Vec<KernelCodeAnomalyRecord>,
     pub live_task_addrs: HashSet<u64>,
     pub live_nsproxy_addrs: HashSet<u64>,
 }
@@ -107,6 +122,8 @@ pub fn scan_processes(
     let files_off = kernel.field_off("task_struct", "files").ok();
     let cgroups_off = kernel.field_off("task_struct", "cgroups").ok();
     let nsproxy_off = kernel.field_off("task_struct", "nsproxy").ok();
+    let signal_off = kernel.field_off("task_struct", "signal").ok();
+    let sig_thread_head_off = kernel.isf.field_offset("signal_struct", "thread_head");
     let thread_group_off = kernel
         .field_off("task_struct", "thread_node")
         .or_else(|_| kernel.field_off("task_struct", "thread_group"))
@@ -128,12 +145,16 @@ pub fn scan_processes(
     let mm_exe_file_off = kernel.isf.field_offset("mm_struct", "exe_file");
     let f_path_dentry_off = kernel.isf.nested_offset("file", "f_path.dentry");
     let f_path_mnt_off = kernel.isf.nested_offset("file", "f_path.mnt");
+    let f_inode_off = kernel.isf.field_offset("file", "f_inode");
+    let i_nlink_off = kernel.isf.field_offset("inode", "i_nlink");
 
     let mut processes = Vec::new();
     let mut fds = Vec::new();
     let mut threads = Vec::new();
     let mut thread_activities = Vec::new();
     let mut syscall_buffers = Vec::new();
+    let mut all_vmas = Vec::new();
+    let mut code_anomalies = Vec::new();
     let mut live_task_addrs = HashSet::new();
     let mut live_nsproxy_addrs = HashSet::new();
 
@@ -207,6 +228,8 @@ pub fn scan_processes(
 
             let mut mm_pgd_phys = None;
             let mut exe_path = None;
+            let mut exe_inode_addr = None;
+            let mut exe_unlinked = false;
             let mut argv = Vec::new();
             let mut environ = Vec::new();
 
@@ -224,6 +247,24 @@ pub fn scan_processes(
                                 let p = resolve_dentry_path(kernel, dv, mnt_va);
                                 if !p.is_empty() {
                                     exe_path = Some(p);
+                                }
+                            }
+                            if let Some(ino_va) = f_inode_off
+                                .and_then(|o| kernel.layer.read_u64(exe_file_va + o).ok())
+                                .filter(|&v| is_kvaddr(v))
+                            {
+                                exe_inode_addr = Some(format!("{ino_va:#x}"));
+                                if let Some(nl) =
+                                    i_nlink_off.and_then(|o| kernel.layer.read_u32(ino_va + o).ok())
+                                {
+                                    if nl == 0 {
+                                        exe_unlinked = true;
+                                    }
+                                }
+                            }
+                            if let Some(ref ep) = exe_path {
+                                if ep.contains("memfd:") || ep.contains("(deleted)") {
+                                    exe_unlinked = true;
                                 }
                             }
                         }
@@ -261,32 +302,82 @@ pub fn scan_processes(
 
             let process_key = format!("{pid}:{starttime_ticks}");
             let is_target = target_pids.is_empty() || target_pids.contains(&pid);
+            let spoofed_comm = is_comm_spoofed(&comm, exe_path.as_deref(), &argv, mm_address);
 
             if is_target {
+                let mut proc_fds = Vec::new();
                 if let Some(f_off) = files_off {
                     if let Ok(files_va) = kernel.layer.read_u64(cur + f_off) {
                         if is_kvaddr(files_va) {
-                            collect_process_fds(kernel, &process_key, pid, files_va, &mut fds);
+                            collect_process_fds(kernel, &process_key, pid, files_va, &mut proc_fds);
                         }
                     }
                 }
+                collect_pipe_buffers(kernel, &process_key, pid, &proc_fds, &mut syscall_buffers);
+
+                let proc_vmas = if is_kvaddr(mm_address) {
+                    let vmas = walk_mm_vmas(kernel, &process_key, pid, mm_address);
+                    let mut anomalies =
+                        inspect_exec_vmas(kernel, &process_key, pid, &comm, mm_pgd_phys, &vmas);
+                    if exe_unlinked
+                        && !anomalies
+                            .iter()
+                            .any(|a| a.anomaly_kind == "UNLINKED_EXEC_ACTIVE")
+                    {
+                        anomalies.push(KernelCodeAnomalyRecord {
+                            process_key: process_key.clone(),
+                            host_pid: pid,
+                            comm: comm.clone(),
+                            anomaly_kind: "UNLINKED_EXEC_ACTIVE".to_string(),
+                            vm_start: 0,
+                            vm_end: 0,
+                            perms: "r-xp".to_string(),
+                            path: exe_path.clone().unwrap_or_default(),
+                            page_va: None,
+                            page_sha256: None,
+                            preview_hex: None,
+                            note: "Process mm_exe_file refers to an unlinked/memfd inode"
+                                .to_string(),
+                        });
+                    }
+                    code_anomalies.extend(anomalies);
+                    vmas
+                } else {
+                    Vec::new()
+                };
+
                 if let Some(tg_off) = thread_group_off {
+                    let sig_head = signal_off.zip(sig_thread_head_off).and_then(|(so, tho)| {
+                        kernel
+                            .layer
+                            .read_u64(cur + so)
+                            .ok()
+                            .filter(|&sv| is_kvaddr(sv))
+                            .map(|sv| sv + tho)
+                    });
                     collect_process_threads(
                         kernel,
                         &process_key,
                         cur,
                         pid,
                         &comm,
+                        sig_head,
                         tg_off,
                         pid_off,
+                        tgid_off,
                         comm_off,
                         stack_off,
                         mm_pgd_phys,
+                        &proc_fds,
+                        &proc_vmas,
                         &mut threads,
                         &mut thread_activities,
                         &mut syscall_buffers,
                     );
                 }
+
+                fds.extend(proc_fds);
+                all_vmas.extend(proc_vmas);
             }
 
             processes.push(ProcessRecord {
@@ -303,6 +394,9 @@ pub fn scan_processes(
                 mm_address,
                 mm_pgd_phys,
                 exe_path,
+                exe_inode_addr,
+                exe_unlinked,
+                spoofed_comm,
                 argv,
                 environ,
                 uts_nodename,
@@ -328,6 +422,8 @@ pub fn scan_processes(
         threads,
         thread_activities,
         syscall_buffers,
+        vmas: all_vmas,
+        code_anomalies,
         live_task_addrs,
         live_nsproxy_addrs,
     })
@@ -624,6 +720,86 @@ pub fn resolve_dentry_path(
     format!("/{}", parts.join("/"))
 }
 
+fn is_comm_spoofed(comm: &str, exe_path: Option<&str>, argv: &[String], mm_address: u64) -> bool {
+    if comm.starts_with('[') && comm.ends_with(']') && is_kvaddr(mm_address) {
+        return true;
+    }
+    let Some(exe) = exe_path else {
+        return false;
+    };
+    let exe_base = exe
+        .trim_end_matches(" (deleted)")
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    if exe_base.is_empty() {
+        return false;
+    }
+    let exe_prefix: String = exe_base.chars().take(15).collect();
+    if comm == exe_prefix || exe_base.starts_with(comm) {
+        return false;
+    }
+    // Interpreters / multicall ELF binaries legitimately overwrite comm via argv[0] or prctl
+    if matches!(
+        exe_base,
+        "busybox" | "toybox" | "python3" | "python" | "bash" | "sh" | "dash" | "node" | "java"
+    ) {
+        return false;
+    }
+    if let Some(arg0) = argv.first() {
+        let arg0_base = arg0.rsplit('/').next().unwrap_or(arg0.as_str());
+        let arg0_pref: String = arg0_base.chars().take(15).collect();
+        if comm == arg0_pref || arg0_base.starts_with(comm) {
+            return false;
+        }
+    }
+    true
+}
+
+fn unwind_kernel_frames(
+    kernel: &LinuxKernel,
+    stack_va: u64,
+    regs_va: u64,
+    text_bounds: Option<(u64, u64)>,
+) -> Vec<String> {
+    let Some((stext, etext)) = text_bounds else {
+        return Vec::new();
+    };
+    let span = regs_va.saturating_sub(stack_va).min(16384) as usize;
+    let Ok(stack_bytes) = kernel.layer.read(stack_va, span) else {
+        return Vec::new();
+    };
+    let mut frames = Vec::new();
+    let mut seen = HashSet::new();
+    // Scan downward from top of stack just below pt_regs for kernel text return addresses
+    for chunk in stack_bytes.chunks_exact(8).rev() {
+        let addr = u64::from_le_bytes(chunk.try_into().unwrap());
+        if addr >= stext && addr < etext {
+            if let Some(sym) = kernel.resolve_symbol(addr) {
+                let fn_base = sym.split('+').next().unwrap_or(&sym).to_string();
+                if matches!(
+                    fn_base.as_str(),
+                    "__schedule"
+                        | "schedule"
+                        | "schedule_timeout"
+                        | "schedule_hrtimeout_range"
+                        | "do_syscall_64"
+                        | "entry_SYSCALL_64_after_hwframe"
+                ) {
+                    continue;
+                }
+                if seen.insert(fn_base) {
+                    frames.push(sym);
+                    if frames.len() >= 10 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    frames
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_process_threads(
     kernel: &LinuxKernel,
@@ -631,16 +807,20 @@ fn collect_process_threads(
     leader_va: u64,
     leader_pid: i64,
     leader_comm: &str,
+    sig_head: Option<u64>,
     tg_off: u64,
     pid_off: u64,
+    tgid_off: u64,
     comm_off: u64,
     stack_off: Option<u64>,
     mm_pgd_phys: Option<u64>,
+    proc_fds: &[KernelFdRecord],
+    proc_vmas: &[KernelVmaEntry],
     out: &mut Vec<KernelThreadRecord>,
     activities: &mut Vec<KernelThreadActivityRecord>,
     syscall_buffers: &mut Vec<KernelSyscallBufferRecord>,
 ) {
-    let pt_regs_size = kernel.isf.type_size("pt_regs").unwrap_or(168);
+    let regs_off = kernel.task_regs_offset();
     let rip_off = kernel.isf.field_offset("pt_regs", "ip").unwrap_or(128);
     let rsp_off = kernel.isf.field_offset("pt_regs", "sp").unwrap_or(152);
     let rbp_off = kernel.isf.field_offset("pt_regs", "bp").unwrap_or(32);
@@ -649,19 +829,22 @@ fn collect_process_threads(
     let si_off = kernel.isf.field_offset("pt_regs", "si").unwrap_or(104);
     let dx_off = kernel.isf.field_offset("pt_regs", "dx").unwrap_or(96);
     let cs_off = kernel.isf.field_offset("pt_regs", "cs").unwrap_or(136);
+    let text_bounds = kernel.text_bounds();
 
     let pt_opt = mm_pgd_phys.map(|pgd| PageTable::new(Arc::clone(&kernel.case), pgd));
+    let fd_map: HashMap<i64, &KernelFdRecord> = proc_fds.iter().map(|f| (f.fd, f)).collect();
 
     let mut seen = HashSet::new();
     let mut cur = leader_va;
-    for _ in 0..256 {
+    for _ in 0..512 {
         if !seen.insert(cur) {
             break;
         }
-        let tid = kernel
-            .layer
-            .read_i32(cur + pid_off)
-            .unwrap_or(leader_pid as i32) as i64;
+        let tid = kernel.layer.read_i32(cur + pid_off).unwrap_or(0) as i64;
+        let tgid = kernel.layer.read_i32(cur + tgid_off).unwrap_or(0) as i64;
+        if tid <= 0 || tid > 4_194_304 || tgid != leader_pid {
+            break;
+        }
         let comm = kernel
             .layer
             .read_cstring(cur + comm_off, 16)
@@ -670,8 +853,7 @@ fn collect_process_threads(
         let (rip, rsp, rbp) = if let Some(s_off) = stack_off {
             if let Ok(stack_va) = kernel.layer.read_u64(cur + s_off) {
                 if is_kvaddr(stack_va) {
-                    // x86-64 THREAD_SIZE is 16384
-                    let regs_va = stack_va + 16384 - pt_regs_size;
+                    let regs_va = stack_va + regs_off;
                     let rip_u = kernel.layer.read_u64(regs_va + rip_off).ok();
                     let rsp_u = kernel.layer.read_u64(regs_va + rsp_off).ok();
                     let rbp_u = kernel.layer.read_u64(regs_va + rbp_off).ok();
@@ -681,52 +863,114 @@ fn collect_process_threads(
                         .read_u64(regs_va + orig_ax_off)
                         .ok()
                         .map(|v| v as i64);
-                    if cs == 0x33 {
+
+                    let (vma_path, vma_perms, is_anonymous_exec) = rip_u
+                        .and_then(|r| vma_containing(proc_vmas, r))
+                        .map(|v| {
+                            let vp = if v.file_path.is_empty() {
+                                "[anon]".to_string()
+                            } else {
+                                v.file_path.clone()
+                            };
+                            (
+                                Some(vp),
+                                Some(v.perms.clone()),
+                                v.is_anonymous_exec || v.is_unlinked_exec,
+                            )
+                        })
+                        .unwrap_or((None, None, false));
+
+                    let kernel_frames =
+                        unwind_kernel_frames(kernel, stack_va, regs_va, text_bounds);
+                    let wait_channel = kernel_frames.first().cloned();
+
+                    let is_user_regs = (cs & 0xffff) == 0x33
+                        && rip_u.is_some_and(|v| v > 0x1000 && v < 0x8000_0000_0000);
+                    if is_user_regs {
                         if let Some(nr) = orig_ax.filter(|&n| (0..=512).contains(&n)) {
                             let di = kernel.layer.read_u64(regs_va + di_off).unwrap_or(0);
                             let si = kernel.layer.read_u64(regs_va + si_off).unwrap_or(0);
                             let dx = kernel.layer.read_u64(regs_va + dx_off).unwrap_or(0);
                             let sc_name = syscall_name_x64(nr).map(str::to_string);
                             let fd_hint = match nr {
-                                0 | 1 | 3 | 17 | 18 | 19 | 20 | 42..=47 | 288
+                                0 | 1 | 3 | 16 | 17 | 18 | 19 | 20 | 42..=47 | 288 | 295 | 296
                                     if (di as i64) >= 0 && di < 65536 =>
                                 {
                                     Some(di as i64)
                                 }
                                 _ => None,
                             };
+                            let target_fd_rec = fd_hint.and_then(|fd| fd_map.get(&fd).copied());
                             activities.push(KernelThreadActivityRecord {
                                 process_key: process_key.to_string(),
                                 tid,
                                 syscall_nr: Some(nr),
                                 syscall_name: sc_name,
-                                wait_channel: None,
+                                wait_channel,
                                 fd_hint,
+                                vma_path,
+                                vma_perms,
+                                is_anonymous_exec,
+                                target_fd: fd_hint,
+                                target_file_address: target_fd_rec.map(|f| f.file_address.clone()),
+                                target_path: target_fd_rec.map(|f| f.path.clone()),
+                                kernel_frames,
                             });
-                            if matches!(nr, 0 | 1 | 44 | 45) && si > 0x1000 && dx > 0 && dx <= 65536
-                            {
-                                if let Some(ref pt) = pt_opt {
+
+                            if let Some(ref pt) = pt_opt {
+                                if matches!(nr, 0 | 1 | 17 | 18 | 44 | 45)
+                                    && si > 0x1000
+                                    && dx > 0
+                                    && dx <= 16 * 1024 * 1024
+                                {
                                     if let Ok(bytes) = pt.read(si, (dx as usize).min(4096)) {
-                                        let preview: String =
-                                            String::from_utf8_lossy(&bytes[..bytes.len().min(256)])
-                                                .into_owned();
-                                        let digest = hex::encode(Sha256::digest(&bytes));
-                                        syscall_buffers.push(KernelSyscallBufferRecord {
-                                            process_key: process_key.to_string(),
+                                        push_syscall_buf(
+                                            syscall_buffers,
+                                            process_key,
                                             tid,
-                                            syscall_nr: nr,
-                                            direction: if matches!(nr, 1 | 44) {
+                                            nr,
+                                            if matches!(nr, 1 | 18 | 44) {
                                                 "write"
                                             } else {
                                                 "read"
-                                            }
-                                            .to_string(),
-                                            fd: fd_hint,
-                                            requested_bytes: dx as i64,
-                                            preview_text: preview,
-                                            data_sha256: digest,
-                                        });
+                                            },
+                                            fd_hint,
+                                            dx as i64,
+                                            &bytes,
+                                        );
                                     }
+                                } else if matches!(nr, 19 | 20 | 295 | 296)
+                                    && si > 0x1000
+                                    && (1..=64).contains(&dx)
+                                {
+                                    let dir = if matches!(nr, 20 | 296) {
+                                        "write"
+                                    } else {
+                                        "read"
+                                    };
+                                    capture_iovec_buffers(
+                                        pt,
+                                        process_key,
+                                        tid,
+                                        nr,
+                                        dir,
+                                        fd_hint,
+                                        si,
+                                        dx as usize,
+                                        syscall_buffers,
+                                    );
+                                } else if matches!(nr, 46 | 47) && si > 0x1000 {
+                                    let dir = if nr == 46 { "write" } else { "read" };
+                                    capture_msghdr_buffers(
+                                        pt,
+                                        process_key,
+                                        tid,
+                                        nr,
+                                        dir,
+                                        fd_hint,
+                                        si,
+                                        syscall_buffers,
+                                    );
                                 }
                             }
                         }
@@ -760,11 +1004,236 @@ fn collect_process_threads(
             Ok(v) if is_kvaddr(v) => v,
             _ => break,
         };
+        if let Some(sh) = sig_head {
+            if next_tg == sh {
+                break;
+            }
+        }
         let next_task = next_tg.wrapping_sub(tg_off);
         if next_task == leader_va || !is_kvaddr(next_task) {
             break;
         }
         cur = next_task;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_syscall_buf(
+    out: &mut Vec<KernelSyscallBufferRecord>,
+    process_key: &str,
+    tid: i64,
+    syscall_nr: i64,
+    direction: &str,
+    fd: Option<i64>,
+    requested_bytes: i64,
+    bytes: &[u8],
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    let preview: String = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]).into_owned();
+    let digest = hex::encode(Sha256::digest(bytes));
+    out.push(KernelSyscallBufferRecord {
+        process_key: process_key.to_string(),
+        tid,
+        syscall_nr,
+        direction: direction.to_string(),
+        fd,
+        requested_bytes,
+        preview_text: preview,
+        data_sha256: digest,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_iovec_buffers(
+    pt: &PageTable,
+    process_key: &str,
+    tid: i64,
+    nr: i64,
+    dir: &str,
+    fd: Option<i64>,
+    iov_va: u64,
+    iovcnt: usize,
+    out: &mut Vec<KernelSyscallBufferRecord>,
+) {
+    let take = iovcnt.min(16);
+    let Ok(raw) = pt.read(iov_va, take * 16) else {
+        return;
+    };
+    let mut combined = Vec::new();
+    let mut total_req = 0i64;
+    for pair in raw.chunks_exact(16) {
+        let base = u64::from_le_bytes(pair[0..8].try_into().unwrap());
+        let len = u64::from_le_bytes(pair[8..16].try_into().unwrap());
+        if base <= 0x1000 || len == 0 || len > 1024 * 1024 {
+            continue;
+        }
+        total_req = total_req.saturating_add(len as i64);
+        let need = (4096usize.saturating_sub(combined.len())).min(len as usize);
+        if need == 0 {
+            break;
+        }
+        if let Ok(chunk) = pt.read(base, need) {
+            combined.extend_from_slice(&chunk);
+        }
+    }
+    if !combined.is_empty() {
+        push_syscall_buf(out, process_key, tid, nr, dir, fd, total_req, &combined);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_msghdr_buffers(
+    pt: &PageTable,
+    process_key: &str,
+    tid: i64,
+    nr: i64,
+    dir: &str,
+    fd: Option<i64>,
+    msg_va: u64,
+    out: &mut Vec<KernelSyscallBufferRecord>,
+) {
+    // x86-64 struct user_msghdr: msg_name(+0), msg_namelen(+8), msg_iov(+16), msg_iovlen(+24)
+    let Ok(hdr) = pt.read(msg_va, 32) else {
+        return;
+    };
+    let iov_va = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+    let iovcnt = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+    if iov_va > 0x1000 && (1..=64).contains(&iovcnt) {
+        capture_iovec_buffers(
+            pt,
+            process_key,
+            tid,
+            nr,
+            dir,
+            fd,
+            iov_va,
+            iovcnt as usize,
+            out,
+        );
+    }
+}
+
+fn collect_pipe_buffers(
+    kernel: &LinuxKernel,
+    process_key: &str,
+    host_pid: i64,
+    proc_fds: &[KernelFdRecord],
+    out: &mut Vec<KernelSyscallBufferRecord>,
+) {
+    let f_priv_off = match kernel.isf.field_offset("file", "private_data") {
+        Some(o) => o,
+        None => return,
+    };
+    let head_off = match kernel.isf.field_offset("pipe_inode_info", "head") {
+        Some(o) => o,
+        None => return,
+    };
+    let tail_off = kernel
+        .isf
+        .field_offset("pipe_inode_info", "tail")
+        .unwrap_or(head_off + 4);
+    let rsz_off = kernel
+        .isf
+        .field_offset("pipe_inode_info", "ring_size")
+        .unwrap_or(tail_off + 8);
+    let bufs_off = match kernel.isf.field_offset("pipe_inode_info", "bufs") {
+        Some(o) => o,
+        None => return,
+    };
+    let pbuf_size = kernel.isf.type_size("pipe_buffer").unwrap_or(40);
+    let pb_page_off = kernel.isf.field_offset("pipe_buffer", "page").unwrap_or(0);
+    let pb_off_off = kernel
+        .isf
+        .field_offset("pipe_buffer", "offset")
+        .unwrap_or(8);
+    let pb_len_off = kernel.isf.field_offset("pipe_buffer", "len").unwrap_or(12);
+    let page_struct_size = kernel.isf.type_size("page").unwrap_or(64).max(64);
+    let mask = (1u64 << 57) - 1;
+
+    let mut seen_pipes = HashSet::new();
+    for fd_rec in proc_fds {
+        if fd_rec.kind != "pipe" {
+            continue;
+        }
+        let Ok(file_va) = u64::from_str_radix(fd_rec.file_address.trim_start_matches("0x"), 16)
+        else {
+            continue;
+        };
+        let Ok(pipe_va) = kernel.layer.read_u64(file_va + f_priv_off) else {
+            continue;
+        };
+        if !is_kvaddr(pipe_va) || !seen_pipes.insert(pipe_va) {
+            continue;
+        }
+        let head = kernel.layer.read_u32(pipe_va + head_off).unwrap_or(0);
+        let tail = kernel.layer.read_u32(pipe_va + tail_off).unwrap_or(0);
+        let ring_size = kernel.layer.read_u32(pipe_va + rsz_off).unwrap_or(0);
+        let bufs_va = kernel.layer.read_u64(pipe_va + bufs_off).unwrap_or(0);
+        if ring_size == 0 || !ring_size.is_power_of_two() || ring_size > 256 || !is_kvaddr(bufs_va)
+        {
+            continue;
+        }
+
+        let mut unread = Vec::new();
+        let mut residual = Vec::new();
+        let used_slots = head.wrapping_sub(tail).min(ring_size);
+
+        for slot in 0..ring_size {
+            let pb_va = bufs_va + (slot as u64) * pbuf_size;
+            let page_va = kernel.layer.read_u64(pb_va + pb_page_off).unwrap_or(0);
+            let off = kernel.layer.read_u32(pb_va + pb_off_off).unwrap_or(0);
+            let len = kernel.layer.read_u32(pb_va + pb_len_off).unwrap_or(0);
+            if !is_kvaddr(page_va) || len == 0 || off.saturating_add(len) > 4096 {
+                continue;
+            }
+            let Some(delta) = (page_va & mask).checked_sub(kernel.vmemmap_base & mask) else {
+                continue;
+            };
+            if delta % page_struct_size != 0 {
+                continue;
+            }
+            let phys = (delta / page_struct_size) * 4096 + off as u64;
+            let Some(slice) = kernel.case.slice_physical(phys, len as usize) else {
+                continue;
+            };
+            let dist_from_tail = slot.wrapping_sub(tail) & (ring_size - 1);
+            if dist_from_tail < used_slots {
+                if unread.len() < 4096 {
+                    let take = slice.len().min(4096 - unread.len());
+                    unread.extend_from_slice(&slice[..take]);
+                }
+            } else if residual.len() < 4096 {
+                let take = slice.len().min(4096 - residual.len());
+                residual.extend_from_slice(&slice[..take]);
+            }
+        }
+
+        if !unread.is_empty() {
+            push_syscall_buf(
+                out,
+                process_key,
+                host_pid,
+                -1,
+                "pipe_unread",
+                Some(fd_rec.fd),
+                unread.len() as i64,
+                &unread,
+            );
+        }
+        if !residual.is_empty() {
+            push_syscall_buf(
+                out,
+                process_key,
+                host_pid,
+                -1,
+                "pipe_residual",
+                Some(fd_rec.fd),
+                residual.len() as i64,
+                &residual,
+            );
+        }
     }
 }
 

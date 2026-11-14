@@ -2,6 +2,7 @@
 //! produces unified TargetAnalysisResult outputs (`engine = "runtime"`).
 
 pub mod code_recon;
+pub mod go_objects;
 pub mod go_rt;
 pub mod heap_glibc;
 pub mod identify;

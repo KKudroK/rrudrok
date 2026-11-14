@@ -4,13 +4,14 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use rrudrok_core::capture::DumpCase;
 use rrudrok_core::elf_core::{ElfCore, PodManifestLoaded, PodTarget};
-use rrudrok_kernel::processes::KernelThreadRecord;
+use rrudrok_kernel::processes::{KernelThreadRecord, ProcessRecord};
+use rrudrok_kernel::tty::KernelTtyBufferRecord;
 use rrudrok_kernel::KernelAnalysisReport;
 use rrudrok_runtime::TargetAnalysisResult;
 use rusqlite::{params, Connection, Transaction};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -580,11 +581,13 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
         .get("atomic")
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
+    let policy_summary_json = serde_json::to_string(&p.kernel_report.policy_summary)?;
     tx.execute(
         "INSERT OR REPLACE INTO capture_nodes(
             node_id, node_name, boot_id, kernel_release, capture_started_utc,
-            capture_finished_utc, capture_policy, atomic, poddump_count, sub_output_dir
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            capture_finished_utc, capture_policy, atomic, poddump_count, sub_output_dir,
+            policy_summary_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             node_name,
             node_name,
@@ -596,6 +599,7 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
             if is_atomic { 1 } else { 0 },
             p.pod_targets.len() as i64,
             Option::<String>::None,
+            policy_summary_json,
         ],
     )?;
 
@@ -609,6 +613,8 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
     let mut process_key_by_pid: HashMap<i64, String> = HashMap::new();
     let mut process_key_by_target: HashMap<String, String> = HashMap::new();
     let mut inserted_process_keys: HashSet<String> = HashSet::new();
+    let mut kproc_by_pkey: HashMap<String, &ProcessRecord> = HashMap::new();
+    let mut pod_uid_by_pid: HashMap<i64, String> = HashMap::new();
     let mut process_idx = 0usize;
 
     {
@@ -757,10 +763,16 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
             )?;
             stmt_psec.execute(params![pkey, "identity", krec_id, "available"])?;
 
+            if let Some(ref puid) = pod_uid {
+                pod_uid_by_pid
+                    .entry(kp.host_pid)
+                    .or_insert_with(|| puid.clone());
+            }
             if let Some(tid) = target_id {
                 matched_target_ids.insert(tid.clone());
                 process_key_by_target.insert(tid, pkey.clone());
             }
+            kproc_by_pkey.insert(pkey.clone(), kp);
             inserted_process_keys.insert(pkey.clone());
             process_key_by_pid.entry(kp.host_pid).or_insert(pkey);
         }
@@ -822,8 +834,10 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
         }
     }
 
-    // 6. `kernel_fds`
+    // 6. `kernel_fds` + `resources` + `resource_owners` + `evidence_links` (excluding ANON_INODE_FS_MAGIC)
+    const ANON_INODE_FS_MAGIC: u64 = 0x0904_1934;
     let mut fd_file_by_pkey_fd: HashMap<(String, i64), String> = HashMap::new();
+    let mut fds_count_by_pkey: HashMap<String, usize> = HashMap::new();
     {
         let mut stmt_fd = tx.prepare(
             "INSERT INTO kernel_fds(
@@ -832,6 +846,29 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
                 detail_file, json_pointer, binding_pointer
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         )?;
+        let mut stmt_res = tx.prepare(
+            "INSERT OR IGNORE INTO resources(
+                resource_id, engine, kind, label, file_address, inode_address, sock_address,
+                detail_file, json_pointer
+            ) VALUES (?1, 'kernel', ?2, ?3, ?4, ?5, ?6, 'details/kernel/summary.json', ?7)",
+        )?;
+        let mut stmt_rowner = tx.prepare(
+            "INSERT OR IGNORE INTO resource_owners(
+                resource_id, process_key, fd, binding_pointer, observation_pointer
+            ) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        let mut stmt_rref = tx.prepare(
+            "INSERT OR IGNORE INTO record_refs(
+                record_id, kind, engine, target_id, input_id, path, byte_offset, byte_length, sha256,
+                source_file, source_pointer, schema_version
+            ) VALUES (?1, 'evidence_link', 'kernel', NULL, 'lime:primary', 'records/details.jsonl', ?2, ?3, ?4, 'details/kernel/summary.json', ?5, 2)",
+        )?;
+        let mut stmt_elink = tx.prepare(
+            "INSERT OR IGNORE INTO evidence_links(
+                link_id, engine, source_id, target_id, relationship, status, record_id
+            ) VALUES (?1, 'kernel', ?2, ?3, 'open_fd', 'observed', ?4)",
+        )?;
+
         for (i, fd) in p.kernel_report.fds.iter().enumerate() {
             let pkey = if inserted_process_keys.contains(&fd.process_key) {
                 fd.process_key.clone()
@@ -840,6 +877,7 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
             } else {
                 continue;
             };
+            *fds_count_by_pkey.entry(pkey.clone()).or_default() += 1;
             fd_file_by_pkey_fd
                 .entry((pkey.clone(), fd.fd))
                 .or_insert_with(|| fd.file_address.clone());
@@ -862,6 +900,47 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
                 jptr,
                 jptr,
             ])?;
+
+            let resource_id = if let Some(ref sk) = fd.sk_address {
+                format!("res:sock:{sk}")
+            } else if let Some(ref ino) = fd.inode_address {
+                format!("res:inode:{ino}")
+            } else {
+                format!("res:file:{}", fd.file_address)
+            };
+            let res_kind = if fd.sk_address.is_some() {
+                "socket"
+            } else {
+                fd.kind.as_str()
+            };
+            let obs_ptr = format!("{pkey}:fd:{}:{}", fd.fd, fd.file_address);
+            stmt_res.execute(params![
+                resource_id,
+                res_kind,
+                fd.path,
+                fd.file_address,
+                fd.inode_address,
+                fd.sk_address,
+                jptr,
+            ])?;
+            stmt_rowner.execute(params![resource_id, pkey, fd.fd, jptr, obs_ptr])?;
+
+            if fd.filesystem_magic != Some(ANON_INODE_FS_MAGIC) {
+                let rec_id = format!("kernel:link:{pkey}:fd:{}", fd.fd);
+                let lval = json!({
+                    "source_id": pkey,
+                    "target_id": resource_id,
+                    "fd": fd.fd,
+                    "kind": fd.kind,
+                    "path": fd.path,
+                    "filesystem_magic": fd.filesystem_magic,
+                });
+                let (off, len, rsha) = details_pack.append_value(&lval)?;
+                record_count += 1;
+                stmt_rref.execute(params![rec_id, off as i64, len as i64, rsha, jptr])?;
+                let link_id = format!("link:{pkey}:fd:{}", fd.fd);
+                stmt_elink.execute(params![link_id, pkey, resource_id, rec_id])?;
+            }
         }
     }
 
@@ -1064,6 +1143,7 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
 
     // 8. `kernel_threads`, `kernel_thread_activities`, `kernel_syscall_buffers`
     let mut thread_by_pkey_tid: HashMap<(String, i64), &KernelThreadRecord> = HashMap::new();
+    let mut threads_count_by_pkey: HashMap<String, usize> = HashMap::new();
     {
         let mut stmt_th = tx.prepare(
             "INSERT INTO kernel_threads(process_key, tid, task_address, comm, rip, rsp, rbp, source, detail_file, json_pointer)
@@ -1073,6 +1153,9 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
             if !inserted_process_keys.contains(&th.process_key) {
                 continue;
             }
+            *threads_count_by_pkey
+                .entry(th.process_key.clone())
+                .or_default() += 1;
             thread_by_pkey_tid
                 .entry((th.process_key.clone(), th.tid))
                 .or_insert(th);
@@ -1107,16 +1190,33 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
             let taddr = th_opt.map(|t| t.task_address.as_str());
             let saved_rip = th_opt.and_then(|t| t.rip.as_deref());
             let saved_rsp = th_opt.and_then(|t| t.rsp.as_deref());
-            let tfile = act.fd_hint.and_then(|fd| {
-                fd_file_by_pkey_fd
-                    .get(&(act.process_key.clone(), fd))
-                    .map(String::as_str)
+            let target_fd = act.target_fd.or(act.fd_hint);
+            let tfile = act.target_file_address.as_deref().or_else(|| {
+                target_fd.and_then(|fd| {
+                    fd_file_by_pkey_fd
+                        .get(&(act.process_key.clone(), fd))
+                        .map(String::as_str)
+                })
             });
             let sys_status = act
                 .wait_channel
                 .as_deref()
                 .map(str::to_string)
                 .or_else(|| act.syscall_nr.map(|n| format!("nr:{n}")));
+            let vma_path = act.vma_path.as_deref().filter(|s| !s.is_empty());
+            let vma_perms = act.vma_perms.as_deref().filter(|s| !s.is_empty());
+            let kp_opt = kproc_by_pkey.get(&act.process_key).copied();
+            let exe_path = kp_opt.and_then(|kp| kp.exe_path.as_deref());
+            let exe_unlinked = kp_opt.map(|kp| if kp.exe_unlinked { 1i64 } else { 0i64 });
+            let backing_status = if act.is_anonymous_exec {
+                Some("anon_exec")
+            } else if kp_opt.map(|kp| kp.exe_unlinked).unwrap_or(false) {
+                Some("unlinked_exec")
+            } else if vma_path.is_some() {
+                Some("file_backed")
+            } else {
+                None
+            };
 
             stmt_act.execute(params![
                 act.process_key,
@@ -1126,13 +1226,13 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
                 sys_status,
                 saved_rip,
                 saved_rsp,
-                Option::<String>::None,
-                Option::<String>::None,
-                Option::<i64>::None,
-                Option::<String>::None,
-                Option::<i64>::None,
-                Option::<String>::None,
-                act.fd_hint,
+                vma_path,
+                vma_perms,
+                if act.is_anonymous_exec { 1i64 } else { 0i64 },
+                exe_path,
+                exe_unlinked,
+                backing_status,
+                target_fd,
                 tfile,
                 "kernel",
                 "details/kernel/summary.json",
@@ -1354,6 +1454,250 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
                 vf.vfs_state,
                 vf.preview_text,
             ])?;
+        }
+    }
+
+    // 11b. `kernel_vmas`, `kernel_code_anomalies`, `kernel_tty_buffers`, `carved_artifacts`, and `process_sections`
+    let mut vmas_count_by_pkey: HashMap<String, usize> = HashMap::new();
+    {
+        let mut stmt_vma = tx.prepare(
+            "INSERT INTO kernel_vmas(
+                node_name, process_key, host_pid, start_va, end_va, flags, perms,
+                file_path, inode_address, unlinked, is_anon_exec
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?;
+        for v in &p.kernel_report.vmas {
+            let pkey = if inserted_process_keys.contains(&v.process_key) {
+                v.process_key.clone()
+            } else if let Some(pk) = process_key_by_pid.get(&v.host_pid) {
+                pk.clone()
+            } else {
+                continue;
+            };
+            *vmas_count_by_pkey.entry(pkey.clone()).or_default() += 1;
+            let fpath = (!v.file_path.is_empty()).then_some(v.file_path.as_str());
+            stmt_vma.execute(params![
+                node_name,
+                pkey,
+                v.host_pid,
+                norm_hex(v.vm_start),
+                norm_hex(v.vm_end),
+                v.vm_flags as i64,
+                v.perms,
+                fpath,
+                v.inode_address,
+                if v.is_unlinked_exec { 1i64 } else { 0i64 },
+                if v.is_anonymous_exec { 1i64 } else { 0i64 },
+            ])?;
+        }
+    }
+
+    {
+        let mut stmt_anom = tx.prepare(
+            "INSERT INTO kernel_code_anomalies(
+                node_name, process_key, host_pid, comm, pod_uid, kind, vma_start, vma_end,
+                perms, backing_path, modified_pages, preview_hex, detail_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        )?;
+        for ca in &p.kernel_report.code_anomalies {
+            let pkey = if inserted_process_keys.contains(&ca.process_key) {
+                ca.process_key.as_str()
+            } else if let Some(pk) = process_key_by_pid.get(&ca.host_pid) {
+                pk.as_str()
+            } else {
+                ca.process_key.as_str()
+            };
+            let bpath = (!ca.path.is_empty()).then_some(ca.path.as_str());
+            let mod_pages = if ca.page_va.is_some() { 1i64 } else { 0i64 };
+            let detail_json = json!({
+                "page_va": ca.page_va.map(norm_hex),
+                "page_sha256": ca.page_sha256,
+                "note": ca.note,
+            })
+            .to_string();
+            stmt_anom.execute(params![
+                node_name,
+                pkey,
+                ca.host_pid,
+                ca.comm,
+                pod_uid_by_pid.get(&ca.host_pid).cloned(),
+                ca.anomaly_kind,
+                norm_hex(ca.vm_start),
+                norm_hex(ca.vm_end),
+                ca.perms,
+                bpath,
+                mod_pages,
+                ca.preview_hex,
+                detail_json,
+            ])?;
+        }
+    }
+
+    {
+        let mut dead_uid_by_pid: HashMap<i64, String> = HashMap::new();
+        for dt in &p.kernel_report.slab.dead_tasks {
+            if let (Some(pid), Some(uid)) = (dt.host_pid, normalize_pod_uid(dt.pod_uid.as_deref()))
+            {
+                dead_uid_by_pid.entry(pid).or_insert(uid);
+            }
+        }
+        let mut by_tty: BTreeMap<&str, Vec<&KernelTtyBufferRecord>> = BTreeMap::new();
+        for t in &p.kernel_report.tty_buffers {
+            by_tty.entry(t.tty_address.as_str()).or_default().push(t);
+        }
+        let mut stmt_tty = tx.prepare(
+            "INSERT INTO kernel_tty_buffers(
+                node_name, tty_address, tty_name, driver_name, index_num, pgrp_pid, session_pid,
+                owner_pids_json, pod_uid, source, read_buf_utf8, echo_buf_utf8,
+                flip_active_utf8, flip_free_residual_utf8, recovered_bytes
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        )?;
+        for (tty_addr, group) in by_tty {
+            let first = group[0];
+            let mut owner_pids: Vec<i64> = Vec::new();
+            let mut pod_uid: Option<String> = None;
+            let mut read_parts: Vec<&str> = Vec::new();
+            let mut echo_parts: Vec<&str> = Vec::new();
+            let mut flip_active_parts: Vec<&str> = Vec::new();
+            let mut flip_free_parts: Vec<&str> = Vec::new();
+            let mut sources: Vec<String> = Vec::new();
+            let mut recovered_bytes = 0i64;
+
+            for rec in &group {
+                if let Some(pid) = rec.host_pid {
+                    if !owner_pids.contains(&pid) {
+                        owner_pids.push(pid);
+                    }
+                    if pod_uid.is_none() {
+                        pod_uid = pod_uid_by_pid
+                            .get(&pid)
+                            .cloned()
+                            .or_else(|| dead_uid_by_pid.get(&pid).cloned());
+                    }
+                }
+                if pod_uid.is_none() {
+                    pod_uid = normalize_pod_uid(rec.pod_uid.as_deref());
+                }
+                if !sources.iter().any(|s| s == &rec.reachability) {
+                    sources.push(rec.reachability.clone());
+                }
+                recovered_bytes += rec.byte_len;
+                match rec.source_kind.as_str() {
+                    "n_tty_read" => read_parts.push(rec.preview_text.as_str()),
+                    "n_tty_echo" => echo_parts.push(rec.preview_text.as_str()),
+                    "flip_active" => flip_active_parts.push(rec.preview_text.as_str()),
+                    "flip_free" => flip_free_parts.push(rec.preview_text.as_str()),
+                    _ => {}
+                }
+            }
+
+            let join_opt = |v: Vec<&str>| -> Option<String> {
+                if v.is_empty() {
+                    None
+                } else {
+                    Some(v.join("\n"))
+                }
+            };
+            let src_label = if sources.is_empty() {
+                "tty_scan".to_string()
+            } else {
+                sources.join(",")
+            };
+            stmt_tty.execute(params![
+                node_name,
+                tty_addr,
+                first.name,
+                first.driver_kind,
+                first.index,
+                Option::<i64>::None,
+                Option::<i64>::None,
+                serde_json::to_string(&owner_pids)?,
+                pod_uid,
+                src_label,
+                join_opt(read_parts),
+                join_opt(echo_parts),
+                join_opt(flip_active_parts),
+                join_opt(flip_free_parts),
+                recovered_bytes,
+            ])?;
+        }
+    }
+
+    {
+        let mut stmt_carve = tx.prepare(
+            "INSERT INTO carved_artifacts(
+                node_name, kind, source, pod_uid, pod_name, pod_namespace, container_id,
+                host_pid, address_or_path, text_preview, detail_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?;
+        for ca in &p.kernel_report.carved_artifacts {
+            let puid = normalize_pod_uid(ca.pod_uid.as_deref());
+            let cid = normalize_container_id(ca.container_id.as_deref());
+            let addr_or_path = ca.container_name.as_deref().or(ca.observed_utc.as_deref());
+            let detail_json = json!({
+                "comm": ca.comm,
+                "container_name": ca.container_name,
+                "reason": ca.reason,
+                "observed_utc": ca.observed_utc,
+                "raw_json": ca.raw_json,
+            })
+            .to_string();
+            stmt_carve.execute(params![
+                node_name,
+                ca.artifact_kind,
+                ca.source,
+                puid,
+                ca.pod_name,
+                ca.pod_namespace,
+                cid,
+                ca.host_pid,
+                addr_or_path,
+                ca.summary,
+                detail_json,
+            ])?;
+        }
+    }
+
+    {
+        let mut stmt_rref_sec = tx.prepare(
+            "INSERT OR IGNORE INTO record_refs(
+                record_id, kind, engine, target_id, input_id, path, byte_offset, byte_length, sha256,
+                source_file, source_pointer, schema_version
+            ) VALUES (?1, 'process_section', 'kernel', NULL, 'lime:primary', 'records/details.jsonl', ?2, ?3, ?4, 'details/kernel/summary.json', ?5, 2)",
+        )?;
+        let mut stmt_psec2 = tx.prepare(
+            "INSERT OR IGNORE INTO process_sections(process_key, section, engine, record_id, status)
+             VALUES (?1, ?2, 'kernel', ?3, 'available')",
+        )?;
+        for pkey in &inserted_process_keys {
+            for (sec, cnt) in [
+                ("fds", fds_count_by_pkey.get(pkey).copied().unwrap_or(0)),
+                (
+                    "threads",
+                    threads_count_by_pkey.get(pkey).copied().unwrap_or(0),
+                ),
+                ("vmas", vmas_count_by_pkey.get(pkey).copied().unwrap_or(0)),
+            ] {
+                if cnt == 0 {
+                    continue;
+                }
+                let rec_id = format!("kernel:proc:{pkey}:{sec}");
+                let sval = json!({
+                    "process_key": pkey,
+                    "section": sec,
+                    "count": cnt,
+                });
+                let (off, len, rsha) = details_pack.append_value(&sval)?;
+                record_count += 1;
+                stmt_rref_sec.execute(params![
+                    rec_id,
+                    off as i64,
+                    len as i64,
+                    rsha,
+                    format!("/process_sections/{pkey}/{sec}"),
+                ])?;
+                stmt_psec2.execute(params![pkey, sec, rec_id])?;
+            }
         }
     }
 
@@ -1726,15 +2070,37 @@ fn build_kernel_summary_json(
     node_name: &str,
     boot_id: &str,
 ) -> Value {
+    let thread_activities: Vec<Value> = report
+        .thread_activities
+        .iter()
+        .map(|a| {
+            json!({
+                "process_key": a.process_key,
+                "tid": a.tid,
+                "syscall_nr": a.syscall_nr,
+                "syscall_name": a.syscall_name,
+                "wait_channel": a.wait_channel,
+                "vma_path": a.vma_path,
+                "vma_perms": a.vma_perms,
+                "is_anonymous_exec": a.is_anonymous_exec,
+                "target_fd": a.target_fd.or(a.fd_hint),
+                "target_file_address": a.target_file_address,
+                "kernel_frames": a.kernel_frames,
+            })
+        })
+        .collect();
     json!({
         "node_name": node_name,
         "boot_id": boot_id,
         "kernel_release": report.kernel_release,
         "capture_policy": report.capture_policy,
+        "policy_summary": report.policy_summary,
         "root_pgt_physical": norm_hex(report.root_pgt_physical),
         "kaslr_slide": norm_hex(report.kaslr_slide),
         "process_count": report.processes.len(),
         "fd_count": report.fds.len(),
+        "vma_count": report.vmas.len(),
+        "code_anomaly_count": report.code_anomalies.len(),
         "socket_count": report.network.sockets.len(),
         "conntrack_count": report.network.conntrack.len(),
         "timewait_count": report.network.timewait_sockets.len(),
@@ -1744,6 +2110,9 @@ fn build_kernel_summary_json(
         "slab_dead_task_count": report.slab.dead_tasks.len(),
         "slab_namespace_count": report.slab.namespaces.len(),
         "vfs_residual_count": report.slab.vfs_residuals.len(),
+        "tty_buffer_count": report.tty_buffers.len(),
+        "carved_artifact_count": report.carved_artifacts.len(),
+        "thread_activities": thread_activities,
     })
 }
 

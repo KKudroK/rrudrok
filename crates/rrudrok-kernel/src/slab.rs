@@ -17,6 +17,12 @@ pub struct SlabDeadTaskRecord {
     pub comm: Option<String>,
     pub state: String,
     pub exit_code: Option<i64>,
+    pub term_signal: Option<i64>,
+    pub exit_status: Option<i64>,
+    pub oom_score_adj: Option<i64>,
+    pub signal_tty_va: Option<String>,
+    pub live_fields_mask: i64,
+    pub zeroed_fields_count: i64,
     pub start_boottime_ns: Option<i64>,
     pub pod_uid: Option<String>,
     pub pod_name: Option<String>,
@@ -364,6 +370,8 @@ fn inspect_dead_task(kernel: &LinuxKernel, task_va: u64) -> Option<SlabDeadTaskR
     let exit_code = exit_code_off
         .and_then(|o| kernel.layer.read_i32(task_va + o).ok())
         .map(|v| v as i64);
+    let term_signal = exit_code.map(|ec| ec & 0x7f).filter(|&s| s > 0);
+    let exit_status = exit_code.map(|ec| (ec >> 8) & 0xff);
     let start_boottime_ns = start_off
         .and_then(|o| kernel.layer.read_u64(task_va + o).ok())
         .map(|v| v as i64);
@@ -371,21 +379,79 @@ fn inspect_dead_task(kernel: &LinuxKernel, task_va: u64) -> Option<SlabDeadTaskR
         .and_then(|o| kernel.layer.read_u64(task_va + o).ok())
         .filter(|&v| is_kvaddr(v))
         .and_then(|css| read_cgroup_path(kernel, css));
-    let ns_va = nsproxy_off
+    let _ns_va = nsproxy_off
         .and_then(|o| kernel.layer.read_u64(task_va + o).ok())
         .unwrap_or(0);
+
+    // 9-field pointer decay audit
+    let decay_fields = [
+        "mm",
+        "active_mm",
+        "fs",
+        "files",
+        "nsproxy",
+        "signal",
+        "sighand",
+        "cred",
+        "real_parent",
+    ];
+    let mut audit_map = serde_json::Map::new();
+    let mut live_fields_mask = 0i64;
+    let mut zeroed_fields_count = 0i64;
+    let mut sig_va_opt = None;
+    for (idx, fname) in decay_fields.iter().enumerate() {
+        let ptr = kernel
+            .isf
+            .field_offset("task_struct", fname)
+            .and_then(|o| kernel.layer.read_u64(task_va + o).ok())
+            .unwrap_or(0);
+        if is_kvaddr(ptr) {
+            live_fields_mask |= 1i64 << idx;
+            audit_map.insert((*fname).to_string(), serde_json::json!(format!("{ptr:#x}")));
+            if *fname == "signal" {
+                sig_va_opt = Some(ptr);
+            }
+        } else {
+            zeroed_fields_count += 1;
+            audit_map.insert((*fname).to_string(), serde_json::json!("ZEROED"));
+        }
+    }
+    audit_map.insert(
+        "cgroups".to_string(),
+        serde_json::json!(if cgroup_path.is_some() {
+            "INTACT"
+        } else {
+            "ZEROED"
+        }),
+    );
+    audit_map.insert(
+        "pid".to_string(),
+        serde_json::json!(if pid > 0 { "INTACT" } else { "ZEROED" }),
+    );
+
+    let oom_score_adj = sig_va_opt.and_then(|sv| {
+        kernel
+            .isf
+            .field_offset("signal_struct", "oom_score_adj")
+            .and_then(|o| kernel.layer.read_u16(sv + o).ok())
+            .map(|v| (v as i16) as i64)
+    });
+    let signal_tty_va = sig_va_opt
+        .and_then(|sv| {
+            kernel
+                .isf
+                .field_offset("signal_struct", "tty")
+                .and_then(|o| kernel.layer.read_u64(sv + o).ok())
+        })
+        .filter(|&v| is_kvaddr(v))
+        .map(|v| format!("{v:#x}"));
 
     let pod_uid = cgroup_path.as_deref().and_then(extract_pod_uid_from_cgroup);
     let container_id = cgroup_path
         .as_deref()
         .and_then(extract_container_id_from_cgroup);
 
-    let fields_json = serde_json::json!({
-        "pid": if pid > 0 { "INTACT" } else { "ZEROED" },
-        "cgroups": if cgroup_path.is_some() { "INTACT" } else { "ZEROED" },
-        "nsproxy": if is_kvaddr(ns_va) { "INTACT" } else { "ZEROED" },
-    })
-    .to_string();
+    let fields_json = serde_json::Value::Object(audit_map).to_string();
 
     Some(SlabDeadTaskRecord {
         task_address: format!("{task_va:#x}"),
@@ -394,6 +460,12 @@ fn inspect_dead_task(kernel: &LinuxKernel, task_va: u64) -> Option<SlabDeadTaskR
         comm: Some(comm),
         state: "EXIT_DEAD".to_string(),
         exit_code,
+        term_signal,
+        exit_status,
+        oom_score_adj,
+        signal_tty_va,
+        live_fields_mask,
+        zeroed_fields_count,
         start_boottime_ns,
         pod_uid,
         pod_name: None,

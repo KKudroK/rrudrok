@@ -1,0 +1,1993 @@
+//! Go runtime type catalog & object recovery (go1.26.10 & go1.27.3 `abi.Type`, SwissMap, `hchan`,
+//! structs, slices, strings, and interfaces from `eface`/`iface`/`hchan` stack, global, and heap roots).
+
+use rrudrok_core::elf_core::ElfCore;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+const KIND_MASK: u8 = 31;
+const KIND_DIRECT_IFACE: u8 = 1 << 5;
+const TFLAG_UNCOMMON: u8 = 1 << 0;
+const TFLAG_EXTRA_STAR: u8 = 1 << 1;
+const TFLAG_DIRECT_IFACE: u8 = 1 << 5;
+
+const KIND_BOOL: u8 = 1;
+const KIND_INT: u8 = 2;
+const KIND_INT8: u8 = 3;
+const KIND_INT16: u8 = 4;
+const KIND_INT32: u8 = 5;
+const KIND_INT64: u8 = 6;
+const KIND_UINT: u8 = 7;
+const KIND_UINT8: u8 = 8;
+const KIND_UINT16: u8 = 9;
+const KIND_UINT32: u8 = 10;
+const KIND_UINT64: u8 = 11;
+const KIND_UINTPTR: u8 = 12;
+const KIND_FLOAT32: u8 = 13;
+const KIND_FLOAT64: u8 = 14;
+const KIND_ARRAY: u8 = 17;
+const KIND_CHAN: u8 = 18;
+const KIND_FUNC: u8 = 19;
+const KIND_INTERFACE: u8 = 20;
+const KIND_MAP: u8 = 21;
+const KIND_PTR: u8 = 22;
+const KIND_SLICE: u8 = 23;
+const KIND_STRING: u8 = 24;
+const KIND_STRUCT: u8 = 25;
+const KIND_UNSAFE_PTR: u8 = 26;
+
+#[derive(Debug, Clone)]
+pub struct GoTypeSummary {
+    pub type_addr: u64,
+    pub name: String,
+    pub kind: String,
+    pub size: u64,
+    pub fields: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GoDecodedObject {
+    pub address: u64,
+    pub holder: String,
+    pub kind: String,
+    pub type_name: String,
+    pub value: Value,
+    pub fields: Option<Value>,
+    pub entries: Option<Value>,
+    pub channel_state: Option<Value>,
+    pub semantic_summary: Option<String>,
+    pub elem_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GoObjectRecovery {
+    pub types: Vec<GoTypeSummary>,
+    pub objects: Vec<GoDecodedObject>,
+    pub total_catalog_types: usize,
+}
+
+#[derive(Debug, Clone)]
+struct AbiStructField {
+    name: String,
+    typ: u64,
+    offset: u64,
+}
+
+#[derive(Debug, Clone)]
+struct AbiMapLayout {
+    key_type: u64,
+    elem_type: u64,
+    _group_type: u64,
+    group_size: u64,
+    slot_size: u64,
+    elem_off: u64,
+    keys_off: u64,
+    key_stride: u64,
+    elems_off: u64,
+    elem_stride: u64,
+    flags: u32,
+    is_soa: bool,
+}
+
+#[derive(Debug, Clone)]
+struct AbiTypeInfo {
+    addr: u64,
+    size: u64,
+    ptr_bytes: u64,
+    tflag: u8,
+    _align: u8,
+    kind_raw: u8,
+    kind: u8,
+    name: String,
+    elem: u64,
+    array_len: u64,
+    fields: Vec<AbiStructField>,
+    map_layout: Option<AbiMapLayout>,
+}
+
+impl AbiTypeInfo {
+    fn direct_iface(&self) -> bool {
+        (self.tflag & TFLAG_DIRECT_IFACE) != 0 || (self.kind_raw & KIND_DIRECT_IFACE) != 0
+    }
+}
+
+struct ModuleSections {
+    data_start: u64,
+    data_end: u64,
+    bss_start: u64,
+    bss_end: u64,
+    noptrdata_start: u64,
+    noptrdata_end: u64,
+    noptrbss_start: u64,
+    noptrbss_end: u64,
+    types: u64,
+    etypes: u64,
+    rodata: u64,
+    gofunc: u64,
+    typedesclen: u64,
+    itaboffset: u64,
+    itabsize: u64,
+    typelinks_ptr: u64,
+    typelinks_len: u64,
+    itablinks_ptr: u64,
+    itablinks_len: u64,
+}
+
+fn read_u8(core: &ElfCore, va: u64) -> Option<u8> {
+    core.read_virt(va, 1).map(|b| b[0])
+}
+
+fn read_u16(core: &ElfCore, va: u64) -> Option<u16> {
+    let b = core.read_virt(va, 2)?;
+    Some(u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn read_i32(core: &ElfCore, va: u64) -> Option<i32> {
+    let b = core.read_virt(va, 4)?;
+    Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn read_abi_name(core: &ElfCore, va: u64) -> Option<String> {
+    let raw = core.read_virt(va, 260)?;
+    if raw.len() < 3 {
+        return None;
+    }
+    let mut idx = 1usize;
+    let mut len: usize = 0;
+    let mut shift = 0usize;
+    loop {
+        let b = *raw.get(idx)?;
+        idx += 1;
+        len |= ((b & 0x7f) as usize) << shift;
+        if b < 0x80 {
+            break;
+        }
+        shift += 7;
+        if shift >= 28 {
+            return None;
+        }
+    }
+    if len == 0 || len > 512 {
+        return None;
+    }
+    let name_bytes = if idx + len <= raw.len() {
+        raw[idx..idx + len].to_vec()
+    } else {
+        core.read_virt(va + idx as u64, len)?
+    };
+    let s = std::str::from_utf8(&name_bytes).ok()?;
+    if s.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn kind_name(kind: u8) -> &'static str {
+    match kind {
+        KIND_BOOL => "bool",
+        KIND_INT => "int",
+        KIND_INT8 => "int8",
+        KIND_INT16 => "int16",
+        KIND_INT32 => "int32",
+        KIND_INT64 => "int64",
+        KIND_UINT => "uint",
+        KIND_UINT8 => "uint8",
+        KIND_UINT16 => "uint16",
+        KIND_UINT32 => "uint32",
+        KIND_UINT64 => "uint64",
+        KIND_UINTPTR => "uintptr",
+        KIND_FLOAT32 => "float32",
+        KIND_FLOAT64 => "float64",
+        15 => "complex64",
+        16 => "complex128",
+        KIND_ARRAY => "array",
+        KIND_CHAN => "chan",
+        KIND_FUNC => "func",
+        KIND_INTERFACE => "interface",
+        KIND_MAP => "map",
+        KIND_PTR => "ptr",
+        KIND_SLICE => "slice",
+        KIND_STRING => "string",
+        KIND_STRUCT => "struct",
+        KIND_UNSAFE_PTR => "unsafe.Pointer",
+        _ => "unknown",
+    }
+}
+
+fn read_module_sections(core: &ElfCore, mod_va: u64, is_go127: bool) -> Option<ModuleSections> {
+    let noptrdata_start = core.read_u64(mod_va + 192).unwrap_or(0);
+    let noptrdata_end = core.read_u64(mod_va + 200).unwrap_or(0);
+    let data_start = core.read_u64(mod_va + 208).unwrap_or(0);
+    let data_end = core.read_u64(mod_va + 216).unwrap_or(0);
+    let bss_start = core.read_u64(mod_va + 224).unwrap_or(0);
+    let bss_end = core.read_u64(mod_va + 232).unwrap_or(0);
+    let noptrbss_start = core.read_u64(mod_va + 240).unwrap_or(0);
+    let noptrbss_end = core.read_u64(mod_va + 248).unwrap_or(0);
+    let types = core.read_u64(mod_va + 296)?;
+    if types == 0 {
+        return None;
+    }
+
+    if is_go127 {
+        let typedesclen = core.read_u64(mod_va + 304).unwrap_or(0);
+        let etypes = core
+            .read_u64(mod_va + 312)
+            .filter(|&e| e > types)
+            .unwrap_or_else(|| types.saturating_add(typedesclen));
+        let itaboffset = core.read_u64(mod_va + 320).unwrap_or(0);
+        let itabsize = core.read_u64(mod_va + 328).unwrap_or(0);
+        let rodata = core.read_u64(mod_va + 336).unwrap_or(0);
+        let gofunc = core.read_u64(mod_va + 344).unwrap_or(0);
+        Some(ModuleSections {
+            data_start,
+            data_end,
+            bss_start,
+            bss_end,
+            noptrdata_start,
+            noptrdata_end,
+            noptrbss_start,
+            noptrbss_end,
+            types,
+            etypes,
+            rodata,
+            gofunc,
+            typedesclen,
+            itaboffset,
+            itabsize,
+            typelinks_ptr: 0,
+            typelinks_len: 0,
+            itablinks_ptr: 0,
+            itablinks_len: 0,
+        })
+    } else {
+        let etypes = core.read_u64(mod_va + 304)?;
+        let rodata = core.read_u64(mod_va + 312).unwrap_or(0);
+        let gofunc = core.read_u64(mod_va + 320).unwrap_or(0);
+        let typelinks_ptr = core.read_u64(mod_va + 360).unwrap_or(0);
+        let typelinks_len = core.read_u64(mod_va + 368).unwrap_or(0);
+        let itablinks_ptr = core.read_u64(mod_va + 384).unwrap_or(0);
+        let itablinks_len = core.read_u64(mod_va + 392).unwrap_or(0);
+        Some(ModuleSections {
+            data_start,
+            data_end,
+            bss_start,
+            bss_end,
+            noptrdata_start,
+            noptrdata_end,
+            noptrbss_start,
+            noptrbss_end,
+            types,
+            etypes,
+            rodata,
+            gofunc,
+            typedesclen: etypes.saturating_sub(types),
+            itaboffset: 0,
+            itabsize: 0,
+            typelinks_ptr,
+            typelinks_len,
+            itablinks_ptr,
+            itablinks_len,
+        })
+    }
+}
+
+fn parse_abi_type(
+    core: &ElfCore,
+    types_base: u64,
+    addr: u64,
+    is_go127: bool,
+) -> Option<(AbiTypeInfo, Vec<u64>)> {
+    if addr == 0 || addr % 8 != 0 {
+        return None;
+    }
+    let hdr = core.read_virt(addr, 48)?;
+    let size = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+    let ptr_bytes = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    let tflag = hdr[20];
+    let align = hdr[21];
+    let field_align = hdr[22];
+    let kind_raw = hdr[23];
+    let kind = kind_raw & KIND_MASK;
+    let str_off = u32::from_le_bytes(hdr[40..44].try_into().unwrap());
+
+    if !(1..=26).contains(&kind) || size > (1 << 30) {
+        return None;
+    }
+    if align != 0 && !align.is_power_of_two() {
+        return None;
+    }
+    if field_align != 0 && !field_align.is_power_of_two() {
+        return None;
+    }
+    if ptr_bytes > size && size != 0 {
+        return None;
+    }
+    if str_off == 0 {
+        return None;
+    }
+    let mut name = read_abi_name(core, types_base.saturating_add(str_off as u64))?;
+    if (tflag & TFLAG_EXTRA_STAR) != 0 {
+        if let Some(stripped) = name.strip_prefix('*') {
+            name = stripped.to_string();
+        }
+    }
+
+    let mut deps = Vec::new();
+    let ptr_to_this = i32::from_le_bytes(hdr[44..48].try_into().unwrap());
+    if ptr_to_this > 0 {
+        deps.push(types_base.saturating_add(ptr_to_this as u64));
+    }
+
+    let mut elem = 0u64;
+    let mut array_len = 0u64;
+    let mut fields = Vec::new();
+    let mut map_layout = None;
+
+    match kind {
+        KIND_PTR | KIND_SLICE => {
+            elem = core.read_u64(addr + 48).unwrap_or(0);
+            if elem != 0 {
+                deps.push(elem);
+            }
+        }
+        KIND_ARRAY => {
+            elem = core.read_u64(addr + 48).unwrap_or(0);
+            let slice_ty = core.read_u64(addr + 56).unwrap_or(0);
+            array_len = core.read_u64(addr + 64).unwrap_or(0);
+            if elem != 0 {
+                deps.push(elem);
+            }
+            if slice_ty != 0 {
+                deps.push(slice_ty);
+            }
+        }
+        KIND_CHAN => {
+            elem = core.read_u64(addr + 48).unwrap_or(0);
+            if elem != 0 {
+                deps.push(elem);
+            }
+        }
+        KIND_STRUCT => {
+            let fields_ptr = core.read_u64(addr + 56).unwrap_or(0);
+            let fields_len = core.read_u64(addr + 64).unwrap_or(0);
+            if fields_ptr != 0 && fields_len <= 512 {
+                if let Some(fbytes) = core.read_virt(fields_ptr, (fields_len as usize) * 24) {
+                    for chunk in fbytes.chunks_exact(24) {
+                        let name_ptr = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+                        let f_typ = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+                        let f_off = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
+                        if f_typ == 0 {
+                            continue;
+                        }
+                        let fname = read_abi_name(core, name_ptr)
+                            .unwrap_or_else(|| format!("field_{f_off}"));
+                        deps.push(f_typ);
+                        fields.push(AbiStructField {
+                            name: fname,
+                            typ: f_typ,
+                            offset: f_off,
+                        });
+                    }
+                }
+            }
+        }
+        KIND_MAP => {
+            let key_type = core.read_u64(addr + 48).unwrap_or(0);
+            let elem_type = core.read_u64(addr + 56).unwrap_or(0);
+            let group_type = core.read_u64(addr + 64).unwrap_or(0);
+            let group_size = core.read_u64(addr + 80).unwrap_or(0);
+            for d in [key_type, elem_type, group_type] {
+                if d != 0 {
+                    deps.push(d);
+                }
+            }
+            let (slot_size, elem_off, keys_off, key_stride, elems_off, elem_stride, flags, is_soa) =
+                if is_go127 {
+                    let k_off = core.read_u64(addr + 88).unwrap_or(0);
+                    let k_str = core.read_u64(addr + 96).unwrap_or(0);
+                    let e_offs = core.read_u64(addr + 104).unwrap_or(0);
+                    let e_str = core.read_u64(addr + 112).unwrap_or(0);
+                    let e_off = core.read_u64(addr + 120).unwrap_or(0);
+                    let flags = core.read_u32(addr + 128).unwrap_or(0);
+                    let soa = k_off >= 8 && e_offs >= k_off && group_size >= e_offs;
+                    (k_off, e_off, k_off, k_str, e_offs, e_str, flags, soa)
+                } else {
+                    let s_sz = core.read_u64(addr + 88).unwrap_or(0);
+                    let e_off = core.read_u64(addr + 96).unwrap_or(0);
+                    let flags = core.read_u32(addr + 104).unwrap_or(0);
+                    (s_sz, e_off, 0, 0, 0, 0, flags, false)
+                };
+            if key_type != 0 && elem_type != 0 && group_size >= 8 {
+                map_layout = Some(AbiMapLayout {
+                    key_type,
+                    elem_type,
+                    _group_type: group_type,
+                    group_size,
+                    slot_size,
+                    elem_off,
+                    keys_off,
+                    key_stride,
+                    elems_off,
+                    elem_stride,
+                    flags,
+                    is_soa,
+                });
+            }
+        }
+        KIND_FUNC => {
+            let in_cnt = read_u16(core, addr + 48).unwrap_or(0) as usize;
+            let out_cnt = read_u16(core, addr + 50).unwrap_or(0) as usize;
+            let total = (in_cnt + out_cnt).min(64);
+            for idx in 0..total {
+                if let Some(pt) = core.read_u64(addr + 56 + (idx as u64) * 8) {
+                    if pt != 0 {
+                        deps.push(pt);
+                    }
+                }
+            }
+        }
+        KIND_INTERFACE => {
+            // Optional methods / types can reference other types via typelinks; keep simple.
+        }
+        _ => {}
+    }
+
+    Some((
+        AbiTypeInfo {
+            addr,
+            size,
+            ptr_bytes,
+            tflag,
+            _align: align,
+            kind_raw,
+            kind,
+            name,
+            elem,
+            array_len,
+            fields,
+            map_layout,
+        },
+        deps,
+    ))
+}
+
+fn descriptor_byte_span(core: &ElfCore, addr: u64, info: &AbiTypeInfo, is_go127: bool) -> u64 {
+    let base: u64 = match info.kind {
+        KIND_PTR | KIND_SLICE => 56,
+        KIND_CHAN => 64,
+        KIND_ARRAY => 72,
+        KIND_STRUCT | KIND_INTERFACE => 80,
+        KIND_MAP => {
+            if is_go127 {
+                136
+            } else {
+                112
+            }
+        }
+        KIND_FUNC => {
+            let in_cnt = read_u16(core, addr + 48).unwrap_or(0) as u64;
+            let out_cnt = read_u16(core, addr + 50).unwrap_or(0) as u64;
+            56 + (in_cnt + out_cnt) * 8
+        }
+        _ => 48,
+    };
+    let uncommon = if (info.tflag & TFLAG_UNCOMMON) != 0 {
+        16
+    } else {
+        0
+    };
+    (base + uncommon + 7) & !7
+}
+
+struct TypeCatalog {
+    secs: ModuleSections,
+    types: HashMap<u64, AbiTypeInfo>,
+    itabs: HashMap<u64, (u64, u64)>, // itab_va -> (inter_type_va, concrete_type_va)
+}
+
+fn enqueue_type_va(
+    va: u64,
+    types_base: u64,
+    types_hi: u64,
+    seen: &mut HashSet<u64>,
+    queue: &mut VecDeque<u64>,
+) {
+    if va >= types_base && va < types_hi && va % 8 == 0 && seen.insert(va) {
+        queue.push_back(va);
+    }
+}
+
+fn build_type_catalog(core: &ElfCore, mod_va: u64, is_go127: bool) -> Option<TypeCatalog> {
+    let secs = read_module_sections(core, mod_va, is_go127)?;
+    let types_hi = secs.etypes.max(secs.types.saturating_add(secs.typedesclen));
+    if types_hi <= secs.types {
+        return None;
+    }
+
+    let mut catalog = TypeCatalog {
+        secs,
+        types: HashMap::new(),
+        itabs: HashMap::new(),
+    };
+    let mut queue: VecDeque<u64> = VecDeque::new();
+    let mut seen_q: HashSet<u64> = HashSet::new();
+    let types_base = catalog.secs.types;
+
+    // 1. Enumerate typelinks (go1.26)
+    if catalog.secs.typelinks_ptr != 0 && catalog.secs.typelinks_len > 0 {
+        let count = (catalog.secs.typelinks_len as usize).min(50_000);
+        if let Some(bytes) = core.read_virt(catalog.secs.typelinks_ptr, count * 4) {
+            for c in bytes.chunks_exact(4) {
+                let off = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                if off > 0 {
+                    enqueue_type_va(
+                        types_base.saturating_add(off as u64),
+                        types_base,
+                        types_hi,
+                        &mut seen_q,
+                        &mut queue,
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Enumerate itablinks (go1.26)
+    if catalog.secs.itablinks_ptr != 0 && catalog.secs.itablinks_len > 0 {
+        let count = (catalog.secs.itablinks_len as usize).min(50_000);
+        if let Some(bytes) = core.read_virt(catalog.secs.itablinks_ptr, count * 8) {
+            for c in bytes.chunks_exact(8) {
+                let itab_va = u64::from_le_bytes(c.try_into().unwrap());
+                if itab_va == 0 {
+                    continue;
+                }
+                if let (Some(inter), Some(concrete)) =
+                    (core.read_u64(itab_va), core.read_u64(itab_va + 8))
+                {
+                    if concrete >= types_base && concrete < types_hi {
+                        catalog.itabs.insert(itab_va, (inter, concrete));
+                        enqueue_type_va(concrete, types_base, types_hi, &mut seen_q, &mut queue);
+                        enqueue_type_va(inter, types_base, types_hi, &mut seen_q, &mut queue);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Go 1.27+ contiguous descriptor walk over [types + 8 .. types + typedesclen) + static itabs.
+    if is_go127 || catalog.types.is_empty() {
+        let walk_end = types_base.saturating_add(catalog.secs.typedesclen.min(8 << 20));
+        let mut cursor = types_base + 8;
+        let mut scanned = 0usize;
+        while cursor + 48 <= walk_end && scanned < 60_000 {
+            scanned += 1;
+            if let Some((info, deps)) = parse_abi_type(core, types_base, cursor, is_go127) {
+                let step = descriptor_byte_span(core, cursor, &info, is_go127);
+                if seen_q.insert(cursor) {
+                    catalog.types.insert(cursor, info);
+                }
+                for d in deps {
+                    enqueue_type_va(d, types_base, types_hi, &mut seen_q, &mut queue);
+                }
+                cursor = cursor.saturating_add(step.max(48));
+            } else {
+                cursor += 8;
+            }
+        }
+
+        if catalog.secs.itaboffset > 0 && catalog.secs.itabsize > 0 {
+            let itab_base = types_base.saturating_add(catalog.secs.itaboffset);
+            let span = catalog.secs.itabsize.min(2 << 20) as usize;
+            if let Some(ibytes) = core.read_virt(itab_base, span) {
+                for off in (0..ibytes.len().saturating_sub(24)).step_by(8) {
+                    let inter = u64::from_le_bytes(ibytes[off..off + 8].try_into().unwrap());
+                    let concrete =
+                        u64::from_le_bytes(ibytes[off + 8..off + 16].try_into().unwrap());
+                    if inter >= types_base
+                        && inter < types_hi
+                        && concrete >= types_base
+                        && concrete < types_hi
+                        && inter != concrete
+                    {
+                        let itab_va = itab_base + off as u64;
+                        if let Some((ci, _)) = parse_abi_type(core, types_base, concrete, is_go127)
+                        {
+                            if let Some((ii, _)) = parse_abi_type(core, types_base, inter, is_go127)
+                            {
+                                if ii.kind == KIND_INTERFACE {
+                                    catalog.itabs.insert(itab_va, (inter, concrete));
+                                    enqueue_type_va(
+                                        concrete,
+                                        types_base,
+                                        types_hi,
+                                        &mut seen_q,
+                                        &mut queue,
+                                    );
+                                    enqueue_type_va(
+                                        inter,
+                                        types_base,
+                                        types_hi,
+                                        &mut seen_q,
+                                        &mut queue,
+                                    );
+                                    let _ = ci;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Scan module .data / .noptrdata / .bss / .rodata for any extra *abi.Type or *itab pointers.
+    let mut mod_ranges: Vec<(u64, u64)> = vec![
+        (catalog.secs.data_start, catalog.secs.data_end),
+        (catalog.secs.bss_start, catalog.secs.bss_end),
+        (catalog.secs.noptrdata_start, catalog.secs.noptrdata_end),
+    ];
+    if catalog.secs.rodata > 0 && catalog.secs.gofunc > catalog.secs.rodata {
+        mod_ranges.push((catalog.secs.rodata, catalog.secs.gofunc));
+    }
+    for (rs, re) in mod_ranges {
+        if rs == 0 || re <= rs || (re - rs) > (8 << 20) {
+            continue;
+        }
+        if let Some(bytes) = core.read_virt(rs, (re - rs) as usize) {
+            let nwords = bytes.len() / 8;
+            for i in 0..nwords {
+                let w = u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+                if w >= types_base && w < types_hi && w % 8 == 0 {
+                    if i + 1 < nwords {
+                        let w1 =
+                            u64::from_le_bytes(bytes[(i + 1) * 8..(i + 2) * 8].try_into().unwrap());
+                        if w1 >= types_base && w1 < types_hi && w1 != w && w1 % 8 == 0 {
+                            if let Some((ii, _)) = parse_abi_type(core, types_base, w, is_go127) {
+                                if ii.kind == KIND_INTERFACE
+                                    && parse_abi_type(core, types_base, w1, is_go127).is_some()
+                                {
+                                    catalog.itabs.insert(rs + (i as u64) * 8, (w, w1));
+                                }
+                            }
+                        }
+                    }
+                    enqueue_type_va(w, types_base, types_hi, &mut seen_q, &mut queue);
+                }
+            }
+        }
+    }
+
+    // 5. BFS transitive closure across struct fields, map keys/elems, slices, pointers, chans.
+    while let Some(ty_va) = queue.pop_front() {
+        if catalog.types.len() >= 50_000 {
+            break;
+        }
+        if catalog.types.contains_key(&ty_va) {
+            continue;
+        }
+        if let Some((info, deps)) = parse_abi_type(core, types_base, ty_va, is_go127) {
+            catalog.types.insert(ty_va, info);
+            for d in deps {
+                enqueue_type_va(d, types_base, types_hi, &mut seen_q, &mut queue);
+            }
+        }
+    }
+
+    Some(catalog)
+}
+
+fn read_go_string(core: &ElfCore, addr: u64) -> Option<String> {
+    let ptr = core.read_u64(addr)?;
+    let len = core.read_u64(addr + 8)?;
+    if len == 0 {
+        return Some(String::new());
+    }
+    if ptr == 0 || len > (1 << 24) {
+        return None;
+    }
+    let to_read = (len as usize).min(4096);
+    let truncated = (len as usize) > to_read;
+    let bytes = core.read_virt(ptr, to_read)?;
+    match std::str::from_utf8(&bytes) {
+        Ok(s) => Some(s.to_string()),
+        Err(e) if truncated && e.valid_up_to() > 0 => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()])
+                .ok()
+                .map(|s| s.to_string())
+        }
+        Err(_) => Some(String::from_utf8_lossy(&bytes).to_string()),
+    }
+}
+
+fn decode_go_value(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    type_va: u64,
+    addr: u64,
+    from_direct_iface: bool,
+    depth: usize,
+    visited: &mut HashSet<(u64, u64)>,
+) -> Value {
+    let Some(ty) = cat.types.get(&type_va) else {
+        return json!(format!("ptr({addr:#x})"));
+    };
+    if addr == 0 {
+        return Value::Null;
+    }
+    if depth > 6 {
+        return json!(format!("<depth-limit:{}:{addr:#x}>", ty.name));
+    }
+    if !visited.insert((type_va, addr)) {
+        return json!(format!("<cycle:{}:{addr:#x}>", ty.name));
+    }
+
+    let out = match ty.kind {
+        KIND_BOOL => read_u8(core, addr)
+            .map(|b| json!(b != 0))
+            .unwrap_or(Value::Null),
+        KIND_INT8 => read_u8(core, addr)
+            .map(|b| json!(b as i8))
+            .unwrap_or(Value::Null),
+        KIND_INT16 => read_u16(core, addr)
+            .map(|v| json!(v as i16))
+            .unwrap_or(Value::Null),
+        KIND_INT32 => read_i32(core, addr)
+            .map(|v| json!(v))
+            .unwrap_or(Value::Null),
+        KIND_INT | KIND_INT64 => core
+            .read_u64(addr)
+            .map(|v| json!(v as i64))
+            .unwrap_or(Value::Null),
+        KIND_UINT8 => read_u8(core, addr).map(|v| json!(v)).unwrap_or(Value::Null),
+        KIND_UINT16 => read_u16(core, addr)
+            .map(|v| json!(v))
+            .unwrap_or(Value::Null),
+        KIND_UINT32 => core.read_u32(addr).map(|v| json!(v)).unwrap_or(Value::Null),
+        KIND_UINT | KIND_UINT64 | KIND_UINTPTR | KIND_UNSAFE_PTR => {
+            core.read_u64(addr).map(|v| json!(v)).unwrap_or(Value::Null)
+        }
+        KIND_FLOAT32 => core
+            .read_u32(addr)
+            .map(|v| json!(f32::from_bits(v)))
+            .unwrap_or(Value::Null),
+        KIND_FLOAT64 => core
+            .read_u64(addr)
+            .map(|v| json!(f64::from_bits(v)))
+            .unwrap_or(Value::Null),
+        KIND_STRING => read_go_string(core, addr)
+            .map(|s| json!(s))
+            .unwrap_or(Value::Null),
+        KIND_PTR => {
+            // In an `eface`/`iface`, KindDirectIface holds the target VA directly as the word.
+            let target = if from_direct_iface {
+                addr
+            } else {
+                core.read_u64(addr).unwrap_or(0)
+            };
+            if target == 0 {
+                Value::Null
+            } else {
+                decode_go_value(core, cat, ty.elem, target, false, depth + 1, visited)
+            }
+        }
+        KIND_STRUCT => {
+            // Single-pointer direct-iface structs place their single field at `addr` itself when boxed directly in `eface`.
+            if from_direct_iface && ty.fields.len() == 1 && ty.size == 8 && ty.ptr_bytes == 8 {
+                let f = &ty.fields[0];
+                let mut m = Map::new();
+                let fv = decode_go_value(core, cat, f.typ, addr, true, depth + 1, visited);
+                m.insert(f.name.clone(), fv);
+                Value::Object(m)
+            } else {
+                let mut m = Map::new();
+                for f in ty.fields.iter().take(32) {
+                    let faddr = addr.saturating_add(f.offset);
+                    let fv = decode_go_value(core, cat, f.typ, faddr, false, depth + 1, visited);
+                    m.insert(f.name.clone(), fv);
+                }
+                Value::Object(m)
+            }
+        }
+        KIND_SLICE => {
+            let data = core.read_u64(addr).unwrap_or(0);
+            let len = core.read_u64(addr + 8).unwrap_or(0);
+            let cap = core.read_u64(addr + 16).unwrap_or(0);
+            let Some(elem_ty) = cat.types.get(&ty.elem) else {
+                return json!({ "data": format!("{data:#x}"), "len": len, "cap": cap });
+            };
+            if elem_ty.kind == KIND_UINT8 && len > 0 && len <= 4096 && data != 0 {
+                if let Some(raw) = core.read_virt(data, len as usize) {
+                    if let Ok(s) = std::str::from_utf8(&raw) {
+                        if !s
+                            .chars()
+                            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                        {
+                            visited.remove(&(type_va, addr));
+                            return json!(s);
+                        }
+                    }
+                }
+            }
+            let esz = elem_ty.size.max(1);
+            let mut items = Vec::new();
+            if data != 0 && len <= cap && len <= 100_000 {
+                for idx in 0..len.min(16) {
+                    let eva = data.saturating_add(idx * esz);
+                    items.push(decode_go_value(
+                        core,
+                        cat,
+                        ty.elem,
+                        eva,
+                        false,
+                        depth + 1,
+                        visited,
+                    ));
+                }
+            }
+            json!(items)
+        }
+        KIND_ARRAY => {
+            let esz = cat.types.get(&ty.elem).map(|t| t.size).unwrap_or(8).max(1);
+            let mut items = Vec::new();
+            for idx in 0..ty.array_len.min(16) {
+                items.push(decode_go_value(
+                    core,
+                    cat,
+                    ty.elem,
+                    addr.saturating_add(idx * esz),
+                    false,
+                    depth + 1,
+                    visited,
+                ));
+            }
+            json!(items)
+        }
+        KIND_MAP => {
+            let map_va = if from_direct_iface {
+                addr
+            } else {
+                core.read_u64(addr).unwrap_or(0)
+            };
+            if map_va == 0 {
+                Value::Null
+            } else {
+                let entries = decode_swiss_map(core, cat, ty, map_va, depth + 1, visited);
+                json!(entries)
+            }
+        }
+        KIND_CHAN => {
+            let ch_va = if from_direct_iface {
+                addr
+            } else {
+                core.read_u64(addr).unwrap_or(0)
+            };
+            if ch_va == 0 {
+                Value::Null
+            } else {
+                decode_hchan(core, cat, ch_va, depth + 1, visited).unwrap_or(Value::Null)
+            }
+        }
+        KIND_INTERFACE => {
+            let w0 = core.read_u64(addr).unwrap_or(0);
+            let w1 = core.read_u64(addr + 8).unwrap_or(0);
+            if w0 == 0 || w1 == 0 {
+                Value::Null
+            } else if let Some(&(_, concrete)) = cat.itabs.get(&w0) {
+                let is_direct = cat
+                    .types
+                    .get(&concrete)
+                    .map(|t| t.direct_iface())
+                    .unwrap_or(false);
+                decode_go_value(core, cat, concrete, w1, is_direct, depth + 1, visited)
+            } else if let Some(cty) = cat.types.get(&w0) {
+                decode_go_value(core, cat, w0, w1, cty.direct_iface(), depth + 1, visited)
+            } else {
+                json!({ "tab": format!("{w0:#x}"), "data": format!("{w1:#x}") })
+            }
+        }
+        _ => json!(format!("{}:{addr:#x}", ty.name)),
+    };
+
+    visited.remove(&(type_va, addr));
+    out
+}
+
+fn decode_swiss_map(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    map_ty: &AbiTypeInfo,
+    map_va: u64,
+    depth: usize,
+    visited: &mut HashSet<(u64, u64)>,
+) -> Vec<Value> {
+    let Some(ref layout) = map_ty.map_layout else {
+        return Vec::new();
+    };
+    let Some(used) = core.read_u64(map_va) else {
+        return Vec::new();
+    };
+    let Some(dir_ptr) = core.read_u64(map_va + 16) else {
+        return Vec::new();
+    };
+    let Some(dir_len) = core.read_u64(map_va + 24) else {
+        return Vec::new();
+    };
+    if used == 0 || used > 1_000_000 || dir_ptr == 0 || dir_len > 65_536 {
+        return Vec::new();
+    }
+
+    let mut group_vas = Vec::new();
+    if dir_len == 0 {
+        group_vas.push(dir_ptr);
+    } else if let Some(dir_bytes) = core.read_virt(dir_ptr, (dir_len as usize) * 8) {
+        let mut seen_tables = HashSet::new();
+        for c in dir_bytes.chunks_exact(8) {
+            let table_va = u64::from_le_bytes(c.try_into().unwrap());
+            if table_va == 0 || !seen_tables.insert(table_va) {
+                continue;
+            }
+            let Some(groups_data) = core.read_u64(table_va + 16) else {
+                continue;
+            };
+            let Some(length_mask) = core.read_u64(table_va + 24) else {
+                continue;
+            };
+            if groups_data == 0 || length_mask > 4095 {
+                continue;
+            }
+            let ngroups = (length_mask + 1).min(4096);
+            for g in 0..ngroups {
+                group_vas.push(groups_data.saturating_add(g * layout.group_size));
+                if group_vas.len() >= 512 {
+                    break;
+                }
+            }
+            if group_vas.len() >= 512 {
+                break;
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    for gva in group_vas {
+        let Some(ctrl) = core.read_virt(gva, 8) else {
+            continue;
+        };
+        for slot in 0..8u64 {
+            if (ctrl[slot as usize] & 0x80) != 0 {
+                continue;
+            }
+            let (key_va, elem_va) = if layout.is_soa {
+                (
+                    gva.saturating_add(layout.keys_off + slot * layout.key_stride),
+                    gva.saturating_add(layout.elems_off + slot * layout.elem_stride),
+                )
+            } else if layout.slot_size > 0 && 8 + 8 * layout.slot_size <= layout.group_size {
+                let kv = gva.saturating_add(8 + slot * layout.slot_size);
+                (kv, kv.saturating_add(layout.elem_off))
+            } else {
+                continue;
+            };
+            let actual_key_va = if (layout.flags & 4) != 0 {
+                core.read_u64(key_va).unwrap_or(0)
+            } else {
+                key_va
+            };
+            let actual_elem_va = if (layout.flags & 8) != 0 {
+                core.read_u64(elem_va).unwrap_or(0)
+            } else {
+                elem_va
+            };
+            let k = if actual_key_va == 0 {
+                Value::Null
+            } else {
+                decode_go_value(
+                    core,
+                    cat,
+                    layout.key_type,
+                    actual_key_va,
+                    false,
+                    depth,
+                    visited,
+                )
+            };
+            let v = if actual_elem_va == 0 {
+                Value::Null
+            } else {
+                decode_go_value(
+                    core,
+                    cat,
+                    layout.elem_type,
+                    actual_elem_va,
+                    false,
+                    depth,
+                    visited,
+                )
+            };
+            entries.push(json!({ "key": k, "value": v }));
+            if entries.len() >= 64 {
+                return entries;
+            }
+        }
+    }
+    entries
+}
+
+fn decode_hchan(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    ch_va: u64,
+    depth: usize,
+    visited: &mut HashSet<(u64, u64)>,
+) -> Option<Value> {
+    let bytes = core.read_virt(ch_va, 112)?;
+    let qcount = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let dataqsiz = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let buf = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    let elemsize = u16::from_le_bytes(bytes[24..26].try_into().unwrap()) as u64;
+    let closed = u32::from_le_bytes(bytes[28..32].try_into().unwrap());
+    let elemtype = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+    let sendx = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+    let recvx = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
+    let recvq_first = u64::from_le_bytes(bytes[64..72].try_into().unwrap());
+    let sendq_first = u64::from_le_bytes(bytes[80..88].try_into().unwrap());
+
+    let ety = cat.types.get(&elemtype)?;
+    if dataqsiz > 1_000_000 || qcount > dataqsiz || closed > 1 {
+        return None;
+    }
+    if ety.size > 0 && elemsize != ety.size {
+        return None;
+    }
+    if sendx > dataqsiz || recvx > dataqsiz {
+        return None;
+    }
+
+    let mut buffered = Vec::new();
+    if dataqsiz > 0 && qcount > 0 && buf != 0 && elemsize > 0 {
+        for i in 0..qcount.min(16) {
+            let slot_idx = (recvx + i) % dataqsiz;
+            let eva = buf.saturating_add(slot_idx * elemsize);
+            buffered.push(decode_go_value(
+                core, cat, elemtype, eva, false, depth, visited,
+            ));
+        }
+    }
+
+    let mut pending_send_elems = Vec::new();
+    let mut cur = sendq_first;
+    for _ in 0..16 {
+        if cur == 0 {
+            break;
+        }
+        let elem_ptr = core.read_u64(cur + 24).unwrap_or(0);
+        if elem_ptr != 0 {
+            pending_send_elems.push(decode_go_value(
+                core, cat, elemtype, elem_ptr, false, depth, visited,
+            ));
+        }
+        cur = core.read_u64(cur + 8).unwrap_or(0);
+    }
+
+    let mut recv_waiters = 0usize;
+    let mut rcur = recvq_first;
+    for _ in 0..64 {
+        if rcur == 0 {
+            break;
+        }
+        recv_waiters += 1;
+        rcur = core.read_u64(rcur + 8).unwrap_or(0);
+    }
+
+    Some(json!({
+        "address": format!("{ch_va:#x}"),
+        "elem_type": ety.name,
+        "qcount": qcount,
+        "dataqsiz": dataqsiz,
+        "closed": closed != 0,
+        "buffered": buffered,
+        "pending_send_elems": pending_send_elems,
+        "recv_waiters": recv_waiters,
+    }))
+}
+
+fn build_semantic_summary(type_name: &str, kind: &str, val: &Value) -> Option<String> {
+    match kind {
+        "struct" => {
+            if let Some(obj) = val.as_object() {
+                if type_name.ends_with("url.URL") {
+                    let scheme = obj.get("Scheme").and_then(|v| v.as_str()).unwrap_or("");
+                    let host = obj.get("Host").and_then(|v| v.as_str()).unwrap_or("");
+                    let path = obj.get("Path").and_then(|v| v.as_str()).unwrap_or("");
+                    if !scheme.is_empty() || !host.is_empty() {
+                        return Some(format!("{scheme}://{host}{path}"));
+                    }
+                }
+                if type_name.ends_with("http.Request") {
+                    let method = obj.get("Method").and_then(|v| v.as_str()).unwrap_or("");
+                    let uri = obj.get("RequestURI").and_then(|v| v.as_str()).unwrap_or("");
+                    let host = obj.get("Host").and_then(|v| v.as_str()).unwrap_or("");
+                    if !method.is_empty() || !host.is_empty() {
+                        return Some(format!("{method} {host}{uri}").trim().to_string());
+                    }
+                }
+                let mut pairs = Vec::new();
+                for (k, v) in obj.iter().take(4) {
+                    let s = match v {
+                        Value::String(s) if !s.is_empty() => format!("{k}=\"{s}\""),
+                        Value::Number(n) => format!("{k}={n}"),
+                        Value::Bool(b) => format!("{k}={b}"),
+                        _ => continue,
+                    };
+                    pairs.push(s);
+                }
+                if !pairs.is_empty() {
+                    return Some(pairs.join(", "));
+                }
+            }
+            None
+        }
+        "map" => val.as_array().map(|arr| {
+            let preview: Vec<String> = arr
+                .iter()
+                .take(3)
+                .filter_map(|e| {
+                    let k = e.get("key")?;
+                    let v = e.get("value")?;
+                    Some(format!("{k}:{v}"))
+                })
+                .collect();
+            if preview.is_empty() {
+                format!("{} entries", arr.len())
+            } else {
+                format!("{} entries [{}]", arr.len(), preview.join("; "))
+            }
+        }),
+        "chan" => {
+            let elem = val.get("elem_type").and_then(|v| v.as_str()).unwrap_or("?");
+            let qcount = val.get("qcount").and_then(|v| v.as_u64()).unwrap_or(0);
+            let cap = val.get("dataqsiz").and_then(|v| v.as_u64()).unwrap_or(0);
+            let closed = val.get("closed").and_then(|v| v.as_bool()).unwrap_or(false);
+            Some(format!(
+                "chan {elem} q={qcount}/{cap}{}",
+                if closed { " closed" } else { "" }
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn is_interesting_root_type(ty: &AbiTypeInfo) -> bool {
+    if matches!(
+        ty.kind,
+        KIND_STRUCT | KIND_MAP | KIND_CHAN | KIND_PTR | KIND_SLICE
+    ) {
+        return !ty.name.starts_with("runtime.itab") && !ty.name.starts_with("internal/");
+    }
+    false
+}
+
+struct ValidMspan {
+    span_va: u64,
+    start: u64,
+    end: u64,
+    freeindex: u16,
+    nelems: u16,
+    alloc_bits: u64,
+    spanclass: u8,
+    state: u8,
+    user_arena: u8,
+    elemsize: u64,
+    limit: u64,
+    large_type: u64,
+}
+
+struct MspanSlotSeed {
+    span_va: u64,
+    slot_addr: u64,
+    payload_addr: u64,
+    type_va: u64,
+    is_user: bool,
+    large_or_malloc_hdr: bool,
+}
+
+struct MspanDiscovery {
+    span_ranges: Vec<(u64, u64)>,
+    seeds: Vec<MspanSlotSeed>,
+    malloc_header_addrs: HashSet<u64>,
+}
+
+fn parse_mspan_entry(core: &ElfCore, span_va: u64) -> Option<ValidMspan> {
+    if span_va < 0x1_0000 || span_va % 8 != 0 {
+        return None;
+    }
+    let sb = core.read_virt(span_va, 160)?;
+    let start = u64::from_le_bytes(sb[24..32].try_into().unwrap());
+    let npages = u64::from_le_bytes(sb[32..40].try_into().unwrap());
+    let freeindex = u16::from_le_bytes(sb[48..50].try_into().unwrap());
+    let nelems = u16::from_le_bytes(sb[50..52].try_into().unwrap());
+    let alloc_bits = u64::from_le_bytes(sb[64..72].try_into().unwrap());
+    let spanclass = sb[98];
+    let state = sb[99];
+    let user_arena = sb[101];
+    let elemsize = u64::from_le_bytes(sb[104..112].try_into().unwrap());
+    let limit = u64::from_le_bytes(sb[112..120].try_into().unwrap());
+    let large_type = u64::from_le_bytes(sb[152..160].try_into().unwrap());
+
+    if state > 3 {
+        return None;
+    }
+    let mut end = 0u64;
+    if state == 1 || state == 2 {
+        if start == 0 || start % 8192 != 0 || npages == 0 || npages > (1 << 20) {
+            return None;
+        }
+        end = start.checked_add(npages.checked_mul(8192)?)?;
+        if core.find_mapping(start).is_none_or(|m| !m.is_readable()) {
+            return None;
+        }
+        if state == 1 && user_arena == 0 {
+            if nelems == 0 || elemsize == 0 || freeindex > nelems {
+                return None;
+            }
+            if limit <= start
+                || limit > end
+                || (nelems as u64).saturating_mul(elemsize) > end - start
+            {
+                return None;
+            }
+        }
+    }
+
+    Some(ValidMspan {
+        span_va,
+        start,
+        end,
+        freeindex,
+        nelems,
+        alloc_bits,
+        spanclass,
+        state,
+        user_arena,
+        elemsize,
+        limit,
+        large_type,
+    })
+}
+
+fn discover_mspan_typed_slots(core: &ElfCore, cat: &TypeCatalog) -> MspanDiscovery {
+    let mut discovery = MspanDiscovery {
+        span_ranges: Vec::new(),
+        seeds: Vec::new(),
+        malloc_header_addrs: HashSet::new(),
+    };
+    let types_base = cat.secs.types;
+    let types_hi = cat
+        .secs
+        .etypes
+        .max(cat.secs.types.saturating_add(cat.secs.typedesclen));
+    let mut seen_spans = HashSet::new();
+
+    for (rs, re) in [
+        (cat.secs.bss_start, cat.secs.bss_end),
+        (cat.secs.noptrbss_start, cat.secs.noptrbss_end),
+        (cat.secs.data_start, cat.secs.data_end),
+        (cat.secs.noptrdata_start, cat.secs.noptrdata_end),
+    ] {
+        if rs == 0 || re <= rs || (re - rs) > (8 << 20) {
+            continue;
+        }
+        let Some(bytes) = core.read_virt(rs, (re - rs) as usize) else {
+            continue;
+        };
+        for off in (0..=bytes.len().saturating_sub(24)).step_by(8) {
+            let data = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            let len = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+            let cap = u64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap());
+            if data == 0
+                || data % 8 != 0
+                || len == 0
+                || len > cap
+                || cap > 262_144
+                || core.find_mapping(data).is_none_or(|m| !m.is_readable())
+            {
+                continue;
+            }
+
+            // Sample up to 32 initial entries before pulling up to 65536 pointers.
+            let sample_len = (len as usize).min(32);
+            let Some(sample_bytes) = core.read_virt(data, sample_len * 8) else {
+                continue;
+            };
+            let mut active_hits = 0usize;
+            let mut invalid = false;
+            for chunk in sample_bytes.chunks_exact(8) {
+                let sv = u64::from_le_bytes(chunk.try_into().unwrap());
+                if sv == 0 {
+                    continue;
+                }
+                match parse_mspan_entry(core, sv) {
+                    Some(ms) => {
+                        if ms.state == 1 || ms.state == 2 {
+                            active_hits += 1;
+                        }
+                    }
+                    None => {
+                        invalid = true;
+                        break;
+                    }
+                }
+            }
+            if invalid || active_hits == 0 {
+                continue;
+            }
+
+            let full_len = (len as usize).min(65_536);
+            let Some(ptr_bytes) = core.read_virt(data, full_len * 8) else {
+                continue;
+            };
+            for chunk in ptr_bytes.chunks_exact(8) {
+                let sv = u64::from_le_bytes(chunk.try_into().unwrap());
+                if sv == 0 || !seen_spans.insert(sv) {
+                    continue;
+                }
+                let Some(ms) = parse_mspan_entry(core, sv) else {
+                    continue;
+                };
+                if ms.state != 1 || ms.user_arena != 0 {
+                    continue;
+                }
+                discovery.span_ranges.push((ms.start, ms.end));
+
+                if (ms.spanclass & 1) != 0 || ms.elemsize <= 8 {
+                    continue;
+                }
+                let cls = ms.spanclass >> 1;
+                let alloc_bitmap = if ms.alloc_bits != 0 {
+                    core.read_virt(ms.alloc_bits, (ms.nelems as usize).div_ceil(8))
+                } else {
+                    None
+                };
+
+                for slot_idx in 0..ms.nelems as usize {
+                    let bit_set = alloc_bitmap
+                        .as_ref()
+                        .and_then(|bm| {
+                            bm.get(slot_idx / 8)
+                                .map(|b| (b & (1 << (slot_idx % 8))) != 0)
+                        })
+                        .unwrap_or(false);
+                    if slot_idx >= ms.freeindex as usize && !bit_set {
+                        continue;
+                    }
+                    let slot_addr = ms.start.saturating_add((slot_idx as u64) * ms.elemsize);
+                    let (type_va, payload_addr, payload_cap, is_malloc_hdr) = if cls != 0 {
+                        let Some(tv) = core.read_u64(slot_addr) else {
+                            continue;
+                        };
+                        (tv, slot_addr + 8, ms.elemsize - 8, true)
+                    } else {
+                        (
+                            ms.large_type,
+                            slot_addr,
+                            ms.limit.saturating_sub(slot_addr),
+                            false,
+                        )
+                    };
+
+                    if type_va < types_base || type_va >= types_hi {
+                        continue;
+                    }
+                    let Some(ty) = cat.types.get(&type_va) else {
+                        continue;
+                    };
+                    if ty.size == 0
+                        || ty.size > payload_cap
+                        || ty.ptr_bytes == 0
+                        || ty.ptr_bytes > ty.size
+                        || !is_interesting_root_type(ty)
+                    {
+                        continue;
+                    }
+                    if is_malloc_hdr && ms.elemsize > 512 {
+                        discovery.malloc_header_addrs.insert(slot_addr);
+                    }
+                    let is_user = !ty.name.starts_with("runtime.")
+                        && !ty.name.starts_with("reflect.")
+                        && !ty.name.starts_with("internal/");
+                    discovery.seeds.push(MspanSlotSeed {
+                        span_va: ms.span_va,
+                        slot_addr,
+                        payload_addr,
+                        type_va,
+                        is_user,
+                        large_or_malloc_hdr: !is_malloc_hdr || ms.elemsize > 512,
+                    });
+                }
+            }
+        }
+    }
+
+    discovery.seeds.sort_by_key(|s| {
+        (
+            u8::from(!s.large_or_malloc_hdr),
+            u8::from(!s.is_user),
+            s.slot_addr,
+        )
+    });
+    discovery
+}
+
+struct DecodeCollector {
+    objects: Vec<GoDecodedObject>,
+    seen_objects: HashSet<(String, u64)>,
+    seen_chans: HashSet<u64>,
+    runtime_count: usize,
+}
+
+impl DecodeCollector {
+    fn new() -> Self {
+        Self {
+            objects: Vec::new(),
+            seen_objects: HashSet::new(),
+            seen_chans: HashSet::new(),
+            runtime_count: 0,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.objects.len() >= 2500
+    }
+
+    fn can_accept(&self, type_name: &str) -> bool {
+        if self.is_full() {
+            return false;
+        }
+        let is_noise = type_name.starts_with("runtime.")
+            || type_name.starts_with("reflect.")
+            || type_name.starts_with("internal/");
+        !(is_noise && self.runtime_count >= 400)
+    }
+
+    fn push(&mut self, obj: GoDecodedObject) -> bool {
+        if !self.can_accept(&obj.type_name) {
+            return false;
+        }
+        let is_noise = obj.type_name.starts_with("runtime.")
+            || obj.type_name.starts_with("reflect.")
+            || obj.type_name.starts_with("internal/");
+        if is_noise {
+            self.runtime_count += 1;
+        }
+        self.objects.push(obj);
+        true
+    }
+}
+
+fn push_chan_object(
+    collector: &mut DecodeCollector,
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    ch_va: u64,
+    holder: String,
+    explicit_type_name: Option<&str>,
+    visited_guard: &mut HashSet<(u64, u64)>,
+) {
+    if ch_va == 0 || collector.is_full() || collector.seen_chans.contains(&ch_va) {
+        return;
+    }
+    visited_guard.clear();
+    let Some(ch_val) = decode_hchan(core, cat, ch_va, 0, visited_guard) else {
+        return;
+    };
+    collector.seen_chans.insert(ch_va);
+    if !collector.seen_objects.insert(("chan".to_string(), ch_va)) {
+        return;
+    }
+    let type_name = match explicit_type_name {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => {
+            let elem = ch_val
+                .get("elem_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("any");
+            format!("chan {elem}")
+        }
+    };
+    let summary = build_semantic_summary(&type_name, "chan", &ch_val);
+    collector.push(GoDecodedObject {
+        address: ch_va,
+        holder,
+        kind: "chan".to_string(),
+        type_name,
+        value: ch_val.clone(),
+        fields: None,
+        entries: None,
+        channel_state: Some(ch_val),
+        semantic_summary: summary,
+        elem_count: None,
+    });
+}
+
+fn promote_struct_children(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    struct_ty: &AbiTypeInfo,
+    struct_addr: u64,
+    holder: &str,
+    collector: &mut DecodeCollector,
+    visited_guard: &mut HashSet<(u64, u64)>,
+) {
+    if struct_ty.kind != KIND_STRUCT || collector.is_full() {
+        return;
+    }
+    for f in struct_ty.fields.iter().take(32) {
+        let Some(fty) = cat.types.get(&f.typ) else {
+            continue;
+        };
+        let field_addr = struct_addr.saturating_add(f.offset);
+        match fty.kind {
+            KIND_MAP => {
+                let Some(map_va) = core.read_u64(field_addr) else {
+                    continue;
+                };
+                if map_va == 0
+                    || core.find_mapping(map_va).is_none_or(|m| !m.is_readable())
+                    || !collector.can_accept(&fty.name)
+                    || !collector.seen_objects.insert((fty.name.clone(), map_va))
+                {
+                    continue;
+                }
+                let Some(used) = core.read_u64(map_va) else {
+                    continue;
+                };
+                let Some(dir_len) = core.read_u64(map_va + 24) else {
+                    continue;
+                };
+                if used > 1_000_000 || dir_len > 65_536 {
+                    continue;
+                }
+                visited_guard.clear();
+                let map_entries = decode_swiss_map(core, cat, fty, map_va, 0, visited_guard);
+                let val = Value::Array(map_entries);
+                let cnt = val.as_array().map(|a| a.len());
+                let summary = build_semantic_summary(&fty.name, "map", &val);
+                collector.push(GoDecodedObject {
+                    address: map_va,
+                    holder: format!("{holder}.{}", f.name),
+                    kind: "map".to_string(),
+                    type_name: fty.name.clone(),
+                    value: val.clone(),
+                    fields: None,
+                    entries: Some(val),
+                    channel_state: None,
+                    semantic_summary: summary,
+                    elem_count: cnt,
+                });
+            }
+            KIND_CHAN => {
+                let Some(ch_va) = core.read_u64(field_addr) else {
+                    continue;
+                };
+                push_chan_object(
+                    collector,
+                    core,
+                    cat,
+                    ch_va,
+                    format!("{holder}.{}", f.name),
+                    Some(&fty.name),
+                    visited_guard,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_decoded_root(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    target_ty_va: u64,
+    target_ty: &AbiTypeInfo,
+    target_addr: u64,
+    direct_iface: bool,
+    holder: String,
+    collector: &mut DecodeCollector,
+    visited_guard: &mut HashSet<(u64, u64)>,
+) {
+    if collector.is_full() || !collector.can_accept(&target_ty.name) {
+        return;
+    }
+    if target_ty.kind == KIND_CHAN && collector.seen_chans.contains(&target_addr) {
+        return;
+    }
+    if !collector
+        .seen_objects
+        .insert((target_ty.name.clone(), target_addr))
+    {
+        return;
+    }
+
+    visited_guard.clear();
+    let decoded = decode_go_value(
+        core,
+        cat,
+        target_ty_va,
+        target_addr,
+        direct_iface,
+        0,
+        visited_guard,
+    );
+    if decoded.is_null() {
+        return;
+    }
+    let obj_kind = kind_name(target_ty.kind).to_string();
+    let (fields, entries, channel_state, elem_count) = match target_ty.kind {
+        KIND_STRUCT => (Some(decoded.clone()), None, None, None),
+        KIND_MAP => {
+            let cnt = decoded.as_array().map(|a| a.len());
+            (None, Some(decoded.clone()), None, cnt)
+        }
+        KIND_CHAN => {
+            collector.seen_chans.insert(target_addr);
+            (None, None, Some(decoded.clone()), None)
+        }
+        KIND_SLICE => {
+            let cnt = decoded.as_array().map(|a| a.len());
+            (None, None, None, cnt)
+        }
+        _ => (None, None, None, None),
+    };
+    let summary = build_semantic_summary(&target_ty.name, &obj_kind, &decoded);
+
+    collector.push(GoDecodedObject {
+        address: target_addr,
+        holder: holder.clone(),
+        kind: obj_kind,
+        type_name: target_ty.name.clone(),
+        value: decoded,
+        fields,
+        entries,
+        channel_state,
+        semantic_summary: summary,
+        elem_count,
+    });
+
+    if target_ty.kind == KIND_STRUCT {
+        promote_struct_children(
+            core,
+            cat,
+            target_ty,
+            target_addr,
+            &holder,
+            collector,
+            visited_guard,
+        );
+    }
+}
+
+/// Discover and recursively decode Go structs, SwissMaps, channels, slices, and interfaces
+/// from `moduledata` type descriptors and stack/global/heap/`mspan` roots.
+pub fn recover_go_objects(
+    core: &ElfCore,
+    mod_va: u64,
+    is_go127: bool,
+    goroutine_stacks: &[(u64, u64, u64, u64)], // (goid, stack_lo, stack_hi, active_sp)
+) -> GoObjectRecovery {
+    let Some(cat) = build_type_catalog(core, mod_va, is_go127) else {
+        return GoObjectRecovery::default();
+    };
+    let types_base = cat.secs.types;
+    let types_hi = cat
+        .secs
+        .etypes
+        .max(cat.secs.types.saturating_add(cat.secs.typedesclen));
+
+    // Build top types summary list (prioritizing user & stdlib structs/maps/chans).
+    let mut type_entries: Vec<&AbiTypeInfo> = cat.types.values().collect();
+    type_entries.sort_by_key(|t| {
+        let is_user = !t.name.starts_with("runtime.") && !t.name.starts_with("internal/");
+        let is_composite = matches!(t.kind, KIND_STRUCT | KIND_MAP | KIND_CHAN | KIND_INTERFACE);
+        (u8::from(!is_user), u8::from(!is_composite), t.addr)
+    });
+    let types_summary: Vec<GoTypeSummary> = type_entries
+        .into_iter()
+        .take(500)
+        .map(|t| GoTypeSummary {
+            type_addr: t.addr,
+            name: t.name.clone(),
+            kind: kind_name(t.kind).to_string(),
+            size: t.size,
+            fields: t
+                .fields
+                .iter()
+                .map(|f| {
+                    let fty = cat
+                        .types
+                        .get(&f.typ)
+                        .map(|ft| ft.name.as_str())
+                        .unwrap_or("?");
+                    format!("{} {} (+{})", f.name, fty, f.offset)
+                })
+                .collect(),
+        })
+        .collect();
+
+    let mspan_disc = discover_mspan_typed_slots(core, &cat);
+    let mut collector = DecodeCollector::new();
+    let mut visited_guard: HashSet<(u64, u64)> = HashSet::new();
+
+    for seed in &mspan_disc.seeds {
+        if collector.is_full() {
+            break;
+        }
+        let Some(ty) = cat.types.get(&seed.type_va) else {
+            continue;
+        };
+        let (target_ty_va, target_ty, target_addr) = if let Some(ety) = (ty.kind == KIND_PTR)
+            .then(|| cat.types.get(&ty.elem))
+            .flatten()
+        {
+            let Some(ptr_val) = core.read_u64(seed.payload_addr) else {
+                continue;
+            };
+            if ptr_val == 0 || core.find_mapping(ptr_val).is_none_or(|m| !m.is_readable()) {
+                continue;
+            }
+            (ty.elem, ety, ptr_val)
+        } else {
+            (seed.type_va, ty, seed.payload_addr)
+        };
+        record_decoded_root(
+            core,
+            &cat,
+            target_ty_va,
+            target_ty,
+            target_addr,
+            false,
+            format!("mspan:{:#x}", seed.span_va),
+            &mut collector,
+            &mut visited_guard,
+        );
+    }
+
+    // Collect scan regions: goroutine stacks -> .data/.bss -> ASLR/Go heap mappings.
+    let mut regions: Vec<(u64, String, Vec<u8>)> = Vec::new();
+    let mut stack_ranges: Vec<(u64, u64)> = Vec::new();
+    for &(goid, stack_lo, stack_hi, active_sp) in goroutine_stacks {
+        if stack_lo == 0 || stack_hi <= stack_lo {
+            continue;
+        }
+        stack_ranges.push((stack_lo, stack_hi));
+        let lo = if active_sp >= stack_lo && active_sp < stack_hi {
+            active_sp.saturating_sub(256).max(stack_lo)
+        } else {
+            stack_hi.saturating_sub(64 << 10).max(stack_lo)
+        };
+        let span = (stack_hi.saturating_sub(lo)).min(256 << 10) as usize;
+        if span >= 16 {
+            if let Some(bytes) = core.read_virt(lo, span) {
+                regions.push((lo, format!("goroutine:{goid}"), bytes));
+            }
+        }
+    }
+    let mod_writable = [
+        ("data", cat.secs.data_start, cat.secs.data_end),
+        ("bss", cat.secs.bss_start, cat.secs.bss_end),
+        (
+            "noptrdata",
+            cat.secs.noptrdata_start,
+            cat.secs.noptrdata_end,
+        ),
+        ("noptrbss", cat.secs.noptrbss_start, cat.secs.noptrbss_end),
+    ];
+    for (label, s, e) in [mod_writable[0], mod_writable[1]] {
+        if s != 0 && e > s && (e - s) <= (8 << 20) {
+            if let Some(bytes) = core.read_virt(s, (e - s) as usize) {
+                regions.push((s, label.to_string(), bytes));
+            }
+        }
+    }
+
+    let mut heap_budget = 32usize << 20;
+    let overlaps = |a_s: u64, a_e: u64, b_s: u64, b_e: u64| a_s < b_e && b_s < a_e;
+    let mut heap_maps: Vec<_> = core
+        .mappings
+        .iter()
+        .filter(|m| {
+            if !m.is_writable() || !m.is_readable() || m.is_executable() {
+                return false;
+            }
+            let in_mspan = mspan_disc
+                .span_ranges
+                .iter()
+                .any(|&(ss, se)| overlaps(m.start, m.end, ss, se));
+            if in_mspan {
+                return true;
+            }
+            let in_user_range = m.start >= 0x0010_0000 && m.start < 0x0000_7f00_0000_0000;
+            let in_mod = mod_writable
+                .iter()
+                .any(|&(_, ms, me)| ms != 0 && me > ms && overlaps(m.start, m.end, ms, me));
+            let in_stack = stack_ranges
+                .iter()
+                .any(|&(ss, se)| overlaps(m.start, m.end, ss, se));
+            in_user_range && !in_mod && !in_stack
+        })
+        .collect();
+    heap_maps.sort_by_key(|m| {
+        let in_mspan = mspan_disc
+            .span_ranges
+            .iter()
+            .any(|&(ss, se)| overlaps(m.start, m.end, ss, se));
+        (u8::from(!in_mspan), m.start)
+    });
+    for m in heap_maps {
+        if heap_budget == 0 {
+            break;
+        }
+        let span = ((m.end - m.start) as usize).min(4 << 20).min(heap_budget);
+        if span < 16 {
+            continue;
+        }
+        if let Some(bytes) = core.read_virt(m.start, span) {
+            heap_budget = heap_budget.saturating_sub(bytes.len());
+            regions.push((m.start, format!("heap:{:#x}", m.start), bytes));
+        }
+    }
+
+    for (base_va, holder, bytes) in &regions {
+        let skip = ((*base_va as usize).wrapping_neg()) % 8;
+        if skip + 16 > bytes.len() {
+            continue;
+        }
+        let usable = (bytes.len() - skip) / 8 * 8;
+        let words: Vec<u64> = bytes[skip..skip + usable]
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let n = words.len();
+
+        for i in 0..n {
+            if collector.is_full() {
+                break;
+            }
+            let w0 = words[i];
+            if w0 < 0x10000 || w0 % 8 != 0 {
+                continue;
+            }
+
+            // A. Direct `*hchan` pointer
+            if w0 >= 0x0010_0000
+                && !collector.seen_chans.contains(&w0)
+                && core
+                    .find_mapping(w0)
+                    .is_some_and(|m| m.is_readable() && m.is_writable() && !m.is_executable())
+            {
+                if let Some(et_va) = core.read_u64(w0 + 40) {
+                    if et_va >= types_base && et_va < types_hi && cat.types.contains_key(&et_va) {
+                        push_chan_object(
+                            &mut collector,
+                            core,
+                            &cat,
+                            w0,
+                            holder.clone(),
+                            None,
+                            &mut visited_guard,
+                        );
+                    }
+                }
+            }
+
+            if i + 1 >= n {
+                continue;
+            }
+            let w1 = words[i + 1];
+            let word_va = *base_va + (skip + i * 8) as u64;
+            if mspan_disc.malloc_header_addrs.contains(&word_va) {
+                continue;
+            }
+
+            // B. `eface` (type_va, data_va), `iface` (itab_va, data_va), or fallback inline `malloc_header`
+            let resolved_type_va = if let Some(&(_, concrete)) = cat.itabs.get(&w0) {
+                Some(concrete)
+            } else if cat.types.contains_key(&w0) {
+                Some(w0)
+            } else {
+                None
+            };
+            let Some(concrete_va) = resolved_type_va else {
+                continue;
+            };
+            let Some(ty) = cat.types.get(&concrete_va) else {
+                continue;
+            };
+            if !is_interesting_root_type(ty) {
+                continue;
+            }
+
+            let readable_w1 = w1 != 0 && core.find_mapping(w1).is_some_and(|m| m.is_readable());
+            if !readable_w1 {
+                if mspan_disc.malloc_header_addrs.is_empty()
+                    && holder.starts_with("heap:")
+                    && resolved_type_va == Some(w0)
+                    && !ty.direct_iface()
+                    && ty.size > 8
+                    && ty.ptr_bytes > 0
+                {
+                    record_decoded_root(
+                        core,
+                        &cat,
+                        concrete_va,
+                        ty,
+                        word_va + 8,
+                        false,
+                        holder.clone(),
+                        &mut collector,
+                        &mut visited_guard,
+                    );
+                }
+                continue;
+            }
+
+            // Unwrap pointer if root eface holds `*T`
+            let (target_ty_va, target_ty, target_addr, direct_iface) = if let Some(ety) = (ty.kind
+                == KIND_PTR)
+                .then(|| cat.types.get(&ty.elem))
+                .flatten()
+            {
+                (ty.elem, ety, w1, false)
+            } else {
+                (concrete_va, ty, w1, ty.direct_iface())
+            };
+            record_decoded_root(
+                core,
+                &cat,
+                target_ty_va,
+                target_ty,
+                target_addr,
+                direct_iface,
+                holder.clone(),
+                &mut collector,
+                &mut visited_guard,
+            );
+        }
+        if collector.is_full() {
+            break;
+        }
+    }
+
+    // Also sort objects so user (`main.` / app structs / maps / chans) appear first.
+    collector.objects.sort_by_key(|o| {
+        let is_user = !o.type_name.starts_with("runtime.") && !o.type_name.starts_with("reflect.");
+        let is_stack = o.holder.starts_with("goroutine:");
+        (u8::from(!is_user), u8::from(!is_stack), o.address)
+    });
+
+    GoObjectRecovery {
+        types: types_summary,
+        objects: collector.objects,
+        total_catalog_types: cat.types.len(),
+    }
+}

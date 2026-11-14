@@ -84,6 +84,13 @@ fn schema_v4_all_writer_and_reader_statements_prepare_cleanly() {
         "INSERT OR REPLACE INTO code_units(unit_id, engine, target_id, input_id, module_id, name, kind, record_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
         "INSERT OR REPLACE INTO code_ranges(unit_id, ordinal, address_space, start_addr, end_addr) VALUES (?1,0,'virtual',?2,?3)",
         "INSERT OR REPLACE INTO runtime_objects(object_id, engine, target_id, input_id, address, type_name, object_kind, status, record_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        "INSERT INTO kernel_vmas(node_name, process_key, host_pid, start_va, end_va, flags, perms, file_path, inode_address, unlinked, is_anon_exec) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        "INSERT INTO kernel_code_anomalies(node_name, process_key, host_pid, comm, pod_uid, kind, vma_start, vma_end, perms, backing_path, modified_pages, preview_hex, detail_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        "INSERT INTO kernel_tty_buffers(node_name, tty_address, tty_name, driver_name, index_num, pgrp_pid, session_pid, owner_pids_json, pod_uid, source, read_buf_utf8, echo_buf_utf8, flip_active_utf8, flip_free_residual_utf8, recovered_bytes) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+        "INSERT INTO carved_artifacts(node_name, kind, source, pod_uid, pod_name, pod_namespace, container_id, host_pid, address_or_path, text_preview, detail_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        "INSERT OR REPLACE INTO resources(resource_id, engine, kind, label, file_address, inode_address, sock_address, detail_file, json_pointer) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        "INSERT OR IGNORE INTO resource_owners(resource_id, process_key, fd, binding_pointer, observation_pointer) VALUES (?1,?2,?3,?4,?5)",
+        "INSERT OR REPLACE INTO evidence_links(link_id, engine, source_id, target_id, relationship, status, record_id, member_name, element_index) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
     ];
 
     for sql in stmts {
@@ -181,6 +188,7 @@ fn pod_inventory_backfill_and_v4_reader_roundtrip_with_blobs() {
         uts_nodename: Some("frontend-pod".to_string()),
         netns_inum: Some(4026532999),
         mntns_inum: Some(4026533000),
+        ..Default::default()
     }];
 
     populate_pod_inventory_and_backfill(
@@ -266,6 +274,7 @@ fn correlate_nodes_4_tiers_and_neutral_isolation_labels() {
                 pod_uid: "1f580c8f-a702-45d0-8573-5a1734d7dea1".to_string(),
                 pod_name: Some("frontend-pod".to_string()),
                 pod_ip: Some("10.244.245.134".to_string()),
+                ..Default::default()
             }],
             sockets: vec![SocketRow {
                 protocol: "TCP".to_string(),
@@ -275,6 +284,7 @@ fn correlate_nodes_4_tiers_and_neutral_isolation_labels() {
                 dst_ip: "10.111.204.229".to_string(),
                 dst_port: 18080,
                 first_owner_pid: Some(1001),
+                ..Default::default()
             }],
             timewaits: vec![],
             conntracks: vec![ConntrackRow {
@@ -297,6 +307,7 @@ fn correlate_nodes_4_tiers_and_neutral_isolation_labels() {
                 pod_uid: "2bcee6e8-d086-415f-8db0-d69d1c1ce29d".to_string(),
                 pod_name: Some("backend-pod".to_string()),
                 pod_ip: Some("10.244.51.134".to_string()),
+                ..Default::default()
             }],
             sockets: vec![],
             timewaits: vec![TimewaitRow {
@@ -304,6 +315,7 @@ fn correlate_nodes_4_tiers_and_neutral_isolation_labels() {
                 src_port: 18080,
                 dst_ip: "10.244.245.134".to_string(),
                 dst_port: 56614,
+                ..Default::default()
             }],
             conntracks: vec![],
         },
@@ -314,6 +326,7 @@ fn correlate_nodes_4_tiers_and_neutral_isolation_labels() {
                 pod_uid: "9d8783d1-81d6-4a2c-b6e6-a5320f872d00".to_string(),
                 pod_name: Some("decoy-pod".to_string()),
                 pod_ip: Some("10.244.88.10".to_string()),
+                ..Default::default()
             }],
             sockets: vec![],
             timewaits: vec![],
@@ -333,6 +346,316 @@ fn correlate_nodes_4_tiers_and_neutral_isolation_labels() {
     let dumped = format!("{:?}", rels).to_ascii_uppercase();
     assert!(!dumped.contains("ATTACK PATH"));
     assert!(!dumped.contains("COMPROMISED"));
+}
+
+#[test]
+fn pod_inventory_four_state_and_pod_case_dossier_roundtrip() {
+    let td = TestDir::new("pod_case_states");
+    fs::create_dir_all(td.path.join("records")).unwrap();
+
+    let mut conn = open_initialized_v4_db(&td.path.join("analysis.db"));
+    let tx = conn.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO analysis_runs(run_id, started_at, ended_at, overall_status, boot_id, node_name, kernel_release, translation_json, post_analysis_hash_verified, summary_json_path)
+         VALUES ('run-4', '2026-11-14T01:00:00Z', '2026-11-14T01:00:05Z', 'complete', 'boot-4', 'worker-a', '7.0.0-1014-aws', '{}', 0, 'details/result.json')",
+        [],
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO capture_nodes(node_id, node_name, boot_id, kernel_release, capture_started_utc, capture_finished_utc, capture_policy, atomic, poddump_count, sub_output_dir, policy_summary_json)
+         VALUES ('worker-a', 'worker-a', 'boot-4', '7.0.0-1014-aws', '2026-11-14T01:00:00Z', '2026-11-14T01:00:05Z', 'selective', 0, 1, NULL, '{\"profile\":\"selective\",\"policy_status\":\"POLICY_EXCLUDED\",\"excluded_anon_pages\":4096,\"captured_slab_pages\":512}')",
+        [],
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, capture_status)
+         VALUES ('daemon:containerd', 'run-4', 'daemon_core', '/tmp/containerd.core', 'abc', 2048, 'complete')",
+        [],
+    ).unwrap();
+
+    // Pod 1: SANDBOX_ALIVE (pause + live worker)
+    tx.execute(
+        "INSERT INTO processes(process_key, target_id, task_address, host_pid, host_tgid, ppid, comm, starttime_ticks,
+         pod_name, pod_namespace, pod_uid, container_id, match_status, runtime_family, runtime_version, detail_file, json_pointer, node_name, runtime_kind)
+         VALUES ('k:100', NULL, '0xffff100', 100, 100, 1, 'pause', 10, 'alive-pod', 'default', '11111111-1111-1111-1111-111111111111', 'cid-pause-1', 'kernel_only', NULL, NULL, 'd.json', '/p/0', 'worker-a', NULL)",
+        [],
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO processes(process_key, target_id, task_address, host_pid, host_tgid, ppid, comm, starttime_ticks,
+         pod_name, pod_namespace, pod_uid, container_id, match_status, runtime_family, runtime_version, detail_file, json_pointer, node_name, runtime_kind)
+         VALUES ('k:101', NULL, '0xffff101', 101, 101, 100, 'worker', 12, 'alive-pod', 'default', '11111111-1111-1111-1111-111111111111', 'cid-work-1', 'kernel_only', 'go', 'go1.26.10', 'd.json', '/p/1', 'worker-a', 'go')",
+        [],
+    ).unwrap();
+
+    // Pod 2: SANDBOX_EMPTY_OR_RESTARTING (only /pause live + dead SLAB task)
+    tx.execute(
+        "INSERT INTO processes(process_key, target_id, task_address, host_pid, host_tgid, ppid, comm, starttime_ticks,
+         pod_name, pod_namespace, pod_uid, container_id, match_status, runtime_family, runtime_version, detail_file, json_pointer, node_name, runtime_kind)
+         VALUES ('k:200', NULL, '0xffff200', 200, 200, 1, 'pause', 20, 'restarting-pod', 'default', '22222222-2222-2222-2222-222222222222', 'cid-pause-2', 'kernel_only', NULL, NULL, 'd.json', '/p/2', 'worker-a', NULL)",
+        [],
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO slab_dead_tasks(node_name, task_address, host_pid, host_tgid, comm, state, exit_code, start_boottime_ns,
+         parent_comm, pod_uid, pod_name, container_id, cgroup_path, spoofed_kthread, fields_json)
+         VALUES ('worker-a', '0xffffdead2', 201, 201, 'sh', 'TASK_DEAD', 9, 5000, 'containerd-shim',
+                 '22222222-2222-2222-2222-222222222222', 'restarting-pod', 'cid-dead-2',
+                 '/kubepods/burstable/pod22222222_2222_2222_2222_222222222222/cid-dead-2', 0,
+                 '{\"mm\":\"ZEROED\",\"active_mm\":\"ZEROED\",\"fs\":\"ZEROED\",\"files\":\"ZEROED\",\"nsproxy\":\"ZEROED\",\"signal\":\"0xffffsig2\",\"sighand\":\"ZEROED\",\"cred\":\"0xffffcred2\",\"real_parent\":\"0xffffpar2\",\"term_signal\":9,\"exit_status\":0,\"oom_score_adj\":999}')",
+        [],
+    ).unwrap();
+
+    // Pod 3: SANDBOX_DEAD_RESIDUAL (dead SLAB task + OOM printk + TTY residual, NO live proc)
+    tx.execute(
+        "INSERT INTO slab_dead_tasks(node_name, task_address, host_pid, host_tgid, comm, state, exit_code, start_boottime_ns,
+         parent_comm, pod_uid, pod_name, container_id, cgroup_path, spoofed_kthread, fields_json)
+         VALUES ('worker-a', '0xffffdead3', 301, 301, 'oom-app', 'TASK_DEAD', 9, 7000, 'containerd-shim',
+                 '33333333-3333-3333-3333-333333333333', 'oom-pod', 'cid-dead-3',
+                 '/kubepods/burstable/pod33333333_3333_3333_3333_333333333333/cid-dead-3', 0,
+                 '{\"mm\":\"ZEROED\",\"active_mm\":\"ZEROED\",\"fs\":\"ZEROED\",\"files\":\"ZEROED\",\"nsproxy\":\"ZEROED\",\"signal\":\"ZEROED\",\"sighand\":\"ZEROED\",\"cred\":\"0xffffcred3\",\"real_parent\":\"0xffffpar3\",\"term_signal\":9,\"exit_status\":0,\"oom_score_adj\":1000}')",
+        [],
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO printk_events(seq, ts_nsec, level, facility, caller, message, detail_file, json_pointer)
+         VALUES (1, 9000000000, 3, 0, 'kernel', 'Killed process 301 (oom-app) total-vm:1048576kB', 'd.json', '/printk/0')",
+        [],
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO kernel_tty_buffers(node_name, tty_address, tty_name, driver_name, index_num, pgrp_pid, session_pid, owner_pids_json, pod_uid, source, read_buf_utf8, echo_buf_utf8, flip_active_utf8, flip_free_residual_utf8, recovered_bytes)
+         VALUES ('worker-a', '0xfffftty3', 'pts0', 'pty_slave', 0, 301, 301, '[301]', NULL, 'tty_struct', 'id && cat /etc/shadow', NULL, 'exfil_cmd', NULL, 30)",
+        [],
+    ).unwrap();
+
+    // Pod 4: POLICY_BOUNDARY_ONLY (only carved containerd metadata, zero live/dead tasks)
+    tx.execute(
+        "INSERT INTO carved_artifacts(node_name, kind, source, pod_uid, pod_name, pod_namespace, container_id, host_pid, address_or_path, text_preview, detail_json)
+         VALUES ('worker-a', 'k8s_pod_json', 'daemon_core', '44444444-4444-4444-4444-444444444444', 'excluded-pod', 'restricted-ns', 'cid-excl-4', NULL, '0x7f1234', 'sandbox restricted-ns/excluded-pod', '{\"namespace\":\"restricted-ns\"}')",
+        [],
+    ).unwrap();
+
+    let kprocs = vec![
+        ProcessRecord {
+            process_key: "k:100".to_string(),
+            task_address: "0xffff100".to_string(),
+            host_pid: 100,
+            host_tgid: 100,
+            ppid: 1,
+            comm: "pause".to_string(),
+            starttime_ticks: 10,
+            pod_uid: Some("11111111-1111-1111-1111-111111111111".to_string()),
+            container_id: Some("cid-pause-1".to_string()),
+            uts_nodename: Some("alive-pod".to_string()),
+            netns_inum: Some(4026533100),
+            mntns_inum: Some(4026533101),
+            ..Default::default()
+        },
+        ProcessRecord {
+            process_key: "k:101".to_string(),
+            task_address: "0xffff101".to_string(),
+            host_pid: 101,
+            host_tgid: 101,
+            ppid: 100,
+            comm: "worker".to_string(),
+            starttime_ticks: 12,
+            pod_uid: Some("11111111-1111-1111-1111-111111111111".to_string()),
+            container_id: Some("cid-work-1".to_string()),
+            uts_nodename: Some("alive-pod".to_string()),
+            netns_inum: Some(4026533100),
+            mntns_inum: Some(4026533102),
+            ..Default::default()
+        },
+        ProcessRecord {
+            process_key: "k:200".to_string(),
+            task_address: "0xffff200".to_string(),
+            host_pid: 200,
+            host_tgid: 200,
+            ppid: 1,
+            comm: "pause".to_string(),
+            starttime_ticks: 20,
+            pod_uid: Some("22222222-2222-2222-2222-222222222222".to_string()),
+            container_id: Some("cid-pause-2".to_string()),
+            uts_nodename: Some("restarting-pod".to_string()),
+            netns_inum: Some(4026533200),
+            mntns_inum: Some(4026533201),
+            ..Default::default()
+        },
+    ];
+    populate_pod_inventory_and_backfill(
+        &tx,
+        "worker-a",
+        &Vec::<PodManifestLoaded>::new(),
+        &Vec::<PodPathHint>::new(),
+        &kprocs,
+        &Vec::<SocketQueuePayloadRecord>::new(),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let reader = AnalysisReader::open(&td.path).unwrap();
+    let pods = reader
+        .pods(&QueryFilter {
+            all: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(pods.len(), 4);
+
+    let by_name = |name: &str| {
+        pods.iter()
+            .find(|p| p.pod_name.as_deref() == Some(name))
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(
+        by_name("alive-pod").sandbox_status.as_deref(),
+        Some("SANDBOX_ALIVE")
+    );
+    assert_eq!(
+        by_name("restarting-pod").sandbox_status.as_deref(),
+        Some("SANDBOX_EMPTY_OR_RESTARTING")
+    );
+    assert_ne!(
+        by_name("restarting-pod").death_cause.as_deref(),
+        Some("HOST_SIGKILL"),
+        "SIGKILL without explicit attribution must never fabricate HOST_SIGKILL"
+    );
+    let oom_pod = by_name("oom-pod");
+    assert_eq!(
+        oom_pod.sandbox_status.as_deref(),
+        Some("SANDBOX_DEAD_RESIDUAL")
+    );
+    assert_eq!(oom_pod.death_cause.as_deref(), Some("oom_kill"));
+
+    let excl_pod = by_name("excluded-pod");
+    assert_eq!(
+        excl_pod.sandbox_status.as_deref(),
+        Some("POLICY_BOUNDARY_ONLY")
+    );
+
+    // Check `pod_case` sections on oom-pod and excluded-pod
+    let oom_case = reader.pod_case("oom-pod").unwrap();
+    assert_eq!(oom_case.slab_decay.len(), 1);
+    assert_eq!(oom_case.slab_decay[0].intact_count, 2); // cred + real_parent
+    assert_eq!(oom_case.tty_buffers.len(), 1);
+    assert!(oom_case.tty_buffers[0]
+        .read_buf_utf8
+        .as_deref()
+        .unwrap()
+        .contains("id && cat /etc/shadow"));
+    assert!(oom_case
+        .evidence_gaps
+        .iter()
+        .any(|g| g.code == "NO_POD_COREDUMP"));
+
+    let excl_case = reader.pod_case("restricted-ns/excluded-pod").unwrap();
+    assert_eq!(excl_case.carved_artifacts.len(), 1);
+    assert!(excl_case.capture_boundary.daemon_core_supplied);
+    assert!(excl_case
+        .evidence_gaps
+        .iter()
+        .any(|g| g.code == "POLICY_EXCLUDED"));
+
+    let all_cases = reader
+        .cases(&QueryFilter {
+            all: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(all_cases.len(), 4);
+}
+
+#[test]
+fn correlation_timewait_netns_tcp_seq_and_cni_infra_filter() {
+    let nodes = vec![
+        NodeNetworkEvidence {
+            node_name: "w1".to_string(),
+            capture_started_utc: Some("2026-11-14T02:00:00Z".to_string()),
+            pods: vec![PodRow {
+                pod_uid: "aaaa1111-1111-1111-1111-111111111111".to_string(),
+                pod_name: Some("client-pod".to_string()),
+                pod_ip: Some("10.244.1.5".to_string()),
+                netns_inum: Some(4026535001),
+                ram_artifacts: vec!["token-alpha-secret".to_string()],
+            }],
+            sockets: vec![],
+            timewaits: vec![TimewaitRow {
+                src_ip: "10.244.1.5".to_string(),
+                src_port: 41234,
+                dst_ip: "10.244.2.9".to_string(),
+                dst_port: 8080,
+                netns_inum: Some(4026535001),
+                tw_snd_nxt: Some(100050),
+                tw_rcv_nxt: Some(200010),
+            }],
+            conntracks: vec![],
+        },
+        NodeNetworkEvidence {
+            node_name: "w2".to_string(),
+            capture_started_utc: Some("2026-11-14T02:00:01Z".to_string()),
+            pods: vec![PodRow {
+                pod_uid: "bbbb2222-2222-2222-2222-222222222222".to_string(),
+                pod_name: Some("server-pod".to_string()),
+                pod_ip: Some("10.244.2.9".to_string()),
+                netns_inum: Some(4026535002),
+                ram_artifacts: vec!["GET /token-alpha-secret HTTP/1.1".to_string()],
+            }],
+            sockets: vec![SocketRow {
+                protocol: "TCP".to_string(),
+                state: "ESTABLISHED".to_string(),
+                src_ip: "10.244.2.9".to_string(),
+                src_port: 8080,
+                dst_ip: "10.244.1.5".to_string(),
+                dst_port: 41234,
+                first_owner_pid: Some(555),
+                netns_inum: Some(4026535002),
+                snd_nxt: Some(200010),
+                rcv_nxt: Some(100050),
+                snd_una: Some(200010),
+                copied_seq: Some(100050),
+                payload_preview: Some("GET /token-ok HTTP/1.1".to_string()),
+            }],
+            timewaits: vec![],
+            conntracks: vec![],
+        },
+    ];
+    let rels = correlate_nodes(&nodes);
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].flow_category, "workload");
+    let basis: serde_json::Value = serde_json::from_str(&rels[0].basis_json).unwrap();
+    assert_eq!(basis["tcp_seq_check"]["available"].as_bool(), Some(true));
+    assert_eq!(basis["tcp_seq_check"]["matched"].as_bool(), Some(true));
+
+    // Verify Reader::between() hides `cni_infra` unless `filter.all == true`
+    let td = TestDir::new("between_infra_filter");
+    let conn = open_initialized_v4_db(&td.path.join("analysis.db"));
+    conn.execute(
+        "INSERT INTO analysis_runs(run_id, started_at, ended_at, overall_status, boot_id, node_name, kernel_release, translation_json, post_analysis_hash_verified, summary_json_path)
+         VALUES ('r1', '2026-11-14T02:00:00Z', '2026-11-14T02:00:02Z', 'complete', 'b1', 'cluster', '7.0', '{}', 0, 's.json')",
+        [],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO horizontal_relations(relation_id, relation_kind, tier, src_node, dst_node, confidence, basis_json, flow_category)
+         VALUES ('rel-work', 'socket_tuple_match', 'tier2', 'w1', 'w2', 'HIGH', '{}', 'workload')",
+        [],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO horizontal_relations(relation_id, relation_kind, tier, src_node, dst_node, confidence, basis_json, flow_category)
+         VALUES ('rel-cni', 'socket_tuple_match', 'tier2', 'w1', 'w2', 'HIGH', '{}', 'cni_infra')",
+        [],
+    ).unwrap();
+    drop(conn);
+
+    let reader = AnalysisReader::open(&td.path).unwrap();
+    let default_bv = reader.between(&QueryFilter::default()).unwrap();
+    assert_eq!(default_bv.relations.len(), 1);
+    assert_eq!(default_bv.relations[0].relation_id, "rel-work");
+    assert_eq!(default_bv.hidden_infra_count, 1);
+
+    let all_bv = reader
+        .between(&QueryFilter {
+            all: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(all_bv.relations.len(), 2);
+    assert_eq!(all_bv.hidden_infra_count, 0);
 }
 
 #[test]

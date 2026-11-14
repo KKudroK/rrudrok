@@ -40,6 +40,24 @@ fn cli_help_commands_work_and_read_memory_exposes_length_alias() {
     assert!(show_text.contains("between"));
     assert!(show_text.contains("goroutines"));
     assert!(show_text.contains("timeline"));
+    assert!(show_text.contains("cases"));
+
+    let analyze_help = Command::new(bin())
+        .args(["analyze", "--help"])
+        .output()
+        .unwrap();
+    let analyze_text = String::from_utf8_lossy(&analyze_help.stdout);
+    assert!(analyze_text.contains("--daemon-core"));
+
+    for args in [
+        &["show", "cases", "--help"][..],
+        &["show", "pod", "--help"][..],
+    ] {
+        let out = Command::new(bin()).args(args).output().unwrap();
+        assert!(out.status.success(), "{:?} failed", args);
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(txt.contains("--section"));
+    }
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {

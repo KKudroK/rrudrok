@@ -1,6 +1,6 @@
 //! Rust runtime state recovery: std objects (String/Vec/dyn vtables), Tokio tasks, and artifacts.
 
-use crate::code_recon::{enrich_rust_signatures, reconstruct_code};
+use crate::code_recon::{discover_eh_less_functions, enrich_rust_signatures, reconstruct_code};
 use crate::heap_glibc::{extract_printable_runs, recover_heap, HeapAllocation, HeapReport};
 use crate::identify::{
     format_family_for_release, lookup_rust_profile, RuntimeIdentity, RustProfileData,
@@ -30,6 +30,7 @@ pub fn analyze_rust(
     identity: &RuntimeIdentity,
 ) -> TargetAnalysisResult {
     let mut ctx = ElfAnalysisContext::build(core);
+    discover_eh_less_functions(core, &mut ctx);
     let prefix = format!("runtime:core:{}", target.target_id);
     let core_input_id = format!("core:{}", target.target_id);
     let mut issues: Vec<String> = Vec::new();
@@ -86,8 +87,8 @@ pub fn analyze_rust(
 
     // 4. Rust std typed objects & dyn vtables.
     let fn_starts: HashSet<u64> = ctx.functions.iter().map(|f| f.0).collect();
-    let vtables = find_dyn_vtables(core, &fn_starts);
-    let std_objects = infer_rust_objects(core, &heap, profile);
+    let vtables = find_dyn_vtables(core, &ctx, &fn_starts);
+    let std_objects = infer_rust_objects(core, &ctx, &heap, profile, &vtables);
 
     // 5. Tokio tasks recovery.
     let tasks = recover_tokio_tasks(core, &ctx, &heap, &fn_starts);
@@ -229,7 +230,7 @@ pub fn analyze_rust(
     for (idx, item) in std_objects.iter().enumerate() {
         typed_targets.insert(item.target);
         let obj_id = format!("{prefix}:object:std:{idx}:{:x}", item.location);
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "id": format!("std_{idx}"),
             "location": format!("{:#x}", item.location),
             "target": format!("{:#x}", item.target),
@@ -239,8 +240,13 @@ pub fn analyze_rust(
             "value": item.value,
             "len": item.len,
             "cap": item.cap,
-            "rule": "profile_vec_string_layout",
+            "rule": "profile_layout_and_vtable",
         });
+        if let (Some(dst), Some(extra)) = (payload.as_object_mut(), item.extra.as_object()) {
+            for (k, v) in extra {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
         records.push(EvidenceRecordItem {
             record_id: obj_id.clone(),
             target_id: target.target_id.clone(),
@@ -377,9 +383,14 @@ pub fn analyze_rust(
             status: "available".to_string(),
         });
     }
-    for vt in vtables.iter().take(200) {
+    for vt in vtables.iter().take(400) {
         let rec_id = format!("{prefix}:type:{type_idx}");
         type_idx += 1;
+        let tname = vt
+            .drop_name
+            .as_deref()
+            .map(|d| format!("dyn vtable ({d})"))
+            .unwrap_or_else(|| format!("dyn vtable {:#x}", vt.address));
         records.push(EvidenceRecordItem {
             record_id: rec_id.clone(),
             target_id: target.target_id.clone(),
@@ -388,13 +399,16 @@ pub fn analyze_rust(
             detail_file: None,
             json_pointer: None,
             payload: serde_json::json!({
-                "type_name": format!("dyn vtable {:#x}", vt.address),
+                "type_name": tname,
                 "language": "rust",
                 "kind": "dyn_vtable",
                 "vtable": format!("{:#x}", vt.address),
+                "drop": format!("{:#x}", vt.drop),
+                "drop_name": vt.drop_name,
                 "size": vt.size,
                 "align": vt.align,
                 "methods": vt.methods.iter().map(|m| format!("{m:#x}")).collect::<Vec<_>>(),
+                "method_names": vt.method_names,
                 "basis": "drop/size/align header followed by code pointers",
             }),
         });
@@ -500,26 +514,45 @@ pub fn analyze_rust(
 
 struct DynVtable {
     address: u64,
+    drop: u64,
+    drop_name: Option<String>,
     size: u64,
     align: u64,
     methods: Vec<u64>,
+    method_names: Vec<String>,
 }
 
-fn find_dyn_vtables(core: &ElfCore, fn_starts: &HashSet<u64>) -> Vec<DynVtable> {
+fn find_dyn_vtables(
+    core: &ElfCore,
+    ctx: &ElfAnalysisContext,
+    fn_starts: &HashSet<u64>,
+) -> Vec<DynVtable> {
     if fn_starts.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
     let main_path = core.main_image_path().unwrap_or("");
     let main_clean = main_path.strip_suffix(" (deleted)").unwrap_or(main_path);
-    for m in &core.mappings {
-        if m.is_executable() || !m.is_readable() || m.path.starts_with('[') {
-            continue;
-        }
+
+    let mut candidate_maps: Vec<_> = core
+        .mappings
+        .iter()
+        .filter(|m| {
+            m.is_readable()
+                && !m.is_executable()
+                && !m.path.starts_with('[')
+                && m.path != "[heap]"
+                && m.path != "[stack]"
+                && !m.path.is_empty()
+        })
+        .collect();
+    candidate_maps.sort_by_key(|m| {
         let clean = m.path.strip_suffix(" (deleted)").unwrap_or(&m.path);
-        if !main_clean.is_empty() && clean != main_clean {
-            continue;
-        }
+        let is_main = !main_clean.is_empty() && clean == main_clean;
+        (u8::from(!is_main), m.start)
+    });
+
+    for m in candidate_maps {
         let span = (m.end - m.start).min(8 << 20) as usize;
         let Some(bytes) = core.read_virt(m.start, span) else {
             continue;
@@ -546,18 +579,33 @@ fn find_dyn_vtables(core: &ElfCore, fn_starts: &HashSet<u64>) -> Vec<DynVtable> 
                 continue;
             }
             let mut methods = Vec::new();
+            let mut method_names = Vec::new();
             let mut j = i + 3;
             while j < nwords && fn_starts.contains(&word_at(j)) && methods.len() < 32 {
-                methods.push(word_at(j));
+                let maddr = word_at(j);
+                methods.push(maddr);
+                let mname = ctx
+                    .resolve_address(maddr)
+                    .map(|(n, _, _)| n)
+                    .unwrap_or_else(|| format!("sub_{maddr:x}"));
+                method_names.push(mname);
                 j += 1;
             }
+            let drop_name = if drop == 0 {
+                None
+            } else {
+                ctx.resolve_address(drop).map(|(n, _, _)| n)
+            };
             out.push(DynVtable {
                 address: m.start + (i as u64) * 8,
+                drop,
+                drop_name,
                 size,
                 align,
                 methods,
+                method_names,
             });
-            if out.len() >= 1000 {
+            if out.len() >= 16384 {
                 return out;
             }
         }
@@ -574,60 +622,177 @@ struct StdObject {
     value: serde_json::Value,
     len: u64,
     cap: u64,
+    extra: serde_json::Value,
+}
+
+fn find_alloc_containing<'a>(
+    sorted_allocs: &[&'a HeapAllocation],
+    addr: u64,
+) -> Option<&'a HeapAllocation> {
+    let idx = sorted_allocs.partition_point(|a| a.address <= addr);
+    if idx == 0 {
+        return None;
+    }
+    let candidate = sorted_allocs[idx - 1];
+    if addr >= candidate.address && addr < candidate.address.saturating_add(candidate.size as u64) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn decode_utf8_prefix_printable(bytes: &[u8], truncated: bool) -> Option<String> {
+    let valid = match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) if truncated && e.valid_up_to() > 0 => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+    if valid.is_empty()
+        || !valid
+            .chars()
+            .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+    {
+        return None;
+    }
+    Some(valid.to_string())
+}
+
+fn dyn_trait_label(vt: &DynVtable) -> String {
+    if let Some(ref dn) = vt.drop_name {
+        if let Some(inner) = dn
+            .split("drop_in_place<")
+            .nth(1)
+            .and_then(|s| s.strip_suffix('>'))
+        {
+            return inner.to_string();
+        }
+        return dn.clone();
+    }
+    format!("vtable_{:#x}", vt.address)
+}
+
+fn preview_dyn_target(core: &ElfCore, addr: u64, size: u64) -> serde_json::Value {
+    let read_sz = (size as usize).clamp(8, 256);
+    let Some(bytes) = core.read_virt(addr, read_sz) else {
+        return serde_json::json!(null);
+    };
+    let runs = extract_printable_runs(&bytes, 4, 4);
+    if !runs.is_empty() {
+        return serde_json::json!(runs.into_iter().map(|r| r.text).collect::<Vec<_>>());
+    }
+    let words: Vec<String> = bytes
+        .chunks_exact(8)
+        .take(8)
+        .map(|c| format!("{:#x}", u64::from_le_bytes(c.try_into().unwrap())))
+        .collect();
+    serde_json::json!({ "words": words })
 }
 
 fn infer_rust_objects(
     core: &ElfCore,
+    _ctx: &ElfAnalysisContext,
     heap: &HeapReport,
     profile: Option<&RustProfileData>,
+    vtables: &[DynVtable],
 ) -> Vec<StdObject> {
+    const ELEMENT_SIZES: &[u64] = &[1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64, 72, 80, 96, 128];
+    const MAX_PER_CATEGORY: usize = 2500;
     let mut out = Vec::new();
-    let (cap_i, ptr_i, len_i) = if let Some(p) = profile {
-        (
-            p.layouts.get("vec.cap").copied().unwrap_or(0) / 8,
-            p.layouts.get("vec.ptr").copied().unwrap_or(8) / 8,
-            p.layouts.get("vec.len").copied().unwrap_or(16) / 8,
-        )
-    } else {
-        (0, 1, 2)
+
+    let off = |key: &str, default_bytes: usize| -> usize {
+        profile
+            .and_then(|p| p.layouts.get(key).copied())
+            .unwrap_or(default_bytes)
     };
-    let width = cap_i.max(ptr_i).max(len_i) + 1;
+    let cap_i = off("vec.cap", 0) / 8;
+    let ptr_i = off("vec.ptr", 8) / 8;
+    let len_i = off("vec.len", 16) / 8;
+    let vec_width = cap_i.max(ptr_i).max(len_i) + 1;
+
+    let ctrl_i = off("rawtable.ctrl", 0) / 8;
+    let mask_i = off("rawtable.bucket_mask", 8) / 8;
+    let growth_i = off("rawtable.growth_left", 16) / 8;
+    let items_i = off("rawtable.items", 24) / 8;
+    let rawtable_width = ctrl_i.max(mask_i).max(growth_i).max(items_i) + 1;
+
+    let arc_strong_off = off("arc.strong", 0) as u64;
+    let arc_weak_off = off("arc.weak", 8) as u64;
+    let arc_data_off = off("arc.data", 16) as u64;
+    let string_vec_off = off("string.vec", 0) as u64;
+    let mutex_data_off = off("mutex.data", 8) as u64;
+
+    let mut sorted_allocs: Vec<&HeapAllocation> = heap.allocations.iter().collect();
+    sorted_allocs.sort_by_key(|a| a.address);
     let alloc_by_ptr: HashMap<u64, &HeapAllocation> =
-        heap.allocations.iter().map(|a| (a.address, a)).collect();
-    if alloc_by_ptr.is_empty() {
-        return out;
-    }
+        sorted_allocs.iter().map(|&a| (a.address, a)).collect();
 
-    let mut seen_targets = HashSet::new();
+    let vtable_by_addr: HashMap<u64, &DynVtable> =
+        vtables.iter().map(|vt| (vt.address, vt)).collect();
 
-    // Scan live heap allocations + writable stacks + main data segments
-    let mut scan_regions: Vec<(u64, String, Vec<u8>)> = Vec::new();
-    for alloc in heap.allocations.iter().take(4000) {
-        if let Some(data) = core.read_virt(alloc.address, alloc.size.min(64 << 10)) {
-            scan_regions.push((alloc.address, format!("alloc:{:#x}", alloc.address), data));
+    // Collect scan regions ordered cleanly: stack -> static -> alloc -> anon.
+    let mut stack_regions: Vec<(u64, String, Vec<u8>)> = Vec::new();
+    let mut static_regions: Vec<(u64, String, Vec<u8>)> = Vec::new();
+    let mut alloc_regions: Vec<(u64, String, Vec<u8>)> = Vec::new();
+    let mut anon_regions: Vec<(u64, String, Vec<u8>)> = Vec::new();
+
+    for pr in &core.prstatus {
+        if let Some(m) = core.find_mapping(pr.rsp) {
+            if m.is_readable() {
+                let lo = pr.rsp.saturating_sub(128).max(m.start) & !7;
+                let span = (m.end.saturating_sub(lo)).min(4 << 20) as usize;
+                if span >= 16 {
+                    if let Some(data) = core.read_virt(lo, span) {
+                        stack_regions.push((lo, format!("stack:{}", pr.pid), data));
+                    }
+                }
+            }
         }
     }
+    let stack_ranges: Vec<(u64, u64)> = core
+        .prstatus
+        .iter()
+        .filter_map(|pr| core.find_mapping(pr.rsp).map(|m| (m.start, m.end)))
+        .collect();
+
     for m in &core.mappings {
-        if !m.is_writable() || !m.is_readable() {
+        if !m.is_writable() || !m.is_readable() || m.path == "[heap]" || m.path == "[stack]" {
             continue;
         }
-        if m.path == "[heap]" {
+        if stack_ranges
+            .iter()
+            .any(|&(s, e)| m.start == s && m.end == e)
+        {
             continue;
         }
         let span = (m.end - m.start).min(4 << 20) as usize;
         if let Some(data) = core.read_virt(m.start, span) {
-            let label = if m.path.is_empty() {
-                format!("anon:{:#x}", m.start)
+            if m.path.is_empty() {
+                anon_regions.push((m.start, format!("anon:{:#x}", m.start), data));
             } else {
-                format!("region:{}", m.path)
-            };
-            scan_regions.push((m.start, label, data));
+                static_regions.push((m.start, format!("region:{}", m.path), data));
+            }
+        }
+    }
+    for &alloc in &sorted_allocs {
+        if let Some(data) = core.read_virt(alloc.address, alloc.size.min(64 << 10)) {
+            alloc_regions.push((alloc.address, format!("alloc:{:#x}", alloc.address), data));
         }
     }
 
-    for (base_va, holder, data) in &scan_regions {
-        let skip = ((*base_va as usize).wrapping_neg()) % 8;
-        if skip + width * 8 > data.len() {
+    let mut seen_kind_loc: HashSet<(&'static str, u64)> = HashSet::new();
+    let mut counts: HashMap<&'static str, usize> = HashMap::new();
+    let mut pending_strings: Vec<(usize, u64, String)> = Vec::new();
+
+    for (base_va, holder, data) in stack_regions
+        .into_iter()
+        .chain(static_regions)
+        .chain(alloc_regions)
+        .chain(anon_regions)
+    {
+        let skip = ((base_va as usize).wrapping_neg()) % 8;
+        if skip + 16 > data.len() {
             continue;
         }
         let usable = (data.len() - skip) / 8 * 8;
@@ -636,68 +801,388 @@ fn infer_rust_objects(
             .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
             .collect();
         let n = words.len();
-        for i in 0..n {
-            if i < ptr_i {
-                continue;
-            }
-            let base = i - ptr_i;
-            if base + width > n {
-                continue;
-            }
-            let ptr = words[i];
-            let Some(block) = alloc_by_ptr.get(&ptr) else {
-                continue;
-            };
-            let cap = words[base + cap_i];
-            let len = words[base + len_i];
-            if cap == 0 || len > cap || cap > block.size as u64 {
-                continue;
-            }
-            if !seen_targets.insert((ptr, len)) {
-                continue;
-            }
-            let location = base_va + (skip as u64) + (base as u64) * 8;
-            if let Some(payload) = core.read_virt(ptr, (len as usize).min(4096)) {
-                if let Ok(text) = std::str::from_utf8(&payload) {
-                    if !text.is_empty()
-                        && text
-                            .chars()
-                            .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
-                    {
-                        out.push(StdObject {
-                            location,
-                            target: ptr,
-                            type_name: "alloc::string::String".to_string(),
-                            kind: "string".to_string(),
-                            holder: holder.clone(),
-                            value: serde_json::json!(text),
-                            len,
-                            cap,
-                        });
-                        if out.len() >= 2000 {
-                            return out;
+
+        // Pass A: String / typed Vec<T> headers
+        if n >= vec_width && !sorted_allocs.is_empty() {
+            for base in 0..=n - vec_width {
+                let ptr = words[base + ptr_i];
+                let Some(&block) = alloc_by_ptr.get(&ptr) else {
+                    continue;
+                };
+                let cap = words[base + cap_i];
+                let len = words[base + len_i];
+                if cap == 0 || len > cap {
+                    continue;
+                }
+                let matched_elem = ELEMENT_SIZES.iter().copied().find(|&elem| {
+                    cap.checked_mul(elem)
+                        .map(|bytes_cap| {
+                            bytes_cap <= block.size as u64
+                                && (block.size as u64).saturating_sub(24) < bytes_cap
+                        })
+                        .unwrap_or(false)
+                });
+                let Some(elem_size) = matched_elem else {
+                    continue;
+                };
+                let location = base_va + (skip as u64) + (base as u64) * 8;
+
+                if elem_size == 1 {
+                    let read_len = (len as usize).min(4096);
+                    let truncated = (len as usize) > read_len;
+                    if let Some(payload) = core.read_virt(ptr, read_len) {
+                        if let Some(text) = decode_utf8_prefix_printable(&payload, truncated) {
+                            if seen_kind_loc.insert(("string", location))
+                                && *counts.get("string").unwrap_or(&0) < MAX_PER_CATEGORY
+                            {
+                                *counts.entry("string").or_insert(0) += 1;
+                                let idx = out.len();
+                                pending_strings.push((idx, location, holder.clone()));
+                                out.push(StdObject {
+                                    location,
+                                    target: ptr,
+                                    type_name: "alloc::string::String".to_string(),
+                                    kind: "string".to_string(),
+                                    holder: holder.clone(),
+                                    value: serde_json::json!(text),
+                                    len,
+                                    cap,
+                                    extra: serde_json::json!({ "element_size": 1 }),
+                                });
+                            }
+                            continue;
                         }
-                        continue;
+                        if seen_kind_loc.insert(("vec", location))
+                            && *counts.get("vec").unwrap_or(&0) < MAX_PER_CATEGORY
+                        {
+                            *counts.entry("vec").or_insert(0) += 1;
+                            out.push(StdObject {
+                                location,
+                                target: ptr,
+                                type_name: "alloc::vec::Vec<u8>".to_string(),
+                                kind: "vec".to_string(),
+                                holder: holder.clone(),
+                                value: serde_json::json!(String::from_utf8_lossy(
+                                    &payload[..payload.len().min(256)]
+                                )),
+                                len,
+                                cap,
+                                extra: serde_json::json!({ "element_size": 1 }),
+                            });
+                        }
+                    }
+                } else if seen_kind_loc.insert(("vec", location))
+                    && *counts.get("vec").unwrap_or(&0) < MAX_PER_CATEGORY
+                {
+                    let total_read = ((len * elem_size) as usize).min(2048);
+                    let preview = core
+                        .read_virt(ptr, total_read)
+                        .map(|b| {
+                            let runs = extract_printable_runs(&b, 4, 8);
+                            if runs.is_empty() {
+                                serde_json::json!(format!(
+                                    "{} elements ({} B each)",
+                                    len, elem_size
+                                ))
+                            } else {
+                                serde_json::json!(runs
+                                    .into_iter()
+                                    .map(|r| r.text)
+                                    .collect::<Vec<_>>())
+                            }
+                        })
+                        .unwrap_or_else(|| serde_json::json!(null));
+                    *counts.entry("vec").or_insert(0) += 1;
+                    out.push(StdObject {
+                        location,
+                        target: ptr,
+                        type_name: format!("alloc::vec::Vec<[{elem_size} bytes]>"),
+                        kind: "vec".to_string(),
+                        holder: holder.clone(),
+                        value: preview,
+                        len,
+                        cap,
+                        extra: serde_json::json!({ "element_size": elem_size }),
+                    });
+                }
+            }
+        }
+
+        // Pass B: hashbrown::raw::RawTable (std::collections::HashMap)
+        if n >= rawtable_width && !sorted_allocs.is_empty() {
+            for base in 0..=n - rawtable_width {
+                let ctrl = words[base + ctrl_i];
+                let mask = words[base + mask_i];
+                let growth = words[base + growth_i];
+                let items = words[base + items_i];
+                if ctrl == 0 || mask < 3 {
+                    continue;
+                }
+                let Some(buckets) = mask.checked_add(1) else {
+                    continue;
+                };
+                if !buckets.is_power_of_two()
+                    || buckets > (1 << 24)
+                    || items > buckets
+                    || growth > buckets
+                {
+                    continue;
+                }
+                let Some(block) = find_alloc_containing(&sorted_allocs, ctrl) else {
+                    continue;
+                };
+                if block.address >= ctrl
+                    || ctrl.saturating_add(buckets).saturating_add(16)
+                        > block.address.saturating_add(block.size as u64)
+                {
+                    continue;
+                }
+                let data_bytes = (ctrl - block.address) as usize;
+                let buckets_usize = buckets as usize;
+                let element = data_bytes / buckets_usize;
+                if element == 0 || data_bytes - element * buckets_usize >= 16 {
+                    continue;
+                }
+                let Some(ctrl_bytes) = core.read_virt(ctrl, buckets_usize) else {
+                    continue;
+                };
+                let occupied: Vec<usize> = ctrl_bytes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(bi, &b)| (b < 0x80).then_some(bi))
+                    .collect();
+                if occupied.len() != items as usize {
+                    continue;
+                }
+                let location = base_va + (skip as u64) + (base as u64) * 8;
+                if !seen_kind_loc.insert(("hashmap", location))
+                    || *counts.get("hashmap").unwrap_or(&0) >= MAX_PER_CATEGORY
+                {
+                    continue;
+                }
+                let mut entries = Vec::new();
+                for &bi in occupied.iter().take(64) {
+                    let entry_va = ctrl.saturating_sub(((bi + 1) * element) as u64);
+                    let entry_read = element.min(512);
+                    if let Some(ebytes) = core.read_virt(entry_va, entry_read) {
+                        let mut strings: Vec<String> = extract_printable_runs(&ebytes, 3, 8)
+                            .into_iter()
+                            .map(|r| r.text)
+                            .collect();
+                        // Also resolve embedded String headers inside this HashMap slot.
+                        if ebytes.len() >= vec_width * 8 {
+                            let ewords: Vec<u64> = ebytes
+                                .chunks_exact(8)
+                                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                                .collect();
+                            for woff in 0..=ewords.len() - vec_width {
+                                let eptr = ewords[woff + ptr_i];
+                                let ecap = ewords[woff + cap_i];
+                                let elen = ewords[woff + len_i];
+                                if ecap > 0 && elen <= ecap {
+                                    if let Some(&eblk) = alloc_by_ptr.get(&eptr) {
+                                        if ecap <= eblk.size as u64 {
+                                            if let Some(sbytes) =
+                                                core.read_virt(eptr, (elen as usize).min(1024))
+                                            {
+                                                if let Some(s) = decode_utf8_prefix_printable(
+                                                    &sbytes,
+                                                    elen as usize > 1024,
+                                                ) {
+                                                    strings.push(s);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        entries.push(serde_json::json!({
+                            "slot": bi,
+                            "address": format!("{entry_va:#x}"),
+                            "strings": strings,
+                        }));
                     }
                 }
+                *counts.entry("hashmap").or_insert(0) += 1;
                 out.push(StdObject {
                     location,
-                    target: ptr,
-                    type_name: "alloc::vec::Vec<u8>".to_string(),
-                    kind: "vec".to_string(),
+                    target: block.address,
+                    type_name: "hashbrown::raw::RawTable".to_string(),
+                    kind: "hashmap".to_string(),
                     holder: holder.clone(),
-                    value: serde_json::json!(String::from_utf8_lossy(
-                        &payload[..payload.len().min(256)]
-                    )),
-                    len,
-                    cap,
+                    value: serde_json::json!(entries),
+                    len: items,
+                    cap: buckets,
+                    extra: serde_json::json!({
+                        "ctrl": format!("{ctrl:#x}"),
+                        "bucket_mask": mask,
+                        "growth_left": growth,
+                        "element_size": element,
+                    }),
                 });
-                if out.len() >= 2000 {
-                    return out;
+            }
+        }
+
+        // Pass C: dyn trait fat pointers (Arc<dyn _>, Box<dyn _>, &dyn _)
+        if !vtable_by_addr.is_empty() && n >= 2 {
+            for i in 0..n - 1 {
+                let data_ptr = words[i];
+                let vt_ptr = words[i + 1];
+                if data_ptr == 0 {
+                    continue;
+                }
+                let Some(&vt) = vtable_by_addr.get(&vt_ptr) else {
+                    continue;
+                };
+                let location = base_va + (skip as u64) + (i as u64) * 8;
+                let trait_lbl = dyn_trait_label(vt);
+                let block_opt = find_alloc_containing(&sorted_allocs, data_ptr);
+
+                if let Some(block) = block_opt {
+                    if data_ptr != block.address {
+                        continue;
+                    }
+                    let align_req = arc_data_off.max(vt.align.max(1));
+                    let mut emitted_arc = false;
+                    if let (Some(strong), Some(weak)) = (
+                        core.read_u64(data_ptr.saturating_add(arc_strong_off)),
+                        core.read_u64(data_ptr.saturating_add(arc_weak_off)),
+                    ) {
+                        if (1..(1u64 << 32)).contains(&strong)
+                            && (1..(1u64 << 32)).contains(&weak)
+                            && align_req.saturating_add(vt.size) <= block.size as u64
+                            && data_ptr % vt.align.max(1) == 0
+                        {
+                            let val_addr = data_ptr.saturating_add(align_req);
+                            if seen_kind_loc.insert(("arc_dyn", location))
+                                && *counts.get("arc_dyn").unwrap_or(&0) < MAX_PER_CATEGORY
+                            {
+                                *counts.entry("arc_dyn").or_insert(0) += 1;
+                                out.push(StdObject {
+                                    location,
+                                    target: val_addr,
+                                    type_name: format!("alloc::sync::Arc<dyn {trait_lbl}>"),
+                                    kind: "arc_dyn".to_string(),
+                                    holder: holder.clone(),
+                                    value: preview_dyn_target(core, val_addr, vt.size),
+                                    len: vt.size,
+                                    cap: block.size as u64,
+                                    extra: serde_json::json!({
+                                        "vtable": format!("{:#x}", vt.address),
+                                        "arc_inner": format!("{data_ptr:#x}"),
+                                        "value_address": format!("{val_addr:#x}"),
+                                        "strong": strong,
+                                        "weak": weak,
+                                        "align": vt.align,
+                                        "methods": vt.method_names,
+                                    }),
+                                });
+                            }
+                            emitted_arc = true;
+                        }
+                    }
+                    if !emitted_arc
+                        && (block.size as u64) >= vt.size
+                        && seen_kind_loc.insert(("box_dyn", location))
+                        && *counts.get("box_dyn").unwrap_or(&0) < MAX_PER_CATEGORY
+                    {
+                        *counts.entry("box_dyn").or_insert(0) += 1;
+                        out.push(StdObject {
+                            location,
+                            target: data_ptr,
+                            type_name: format!("alloc::boxed::Box<dyn {trait_lbl}>"),
+                            kind: "box_dyn".to_string(),
+                            holder: holder.clone(),
+                            value: preview_dyn_target(core, data_ptr, vt.size),
+                            len: vt.size,
+                            cap: block.size as u64,
+                            extra: serde_json::json!({
+                                "vtable": format!("{:#x}", vt.address),
+                                "align": vt.align,
+                                "methods": vt.method_names,
+                            }),
+                        });
+                    }
+                } else if core.find_mapping(data_ptr).is_some()
+                    && seen_kind_loc.insert(("ref_dyn", location))
+                    && *counts.get("ref_dyn").unwrap_or(&0) < MAX_PER_CATEGORY
+                {
+                    *counts.entry("ref_dyn").or_insert(0) += 1;
+                    out.push(StdObject {
+                        location,
+                        target: data_ptr,
+                        type_name: format!("&dyn {trait_lbl}"),
+                        kind: "ref_dyn".to_string(),
+                        holder: holder.clone(),
+                        value: preview_dyn_target(core, data_ptr, vt.size),
+                        len: vt.size,
+                        cap: vt.size,
+                        extra: serde_json::json!({
+                            "vtable": format!("{:#x}", vt.address),
+                            "align": vt.align,
+                            "methods": vt.method_names,
+                        }),
+                    });
                 }
             }
         }
     }
+
+    // Pass D: Reference wrappers around discovered String objects (`Mutex<String>`, `Arc<Mutex<String>>`)
+    for (str_idx, str_loc, holder) in pending_strings {
+        if let Some(mutex_addr) = str_loc.checked_sub(string_vec_off + mutex_data_off) {
+            if let Some(block) = find_alloc_containing(&sorted_allocs, mutex_addr) {
+                if mutex_addr == block.address.saturating_add(arc_data_off) {
+                    if let (Some(strong), Some(weak)) = (
+                        core.read_u64(block.address.saturating_add(arc_strong_off)),
+                        core.read_u64(block.address.saturating_add(arc_weak_off)),
+                    ) {
+                        if (1..(1u64 << 32)).contains(&strong)
+                            && (1..(1u64 << 32)).contains(&weak)
+                            && seen_kind_loc.insert(("arc_mutex_string", block.address))
+                        {
+                            let inner = &out[str_idx];
+                            out.push(StdObject {
+                                location: block.address,
+                                target: inner.target,
+                                type_name:
+                                    "alloc::sync::Arc<std::sync::Mutex<alloc::string::String>>"
+                                        .to_string(),
+                                kind: "arc_mutex_string".to_string(),
+                                holder,
+                                value: inner.value.clone(),
+                                len: inner.len,
+                                cap: inner.cap,
+                                extra: serde_json::json!({
+                                    "strong": strong,
+                                    "weak": weak,
+                                    "mutex_addr": format!("{mutex_addr:#x}"),
+                                }),
+                            });
+                            continue;
+                        }
+                    }
+                } else if mutex_addr == block.address
+                    && seen_kind_loc.insert(("mutex_string", mutex_addr))
+                {
+                    let inner = &out[str_idx];
+                    out.push(StdObject {
+                        location: mutex_addr,
+                        target: inner.target,
+                        type_name: "std::sync::Mutex<alloc::string::String>".to_string(),
+                        kind: "mutex_string".to_string(),
+                        holder,
+                        value: inner.value.clone(),
+                        len: inner.len,
+                        cap: inner.cap,
+                        extra: serde_json::json!({}),
+                    });
+                }
+            }
+        }
+    }
+
     out
 }
 
