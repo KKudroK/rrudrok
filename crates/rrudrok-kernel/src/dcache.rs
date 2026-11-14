@@ -1,0 +1,245 @@
+use crate::page_cache::{recover_file_bytes, FileExtent, XArrayHelper};
+use crate::processes::{is_kvaddr, resolve_dentry_path};
+use crate::slab::VfsResidualRecord;
+use anyhow::Result;
+use rrudrok_core::linux::LinuxKernel;
+use serde::Serialize;
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DcacheFileRecord {
+    pub file_id: String,
+    pub path: String,
+    pub fs_type: String,
+    pub inode_address: String,
+    pub inode_number: String,
+    pub size_bytes: i64,
+    pub cached_pages: i64,
+    pub cached_bytes: i64,
+    pub unlinked: i64,
+    pub status: String,
+    pub extents: Vec<FileExtent>,
+}
+
+pub struct DcacheScanResult {
+    pub files: Vec<DcacheFileRecord>,
+    pub residuals: Vec<VfsResidualRecord>,
+}
+
+pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
+    let sb_head_va = match kernel.symbol_va("super_blocks") {
+        Some(va) => va,
+        None => {
+            return Ok(DcacheScanResult {
+                files: Vec::new(),
+                residuals: Vec::new(),
+            })
+        }
+    };
+
+    let s_list_off = kernel
+        .isf
+        .field_offset("super_block", "s_list")
+        .unwrap_or(0);
+    let s_inodes_off = kernel
+        .isf
+        .field_offset("super_block", "s_inodes")
+        .unwrap_or(0);
+    let s_type_off = kernel.isf.field_offset("super_block", "s_type");
+    let fst_name_off = kernel
+        .isf
+        .field_offset("file_system_type", "name")
+        .unwrap_or(0);
+
+    let i_sb_list_off = kernel.isf.field_offset("inode", "i_sb_list").unwrap_or(0);
+    let i_ino_off = kernel.isf.field_offset("inode", "i_ino").unwrap_or(0);
+    let i_mode_off = kernel.isf.field_offset("inode", "i_mode");
+    let i_nlink_off = kernel.isf.field_offset("inode", "i_nlink");
+    let i_size_off = kernel.isf.field_offset("inode", "i_size").unwrap_or(0);
+    let i_mapping_off = kernel.isf.field_offset("inode", "i_mapping").unwrap_or(0);
+    let i_dentry_off = kernel.isf.field_offset("inode", "i_dentry").unwrap_or(0);
+    let d_alias_off = kernel
+        .isf
+        .nested_offset("dentry", "d_u.d_alias")
+        .or_else(|| kernel.isf.field_offset("dentry", "d_alias"))
+        .unwrap_or(0);
+    let nrpages_off = kernel
+        .isf
+        .field_offset("address_space", "nrpages")
+        .unwrap_or(0);
+
+    let xa_helper = XArrayHelper::new(kernel);
+
+    let mut files = Vec::new();
+    let mut residuals = Vec::new();
+    let mut seen_sb = HashSet::new();
+    let mut seen_inodes = HashSet::new();
+
+    let mut cur_sb_list = match kernel.layer.read_u64(sb_head_va) {
+        Ok(v) if is_kvaddr(v) => v,
+        _ => return Ok(DcacheScanResult { files, residuals }),
+    };
+
+    for _ in 0..512 {
+        if cur_sb_list == sb_head_va || !is_kvaddr(cur_sb_list) {
+            break;
+        }
+        let sb_va = cur_sb_list.wrapping_sub(s_list_off);
+        if !seen_sb.insert(sb_va) {
+            break;
+        }
+
+        let fs_type = s_type_off
+            .and_then(|o| kernel.layer.read_u64(sb_va + o).ok())
+            .filter(|&v| is_kvaddr(v))
+            .and_then(|st| kernel.layer.read_u64(st + fst_name_off).ok())
+            .filter(|&np| is_kvaddr(np))
+            .and_then(|np| kernel.layer.read_cstring(np, 64).ok())
+            .unwrap_or_default();
+
+        let inodes_head = sb_va + s_inodes_off;
+        if let Ok(mut cur_ino_list) = kernel.layer.read_u64(inodes_head) {
+            for _ in 0..16384 {
+                if cur_ino_list == inodes_head || !is_kvaddr(cur_ino_list) {
+                    break;
+                }
+                let inode_va = cur_ino_list.wrapping_sub(i_sb_list_off);
+                if !seen_inodes.insert(inode_va) {
+                    break;
+                }
+
+                let i_mode = i_mode_off
+                    .and_then(|o| kernel.layer.read_u16(inode_va + o).ok())
+                    .unwrap_or(0);
+                let is_reg = (i_mode & 0o170000) == 0o100000 || i_mode == 0;
+                if !is_reg {
+                    cur_ino_list = match kernel.layer.read_u64(cur_ino_list) {
+                        Ok(v) if is_kvaddr(v) => v,
+                        _ => break,
+                    };
+                    continue;
+                }
+
+                let i_ino = kernel.layer.read_u64(inode_va + i_ino_off).unwrap_or(0);
+                let i_nlink = i_nlink_off
+                    .and_then(|o| kernel.layer.read_u32(inode_va + o).ok())
+                    .unwrap_or(1);
+                let unlinked = if i_nlink == 0 { 1 } else { 0 };
+                let i_size = kernel.layer.read_u64(inode_va + i_size_off).unwrap_or(0) as i64;
+                let mapping_va = kernel.layer.read_u64(inode_va + i_mapping_off).unwrap_or(0);
+                let nrpages = if is_kvaddr(mapping_va) {
+                    kernel.layer.read_u64(mapping_va + nrpages_off).unwrap_or(0) as i64
+                } else {
+                    0
+                };
+
+                let dentry_first = kernel.layer.read_u64(inode_va + i_dentry_off).unwrap_or(0);
+                let mut path = if is_kvaddr(dentry_first) {
+                    let dentry_va = dentry_first.wrapping_sub(d_alias_off);
+                    resolve_dentry_path(kernel, dentry_va, None)
+                } else {
+                    String::new()
+                };
+                if path.is_empty() && unlinked == 1 && nrpages > 0 {
+                    path = format!("[unlinked_inode_{i_ino}]");
+                }
+
+                let mut cached_pages = 0i64;
+                let mut cached_bytes = 0i64;
+                let mut extents = Vec::new();
+                if is_kvaddr(mapping_va) && (nrpages > 0 || i_size > 0) && files.len() < 16384 {
+                    let walk = xa_helper.walk_mapping(kernel, mapping_va, i_size);
+                    cached_pages = walk.cached_pages;
+                    cached_bytes = walk.cached_bytes;
+                    extents = walk.extents;
+                }
+
+                let interesting_residual = unlinked == 1
+                    || path.contains("memfd:")
+                    || path.contains("/var/log/pods/")
+                    || path.contains("/dev/shm/")
+                    || ((fs_type == "tmpfs" || fs_type == "ramfs")
+                        && (nrpages > 0 || cached_pages > 0)
+                        && !path.is_empty());
+
+                if !path.is_empty() && path != "/" {
+                    let file_id = (files.len() + 1).to_string();
+                    let status = if !extents.is_empty() {
+                        "cached".to_string()
+                    } else if nrpages > 0 {
+                        "cached_metadata_only".to_string()
+                    } else {
+                        "metadata_only".to_string()
+                    };
+
+                    if interesting_residual && residuals.len() < 1024 {
+                        let preview = if !extents.is_empty() && cached_bytes > 0 {
+                            recover_file_bytes(
+                                &kernel.case,
+                                (i_size.max(0) as u64).min(2048),
+                                &extents,
+                            )
+                            .ok()
+                            .map(|b| {
+                                let printable: String = b
+                                    .iter()
+                                    .take(200)
+                                    .filter(|&&c| c.is_ascii_graphic() || c == b' ' || c == b'\n')
+                                    .map(|&c| c as char)
+                                    .collect();
+                                printable.trim().to_string()
+                            })
+                            .filter(|s| !s.is_empty())
+                        } else {
+                            None
+                        };
+                        residuals.push(VfsResidualRecord {
+                            inode_address: format!("{inode_va:#x}"),
+                            fs_kind: if fs_type.is_empty() {
+                                "superblock_inode".to_string()
+                            } else {
+                                fs_type.clone()
+                            },
+                            path: path.clone(),
+                            vfs_state: if unlinked == 1 {
+                                "unlinked".to_string()
+                            } else {
+                                "cached".to_string()
+                            },
+                            unlinked,
+                            size_bytes: Some(i_size.max(0)),
+                            cached_bytes: Some(cached_bytes),
+                            preview_text: preview,
+                        });
+                    }
+
+                    files.push(DcacheFileRecord {
+                        file_id,
+                        path,
+                        fs_type: fs_type.clone(),
+                        inode_address: format!("{inode_va:#x}"),
+                        inode_number: i_ino.to_string(),
+                        size_bytes: i_size.max(0),
+                        cached_pages,
+                        cached_bytes,
+                        unlinked,
+                        status,
+                        extents,
+                    });
+                }
+
+                cur_ino_list = match kernel.layer.read_u64(cur_ino_list) {
+                    Ok(v) if is_kvaddr(v) => v,
+                    _ => break,
+                };
+            }
+        }
+
+        cur_sb_list = match kernel.layer.read_u64(cur_sb_list) {
+            Ok(v) if is_kvaddr(v) => v,
+            _ => break,
+        };
+    }
+
+    Ok(DcacheScanResult { files, residuals })
+}

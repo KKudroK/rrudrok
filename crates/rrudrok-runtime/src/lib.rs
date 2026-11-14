@@ -1,0 +1,642 @@
+//! Runtime analysis engine: identifies Go / Rust / Native / Managed runtimes and
+//! produces unified TargetAnalysisResult outputs (`engine = "runtime"`).
+
+pub mod code_recon;
+pub mod go_rt;
+pub mod heap_glibc;
+pub mod identify;
+pub mod native_rt;
+pub mod rust_rt;
+
+use code_recon::{CodeReport, ReconstructedFunction};
+use rayon::prelude::*;
+use rrudrok_core::elf_core::{ElfCore, PodTarget};
+use rrudrok_core::elf_image::safe_text;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+pub const FEATURES: &[&str] = &["code", "objects", "goroutines", "frames", "types"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvidenceRecordItem {
+    pub record_id: String,
+    pub target_id: String,
+    pub input_id: String,
+    pub kind: String,
+    pub detail_file: Option<String>,
+    pub json_pointer: Option<String>,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TargetObservationRecord {
+    pub target_id: String,
+    pub section: String,
+    pub record_id: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeUnitRecord {
+    pub unit_id: String,
+    pub target_id: String,
+    pub input_id: String,
+    pub module_id: String,
+    pub name: String,
+    pub kind: String,
+    pub record_id: String,
+    pub start_addr: u64,
+    pub end_addr: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeRepRecord {
+    pub representation_id: String,
+    pub unit_id: String,
+    pub kind: String,
+    pub producer: String,
+    pub producer_version: String,
+    pub status: String,
+    pub record_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapturedBlobRecord {
+    pub blob_id: String,
+    pub input_id: String,
+    pub address_space: String,
+    pub start_addr: u64,
+    pub file_offset: Option<u64>,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeObjectRecord {
+    pub object_id: String,
+    pub target_id: String,
+    pub input_id: String,
+    pub address: Option<u64>,
+    pub type_name: String,
+    pub object_kind: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoroutineRowRecord {
+    pub target_id: String,
+    pub goid: String,
+    pub g_address: Option<String>,
+    pub atomicstatus: Option<i64>,
+    pub status_label: Option<String>,
+    pub waitreason: Option<String>,
+    pub top_func_name: Option<String>,
+    pub top_pc: Option<String>,
+    pub stack_lo: Option<String>,
+    pub stack_hi: Option<String>,
+    pub frame_count: i64,
+    pub detail_file: Option<String>,
+    pub json_pointer: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilityRecord {
+    pub feature: String,
+    pub status: String,
+    pub target_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeIssueRecord {
+    pub code: String,
+    pub severity: String,
+    pub target_id: String,
+    pub runtime: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TargetAnalysisResult {
+    pub target_id: String,
+    /// Must always remain "runtime" across native/rust/go/unsupported backends.
+    pub engine: String,
+    pub runtime: String,
+    pub version: Option<String>,
+    pub status: String,
+    pub records: Vec<EvidenceRecordItem>,
+    pub observations: Vec<TargetObservationRecord>,
+    pub code_units: Vec<CodeUnitRecord>,
+    pub code_reps: Vec<CodeRepRecord>,
+    pub blobs: Vec<CapturedBlobRecord>,
+    pub runtime_objects: Vec<RuntimeObjectRecord>,
+    pub goroutines: Vec<GoroutineRowRecord>,
+    pub capabilities: Vec<CapabilityRecord>,
+    pub runtime_issues: Vec<RuntimeIssueRecord>,
+}
+
+pub fn analyze_targets(targets: &[PodTarget]) -> Vec<TargetAnalysisResult> {
+    targets.par_iter().map(analyze_target).collect()
+}
+
+pub fn analyze_target(target: &PodTarget) -> TargetAnalysisResult {
+    if !target.core_path.is_file() {
+        return make_unavailable_target(target, "Target core dump missing");
+    }
+    let core = match ElfCore::open_with_mappings(&target.core_path, &target.manifest_mappings) {
+        Ok(c) => c,
+        Err(e) => {
+            return make_unavailable_target(target, &format!("Failed to parse Core ELF: {e}"))
+        }
+    };
+
+    let identity = identify::identify_runtime(&core);
+    match identity.kind.as_str() {
+        "native" => native_rt::analyze_native(target, &core, &identity),
+        "rust" => rust_rt::analyze_rust(target, &core, &identity),
+        "go" => go_rt::analyze_go(target, &core, &identity),
+        other => make_unsupported_managed(target, other, &identity),
+    }
+}
+
+fn make_unavailable_target(target: &PodTarget, msg: &str) -> TargetAnalysisResult {
+    let prefix = format!("runtime:core:{}", target.target_id);
+    let core_input_id = format!("core:{}", target.target_id);
+    let mut records = Vec::new();
+    let mut observations = Vec::new();
+    let payload = serde_json::json!({
+        "runtime": "unknown",
+        "status": "unavailable",
+        "capture_status": target.capture_status,
+        "issues": [msg],
+    });
+    make_identity_observation(
+        target,
+        &prefix,
+        &core_input_id,
+        payload,
+        "not_captured",
+        &mut records,
+        &mut observations,
+    );
+    let caps = FEATURES
+        .iter()
+        .map(|f| CapabilityRecord {
+            feature: (*f).to_string(),
+            status: "not_captured".to_string(),
+            target_id: target.target_id.clone(),
+        })
+        .collect();
+    TargetAnalysisResult {
+        target_id: target.target_id.clone(),
+        engine: "runtime".to_string(),
+        runtime: "unknown".to_string(),
+        version: None,
+        status: "unavailable".to_string(),
+        records,
+        observations,
+        code_units: Vec::new(),
+        code_reps: Vec::new(),
+        blobs: Vec::new(),
+        runtime_objects: Vec::new(),
+        goroutines: Vec::new(),
+        capabilities: caps,
+        runtime_issues: vec![RuntimeIssueRecord {
+            code: "target_unavailable".to_string(),
+            severity: "warning".to_string(),
+            target_id: target.target_id.clone(),
+            runtime: "unknown".to_string(),
+            message: msg.to_string(),
+        }],
+    }
+}
+
+fn make_unsupported_managed(
+    target: &PodTarget,
+    runtime_kind: &str,
+    identity: &identify::RuntimeIdentity,
+) -> TargetAnalysisResult {
+    let prefix = format!("runtime:core:{}", target.target_id);
+    let core_input_id = format!("core:{}", target.target_id);
+    let mut records = Vec::new();
+    let mut observations = Vec::new();
+    let msg = format!(
+        "Managed runtime '{runtime_kind}' identified; deep memory analyzer is unsupported in this release"
+    );
+    let payload = serde_json::json!({
+        "runtime": runtime_kind,
+        "version": identity.version,
+        "status": "unsupported",
+        "routing": { "status": "unsupported", "reasons": identity.basis },
+        "identification": identity,
+        "capture_status": target.capture_status,
+        "issues": [msg],
+    });
+    make_identity_observation(
+        target,
+        &prefix,
+        &core_input_id,
+        payload,
+        "unsupported",
+        &mut records,
+        &mut observations,
+    );
+    let caps = FEATURES
+        .iter()
+        .map(|f| CapabilityRecord {
+            feature: (*f).to_string(),
+            status: "unsupported".to_string(),
+            target_id: target.target_id.clone(),
+        })
+        .collect();
+    TargetAnalysisResult {
+        target_id: target.target_id.clone(),
+        engine: "runtime".to_string(),
+        runtime: runtime_kind.to_string(),
+        version: identity.version.clone(),
+        status: "unsupported".to_string(),
+        records,
+        observations,
+        code_units: Vec::new(),
+        code_reps: Vec::new(),
+        blobs: Vec::new(),
+        runtime_objects: Vec::new(),
+        goroutines: Vec::new(),
+        capabilities: caps,
+        runtime_issues: vec![RuntimeIssueRecord {
+            code: "unsupported_runtime".to_string(),
+            severity: "warning".to_string(),
+            target_id: target.target_id.clone(),
+            runtime: runtime_kind.to_string(),
+            message: msg,
+        }],
+    }
+}
+
+pub(crate) fn availability(status: &str, count: usize, issues: &[String]) -> &'static str {
+    if count > 0 {
+        return "available";
+    }
+    if issues
+        .iter()
+        .any(|i| i.contains("budget") || i.contains("limit"))
+    {
+        return "limit_reached";
+    }
+    match status {
+        "unsupported" => "unsupported",
+        "failed" => "failed",
+        "not_run" => "not_run",
+        "unavailable" => "not_captured",
+        "invalid" | "conflict" => "parse_error",
+        "partial" => "not_captured",
+        _ => "no_match",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_native_capabilities(
+    target_id: &str,
+    code_status: &str,
+    decoded_count: usize,
+    code_issues: &[String],
+    obj_status: &str,
+    obj_count: usize,
+    heap_issues: &[String],
+    state_status: &str,
+    frame_count: usize,
+    state_issues: &[String],
+    cpp_type_count: usize,
+) -> Vec<CapabilityRecord> {
+    vec![
+        CapabilityRecord {
+            feature: "code".to_string(),
+            status: availability(code_status, decoded_count, code_issues).to_string(),
+            target_id: target_id.to_string(),
+        },
+        CapabilityRecord {
+            feature: "objects".to_string(),
+            status: availability(obj_status, obj_count, heap_issues).to_string(),
+            target_id: target_id.to_string(),
+        },
+        CapabilityRecord {
+            feature: "goroutines".to_string(),
+            status: "unsupported".to_string(),
+            target_id: target_id.to_string(),
+        },
+        CapabilityRecord {
+            feature: "frames".to_string(),
+            status: availability(state_status, frame_count, state_issues).to_string(),
+            target_id: target_id.to_string(),
+        },
+        CapabilityRecord {
+            feature: "types".to_string(),
+            status: availability(obj_status, cpp_type_count, &[]).to_string(),
+            target_id: target_id.to_string(),
+        },
+    ]
+}
+
+pub(crate) fn build_warnings(
+    target_id: &str,
+    code: &str,
+    issues: &[String],
+) -> Vec<RuntimeIssueRecord> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for msg in issues.iter().take(64) {
+        if seen.insert(msg) {
+            out.push(RuntimeIssueRecord {
+                code: code.to_string(),
+                severity: "warning".to_string(),
+                target_id: target_id.to_string(),
+                runtime: "runtime".to_string(),
+                message: safe_text(msg),
+            });
+        }
+    }
+    out
+}
+
+pub(crate) fn make_identity_observation(
+    target: &PodTarget,
+    prefix: &str,
+    core_input_id: &str,
+    payload: serde_json::Value,
+    obs_status: &str,
+    records: &mut Vec<EvidenceRecordItem>,
+    observations: &mut Vec<TargetObservationRecord>,
+) {
+    let rec_id = format!("{prefix}:identity");
+    records.push(EvidenceRecordItem {
+        record_id: rec_id.clone(),
+        target_id: target.target_id.clone(),
+        input_id: core_input_id.to_string(),
+        kind: "identity".to_string(),
+        detail_file: Some("metadata.json".to_string()),
+        json_pointer: Some(String::new()),
+        payload,
+    });
+    observations.push(TargetObservationRecord {
+        target_id: target.target_id.clone(),
+        section: "identity".to_string(),
+        record_id: rec_id,
+        status: obs_status.to_string(),
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_code_records(
+    target: &PodTarget,
+    prefix: &str,
+    core_input_id: &str,
+    fn_record_kind: &str,
+    producer: &str,
+    producer_version: &str,
+    code: &CodeReport,
+    records: &mut Vec<EvidenceRecordItem>,
+    code_units: &mut Vec<CodeUnitRecord>,
+    code_reps: &mut Vec<CodeRepRecord>,
+    blobs: &mut Vec<CapturedBlobRecord>,
+) {
+    for (idx, f) in code.functions.iter().enumerate() {
+        emit_one_function(
+            target,
+            prefix,
+            core_input_id,
+            fn_record_kind,
+            producer,
+            producer_version,
+            idx,
+            f,
+            records,
+            code_units,
+            code_reps,
+            blobs,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_one_function(
+    target: &PodTarget,
+    prefix: &str,
+    core_input_id: &str,
+    fn_record_kind: &str,
+    producer: &str,
+    producer_version: &str,
+    idx: usize,
+    f: &ReconstructedFunction,
+    records: &mut Vec<EvidenceRecordItem>,
+    code_units: &mut Vec<CodeUnitRecord>,
+    code_reps: &mut Vec<CodeRepRecord>,
+    blobs: &mut Vec<CapturedBlobRecord>,
+) {
+    let unit_id = format!("{prefix}:function:{:x}", f.start);
+    let source = format!("/functions/{idx}");
+    let pseudo_rendered = f
+        .pseudocode
+        .as_ref()
+        .map(|p| p.mode != "machine_listing")
+        .unwrap_or(false);
+    let status = if f.complete && pseudo_rendered {
+        "complete"
+    } else {
+        "partial"
+    };
+
+    let fn_payload = serde_json::json!({
+        "function": {
+            "name": f.name,
+            "display_name": f.display_name,
+            "name_source": f.name_source,
+            "entry_pc": format!("{:#x}", f.start),
+            "end": format!("{:#x}", f.end),
+            "module": f.module,
+            "module_path": f.module_path,
+            "boundary": f.boundary,
+            "reasons": f.reasons,
+        },
+        "instruction_count": f.instructions.len(),
+        "processing_complete": !f.instructions.is_empty() && f.gaps.is_empty(),
+        "structured_complete": pseudo_rendered,
+        "cfg_closed": f.cfg_closed,
+        "call_count": f.calls.len(),
+        "issues": f.issues,
+        "gaps": f.gaps,
+        "execution_history": false,
+        "original_source": false,
+    });
+    records.push(EvidenceRecordItem {
+        record_id: unit_id.clone(),
+        target_id: target.target_id.clone(),
+        input_id: core_input_id.to_string(),
+        kind: fn_record_kind.to_string(),
+        detail_file: Some("code-reconstruction.json".to_string()),
+        json_pointer: Some(source.clone()),
+        payload: fn_payload,
+    });
+    code_units.push(CodeUnitRecord {
+        unit_id: unit_id.clone(),
+        target_id: target.target_id.clone(),
+        input_id: core_input_id.to_string(),
+        module_id: f.module.clone().unwrap_or_else(|| "?".to_string()),
+        name: f.display_name.clone(),
+        kind: "function".to_string(),
+        record_id: unit_id.clone(),
+        start_addr: f.start,
+        end_addr: f.end,
+    });
+
+    if !f.instructions.is_empty() {
+        let dis_id = format!("{unit_id}:disassembly:00000000");
+        records.push(EvidenceRecordItem {
+            record_id: dis_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            kind: "disassembly".to_string(),
+            detail_file: Some("code-reconstruction.json".to_string()),
+            json_pointer: Some(source.clone()),
+            payload: serde_json::json!({
+                "text": f.disassembly_text,
+                "instructions": f.instructions,
+                "execution_history": false,
+            }),
+        });
+        code_reps.push(CodeRepRecord {
+            representation_id: dis_id.clone(),
+            unit_id: unit_id.clone(),
+            kind: "disassembly".to_string(),
+            producer: producer.to_string(),
+            producer_version: producer_version.to_string(),
+            status: status.to_string(),
+            record_id: dis_id,
+        });
+
+        let cfg_id = format!("{unit_id}:control_flow:00000000");
+        records.push(EvidenceRecordItem {
+            record_id: cfg_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            kind: "control_flow".to_string(),
+            detail_file: Some("code-reconstruction.json".to_string()),
+            json_pointer: Some(source.clone()),
+            payload: serde_json::json!({
+                "blocks": f.blocks,
+                "edges": f.edges,
+                "calls": f.calls,
+                "cfg_closed": f.cfg_closed,
+                "execution_history": false,
+            }),
+        });
+        code_reps.push(CodeRepRecord {
+            representation_id: cfg_id.clone(),
+            unit_id: unit_id.clone(),
+            kind: "control_flow".to_string(),
+            producer: producer.to_string(),
+            producer_version: producer_version.to_string(),
+            status: status.to_string(),
+            record_id: cfg_id,
+        });
+    }
+
+    if let Some(ref pseudo) = f.pseudocode {
+        let pid = format!("{unit_id}:pseudocode:00000000");
+        records.push(EvidenceRecordItem {
+            record_id: pid.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            kind: "pseudocode".to_string(),
+            detail_file: Some("code-reconstruction.json".to_string()),
+            json_pointer: Some(source.clone()),
+            payload: serde_json::json!({
+                "text": pseudo.text,
+                "line_map": pseudo.line_map,
+                "mode": pseudo.mode,
+                "status": { "complete": pseudo.complete, "issues": pseudo.issues },
+                "literals": f.literals,
+                "original_source": false,
+                "generated_names": true,
+                "executable_source": false,
+                "execution_history": false,
+            }),
+        });
+        code_reps.push(CodeRepRecord {
+            representation_id: pid.clone(),
+            unit_id: unit_id.clone(),
+            kind: "pseudocode".to_string(),
+            producer: producer.to_string(),
+            producer_version: producer_version.to_string(),
+            status: status.to_string(),
+            record_id: pid,
+        });
+    }
+
+    const BLOB_CHUNK: usize = 1024 * 1024;
+    for (frag_num, (va, file_off, data)) in f.fragments.iter().enumerate() {
+        for (chunk_i, chunk) in data.chunks(BLOB_CHUNK).enumerate() {
+            let offset = chunk_i * BLOB_CHUNK;
+            let bid = format!("{unit_id}:bytes:{frag_num}:{offset}");
+            blobs.push(CapturedBlobRecord {
+                blob_id: bid.clone(),
+                input_id: core_input_id.to_string(),
+                address_space: "process_virtual".to_string(),
+                start_addr: va + offset as u64,
+                file_offset: file_off.map(|fo| fo + offset as u64),
+                data: chunk.to_vec(),
+            });
+            records.push(EvidenceRecordItem {
+                record_id: bid.clone(),
+                target_id: target.target_id.clone(),
+                input_id: core_input_id.to_string(),
+                kind: "machine_code".to_string(),
+                detail_file: Some("code-reconstruction.json".to_string()),
+                json_pointer: Some(source.clone()),
+                payload: serde_json::json!({ "blob_ids": [bid] }),
+            });
+            code_reps.push(CodeRepRecord {
+                representation_id: bid.clone(),
+                unit_id: unit_id.clone(),
+                kind: "machine_code".to_string(),
+                producer: producer.to_string(),
+                producer_version: producer_version.to_string(),
+                status: "captured".to_string(),
+                record_id: bid,
+            });
+        }
+    }
+}
+
+pub(crate) fn syscalls_name(nr: i64) -> String {
+    match nr {
+        0 => "read",
+        1 => "write",
+        3 => "close",
+        7 => "poll",
+        17 => "pread64",
+        18 => "pwrite64",
+        19 => "readv",
+        20 => "writev",
+        23 => "select",
+        34 => "pause",
+        35 => "nanosleep",
+        42 => "connect",
+        43 => "accept",
+        44 => "sendto",
+        45 => "recvfrom",
+        46 => "sendmsg",
+        47 => "recvmsg",
+        56 => "clone",
+        61 => "wait4",
+        202 => "futex",
+        230 => "clock_nanosleep",
+        232 => "epoll_wait",
+        247 => "waitid",
+        270 => "pselect6",
+        271 => "ppoll",
+        281 => "epoll_pwait",
+        288 => "accept4",
+        435 => "clone3",
+        441 => "epoll_pwait2",
+        _ => return format!("syscall#{nr}"),
+    }
+    .to_string()
+}
