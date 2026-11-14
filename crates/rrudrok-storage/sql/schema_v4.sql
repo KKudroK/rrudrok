@@ -401,3 +401,131 @@ CREATE TABLE carved_artifacts (
  detail_json TEXT
 );
 CREATE INDEX idx_carved_pod ON carved_artifacts(pod_uid, kind);
+
+-- Schema v4 v0.3.0 semantic extensions: container drift, secret lineage, plaintext sessions, cross-layer chains.
+CREATE TABLE container_drift_files (
+ drift_id TEXT PRIMARY KEY,
+ node_name TEXT NOT NULL,
+ pod_uid TEXT,
+ pod_name TEXT,
+ pod_namespace TEXT,
+ container_id TEXT,
+ host_pid INTEGER,
+ comm TEXT,
+ drift_kind TEXT NOT NULL,
+ backing_source TEXT NOT NULL,
+ path TEXT NOT NULL,
+ file_id TEXT,
+ inode_address TEXT,
+ unlinked INTEGER NOT NULL DEFAULT 0,
+ is_executable INTEGER NOT NULL DEFAULT 0,
+ elf_classification TEXT,
+ size_bytes INTEGER,
+ recovered_bytes INTEGER,
+ sha256 TEXT,
+ reconstructed_unit_count INTEGER NOT NULL DEFAULT 0,
+ preview_text TEXT,
+ basis_json TEXT
+);
+CREATE INDEX idx_drift_pod ON container_drift_files(pod_uid, drift_kind);
+
+CREATE TABLE secret_lineage (
+ secret_id TEXT PRIMARY KEY,
+ secret_kind TEXT NOT NULL,
+ key_or_label TEXT NOT NULL,
+ sha256_prefix TEXT NOT NULL,
+ raw_value TEXT,
+ jwt_issuer TEXT,
+ jwt_namespace TEXT,
+ jwt_service_account TEXT,
+ jwt_pod_name TEXT,
+ jwt_pod_uid TEXT,
+ jwt_exp INTEGER,
+ origin_node TEXT,
+ origin_pod_uid TEXT,
+ origin_pod_name TEXT,
+ origin_source TEXT,
+ sighting_count INTEGER NOT NULL DEFAULT 0,
+ cross_pod_spread INTEGER NOT NULL DEFAULT 0,
+ cross_node_spread INTEGER NOT NULL DEFAULT 0,
+ basis_json TEXT
+);
+
+CREATE TABLE secret_sightings (
+ id INTEGER PRIMARY KEY,
+ secret_id TEXT NOT NULL REFERENCES secret_lineage(secret_id),
+ node_name TEXT NOT NULL,
+ pod_uid TEXT,
+ pod_name TEXT,
+ pod_namespace TEXT,
+ host_pid INTEGER,
+ comm TEXT,
+ location_kind TEXT NOT NULL,
+ address_or_path TEXT,
+ is_origin_pod INTEGER NOT NULL DEFAULT 0,
+ context_preview TEXT
+);
+CREATE INDEX idx_secret_sightings_pod ON secret_sightings(pod_uid, secret_id);
+
+CREATE TABLE session_buffers (
+ session_id TEXT PRIMARY KEY,
+ node_name TEXT NOT NULL,
+ pod_uid TEXT,
+ pod_name TEXT,
+ pod_namespace TEXT,
+ process_key TEXT,
+ target_id TEXT,
+ host_pid INTEGER,
+ comm TEXT,
+ protocol TEXT NOT NULL,
+ direction TEXT,
+ source_kind TEXT NOT NULL,
+ fd INTEGER,
+ sock_address TEXT,
+ local_endpoint TEXT,
+ remote_endpoint TEXT,
+ peer_node TEXT,
+ peer_pod_uid TEXT,
+ peer_pod_name TEXT,
+ method_or_status TEXT,
+ path_or_uri TEXT,
+ host_header TEXT,
+ correlation_ids_json TEXT,
+ byte_length INTEGER NOT NULL DEFAULT 0,
+ address_or_offset TEXT,
+ preview_utf8 TEXT,
+ preview_hex TEXT,
+ basis_json TEXT
+);
+CREATE INDEX idx_session_pod ON session_buffers(pod_uid, protocol);
+
+CREATE TABLE cross_layer_chains (
+ chain_id TEXT PRIMARY KEY,
+ scope TEXT NOT NULL,
+ chain_kind TEXT NOT NULL,
+ src_node TEXT,
+ src_pod_uid TEXT,
+ src_pod_name TEXT,
+ src_pod_state TEXT,
+ src_pid INTEGER,
+ src_comm TEXT,
+ src_runtime_actor TEXT,
+ src_fd INTEGER,
+ src_endpoint TEXT,
+ service_vip TEXT,
+ dst_node TEXT,
+ dst_pod_uid TEXT,
+ dst_pod_name TEXT,
+ dst_pod_state TEXT,
+ dst_pid INTEGER,
+ dst_comm TEXT,
+ dst_runtime_actor TEXT,
+ dst_fd INTEGER,
+ dst_endpoint TEXT,
+ data_artifacts_json TEXT,
+ correlation_ids_json TEXT,
+ payload_summary TEXT,
+ confidence TEXT NOT NULL,
+ basis_json TEXT
+);
+CREATE INDEX idx_chains_pods ON cross_layer_chains(src_pod_uid, dst_pod_uid);

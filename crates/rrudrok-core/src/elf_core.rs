@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
-use memmap2::{Mmap, MmapOptions};
-use serde::Deserialize;
+use memmap2::{Mmap, MmapMut, MmapOptions};
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -78,6 +78,141 @@ impl MappingInfo {
 
     pub fn is_executable(&self) -> bool {
         self.flags & 1 != 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "classification", rename_all = "snake_case")]
+pub enum ElfByteClassification {
+    ValidElf64X86_64 {
+        e_type: u16,
+        e_entry: u64,
+        phnum: u16,
+        shnum: u16,
+    },
+    ElfMagicPayloadOnly {
+        reason: String,
+        printable_runs: Vec<String>,
+    },
+    NonElf,
+}
+
+fn extract_printable_runs_simple(data: &[u8], min_len: usize, limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, &b) in data.iter().enumerate() {
+        let printable = (0x20..=0x7e).contains(&b);
+        match (start, printable) {
+            (None, true) => start = Some(i),
+            (Some(s), false) => {
+                if i - s >= min_len {
+                    let s_str = String::from_utf8_lossy(&data[s..i]).trim().to_string();
+                    if !s_str.is_empty() && !out.contains(&s_str) {
+                        out.push(s_str);
+                        if out.len() >= limit {
+                            return out;
+                        }
+                    }
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        if data.len() - s >= min_len && out.len() < limit {
+            let s_str = String::from_utf8_lossy(&data[s..]).trim().to_string();
+            if !s_str.is_empty() && !out.contains(&s_str) {
+                out.push(s_str);
+            }
+        }
+    }
+    out
+}
+
+/// Strictly validate raw bytes as ELF64 x86-64 vs header-spoofed `\x7fELF` payload vs non-ELF.
+pub fn inspect_elf_bytes(data: &[u8]) -> ElfByteClassification {
+    if data.len() < 4 || &data[0..4] != b"\x7fELF" {
+        return ElfByteClassification::NonElf;
+    }
+    let runs = extract_printable_runs_simple(data, 6, 16);
+    if data.len() < 64 {
+        return ElfByteClassification::ElfMagicPayloadOnly {
+            reason: format!("truncated ELF header ({} < 64 bytes)", data.len()),
+            printable_runs: runs,
+        };
+    }
+    if data[4] != 2 || data[5] != 1 {
+        return ElfByteClassification::ElfMagicPayloadOnly {
+            reason: format!(
+                "non-ELF64 little-endian header (class={}, data={})",
+                data[4], data[5]
+            ),
+            printable_runs: runs,
+        };
+    }
+    let e_type = u16::from_le_bytes(data[16..18].try_into().unwrap());
+    let e_machine = u16::from_le_bytes(data[18..20].try_into().unwrap());
+    let e_entry = u64::from_le_bytes(data[24..32].try_into().unwrap());
+    let e_phoff = u64::from_le_bytes(data[32..40].try_into().unwrap());
+    let e_phentsize = u16::from_le_bytes(data[54..56].try_into().unwrap());
+    let e_phnum = u16::from_le_bytes(data[56..58].try_into().unwrap());
+    let e_shnum = u16::from_le_bytes(data[60..62].try_into().unwrap());
+
+    if !matches!(e_type, 2..=4) || e_machine != 62 {
+        return ElfByteClassification::ElfMagicPayloadOnly {
+            reason: format!(
+                "invalid ELF64 x86-64 type/machine (e_type={e_type}, e_machine={e_machine})"
+            ),
+            printable_runs: runs,
+        };
+    }
+    if e_phentsize < 56 || !(1..=128).contains(&e_phnum) {
+        return ElfByteClassification::ElfMagicPayloadOnly {
+            reason: format!(
+                "invalid program header geometry (phentsize={e_phentsize}, phnum={e_phnum})"
+            ),
+            printable_runs: runs,
+        };
+    }
+    let Some(ph_end) = e_phoff.checked_add((e_phnum as u64).saturating_mul(e_phentsize as u64))
+    else {
+        return ElfByteClassification::ElfMagicPayloadOnly {
+            reason: "program header table offset overflow".to_string(),
+            printable_runs: runs,
+        };
+    };
+    if ph_end > data.len() as u64 {
+        return ElfByteClassification::ElfMagicPayloadOnly {
+            reason: format!(
+                "program header table past buffer end ({ph_end} > {})",
+                data.len()
+            ),
+            printable_runs: runs,
+        };
+    }
+    let mut has_load = false;
+    for i in 0..e_phnum as usize {
+        let off = e_phoff as usize + i * e_phentsize as usize;
+        let p_type = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+        let p_offset = u64::from_le_bytes(data[off + 8..off + 16].try_into().unwrap());
+        let p_filesz = u64::from_le_bytes(data[off + 32..off + 40].try_into().unwrap());
+        if p_type == 1 && p_filesz > 0 && p_offset < data.len() as u64 {
+            has_load = true;
+            break;
+        }
+    }
+    if !has_load {
+        return ElfByteClassification::ElfMagicPayloadOnly {
+            reason: "no readable PT_LOAD segment inside recovered bytes".to_string(),
+            printable_runs: runs,
+        };
+    }
+    ElfByteClassification::ValidElf64X86_64 {
+        e_type,
+        e_entry,
+        phnum: e_phnum,
+        shnum: e_shnum,
     }
 }
 
@@ -171,6 +306,137 @@ impl ElfCore {
             segments,
             prstatus,
             prpsinfo,
+            mapped_files,
+            mappings,
+            auxv,
+        })
+    }
+
+    /// Build a synthetic in-memory `ElfCore` view from recovered ELF64 executable/shared-object
+    /// image bytes (e.g., from kernel page cache `memfd:` or unlinked open files).
+    pub fn from_elf_image_bytes(virtual_path: PathBuf, data: &[u8]) -> Result<Self> {
+        let (e_type, e_entry, phnum) = match inspect_elf_bytes(data) {
+            ElfByteClassification::ValidElf64X86_64 {
+                e_type,
+                e_entry,
+                phnum,
+                ..
+            } => (e_type, e_entry, phnum),
+            ElfByteClassification::ElfMagicPayloadOnly { reason, .. } => {
+                bail!(
+                    "ELF header payload only ({reason}): {}",
+                    virtual_path.display()
+                )
+            }
+            ElfByteClassification::NonElf => {
+                bail!("Not an ELF64 image: {}", virtual_path.display())
+            }
+        };
+        if e_type == 4 {
+            bail!(
+                "Expected ET_EXEC or ET_DYN ELF image, got ET_CORE: {}",
+                virtual_path.display()
+            );
+        }
+
+        let e_phoff = read_u64_le(data, 32)? as usize;
+        let e_phentsize = read_u16_le(data, 54)? as usize;
+
+        let mut raw_loads = Vec::new();
+        let mut min_vaddr = u64::MAX;
+        for i in 0..phnum as usize {
+            let off = e_phoff + i * e_phentsize;
+            let p_type = read_u32_le(data, off)?;
+            let p_flags = read_u32_le(data, off + 4)?;
+            let p_offset = read_u64_le(data, off + 8)?;
+            let p_vaddr = read_u64_le(data, off + 16)?;
+            let p_filesz = read_u64_le(data, off + 32)?;
+            let p_memsz = read_u64_le(data, off + 40)?;
+            if p_type == 1 && p_filesz > 0 && p_offset < data.len() as u64 {
+                let avail_filesz = p_filesz.min((data.len() as u64).saturating_sub(p_offset));
+                min_vaddr = min_vaddr.min(p_vaddr);
+                raw_loads.push((
+                    p_offset,
+                    p_vaddr,
+                    avail_filesz,
+                    p_memsz.max(avail_filesz),
+                    p_flags,
+                ));
+            }
+        }
+        if raw_loads.is_empty() || min_vaddr == u64::MAX {
+            bail!("ELF image contains no usable PT_LOAD segments");
+        }
+
+        let pie_bias = if e_type == 3 && min_vaddr < 0x10_0000 {
+            0x40_0000u64
+        } else {
+            0u64
+        };
+        let path_str = virtual_path.to_string_lossy().replace('\\', "/");
+        let path_norm = if path_str.starts_with('/') {
+            path_str
+        } else {
+            format!("/{path_str}")
+        };
+
+        let mut segments = Vec::with_capacity(raw_loads.len());
+        let mut mapped_files = Vec::with_capacity(raw_loads.len());
+        let mut phdr_vaddr = None;
+        for (p_offset, p_vaddr, p_filesz, p_memsz, p_flags) in raw_loads {
+            let va = p_vaddr.wrapping_add(pie_bias);
+            if (e_phoff as u64) >= p_offset && (e_phoff as u64) < p_offset + p_filesz {
+                phdr_vaddr = Some(va + (e_phoff as u64 - p_offset));
+            }
+            segments.push(PtLoadSegment {
+                p_offset,
+                p_vaddr: va,
+                p_filesz,
+                p_memsz,
+                p_flags,
+            });
+            mapped_files.push(MappedFileEntry {
+                start: va,
+                end: va.saturating_add(p_memsz),
+                file_offset: p_offset,
+                path: path_norm.clone(),
+            });
+        }
+        segments.sort_by_key(|s| s.p_vaddr);
+        mapped_files.sort_by_key(|m| m.start);
+
+        let mut auxv = Vec::new();
+        if let Some(phva) = phdr_vaddr {
+            auxv.push((3, phva));
+            auxv.push((4, e_phentsize as u64));
+            auxv.push((5, phnum as u64));
+        }
+        if e_entry != 0 {
+            let entry_va = if e_type == 3 && e_entry < 0x10_0000 {
+                e_entry.wrapping_add(pie_bias)
+            } else {
+                e_entry
+            };
+            auxv.push((9, entry_va));
+        }
+
+        let mut anon = MmapMut::map_anon(data.len().max(1))
+            .context("Failed to allocate anonymous buffer for recovered ELF image")?;
+        if !data.is_empty() {
+            anon[..data.len()].copy_from_slice(data);
+        }
+        let map = anon
+            .make_read_only()
+            .context("Failed to seal recovered ELF memory buffer")?;
+        let prstatus = Vec::new();
+        let mappings = Self::build_mappings(&segments, &mapped_files, &prstatus, &auxv, &[]);
+
+        Ok(Self {
+            path: virtual_path,
+            map,
+            segments,
+            prstatus,
+            prpsinfo: None,
             mapped_files,
             mappings,
             auxv,

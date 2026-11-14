@@ -509,6 +509,7 @@ pub fn analyze_rust(
             "rust_analysis_incomplete",
             &unique_issues,
         ),
+        core_scan: None,
     }
 }
 

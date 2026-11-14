@@ -1131,6 +1131,34 @@ fn build_semantic_summary(type_name: &str, kind: &str, val: &Value) -> Option<St
                         return Some(format!("{method} {host}{uri}").trim().to_string());
                     }
                 }
+                if type_name.ends_with("poll.FD") {
+                    let sysfd = obj.get("Sysfd").and_then(|v| v.as_i64());
+                    let is_file = obj.get("IsStream").and_then(|v| v.as_bool());
+                    if let Some(fd) = sysfd {
+                        return Some(format!(
+                            "Sysfd={fd}{}",
+                            is_file
+                                .map(|s| format!(", IsStream={s}"))
+                                .unwrap_or_default()
+                        ));
+                    }
+                }
+                if type_name.ends_with("os.file") || type_name.ends_with("os.File") {
+                    let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    if !name.is_empty() {
+                        return Some(format!("name=\"{name}\""));
+                    }
+                }
+                if type_name.ends_with("tls.Conn") {
+                    let serv = obj.get("serverName").and_then(|v| v.as_str()).unwrap_or("");
+                    let hs = obj.get("isClient").and_then(|v| v.as_bool());
+                    if !serv.is_empty() || hs.is_some() {
+                        return Some(format!(
+                            "tls.Conn serverName=\"{serv}\" isClient={}",
+                            hs.map(|b| b.to_string()).unwrap_or_else(|| "?".to_string())
+                        ));
+                    }
+                }
                 let mut pairs = Vec::new();
                 for (k, v) in obj.iter().take(4) {
                     let s = match v {
@@ -1177,12 +1205,25 @@ fn build_semantic_summary(type_name: &str, kind: &str, val: &Value) -> Option<St
     }
 }
 
+fn is_interesting_handle_internal_type(name: &str) -> bool {
+    name == "internal/poll.FD"
+        || name == "*internal/poll.FD"
+        || name == "internal/poll.pollDesc"
+        || name == "internal/nettrace.Trace"
+}
+
 fn is_interesting_root_type(ty: &AbiTypeInfo) -> bool {
     if matches!(
         ty.kind,
         KIND_STRUCT | KIND_MAP | KIND_CHAN | KIND_PTR | KIND_SLICE
     ) {
-        return !ty.name.starts_with("runtime.itab") && !ty.name.starts_with("internal/");
+        if ty.name.starts_with("runtime.itab") {
+            return false;
+        }
+        if ty.name.starts_with("internal/") && !is_interesting_handle_internal_type(&ty.name) {
+            return false;
+        }
+        return true;
     }
     false
 }
@@ -1463,9 +1504,10 @@ impl DecodeCollector {
         if self.is_full() {
             return false;
         }
-        let is_noise = type_name.starts_with("runtime.")
+        let is_noise = (type_name.starts_with("runtime.")
             || type_name.starts_with("reflect.")
-            || type_name.starts_with("internal/");
+            || type_name.starts_with("internal/"))
+            && !is_interesting_handle_internal_type(type_name);
         !(is_noise && self.runtime_count >= 400)
     }
 
@@ -1473,9 +1515,10 @@ impl DecodeCollector {
         if !self.can_accept(&obj.type_name) {
             return false;
         }
-        let is_noise = obj.type_name.starts_with("runtime.")
+        let is_noise = (obj.type_name.starts_with("runtime.")
             || obj.type_name.starts_with("reflect.")
-            || obj.type_name.starts_with("internal/");
+            || obj.type_name.starts_with("internal/"))
+            && !is_interesting_handle_internal_type(&obj.type_name);
         if is_noise {
             self.runtime_count += 1;
         }

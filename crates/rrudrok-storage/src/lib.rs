@@ -1,6 +1,9 @@
 //! Storage, multi-node cluster orchestration, Schema v4/v2 queries, and file recovery.
 
 pub mod cluster;
+pub(crate) mod cross_layer;
+pub(crate) mod drift;
+pub(crate) mod lineage;
 pub mod net;
 pub mod pod_inventory;
 pub mod reader;
@@ -12,7 +15,11 @@ pub use cluster::{
     ClusterWriteSummary, ConntrackRow, CorrelatedRelation, NodeInputSpec, NodeNetworkEvidence,
     NodeRunSummary, PodRow, SocketRow, TimewaitRow,
 };
-pub use reader::{AnalysisReader, BetweenView, PodCaseView, QueryFilter, SummaryView};
+pub use reader::{
+    is_runtime_boilerplate_object, AnalysisReader, BetweenView, ChainView, DriftFileView,
+    PodCaseView, QueryFilter, SecretLineageView, SecretSightingView, SessionBufferView,
+    SummaryView,
+};
 pub use recovery::{save_file, SaveFileResult};
 pub use writer::{
     new_run_id, resolve_isf_for_kernel, write_analysis_outputs, SingleNodeWriteSummary, WriteParams,

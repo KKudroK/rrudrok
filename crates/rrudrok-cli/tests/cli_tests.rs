@@ -102,3 +102,19 @@ fn workspace_sources_use_neutral_forensic_terminology() {
         }
     }
 }
+
+#[test]
+fn show_help_lists_v030_semantic_subcommands() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["show", "--help"])
+        .output()
+        .expect("run rrudrok show --help");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    for sub in ["chains", "secrets", "sessions", "drift", "--all"] {
+        assert!(
+            text.contains(sub),
+            "expected `{sub}` in `rrudrok show --help`, got:\n{text}"
+        );
+    }
+}

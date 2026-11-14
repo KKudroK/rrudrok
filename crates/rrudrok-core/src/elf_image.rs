@@ -103,6 +103,10 @@ impl ElfAnalysisContext {
             }
             // 3. Scan PLT stubs inside executable ranges targeting known GOT slots
             scan_plt_stubs(core, img, &got_slots, &mut symbols_by_addr);
+            // 4. For recovered ELF file images, read section `.symtab`/`.strtab` if present in buffer
+            if core.prstatus.is_empty() {
+                parse_section_symtab(core, img, &mut symbols_by_addr, &mut fn_set);
+            }
         }
 
         // Fill symbol names into fn_set ranges
@@ -581,6 +585,90 @@ fn fix_dyn_ptr(val: u64, img: &LoadedImage) -> u64 {
         val
     } else {
         (val as i64).wrapping_add(img.load_bias) as u64
+    }
+}
+
+fn parse_section_symtab(
+    core: &ElfCore,
+    img: &LoadedImage,
+    symbols: &mut BTreeMap<u64, SymbolInfo>,
+    fn_set: &mut HashMap<(u64, u64), (String, String)>,
+) {
+    if core.map.len() < 64 || &core.map[0..4] != b"\x7fELF" {
+        return;
+    }
+    let e_shoff = u64::from_le_bytes(core.map[40..48].try_into().unwrap()) as usize;
+    let e_shentsize = u16::from_le_bytes(core.map[58..60].try_into().unwrap()) as usize;
+    let e_shnum = u16::from_le_bytes(core.map[60..62].try_into().unwrap()) as usize;
+    if e_shoff == 0 || e_shentsize < 64 || e_shnum == 0 || e_shnum > 256 {
+        return;
+    }
+    let Some(sh_end) = e_shoff.checked_add(e_shnum.saturating_mul(e_shentsize)) else {
+        return;
+    };
+    if sh_end > core.map.len() {
+        return;
+    }
+    for i in 0..e_shnum {
+        let off = e_shoff + i * e_shentsize;
+        let sh_type = u32::from_le_bytes(core.map[off + 4..off + 8].try_into().unwrap());
+        if sh_type != 2 {
+            // SHT_SYMTAB
+            continue;
+        }
+        let sym_off = u64::from_le_bytes(core.map[off + 24..off + 32].try_into().unwrap()) as usize;
+        let sym_sz = u64::from_le_bytes(core.map[off + 32..off + 40].try_into().unwrap()) as usize;
+        let sh_link = u32::from_le_bytes(core.map[off + 40..off + 44].try_into().unwrap()) as usize;
+        let sym_entsz =
+            u64::from_le_bytes(core.map[off + 56..off + 64].try_into().unwrap()) as usize;
+        if sym_entsz < 24 || sym_off.saturating_add(sym_sz) > core.map.len() || sh_link >= e_shnum {
+            continue;
+        }
+        let str_sh = e_shoff + sh_link * e_shentsize;
+        let str_off =
+            u64::from_le_bytes(core.map[str_sh + 24..str_sh + 32].try_into().unwrap()) as usize;
+        let str_sz =
+            u64::from_le_bytes(core.map[str_sh + 32..str_sh + 40].try_into().unwrap()) as usize;
+        if str_off.saturating_add(str_sz) > core.map.len() {
+            continue;
+        }
+        let strtab = &core.map[str_off..str_off + str_sz];
+        let count = (sym_sz / sym_entsz).min(65536);
+        for s_idx in 0..count {
+            let so = sym_off + s_idx * sym_entsz;
+            let st_name = u32::from_le_bytes(core.map[so..so + 4].try_into().unwrap()) as usize;
+            let st_info = core.map[so + 4];
+            let st_shndx = u16::from_le_bytes(core.map[so + 6..so + 8].try_into().unwrap());
+            let st_value = u64::from_le_bytes(core.map[so + 8..so + 16].try_into().unwrap());
+            let st_size = u64::from_le_bytes(core.map[so + 16..so + 24].try_into().unwrap());
+            let st_type = st_info & 0xf;
+            if st_shndx == 0 || st_value == 0 || st_type != 2 || st_name >= strtab.len() {
+                continue;
+            }
+            let nul = strtab[st_name..]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(strtab.len() - st_name);
+            let raw_name = String::from_utf8_lossy(&strtab[st_name..st_name + nul]).into_owned();
+            if raw_name.is_empty() {
+                continue;
+            }
+            let clean_name = demangle_symbol(&raw_name);
+            let addr = fix_dyn_ptr(st_value, img);
+            symbols.entry(addr).or_insert_with(|| SymbolInfo {
+                addr,
+                size: st_size,
+                raw_name,
+                name: clean_name.clone(),
+                image_path: img.path.clone(),
+                is_plt: false,
+            });
+            if st_size >= 4 && !clean_name.is_empty() {
+                fn_set
+                    .entry((addr, addr + st_size))
+                    .or_insert_with(|| (clean_name, img.path.clone()));
+            }
+        }
     }
 }
 

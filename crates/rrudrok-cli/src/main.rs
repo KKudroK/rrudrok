@@ -7,12 +7,12 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use read_mem::{execute_read_memory, ReadMemoryArgs};
 use render::{
-    render_artifacts, render_between, render_cases, render_cluster_analyze, render_code,
-    render_diagnostics, render_fds, render_files, render_find, render_goroutines,
-    render_memory_reads, render_net, render_nodes, render_objects, render_pod_case, render_pods,
-    render_printk, render_process_detail, render_processes, render_read_memory, render_save_file,
-    render_single_analyze, render_slab, render_summary, render_threads, render_timeline,
-    render_vfs, Colorizer,
+    render_artifacts, render_between, render_cases, render_chains, render_cluster_analyze,
+    render_code, render_diagnostics, render_drift, render_fds, render_files, render_find,
+    render_goroutines, render_memory_reads, render_net, render_nodes, render_objects,
+    render_pod_case, render_pods, render_printk, render_process_detail, render_processes,
+    render_read_memory, render_save_file, render_secrets, render_sessions, render_single_analyze,
+    render_slab, render_summary, render_threads, render_timeline, render_vfs, Colorizer,
 };
 use rrudrok_core::capture::DumpCase;
 use rrudrok_core::elf_core::load_pod_manifest_detailed;
@@ -177,28 +177,56 @@ enum ShowView {
     Nodes,
     /// Reconstructed Kubernetes pod inventory
     Pods,
-    /// Full Section 01-08 forensic case dossier for a single pod (UID, name, or namespace/name)
+    /// Full Section 01-12 forensic case dossier for a single pod (UID, name, or namespace/name)
     Pod {
         selector: String,
         #[arg(
             long = "section",
             value_delimiter = ',',
-            help = "Comma-separated case sections to show (01..08 or boundary,slab,tree,tty,runtime,net,vfs,gaps)"
+            help = "Comma-separated case sections to show (01..12 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift)"
         )]
         sections: Vec<String>,
     },
-    /// Section 01-08 forensic case dossiers across pods
+    /// Section 01-12 forensic case dossiers across pods
     Cases {
         #[arg(
             long = "section",
             value_delimiter = ',',
-            help = "Comma-separated case sections to show (01..08 or boundary,slab,tree,tty,runtime,net,vfs,gaps)"
+            help = "Comma-separated case sections to show (01..12 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift)"
         )]
         sections: Vec<String>,
     },
     /// Cross-node and intra-node pod communication relations + NO_CROSS_LINK summary
     #[command(visible_alias = "relations")]
     Between,
+    /// Cross-layer semantic evidence chains (runtime -> FD -> socket/conntrack -> peer / dead-pod RAM)
+    #[command(visible_alias = "chain")]
+    Chains { query: Option<String> },
+    /// Recovered ServiceAccount JWTs and environment/KV secret lineage across pods and nodes
+    #[command(visible_alias = "lineage")]
+    Secrets { query: Option<String> },
+    /// Plaintext HTTP and wire request/response session buffers with correlation IDs
+    Sessions { query: Option<String> },
+    /// Post-start container filesystem drift, memfd/unlinked executables, and kernel ELF64 reconstructions
+    Drift {
+        #[arg(help = "Drift ID, file_id, or VFS path filter (used directly or with --save-to)")]
+        selector: Option<String>,
+        #[arg(
+            long = "file-id",
+            help = "Explicit file_id when extracting via --save-to"
+        )]
+        file_id: Option<String>,
+        #[arg(
+            long = "save-to",
+            help = "Extract cached extents for a drift file into this directory without zero-padding"
+        )]
+        save_to: Option<PathBuf>,
+        #[arg(
+            long = "kernel-dump",
+            help = "Optional override path to original KernelDump directory"
+        )]
+        kernel_dump: Option<PathBuf>,
+    },
     /// Live and core_only processes (optionally rendered as --tree)
     Processes {
         #[arg(long, help = "Render PPID -> PID hierarchy tree")]
@@ -526,6 +554,30 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
         return Ok(());
     }
 
+    if let Some(ShowView::Drift {
+        selector,
+        file_id,
+        save_to: Some(save_dir),
+        kernel_dump,
+    }) = &cmd.view
+    {
+        let fid = file_id
+            .as_deref()
+            .or(selector.as_deref())
+            .context("--save-to requires <DRIFT_OR_FILE_ID_OR_PATH> or --file-id <ID>")?;
+        let reader = AnalysisReader::open(out_dir)?;
+        let (target_out_dir, raw_fid) = reader
+            .resolve_drift_file_target(fid)
+            .unwrap_or_else(|_| (out_dir.to_path_buf(), fid.to_string()));
+        let res = save_file(&target_out_dir, &raw_fid, save_dir, kernel_dump.as_deref())?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        } else {
+            render_save_file(&res, col);
+        }
+        return Ok(());
+    }
+
     let reader = AnalysisReader::open(out_dir)?;
     let view = cmd.view.as_ref().unwrap_or(&ShowView::Summary);
     match view {
@@ -575,6 +627,57 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
                 render_between(&data, col);
+            }
+        }
+        ShowView::Chains { query } => {
+            let f = QueryFilter {
+                query: query.clone(),
+                ..base_filter
+            };
+            let data = reader.chains(&f)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render_chains(&data, col);
+            }
+        }
+        ShowView::Secrets { query } => {
+            let f = QueryFilter {
+                query: query.clone(),
+                ..base_filter
+            };
+            let data = reader.secrets(&f)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render_secrets(&data, col);
+            }
+        }
+        ShowView::Sessions { query } => {
+            let f = QueryFilter {
+                query: query.clone(),
+                ..base_filter
+            };
+            let data = reader.sessions(&f)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render_sessions(&data, col);
+            }
+        }
+        ShowView::Drift {
+            selector, file_id, ..
+        } => {
+            let q = file_id.clone().or_else(|| selector.clone());
+            let f = QueryFilter {
+                query: q,
+                ..base_filter
+            };
+            let data = reader.drift(&f)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render_drift(&data, col);
             }
         }
         ShowView::Processes { tree } => {
@@ -693,7 +796,12 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
-                render_objects(&data, col);
+                let hidden = if !f.all && f.query.is_none() {
+                    reader.count_filtered_boilerplate_objects(&f).unwrap_or(0)
+                } else {
+                    0
+                };
+                render_objects(&data, hidden, col);
             }
         }
         ShowView::Timeline => {

@@ -56,7 +56,7 @@ pub struct SingleNodeWriteSummary {
     pub error_count: usize,
 }
 
-struct JsonlPackWriter {
+pub(crate) struct JsonlPackWriter {
     rel_path: String,
     writer: BufWriter<File>,
     file_hasher: Sha256,
@@ -81,7 +81,7 @@ impl JsonlPackWriter {
         })
     }
 
-    fn append_value(&mut self, value: &Value) -> Result<(u64, u64, String)> {
+    pub(crate) fn append_value(&mut self, value: &Value) -> Result<(u64, u64, String)> {
         let json_bytes = serde_json::to_vec(value)?;
         self.append_raw_line(&json_bytes)
     }
@@ -106,7 +106,7 @@ impl JsonlPackWriter {
     }
 }
 
-struct BinPackWriter {
+pub(crate) struct BinPackWriter {
     rel_path: String,
     writer: BufWriter<File>,
     file_hasher: Sha256,
@@ -129,7 +129,7 @@ impl BinPackWriter {
         })
     }
 
-    fn append_bytes(&mut self, data: &[u8]) -> Result<(u64, u64, String)> {
+    pub(crate) fn append_bytes(&mut self, data: &[u8]) -> Result<(u64, u64, String)> {
         let off = self.offset;
         let len = data.len() as u64;
         let item_sha = hex::encode(Sha256::digest(data));
@@ -1973,6 +1973,28 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
         &p.kernel_report.network.socket_payloads,
     )?;
     derive_intra_node_relations(&tx, &node_name, cap_started_utc.as_deref())?;
+
+    // 14. Container drift, runtime handles, session buffers, secret lineage, and cross-layer semantic chains
+    crate::drift::populate_container_drift(
+        &tx,
+        &node_name,
+        p.kernel_report,
+        &mut details_pack,
+        &mut blob_pack,
+        &mut record_count,
+        &mut inserted_records,
+    )?;
+    crate::cross_layer::populate_handles_and_sessions(
+        &tx,
+        &node_name,
+        p.runtime_results,
+        &target_input_ids,
+        &mut details_pack,
+        &mut record_count,
+        &mut inserted_records,
+    )?;
+    crate::lineage::populate_secret_lineage(&tx, &node_name, p.kernel_report, p.runtime_results)?;
+    crate::cross_layer::populate_cross_layer_chains(&tx, &node_name)?;
 
     // Flush pack writers and register every artifact in `artifacts`
     let (details_rel, details_sz, details_sha) = details_pack.finish()?;

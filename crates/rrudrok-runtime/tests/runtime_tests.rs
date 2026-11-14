@@ -899,3 +899,212 @@ fn pseudocode_lifter_materializes_deep_straight_line_arithmetic_without_oom() {
         pseudo.text.len()
     );
 }
+
+#[test]
+fn inspect_elf_bytes_and_reconstruct_elf_image_handle_valid_vs_spoofed() {
+    use rrudrok_core::elf_core::{inspect_elf_bytes, ElfByteClassification};
+    use rrudrok_runtime::reconstruct_elf_image_bytes;
+
+    // 1. Plain non-ELF and spoofed ELF magic payloads
+    assert_eq!(
+        inspect_elf_bytes(b"hello world"),
+        ElfByteClassification::NonElf
+    );
+    match inspect_elf_bytes(b"\x7fELF\n#!/bin/sh\necho payload_only_test\n") {
+        ElfByteClassification::ElfMagicPayloadOnly { printable_runs, .. } => {
+            assert!(
+                printable_runs
+                    .iter()
+                    .any(|r| r.contains("payload_only_test")),
+                "expected printable run extraction from spoofed ELF bytes"
+            );
+        }
+        other => panic!("expected ElfMagicPayloadOnly, got {other:?}"),
+    }
+
+    // 2. Minimal valid ELF64 ET_EXEC x86-64 image with PT_LOAD + .symtab + .strtab
+    let mut img = vec![0u8; 512];
+    let text_off = 0x80usize;
+    let text_vaddr = 0x400_080u64;
+    // x86-64: push rbp; mov rbp, rsp; mov eax, 42; pop rbp; ret
+    let code = [
+        0x55u8, 0x48, 0x89, 0xe5, 0xb8, 0x2a, 0x00, 0x00, 0x00, 0x5d, 0xc3,
+    ];
+    img[text_off..text_off + code.len()].copy_from_slice(&code);
+
+    let strtab_off = 0xa0usize;
+    let strtab = b"\0drift_entry\0";
+    img[strtab_off..strtab_off + strtab.len()].copy_from_slice(strtab);
+
+    let symtab_off = 0xc0usize;
+    // Elf64_Sym[0] (24B null) + Elf64_Sym[1] (`drift_entry`, STT_FUNC=2, st_shndx=1)
+    let sym1 = symtab_off + 24;
+    img[sym1..sym1 + 4].copy_from_slice(&1u32.to_le_bytes()); // st_name
+    img[sym1 + 4] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
+    img[sym1 + 6..sym1 + 8].copy_from_slice(&1u16.to_le_bytes()); // st_shndx
+    img[sym1 + 8..sym1 + 16].copy_from_slice(&text_vaddr.to_le_bytes()); // st_value
+    img[sym1 + 16..sym1 + 24].copy_from_slice(&(code.len() as u64).to_le_bytes()); // st_size
+
+    // 3 Section headers at offset 0x100: [0] SHT_NULL, [1] SHT_STRTAB, [2] SHT_SYMTAB
+    let shoff = 0x100usize;
+    // [1] SHT_STRTAB (sh_type=3)
+    let sh1 = shoff + 64;
+    img[sh1 + 4..sh1 + 8].copy_from_slice(&3u32.to_le_bytes());
+    img[sh1 + 24..sh1 + 32].copy_from_slice(&(strtab_off as u64).to_le_bytes());
+    img[sh1 + 32..sh1 + 40].copy_from_slice(&(strtab.len() as u64).to_le_bytes());
+    // [2] SHT_SYMTAB (sh_type=2, sh_link=1, sh_entsize=24)
+    let sh2 = shoff + 128;
+    img[sh2 + 4..sh2 + 8].copy_from_slice(&2u32.to_le_bytes());
+    img[sh2 + 24..sh2 + 32].copy_from_slice(&(symtab_off as u64).to_le_bytes());
+    img[sh2 + 32..sh2 + 40].copy_from_slice(&(48u64).to_le_bytes());
+    img[sh2 + 40..sh2 + 44].copy_from_slice(&1u32.to_le_bytes());
+    img[sh2 + 56..sh2 + 64].copy_from_slice(&24u64.to_le_bytes());
+
+    // Program header at 64 (56 bytes): PT_LOAD covering [0..0x200] -> vaddr 0x400_000
+    let phoff = 64usize;
+    img[phoff..phoff + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    img[phoff + 4..phoff + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    img[phoff + 8..phoff + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+    img[phoff + 16..phoff + 24].copy_from_slice(&0x400_000u64.to_le_bytes()); // p_vaddr
+    let img_len = img.len() as u64;
+    img[phoff + 32..phoff + 40].copy_from_slice(&img_len.to_le_bytes()); // p_filesz
+    img[phoff + 40..phoff + 48].copy_from_slice(&img_len.to_le_bytes()); // p_memsz
+
+    // ELF64 header
+    img[0..4].copy_from_slice(b"\x7fELF");
+    img[4] = 2; // ELFCLASS64
+    img[5] = 1; // ELFDATA2LSB
+    img[6] = 1; // EV_CURRENT
+    img[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    img[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    img[20..24].copy_from_slice(&1u32.to_le_bytes());
+    img[24..32].copy_from_slice(&text_vaddr.to_le_bytes()); // e_entry
+    img[32..40].copy_from_slice(&(phoff as u64).to_le_bytes()); // e_phoff
+    img[40..48].copy_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
+    img[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    img[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    img[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    img[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    img[60..62].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+
+    match inspect_elf_bytes(&img) {
+        ElfByteClassification::ValidElf64X86_64 {
+            e_type,
+            e_entry,
+            phnum,
+            shnum,
+        } => {
+            assert_eq!(e_type, 2);
+            assert_eq!(e_entry, text_vaddr);
+            assert_eq!(phnum, 1);
+            assert_eq!(shnum, 3);
+        }
+        other => panic!("expected ValidElf64X86_64, got {other:?}"),
+    }
+
+    let recon =
+        reconstruct_elf_image_bytes("lime:primary", "kernel_drift:test1", "/tmp/drift_bin", &img)
+            .unwrap()
+            .expect("expected ELF reconstruction output");
+    assert_eq!(recon.engine, "kernel_elf");
+    assert!(
+        !recon.code_units.is_empty(),
+        "expected at least 1 code unit from .symtab fallback"
+    );
+    assert!(
+        recon
+            .code_units
+            .iter()
+            .any(|u| u.name.contains("drift_entry")),
+        "expected `drift_entry` unit from .symtab fallback, got {:?}",
+        recon.code_units.iter().map(|u| &u.name).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn core_scan_decodes_k8s_jwt_and_filters_http_printf_templates() {
+    use rrudrok_runtime::core_scan::{scan_elf_core_generic, try_decode_jwt};
+
+    // URL-safe base64 header {"alg":"RS256"} -> eyJhbGciOiJSUzI1NiJ9
+    // Claims: {"iss":"kubernetes/serviceaccount","kubernetes.io":{"namespace":"prod","pod":{"name":"web-1","uid":"uid-abc"},"serviceaccount":{"name":"api-sa"}},"exp":1900000000}
+    // {"alg":"RS256"} = e y J h b G c i O i J S U z I 1 N i J 9
+    // Let's encode cleanly using standard base64url alphabet manually:
+    fn b64url(raw: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut s = String::new();
+        for chunk in raw.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            s.push(T[((n >> 18) & 63) as usize] as char);
+            s.push(T[((n >> 12) & 63) as usize] as char);
+            if chunk.len() > 1 {
+                s.push(T[((n >> 6) & 63) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                s.push(T[(n & 63) as usize] as char);
+            }
+        }
+        s
+    }
+
+    let hdr = b64url(br#"{"alg":"RS256"}"#);
+    let pay = b64url(
+        br#"{"iss":"kubernetes/serviceaccount","kubernetes.io":{"namespace":"prod","pod":{"name":"web-1","uid":"uid-abc"},"serviceaccount":{"name":"api-sa"}},"exp":1900000000}"#,
+    );
+    let jwt = format!("{hdr}.{pay}.sigbytes123456");
+
+    let decoded = try_decode_jwt(&jwt, "unit_test", Some(0x5000), "[anon]")
+        .expect("expected JWT claims decode");
+    assert_eq!(decoded.k8s_namespace.as_deref(), Some("prod"));
+    assert_eq!(decoded.k8s_pod_name.as_deref(), Some("web-1"));
+    assert_eq!(decoded.k8s_pod_uid.as_deref(), Some("uid-abc"));
+    assert_eq!(decoded.k8s_serviceaccount.as_deref(), Some("api-sa"));
+    assert_eq!(decoded.exp, Some(1900000000));
+
+    let mut rw_data = Vec::new();
+    rw_data.extend_from_slice(b"POST /collect HTTP/1.1\r\nHost: 10.244.2.9:8080\r\nX-Request-ID: EXPLOIT-REQ-001\r\n\r\n{\"ok\":true}\0");
+    rw_data.extend_from_slice(b"POST %s HTTP/1.1\r\nHost: %s\r\n\0");
+    rw_data.extend_from_slice(
+        format!("Bearer {jwt}\0API_TOKEN=supersecret123\0API_TOKEN=%s\0").as_bytes(),
+    );
+
+    let core_bytes = build_synthetic_elf_core(&[SegSpec {
+        vaddr: 0x600_000,
+        flags: 6, // PF_R | PF_W
+        path: "[heap]",
+        data: rw_data,
+    }]);
+    let td = TempDir::new("core_scan_http_jwt");
+    let core_path = td.path.join("scan.core");
+    fs::write(&core_path, &core_bytes).unwrap();
+    let core = ElfCore::open(&core_path).unwrap();
+
+    let scan = scan_elf_core_generic(&core);
+    assert!(
+        scan.jwts
+            .iter()
+            .any(|j| j.k8s_serviceaccount.as_deref() == Some("api-sa")),
+        "expected K8s SA JWT in generic scan"
+    );
+    assert!(
+        scan.session_hits.iter().any(|h| {
+            h.method_or_status.as_deref() == Some("POST")
+                && h.path_or_uri.as_deref() == Some("/collect")
+                && h.correlation_ids.contains(&"EXPLOIT-REQ-001".to_string())
+        }),
+        "expected real HTTP POST /collect hit with EXPLOIT-REQ-001"
+    );
+    assert!(
+        !scan
+            .session_hits
+            .iter()
+            .any(|h| h.preview_utf8.contains("POST %s")),
+        "printf HTTP template must be filtered out"
+    );
+    assert!(
+        !scan.secret_kvs.iter().any(|kv| kv.value == "%s"),
+        "printf format secret template must be filtered out"
+    );
+}

@@ -382,6 +382,7 @@ pub fn analyze_go(
         goroutines: goroutines_rows,
         capabilities,
         runtime_issues: crate::build_warnings(&target.target_id, "go_analysis_incomplete", &issues),
+        core_scan: None,
     }
 }
 
@@ -442,6 +443,7 @@ fn build_unsupported_go(
             runtime: "go".to_string(),
             message: msg,
         }],
+        core_scan: None,
     }
 }
 

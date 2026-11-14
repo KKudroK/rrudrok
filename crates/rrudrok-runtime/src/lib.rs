@@ -2,6 +2,7 @@
 //! produces unified TargetAnalysisResult outputs (`engine = "runtime"`).
 
 pub mod code_recon;
+pub mod core_scan;
 pub mod go_objects;
 pub mod go_rt;
 pub mod heap_glibc;
@@ -132,6 +133,8 @@ pub struct TargetAnalysisResult {
     pub goroutines: Vec<GoroutineRowRecord>,
     pub capabilities: Vec<CapabilityRecord>,
     pub runtime_issues: Vec<RuntimeIssueRecord>,
+    #[serde(default)]
+    pub core_scan: Option<core_scan::CoreGenericScan>,
 }
 
 pub fn analyze_targets(targets: &[PodTarget]) -> Vec<TargetAnalysisResult> {
@@ -149,13 +152,99 @@ pub fn analyze_target(target: &PodTarget) -> TargetAnalysisResult {
         }
     };
 
+    let core_scan = Some(core_scan::scan_elf_core_generic(&core));
     let identity = identify::identify_runtime(&core);
-    match identity.kind.as_str() {
+    let mut res = match identity.kind.as_str() {
         "native" => native_rt::analyze_native(target, &core, &identity),
         "rust" => rust_rt::analyze_rust(target, &core, &identity),
         "go" => go_rt::analyze_go(target, &core, &identity),
         other => make_unsupported_managed(target, other, &identity),
+    };
+    res.core_scan = core_scan;
+    res
+}
+
+/// Reconstruct functions, CFG, disassembly, and pseudocode directly from kernel-recovered ELF64 bytes
+/// (e.g., `memfd:` or unlinked cached files in `memory.lime`).
+pub fn reconstruct_elf_image_bytes(
+    input_id: &str,
+    target_id: &str,
+    module_path: &str,
+    bytes: &[u8],
+) -> anyhow::Result<Option<TargetAnalysisResult>> {
+    use rrudrok_core::elf_core::{inspect_elf_bytes, ElfByteClassification};
+    let e_entry = match inspect_elf_bytes(bytes) {
+        ElfByteClassification::ValidElf64X86_64 { e_entry, .. } => e_entry,
+        _ => return Ok(None),
+    };
+    let vpath = std::path::PathBuf::from(module_path);
+    let core = ElfCore::from_elf_image_bytes(vpath.clone(), bytes)?;
+    let mut ctx = rrudrok_core::elf_image::ElfAnalysisContext::build(&core);
+    code_recon::discover_eh_less_functions(&core, &mut ctx);
+    let mut seeds = Vec::new();
+    if let Some(at_entry) = core.auxv_value(9) {
+        seeds.push(at_entry);
+    } else if e_entry != 0 {
+        seeds.push(e_entry);
     }
+    let code = code_recon::reconstruct_code(&core, &ctx, false, &seeds);
+    let prefix = format!("kernel:elf:{target_id}");
+    let dummy_target = PodTarget {
+        target_id: target_id.to_string(),
+        host_pid: 0,
+        starttime_ticks: 0,
+        pod_uid: None,
+        pod_name: None,
+        pod_namespace: None,
+        container_id: None,
+        container_name: None,
+        cgroup: None,
+        executable: Some(module_path.to_string()),
+        args: Vec::new(),
+        capture_status: "kernel_pagecache".to_string(),
+        core_sha256: None,
+        begin_ns: None,
+        end_ns: None,
+        core_path: vpath,
+        manifest_path: std::path::PathBuf::new(),
+        manifest_mappings: Vec::new(),
+    };
+
+    let mut records = Vec::new();
+    let mut code_units = Vec::new();
+    let mut code_reps = Vec::new();
+    let mut blobs = Vec::new();
+    make_code_records(
+        &dummy_target,
+        &prefix,
+        input_id,
+        "kernel_recovered_elf_function",
+        "kernel_elf_reconstructor",
+        "0.1.0",
+        &code,
+        &mut records,
+        &mut code_units,
+        &mut code_reps,
+        &mut blobs,
+    );
+
+    Ok(Some(TargetAnalysisResult {
+        target_id: target_id.to_string(),
+        engine: "kernel_elf".to_string(),
+        runtime: "elf64".to_string(),
+        version: None,
+        status: code.status,
+        records,
+        observations: Vec::new(),
+        code_units,
+        code_reps,
+        blobs,
+        runtime_objects: Vec::new(),
+        goroutines: Vec::new(),
+        capabilities: Vec::new(),
+        runtime_issues: Vec::new(),
+        core_scan: None,
+    }))
 }
 
 fn make_unavailable_target(target: &PodTarget, msg: &str) -> TargetAnalysisResult {
@@ -207,6 +296,7 @@ fn make_unavailable_target(target: &PodTarget, msg: &str) -> TargetAnalysisResul
             runtime: "unknown".to_string(),
             message: msg.to_string(),
         }],
+        core_scan: None,
     }
 }
 
@@ -269,6 +359,7 @@ fn make_unsupported_managed(
             runtime: runtime_kind.to_string(),
             message: msg,
         }],
+        core_scan: None,
     }
 }
 

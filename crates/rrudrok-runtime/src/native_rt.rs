@@ -498,6 +498,7 @@ fn build_native_result(
             "native_analysis_incomplete",
             &unique_issues,
         ),
+        core_scan: None,
     }
 }
 

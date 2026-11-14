@@ -2,10 +2,11 @@
 
 use rrudrok_core::elf_image::safe_text;
 use rrudrok_storage::reader::{
-    ArtifactsView, BetweenView, CaseProcessEntry, CodeUnitView, DcacheFileView, DiagnosticView,
-    FdView, FindView, GoroutinesView, MemoryReadArtifactView, NetView, NodeView, PodCaseView,
-    PodDetailView, PodView, PrintkView, ProcessDetailView, ProcessView, RuntimeObjectView,
-    SlabDecayEntry, SlabView, SummaryView, ThreadsView, TimelineEntry, VfsView,
+    ArtifactsView, BetweenView, CaseProcessEntry, ChainView, CodeUnitView, DcacheFileView,
+    DiagnosticView, DriftFileView, FdView, FindView, GoroutinesView, MemoryReadArtifactView,
+    NetView, NodeView, PodCaseView, PodDetailView, PodView, PrintkView, ProcessDetailView,
+    ProcessView, RuntimeObjectView, SecretLineageView, SessionBufferView, SlabDecayEntry, SlabView,
+    SummaryView, ThreadsView, TimelineEntry, VfsView,
 };
 use rrudrok_storage::{ClusterWriteSummary, SaveFileResult, SingleNodeWriteSummary};
 use serde_json::Value;
@@ -338,6 +339,10 @@ pub fn render_summary(v: &SummaryView, col: &Colorizer) {
     println!(
         "  goroutines={}  code_units={}  runtime_objects={}  horizontal_relations={}  diagnostics={}",
         c.goroutines, c.code_units, c.runtime_objects, c.horizontal_relations, c.diagnostics
+    );
+    println!(
+        "  chains={}  secrets={}  sessions={}  drift_files={} (reconstructed_elfs={})",
+        c.cross_layer_chains, c.secrets, c.session_buffers, c.drift_files, c.reconstructed_elfs
     );
     if !v.engines.is_empty() {
         println!();
@@ -869,6 +874,15 @@ pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
                 ))
             );
         }
+        if v.filtered_boilerplate_objects > 0 {
+            println!(
+                "  {}",
+                col.dim(&format!(
+                    "... +{} runtime stdlib boilerplate objects filtered by default (use `show objects --all` to inspect)",
+                    v.filtered_boilerplate_objects
+                ))
+            );
+        }
     }
 
     if section_enabled(sections, "06", &["net", "network", "peer", "between"]) {
@@ -991,6 +1005,42 @@ pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
                     gap.message
                 );
             }
+        }
+    }
+
+    if section_enabled(sections, "09", &["chains", "chain", "cross_layer"]) {
+        section_header("09", "Cross-Layer Semantic Evidence Chains", col);
+        if v.chains.is_empty() {
+            println!("  (no cross-layer chains linked to this pod)");
+        } else {
+            render_chain_lines(&v.chains, 20, col);
+        }
+    }
+
+    if section_enabled(sections, "10", &["secrets", "secret", "lineage", "jwt"]) {
+        section_header("10", "Secret & ServiceAccount JWT Lineage", col);
+        if v.secrets.is_empty() {
+            println!("  (no unmasked secrets or ServiceAccount JWTs linked to this pod)");
+        } else {
+            render_secret_lines(&v.secrets, 20, col);
+        }
+    }
+
+    if section_enabled(sections, "11", &["sessions", "session", "http", "wire"]) {
+        section_header("11", "Plaintext Session Buffers (HTTP / Wire)", col);
+        if v.sessions.is_empty() {
+            println!("  (no plaintext session buffers matched this pod)");
+        } else {
+            render_session_lines(&v.sessions, 20, col);
+        }
+    }
+
+    if section_enabled(sections, "12", &["drift", "elf", "container_drift"]) {
+        section_header("12", "Container Drift & Kernel ELF Reconstruction", col);
+        if v.drift_files.is_empty() {
+            println!("  (no post-start container drift files matched this pod)");
+        } else {
+            render_drift_lines(&v.drift_files, 20, col);
         }
     }
 }
@@ -1685,7 +1735,7 @@ pub fn render_code(units: &[CodeUnitView], col: &Colorizer) {
     );
 }
 
-pub fn render_objects(objs: &[RuntimeObjectView], col: &Colorizer) {
+pub fn render_objects(objs: &[RuntimeObjectView], hidden_boilerplate: usize, col: &Colorizer) {
     let rows: Vec<Vec<String>> = objs
         .iter()
         .map(|o| {
@@ -1704,6 +1754,334 @@ pub fn render_objects(objs: &[RuntimeObjectView], col: &Colorizer) {
         &rows,
         col,
     );
+    if hidden_boilerplate > 0 {
+        println!(
+            "  {}",
+            col.dim(&format!(
+                "... +{hidden_boilerplate} runtime stdlib boilerplate objects hidden by default (pass --all to include)"
+            ))
+        );
+    }
+}
+
+fn format_chain_side(c: &ChainView, is_dst: bool) -> String {
+    let (node, pod, state, pid, comm, actor, fd, endpoint) = if is_dst {
+        (
+            c.dst_node.as_deref(),
+            c.dst_pod_name.as_deref().or(c.dst_pod_uid.as_deref()),
+            c.dst_pod_state.as_deref(),
+            c.dst_pid,
+            c.dst_comm.as_deref(),
+            c.dst_runtime_actor.as_deref(),
+            c.dst_fd,
+            c.dst_endpoint.as_deref(),
+        )
+    } else {
+        (
+            c.src_node.as_deref(),
+            c.src_pod_name.as_deref().or(c.src_pod_uid.as_deref()),
+            c.src_pod_state.as_deref(),
+            c.src_pid,
+            c.src_comm.as_deref(),
+            c.src_runtime_actor.as_deref(),
+            c.src_fd,
+            c.src_endpoint.as_deref(),
+        )
+    };
+    let n = node.unwrap_or("-");
+    let p = pod.unwrap_or("-");
+    let proc_lbl = match (pid, comm) {
+        (Some(id), Some(cm)) => format!("{cm}({id})"),
+        (Some(id), None) => format!("pid={id}"),
+        (None, Some(cm)) => cm.to_string(),
+        _ => "-".to_string(),
+    };
+    let mut parts = vec![format!("{n}/{p}")];
+    if let Some(st) = state {
+        parts.push(format!("[{st}]"));
+    }
+    if proc_lbl != "-" {
+        parts.push(proc_lbl);
+    }
+    if let Some(a) = actor {
+        parts.push(format!("actor={}", truncate_display(a, 42)));
+    }
+    if let Some(f) = fd {
+        parts.push(format!("fd={f}"));
+    }
+    if let Some(ep) = endpoint {
+        parts.push(ep.to_string());
+    }
+    parts.join(" ")
+}
+
+fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
+    for c in chains.iter().take(limit) {
+        let src = format_chain_side(c, false);
+        let dst = format_chain_side(c, true);
+        let vip = c
+            .service_vip
+            .as_deref()
+            .map(|v| format!(" --[vip:{v}]--> "))
+            .unwrap_or_else(|| " ---> ".to_string());
+        println!(
+            "  [{} | {} | {}] {src}{vip}{dst}",
+            col.magenta(&c.scope),
+            col.cyan(&c.chain_kind),
+            col.badge(&c.confidence),
+        );
+        if !c.correlation_ids.is_empty() {
+            println!("    correlation_ids : {}", c.correlation_ids.join(", "));
+        }
+        if !c.data_artifacts.is_empty() {
+            println!(
+                "    data_artifacts  : {}",
+                truncate_display(&c.data_artifacts.join("; "), 140)
+            );
+        }
+        if let Some(ref ps) = c.payload_summary {
+            println!("    payload_summary : {}", truncate_display(ps, 140));
+        }
+    }
+    if chains.len() > limit {
+        println!(
+            "  {}",
+            col.dim(&format!(
+                "... +{} more chains (use --all)",
+                chains.len() - limit
+            ))
+        );
+    }
+}
+
+pub fn render_chains(chains: &[ChainView], col: &Colorizer) {
+    if chains.is_empty() {
+        println!("(no cross-layer chains found)");
+        return;
+    }
+    println!(
+        "{} ({} chains)",
+        col.bold("Cross-Layer Evidence Chains"),
+        chains.len()
+    );
+    render_chain_lines(chains, chains.len(), col);
+}
+
+fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colorizer) {
+    for s in secrets.iter().take(limit) {
+        let mut flags = Vec::new();
+        if s.cross_pod_spread {
+            flags.push(col.yellow("CROSS_POD_SPREAD"));
+        }
+        if s.cross_node_spread {
+            flags.push(col.red("CROSS_NODE_SPREAD"));
+        }
+        let flag_str = if flags.is_empty() {
+            col.green("LOCAL")
+        } else {
+            flags.join(" ")
+        };
+        println!(
+            "  [{} | sha256:{} | sightings={}] {}  origin={}/{}  {}",
+            col.cyan(&s.secret_kind),
+            s.sha256_prefix,
+            s.sighting_count,
+            col.bold(&s.key_or_label),
+            s.origin_node.as_deref().unwrap_or("-"),
+            s.origin_pod_name
+                .as_deref()
+                .or(s.origin_pod_uid.as_deref())
+                .unwrap_or("-"),
+            flag_str,
+        );
+        if let (Some(ns), Some(sa)) = (s.jwt_namespace.as_deref(), s.jwt_service_account.as_deref())
+        {
+            println!(
+                "    jwt_claims      : sa={ns}/{sa}  pod={}  exp={:?}  iss={}",
+                s.jwt_pod_name.as_deref().unwrap_or("-"),
+                s.jwt_exp,
+                s.jwt_issuer.as_deref().unwrap_or("-"),
+            );
+        }
+        if let Some(ref raw) = s.raw_value {
+            println!("    raw_value       : {raw}");
+        }
+        for sg in s.sightings.iter().take(8) {
+            let role = if sg.is_origin_pod {
+                col.green("ORIGIN")
+            } else {
+                col.yellow("PEER_COPY")
+            };
+            println!(
+                "    sighting [{role}] node={} pod={} pid={:?} comm={} loc={} addr={}",
+                sg.node_name,
+                sg.pod_name
+                    .as_deref()
+                    .or(sg.pod_uid.as_deref())
+                    .unwrap_or("-"),
+                sg.host_pid,
+                sg.comm.as_deref().unwrap_or("-"),
+                sg.location_kind,
+                sg.address_or_path.as_deref().unwrap_or("-"),
+            );
+        }
+    }
+    if secrets.len() > limit {
+        println!(
+            "  {}",
+            col.dim(&format!(
+                "... +{} more secrets (use --all)",
+                secrets.len() - limit
+            ))
+        );
+    }
+}
+
+pub fn render_secrets(secrets: &[SecretLineageView], col: &Colorizer) {
+    if secrets.is_empty() {
+        println!("(no secrets or ServiceAccount JWT lineage records found)");
+        return;
+    }
+    println!(
+        "{} ({} secrets)",
+        col.bold("Secret & ServiceAccount JWT Lineage"),
+        secrets.len()
+    );
+    render_secret_lines(secrets, secrets.len(), col);
+}
+
+fn render_session_lines(sessions: &[SessionBufferView], limit: usize, col: &Colorizer) {
+    for s in sessions.iter().take(limit) {
+        let ep = format!(
+            "{} -> {}",
+            s.local_endpoint.as_deref().unwrap_or("-"),
+            s.remote_endpoint.as_deref().unwrap_or("-")
+        );
+        let peer = match (s.peer_node.as_deref(), s.peer_pod_name.as_deref()) {
+            (Some(pn), Some(pp)) => format!("peer={pn}/{pp}"),
+            (None, Some(pp)) => format!("peer={pp}"),
+            _ => String::new(),
+        };
+        println!(
+            "  [{} | {} | {}B] {}/{} pid={:?} comm={} {} {} {}",
+            col.cyan(&s.protocol),
+            s.direction.as_deref().unwrap_or("-"),
+            s.byte_length,
+            s.node_name,
+            s.pod_name
+                .as_deref()
+                .or(s.pod_uid.as_deref())
+                .unwrap_or("-"),
+            s.host_pid,
+            s.comm.as_deref().unwrap_or("-"),
+            ep,
+            peer,
+            s.fd.map(|f| format!("fd={f}")).unwrap_or_default(),
+        );
+        if s.method_or_status.is_some() || s.path_or_uri.is_some() || s.host_header.is_some() {
+            println!(
+                "    http            : {} {} (Host={})",
+                s.method_or_status.as_deref().unwrap_or("-"),
+                s.path_or_uri.as_deref().unwrap_or("-"),
+                s.host_header.as_deref().unwrap_or("-"),
+            );
+        }
+        if !s.correlation_ids.is_empty() {
+            println!("    correlation_ids : {}", s.correlation_ids.join(", "));
+        }
+        if let Some(ref prev) = s.preview_utf8 {
+            println!("    preview         : {}", truncate_display(prev, 160));
+        }
+    }
+    if sessions.len() > limit {
+        println!(
+            "  {}",
+            col.dim(&format!(
+                "... +{} more session buffers (use --all)",
+                sessions.len() - limit
+            ))
+        );
+    }
+}
+
+pub fn render_sessions(sessions: &[SessionBufferView], col: &Colorizer) {
+    if sessions.is_empty() {
+        println!("(no plaintext session buffers found)");
+        return;
+    }
+    println!(
+        "{} ({} session buffers)",
+        col.bold("Plaintext Session Buffers"),
+        sessions.len()
+    );
+    render_session_lines(sessions, sessions.len(), col);
+}
+
+fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
+    let rows: Vec<Vec<String>> = items
+        .iter()
+        .take(limit)
+        .map(|d| {
+            let cls = d.elf_classification.as_deref().unwrap_or("-");
+            let cls_styled = match cls {
+                "valid_elf64_x86_64" => col.green(cls),
+                "elf_magic_payload_only" => col.yellow(cls),
+                _ => cls.to_string(),
+            };
+            vec![
+                d.node_name.clone(),
+                d.pod_name
+                    .clone()
+                    .or_else(|| d.pod_uid.clone())
+                    .unwrap_or_else(|| "-".to_string()),
+                d.drift_kind.clone(),
+                cls_styled,
+                d.reconstructed_unit_count.to_string(),
+                d.unlinked.to_string(),
+                d.file_id.clone().unwrap_or_else(|| "-".to_string()),
+                truncate_display(&d.path, 52),
+            ]
+        })
+        .collect();
+    print_table(
+        &[
+            "NODE",
+            "POD",
+            "DRIFT_KIND",
+            "ELF_CLASS",
+            "RECON_UNITS",
+            "UNLINKED",
+            "FILE_ID",
+            "PATH",
+        ],
+        &rows,
+        col,
+    );
+    for d in items.iter().take(limit) {
+        if d.reconstructed_unit_count > 0 || d.elf_classification.is_some() {
+            if let Some(ref prev) = d.preview_text {
+                println!(
+                    "  {} ({}) preview: {}",
+                    col.dim(&d.drift_id),
+                    d.path,
+                    truncate_display(prev, 120)
+                );
+            }
+        }
+    }
+}
+
+pub fn render_drift(items: &[DriftFileView], col: &Colorizer) {
+    if items.is_empty() {
+        println!("(no post-start container drift artifacts found)");
+        return;
+    }
+    println!(
+        "{} ({} drift artifacts)",
+        col.bold("Post-Start Container Drift & Kernel ELF Reconstruction"),
+        items.len()
+    );
+    render_drift_lines(items, items.len(), col);
 }
 
 pub fn render_timeline(entries: &[TimelineEntry], col: &Colorizer) {

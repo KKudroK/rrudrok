@@ -682,3 +682,357 @@ fn net_normalizers_handle_ipv6_mapped_and_timestamps() {
     assert_eq!(dom1, Some("CAPTURE_UTC"));
     assert_eq!(dom2, Some("KERN_BOOT_NS"));
 }
+
+#[test]
+fn runtime_boilerplate_filter_distinguishes_stdlib_from_forensic_types() {
+    use rrudrok_storage::is_runtime_boilerplate_object;
+
+    assert!(is_runtime_boilerplate_object(
+        "go_value",
+        Some("*runtime.g")
+    ));
+    assert!(is_runtime_boilerplate_object(
+        "go_value",
+        Some("sync.Mutex")
+    ));
+    assert!(is_runtime_boilerplate_object(
+        "cpp_vtable_instance",
+        Some("std::basic_string<char>")
+    ));
+    assert!(is_runtime_boilerplate_object(
+        "rust_box_dyn",
+        Some("alloc::boxed::Box<dyn core::fmt::Debug>")
+    ));
+
+    assert!(!is_runtime_boilerplate_object(
+        "go_value",
+        Some("*internal/poll.FD")
+    ));
+    assert!(!is_runtime_boilerplate_object(
+        "go_value",
+        Some("*main.TokenHandler")
+    ));
+    assert!(!is_runtime_boilerplate_object(
+        "cpp_vtable_instance",
+        Some("TokenHandler")
+    ));
+    assert!(!is_runtime_boilerplate_object(
+        "rust_hashmap",
+        Some("hashbrown::raw::RawTable")
+    ));
+}
+
+#[test]
+fn schema_v4_semantic_views_and_schema_v2_compatibility() {
+    // 1. Schema v2 (without new tables) degrades gracefully to empty vectors and zero counts
+    let td_v2 = TestDir::new("v2_compat");
+    {
+        let conn = Connection::open(td_v2.path.join("analysis.db")).unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch(SCHEMA_V2).unwrap();
+        conn.execute_batch("PRAGMA user_version = 2;").unwrap();
+        conn.execute(
+            "INSERT INTO analysis_runs(run_id, started_at, ended_at, overall_status, boot_id, node_name, kernel_release, translation_json, post_analysis_hash_verified, summary_json_path)
+             VALUES ('r2', '2026-11-12T00:00:00Z', '2026-11-12T00:00:05Z', 'complete', 'b2', 'n2', '6.8', '{}', 0, 's.json')",
+            [],
+        ).unwrap();
+    }
+    let r2 = AnalysisReader::open(&td_v2.path).unwrap();
+    let sum2 = r2.summary().unwrap();
+    assert_eq!(sum2.counts.cross_layer_chains, 0);
+    assert_eq!(sum2.counts.secrets, 0);
+    assert_eq!(sum2.counts.session_buffers, 0);
+    assert_eq!(sum2.counts.drift_files, 0);
+    assert!(r2.chains(&QueryFilter::default()).unwrap().is_empty());
+    assert!(r2.secrets(&QueryFilter::default()).unwrap().is_empty());
+    assert!(r2.sessions(&QueryFilter::default()).unwrap().is_empty());
+    assert!(r2.drift(&QueryFilter::default()).unwrap().is_empty());
+
+    // 2. Schema v4 semantic views + pod_case Sections 09..12 + boilerplate filtering
+    let td_v4 = TestDir::new("v4_semantic");
+    {
+        let conn = open_initialized_v4_db(&td_v4.path.join("analysis.db"));
+        conn.execute(
+            "INSERT INTO analysis_runs(run_id, started_at, ended_at, overall_status, boot_id, node_name, kernel_release, translation_json, post_analysis_hash_verified, summary_json_path)
+             VALUES ('r4', '2026-11-14T00:00:00Z', '2026-11-14T00:00:05Z', 'complete', 'b4', 'node-1', '7.0', '{}', 0, 's.json')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, pod_ip, state, sandbox_status, live_proc_count, dead_slab_count, target_dump_count, confidence, basis_json)
+             VALUES ('node-1', 'uid-pod-1', 'frontend', 'default', '10.244.1.5', 'RUNNING', 'SANDBOX_ALIVE', 1, 0, 1, 'HIGH', '{}')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO processes(process_key, target_id, task_address, host_pid, host_tgid, ppid, comm, starttime_ticks, pod_name, pod_namespace, pod_uid, match_status, runtime_family, detail_file, json_pointer, node_name)
+             VALUES ('pk:100', 't:100', '0xffff01', 100, 100, 1, 'server', 10, 'frontend', 'default', 'uid-pod-1', 'matched', 'go', 'd.json', '/p/0', 'node-1')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, capture_status) VALUES ('i1', 'r4', 'core', 'c1', '00', 100, 'complete')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO record_refs(record_id, kind, engine, target_id, input_id, path, byte_offset, byte_length, sha256, source_file, source_pointer, schema_version)
+             VALUES ('rec:1', 'runtime_object', 'runtime', 't:100', 'i1', 'r.jsonl', 0, 10, '00', 'r.jsonl', '/0', 4)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO runtime_objects(object_id, engine, target_id, input_id, address, type_name, object_kind, status, record_id)
+             VALUES ('obj-noise', 'runtime', 't:100', 'i1', X'0000000000001000', '*runtime.g', 'go_value', 'ok', 'rec:1'),
+                    ('obj-keep', 'runtime', 't:100', 'i1', X'0000000000002000', '*main.Session', 'go_value', 'ok', 'rec:1')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO cross_layer_chains(chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state, src_pid, src_comm, dst_node, dst_pod_uid, dst_pod_name, dst_pod_state, service_vip, data_artifacts_json, correlation_ids_json, confidence)
+             VALUES ('ch-1', 'cluster', 'cross_node_service', 'node-1', 'uid-pod-1', 'frontend', 'RUNNING', 100, 'server', 'node-2', 'uid-pod-2', 'backend', 'DEAD', '10.96.0.10:8080', '[\"sa_jwt:sha256:abcd\"]', '[\"EXPLOIT-REQ-1\"]', 'HIGH')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO secret_lineage(secret_id, secret_kind, key_or_label, sha256_prefix, raw_value, origin_node, origin_pod_uid, origin_pod_name, sighting_count, cross_pod_spread, cross_node_spread)
+             VALUES ('sec-1', 'k8s_sa_jwt', 'sa:default/web-sa', 'abcd1234', 'eyJhbGciOiJSUzI1NiJ9.payload.sig', 'node-1', 'uid-pod-1', 'frontend', 2, 1, 1)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO secret_sightings(secret_id, node_name, pod_uid, pod_name, host_pid, comm, location_kind, address_or_path, is_origin_pod)
+             VALUES ('sec-1', 'node-1', 'uid-pod-1', 'frontend', 100, 'server', 'dcache_projected_file', '/token', 1),
+                    ('sec-1', 'node-2', 'uid-pod-2', 'backend', 200, 'exfil', 'core_rw_jwt', '0x7000', 0)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO session_buffers(session_id, node_name, pod_uid, pod_name, target_id, host_pid, comm, protocol, direction, source_kind, fd, local_endpoint, remote_endpoint, method_or_status, path_or_uri, correlation_ids_json, byte_length, preview_utf8)
+             VALUES ('sess-1', 'node-1', 'uid-pod-1', 'frontend', 't:100', 100, 'server', 'http', 'request', 'core_rw_buffer', 7, '10.244.1.5:41000', '10.96.0.10:8080', 'POST', '/steal', '[\"EXPLOIT-REQ-1\"]', 64, 'POST /steal HTTP/1.1')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO container_drift_files(drift_id, node_name, pod_uid, pod_name, host_pid, comm, drift_kind, backing_source, path, file_id, unlinked, is_executable, elf_classification, size_bytes, recovered_bytes, reconstructed_unit_count)
+             VALUES ('drift-1', 'node-1', 'uid-pod-1', 'frontend', 100, 'server', 'memfd_fileless', 'vma', '/memfd:stage2', 'f-1', 1, 1, 'valid_elf64_x86_64', 4096, 4096, 3)",
+            [],
+        ).unwrap();
+    }
+    let r4 = AnalysisReader::open(&td_v4.path).unwrap();
+    let sum4 = r4.summary().unwrap();
+    assert_eq!(sum4.counts.cross_layer_chains, 1);
+    assert_eq!(sum4.counts.secrets, 1);
+    assert_eq!(sum4.counts.session_buffers, 1);
+    assert_eq!(sum4.counts.drift_files, 1);
+    assert_eq!(sum4.counts.reconstructed_elfs, 1);
+
+    let default_objs = r4.objects(&QueryFilter::default()).unwrap();
+    assert_eq!(default_objs.len(), 1);
+    assert_eq!(default_objs[0].object_id, "obj-keep");
+    assert_eq!(
+        r4.count_filtered_boilerplate_objects(&QueryFilter::default())
+            .unwrap(),
+        1
+    );
+    let all_objs = r4
+        .objects(&QueryFilter {
+            all: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(all_objs.len(), 2);
+
+    let pc = r4.pod_case("frontend").unwrap();
+    assert_eq!(pc.filtered_boilerplate_objects, 1);
+    assert_eq!(pc.chains.len(), 1);
+    assert_eq!(pc.secrets.len(), 1);
+    assert_eq!(pc.secrets[0].sightings.len(), 2);
+    assert_eq!(pc.sessions.len(), 1);
+    assert_eq!(pc.drift_files.len(), 1);
+
+    let (target_dir, resolved_fid) = r4.resolve_drift_file_target("drift-1").unwrap();
+    assert_eq!(target_dir, td_v4.path);
+    assert_eq!(resolved_fid, "f-1");
+}
+
+#[test]
+fn v4_precision_regression_active_conntrack_isolated_peer_and_secret_dedup() {
+    use rrudrok_storage::correlate_existing_node_dirs;
+
+    let td = TestDir::new("v4_precision_regression");
+    let n1_dir = td.path.join("nodes/node-1");
+    let n2_dir = td.path.join("nodes/node-2");
+    let n3_dir = td.path.join("nodes/node-3");
+    let cluster_dir = td.path.join("cluster_out");
+    for d in [&n1_dir, &n2_dir, &n3_dir, &cluster_dir.join("details")] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let seed_node = |dir: &PathBuf, node: &str, slug: &str| -> Connection {
+        let c = open_initialized_v4_db(&dir.join("analysis.db"));
+        let rid = format!("run-{slug}");
+        c.execute(
+            "INSERT INTO analysis_runs(run_id, started_at, ended_at, overall_status, boot_id, node_name, kernel_release, translation_json, post_analysis_hash_verified, summary_json_path)
+             VALUES (?1, '2026-11-15T00:00:00Z', '2026-11-15T00:00:01Z', 'complete', 'boot-1', ?2, '6.8.0', '{}', 0, 'details/result.json')",
+            params![rid, node],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO capture_nodes(node_id, node_name, boot_id, kernel_release, capture_started_utc, capture_policy, atomic, poddump_count, sub_output_dir)
+             VALUES (?1, ?2, 'boot-1', '6.8.0', '2026-11-15T00:00:00Z', 'targeted', 0, 1, '.')",
+            params![slug, node],
+        ).unwrap();
+        c
+    };
+
+    // Node 1: active frontend pod, dead client pod, secret as env_secret (trailing \n)
+    {
+        let c = seed_node(&n1_dir, "worker-1", "worker-1");
+        c.execute(
+            "INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, pod_ip, state, sandbox_status, live_proc_count, dead_slab_count, target_dump_count, confidence, basis_json)
+             VALUES ('worker-1', 'uid-front-1', 'frontend-pod', 'default', '10.244.1.5', 'active', 'SANDBOX_ALIVE', 1, 0, 1, 'HIGH', '{}'),
+                    ('worker-1', 'uid-dead-1', 'dead-client', 'default', '10.244.1.9', 'dead', 'SANDBOX_DEAD', 0, 1, 0, 'HIGH', '{}')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO processes(process_key, target_id, task_address, host_pid, host_tgid, ppid, comm, starttime_ticks, pod_name, pod_namespace, pod_uid, match_status, runtime_family, detail_file, json_pointer, node_name)
+             VALUES ('pk:100', 't:100', '0xffff10', 100, 100, 1, 'frontend', 10, 'frontend-pod', 'default', 'uid-front-1', 'matched', 'go', 'd.json', '/p/0', 'worker-1')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO kernel_sockets(sock_address, netns_inum, family, protocol, state, src_ip, src_port, dst_ip, dst_port, owner_pids_json, detail_file, json_pointer)
+             VALUES ('0xsk1', 101, 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.1.5', 41000, '10.244.2.5', 9000, '[100]', 's.json', '/0')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO kernel_conntrack(ct_address, zone, status_bits, protocol, orig_src_ip, orig_src_port, orig_dst_ip, orig_dst_port, reply_src_ip, reply_src_port, reply_dst_ip, reply_dst_port, detail_file, json_pointer)
+             VALUES ('0xct1', 0, 0, 'TCP', '10.244.1.5', 41000, '10.96.240.155', 9000, '10.244.2.5', 9000, '10.244.1.5', 41000, 'ct.json', '/0')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO kernel_timewait_sockets(sk_address, family, state, src_ip, src_port, dst_ip, dst_port, netns_inum, detail_file, json_pointer)
+             VALUES ('0xtw1', 'AF_INET', 'TIME_WAIT', '10.244.1.9', 42000, '10.244.2.5', 9000, 102, 'tw.json', '/0')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO session_buffers(session_id, node_name, pod_uid, pod_name, host_pid, comm, protocol, direction, source_kind, local_endpoint, remote_endpoint, correlation_ids_json, byte_length, preview_utf8)
+             VALUES ('s-n1', 'worker-1', 'uid-front-1', 'frontend-pod', 100, 'frontend', 'http', 'request', 'core_rw_buffer', '10.244.1.5:41000', '10.244.2.5:9000', '[\"EXPLOIT-REQ-20261115-1\"]', 64, 'POST /steal HTTP/1.1')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO secret_lineage(secret_id, secret_kind, key_or_label, sha256_prefix, raw_value, origin_node, origin_pod_uid, origin_pod_name, sighting_count, cross_pod_spread, cross_node_spread)
+             VALUES ('sec-n1', 'env_secret', 'DB_PASSWORD', '00000000', 'SuperSecretP@ss\n', 'worker-1', 'uid-front-1', 'frontend-pod', 1, 0, 0)",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO secret_sightings(secret_id, node_name, pod_uid, pod_name, host_pid, comm, location_kind, address_or_path, is_origin_pod)
+             VALUES ('sec-n1', 'worker-1', 'uid-front-1', 'frontend-pod', 100, 'frontend', 'core_environ', 'DB_PASSWORD', 1)",
+            [],
+        ).unwrap();
+    }
+
+    // Node 2: target backend pod, duplicate secret as runtime_credential
+    {
+        let c = seed_node(&n2_dir, "worker-2", "worker-2");
+        c.execute(
+            "INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, pod_ip, state, sandbox_status, live_proc_count, dead_slab_count, target_dump_count, confidence, basis_json)
+             VALUES ('worker-2', 'uid-back-2', 'backend-pod', 'default', '10.244.2.5', 'target', 'SANDBOX_ALIVE', 1, 0, 1, 'HIGH', '{}')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO processes(process_key, target_id, task_address, host_pid, host_tgid, ppid, comm, starttime_ticks, pod_name, pod_namespace, pod_uid, match_status, runtime_family, detail_file, json_pointer, node_name)
+             VALUES ('pk:200', 't:200', '0xffff20', 200, 200, 1, 'pause', 10, 'backend-pod', 'default', 'uid-back-2', 'matched', NULL, 'd.json', '/p/0', 'worker-2'),
+                    ('pk:201', 't:201', '0xffff21', 201, 201, 1, 'backend', 11, 'backend-pod', 'default', 'uid-back-2', 'matched', 'native', 'd.json', '/p/1', 'worker-2')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO kernel_sockets(sock_address, netns_inum, family, protocol, state, src_ip, src_port, dst_ip, dst_port, owner_pids_json, detail_file, json_pointer)
+             VALUES ('0xsk2', 201, 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.2.5', 9000, '10.244.1.5', 41000, '[201]', 's.json', '/0'),
+                    ('0xsk3', 201, 'AF_INET', 'TCP', 'TIME_WAIT', '10.244.2.5', 9000, '10.244.1.9', 42000, '[201]', 's.json', '/1')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO kernel_timewait_sockets(sk_address, family, state, src_ip, src_port, dst_ip, dst_port, netns_inum, detail_file, json_pointer)
+             VALUES ('0xtw2', 'AF_INET', 'TIME_WAIT', '10.244.2.5', 9000, '10.244.1.9', 42000, 201, 'tw.json', '/0')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO session_buffers(session_id, node_name, pod_uid, pod_name, host_pid, comm, protocol, direction, source_kind, local_endpoint, remote_endpoint, correlation_ids_json, byte_length, preview_utf8)
+             VALUES ('s-n2', 'worker-2', 'uid-back-2', 'backend-pod', 201, 'backend', 'http', 'response', 'core_rw_buffer', '10.244.2.5:9000', '10.244.1.5:41000', '[\"EXPLOIT-REQ-20261115-1\"]', 48, 'HTTP/1.1 200 OK')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO secret_lineage(secret_id, secret_kind, key_or_label, sha256_prefix, raw_value, origin_node, origin_pod_uid, origin_pod_name, sighting_count, cross_pod_spread, cross_node_spread)
+             VALUES ('sec-n2', 'runtime_credential', 'password', '00000000', 'SuperSecretP@ss', 'worker-2', 'uid-back-2', 'backend-pod', 1, 0, 0)",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO secret_sightings(secret_id, node_name, pod_uid, pod_name, host_pid, comm, location_kind, address_or_path, is_origin_pod)
+             VALUES ('sec-n2', 'worker-2', 'uid-back-2', 'backend-pod', 201, 'backend', 'core_rw_kv', '0x8000', 0)",
+            [],
+        ).unwrap();
+    }
+
+    // Node 3: disconnected pod carrying the same correlation string in RAM/session with zero network edge
+    {
+        let c = seed_node(&n3_dir, "worker-3", "worker-3");
+        c.execute(
+            "INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, pod_ip, state, sandbox_status, live_proc_count, dead_slab_count, target_dump_count, confidence, basis_json)
+             VALUES ('worker-3', 'uid-iso-3', 'isolated-pod', 'default', '10.244.3.7', 'active', 'SANDBOX_ALIVE', 1, 0, 1, 'HIGH', '{}')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO processes(process_key, target_id, task_address, host_pid, host_tgid, ppid, comm, starttime_ticks, pod_name, pod_namespace, pod_uid, match_status, runtime_family, detail_file, json_pointer, node_name)
+             VALUES ('pk:300', 't:300', '0xffff30', 300, 300, 1, 'isolated', 10, 'isolated-pod', 'default', 'uid-iso-3', 'matched', 'native', 'd.json', '/p/0', 'worker-3')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO session_buffers(session_id, node_name, pod_uid, pod_name, host_pid, comm, protocol, direction, source_kind, local_endpoint, remote_endpoint, correlation_ids_json, byte_length, preview_utf8)
+             VALUES ('s-n3', 'worker-3', 'uid-iso-3', 'isolated-pod', 300, 'isolated', 'json', 'buffer', 'core_rw_buffer', '10.244.3.7', NULL, '[\"EXPLOIT-REQ-20261115-1\"]', 42, '{\"request_id\":\"EXPLOIT-REQ-20261115-1\"}')",
+            [],
+        ).unwrap();
+    }
+
+    correlate_existing_node_dirs(
+        &cluster_dir,
+        &[
+            ("worker-1".to_string(), n1_dir),
+            ("worker-2".to_string(), n2_dir),
+            ("worker-3".to_string(), n3_dir),
+        ],
+    )
+    .unwrap();
+
+    let reader = AnalysisReader::open(&cluster_dir).unwrap();
+    let chains = reader.chains(&QueryFilter::default()).unwrap();
+    let front_back = chains
+        .iter()
+        .find(|c| {
+            c.src_pod_name.as_deref() == Some("frontend-pod")
+                && c.dst_pod_name.as_deref() == Some("backend-pod")
+        })
+        .expect("frontend->backend chain");
+    assert_eq!(front_back.chain_kind, "conntrack_dnat_chain");
+    assert_eq!(front_back.dst_comm.as_deref(), Some("backend"));
+
+    assert!(chains
+        .iter()
+        .any(|c| c.chain_kind == "dead_pod_peer_reconstruction"
+            && c.src_pod_name.as_deref() == Some("dead-client")));
+
+    let multi = chains
+        .iter()
+        .find(|c| c.chain_kind == "multi_hop_correlation")
+        .expect("multi_hop_correlation between connected pods");
+    assert!(!multi
+        .payload_summary
+        .as_deref()
+        .unwrap_or("")
+        .contains("worker-3"));
+    assert!(chains.iter().all(|c| {
+        c.src_pod_name.as_deref() != Some("isolated-pod")
+            && c.dst_pod_name.as_deref() != Some("isolated-pod")
+            && !c
+                .basis
+                .as_ref()
+                .map(|b| b.to_string().contains("isolated-pod"))
+                .unwrap_or(false)
+    }));
+
+    let secrets = reader.secrets(&QueryFilter::default()).unwrap();
+    assert_eq!(secrets.len(), 1);
+    assert_eq!(secrets[0].secret_kind, "env_secret");
+    assert_eq!(secrets[0].key_or_label, "DB_PASSWORD");
+    assert_eq!(secrets[0].raw_value.as_deref(), Some("SuperSecretP@ss"));
+    assert_eq!(secrets[0].sightings.len(), 2);
+}

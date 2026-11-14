@@ -144,6 +144,11 @@ pub struct SummaryCounts {
     pub runtime_objects: usize,
     pub horizontal_relations: usize,
     pub diagnostics: usize,
+    pub cross_layer_chains: usize,
+    pub secrets: usize,
+    pub session_buffers: usize,
+    pub drift_files: usize,
+    pub reconstructed_elfs: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -713,6 +718,197 @@ pub struct PodCaseView {
     pub vfs_residuals: Vec<VfsView>,
     pub carved_artifacts: Vec<CarvedArtifactView>,
     pub evidence_gaps: Vec<EvidenceGapEntry>,
+    pub filtered_boilerplate_objects: usize,
+    pub chains: Vec<ChainView>,
+    pub secrets: Vec<SecretLineageView>,
+    pub sessions: Vec<SessionBufferView>,
+    pub drift_files: Vec<DriftFileView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChainView {
+    pub chain_id: String,
+    pub scope: String,
+    pub chain_kind: String,
+    pub src_node: Option<String>,
+    pub src_pod_uid: Option<String>,
+    pub src_pod_name: Option<String>,
+    pub src_pod_state: Option<String>,
+    pub src_pid: Option<i64>,
+    pub src_comm: Option<String>,
+    pub src_runtime_actor: Option<String>,
+    pub src_fd: Option<i64>,
+    pub src_endpoint: Option<String>,
+    pub service_vip: Option<String>,
+    pub dst_node: Option<String>,
+    pub dst_pod_uid: Option<String>,
+    pub dst_pod_name: Option<String>,
+    pub dst_pod_state: Option<String>,
+    pub dst_pid: Option<i64>,
+    pub dst_comm: Option<String>,
+    pub dst_runtime_actor: Option<String>,
+    pub dst_fd: Option<i64>,
+    pub dst_endpoint: Option<String>,
+    pub data_artifacts: Vec<String>,
+    pub correlation_ids: Vec<String>,
+    pub payload_summary: Option<String>,
+    pub confidence: String,
+    pub basis: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SecretSightingView {
+    pub node_name: String,
+    pub pod_uid: Option<String>,
+    pub pod_name: Option<String>,
+    pub pod_namespace: Option<String>,
+    pub host_pid: Option<i64>,
+    pub comm: Option<String>,
+    pub location_kind: String,
+    pub address_or_path: Option<String>,
+    pub is_origin_pod: bool,
+    pub context_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SecretLineageView {
+    pub secret_id: String,
+    pub secret_kind: String,
+    pub key_or_label: String,
+    pub sha256_prefix: String,
+    pub raw_value: Option<String>,
+    pub jwt_issuer: Option<String>,
+    pub jwt_namespace: Option<String>,
+    pub jwt_service_account: Option<String>,
+    pub jwt_pod_name: Option<String>,
+    pub jwt_pod_uid: Option<String>,
+    pub jwt_exp: Option<i64>,
+    pub origin_node: Option<String>,
+    pub origin_pod_uid: Option<String>,
+    pub origin_pod_name: Option<String>,
+    pub origin_source: Option<String>,
+    pub sighting_count: i64,
+    pub cross_pod_spread: bool,
+    pub cross_node_spread: bool,
+    pub sightings: Vec<SecretSightingView>,
+    pub basis: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionBufferView {
+    pub session_id: String,
+    pub node_name: String,
+    pub pod_uid: Option<String>,
+    pub pod_name: Option<String>,
+    pub pod_namespace: Option<String>,
+    pub process_key: Option<String>,
+    pub target_id: Option<String>,
+    pub host_pid: Option<i64>,
+    pub comm: Option<String>,
+    pub protocol: String,
+    pub direction: Option<String>,
+    pub source_kind: String,
+    pub fd: Option<i64>,
+    pub sock_address: Option<String>,
+    pub local_endpoint: Option<String>,
+    pub remote_endpoint: Option<String>,
+    pub peer_node: Option<String>,
+    pub peer_pod_uid: Option<String>,
+    pub peer_pod_name: Option<String>,
+    pub method_or_status: Option<String>,
+    pub path_or_uri: Option<String>,
+    pub host_header: Option<String>,
+    pub correlation_ids: Vec<String>,
+    pub byte_length: i64,
+    pub address_or_offset: Option<String>,
+    pub preview_utf8: Option<String>,
+    pub preview_hex: Option<String>,
+    pub basis: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DriftFileView {
+    pub drift_id: String,
+    pub node_name: String,
+    pub pod_uid: Option<String>,
+    pub pod_name: Option<String>,
+    pub pod_namespace: Option<String>,
+    pub container_id: Option<String>,
+    pub host_pid: Option<i64>,
+    pub comm: Option<String>,
+    pub drift_kind: String,
+    pub backing_source: String,
+    pub path: String,
+    pub file_id: Option<String>,
+    pub inode_address: Option<String>,
+    pub unlinked: bool,
+    pub is_executable: bool,
+    pub elf_classification: Option<String>,
+    pub size_bytes: Option<i64>,
+    pub recovered_bytes: Option<i64>,
+    pub sha256: Option<String>,
+    pub reconstructed_unit_count: i64,
+    pub preview_text: Option<String>,
+    pub basis: Option<Value>,
+}
+
+/// Return true for runtime standard-library boilerplate types hidden by default in object views.
+pub fn is_runtime_boilerplate_object(object_kind: &str, type_name: Option<&str>) -> bool {
+    let Some(raw) = type_name else {
+        return false;
+    };
+    let mut clean = raw.trim();
+    loop {
+        if let Some(rest) = clean.strip_prefix('*') {
+            clean = rest.trim_start();
+        } else if let Some(rest) = clean.strip_prefix("[]") {
+            clean = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    if clean.is_empty() {
+        return false;
+    }
+    match object_kind {
+        "go_value" => {
+            if clean.starts_with("internal/poll.")
+                || clean.starts_with("internal/nettrace.")
+                || clean.starts_with("os.File")
+                || clean.starts_with("net.")
+                || clean.starts_with("net/")
+                || clean.starts_with("crypto/tls.")
+                || clean.starts_with("main.")
+            {
+                return false;
+            }
+            clean.starts_with("runtime.")
+                || clean.starts_with("runtime/")
+                || clean.starts_with("internal/")
+                || clean.starts_with("reflect.")
+                || clean.starts_with("sync.")
+                || clean.starts_with("unicode")
+                || clean.starts_with("syscall.")
+                || clean.starts_with("strconv.")
+                || clean.starts_with("math.")
+                || clean.starts_with("math/")
+                || clean.starts_with("sort.")
+                || clean.starts_with("fmt.")
+                || clean.starts_with("errors.")
+                || clean.starts_with("io.")
+                || matches!(clean, "time.Location" | "time.zone" | "time.zoneTrans")
+        }
+        "cpp_object_candidate" | "cpp_vtable_instance" => {
+            clean.starts_with("std::")
+                || clean.starts_with("__cxxabiv1::")
+                || clean.starts_with("__gnu_cxx::")
+                || clean.starts_with("gnu_cxx::")
+        }
+        "rust_arc_dyn" | "rust_box_dyn" | "rust_ref_dyn" => {
+            clean.contains("core::fmt::") || clean.contains("std::io::error::")
+        }
+        _ => false,
+    }
 }
 
 pub struct SubNodeHandle {
@@ -969,6 +1165,18 @@ impl AnalysisReader {
             0
         };
 
+        let reconstructed_elfs = if self.caps.has_table("container_drift_files") {
+            self.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM container_drift_files WHERE reconstructed_unit_count > 0",
+                    [],
+                    |r| r.get::<_, usize>(0),
+                )
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
         let counts = if self.is_cluster() {
             let mut c = SummaryCounts {
                 nodes: self.sub_nodes.len(),
@@ -987,6 +1195,11 @@ impl AnalysisReader {
                     "horizontal_relations",
                 ),
                 diagnostics: self.count_table(&self.conn, &self.caps, "diagnostics"),
+                cross_layer_chains: self.count_table(&self.conn, &self.caps, "cross_layer_chains"),
+                secrets: self.count_table(&self.conn, &self.caps, "secret_lineage"),
+                session_buffers: self.count_table(&self.conn, &self.caps, "session_buffers"),
+                drift_files: self.count_table(&self.conn, &self.caps, "container_drift_files"),
+                reconstructed_elfs,
                 ..Default::default()
             };
             for sub in &self.sub_nodes {
@@ -1041,6 +1254,11 @@ impl AnalysisReader {
                     "horizontal_relations",
                 ),
                 diagnostics: self.count_table(&self.conn, &self.caps, "diagnostics"),
+                cross_layer_chains: self.count_table(&self.conn, &self.caps, "cross_layer_chains"),
+                secrets: self.count_table(&self.conn, &self.caps, "secret_lineage"),
+                session_buffers: self.count_table(&self.conn, &self.caps, "session_buffers"),
+                drift_files: self.count_table(&self.conn, &self.caps, "container_drift_files"),
+                reconstructed_elfs,
             }
         };
 
@@ -2454,6 +2672,12 @@ impl AnalysisReader {
                 }
                 let tname = r.get::<_, Option<String>>(3)?.map(|t| safe_text(&t));
                 let okind: String = r.get(4)?;
+                if !filter.all
+                    && filter.query.is_none()
+                    && is_runtime_boilerplate_object(&okind, tname.as_deref())
+                {
+                    continue;
+                }
                 if let Some(ref q) = filter.query {
                     let ql = q.to_ascii_lowercase();
                     if !matches_q(tname.as_deref(), &ql)
@@ -2488,6 +2712,639 @@ impl AnalysisReader {
             }
         }
         Ok(slice_vec(out, filter))
+    }
+
+    pub fn count_filtered_boilerplate_objects(&self, filter: &QueryFilter) -> Result<usize> {
+        let mut hidden = 0usize;
+        let def_node = self.default_node_name();
+        let scopes: Vec<(&str, &Connection, &DbCapabilities)> = if self.sub_nodes.is_empty() {
+            vec![(def_node.as_str(), &self.conn, &self.caps)]
+        } else {
+            self.sub_nodes
+                .iter()
+                .map(|s| (s.node_name.as_str(), &s.conn, &s.caps))
+                .collect()
+        };
+        for (node_name, conn, caps) in scopes {
+            if !caps.has_table("runtime_objects") {
+                continue;
+            }
+            if let Some(ref nf) = filter.node {
+                if !node_name
+                    .to_ascii_lowercase()
+                    .contains(&nf.to_ascii_lowercase())
+                {
+                    continue;
+                }
+            }
+            let mut s =
+                conn.prepare("SELECT target_id, type_name, object_kind FROM runtime_objects")?;
+            let mut rows = s.query([])?;
+            while let Some(r) = rows.next()? {
+                let tid: String = r.get(0)?;
+                if let Some(ref ft) = filter.target_id {
+                    let bare_ft = ft.rsplit_once(':').map(|(_, b)| b).unwrap_or(ft);
+                    if tid != *ft && tid != bare_ft {
+                        continue;
+                    }
+                }
+                let tname: Option<String> = r.get(1)?;
+                let okind: String = r.get(2)?;
+                if is_runtime_boilerplate_object(&okind, tname.as_deref()) {
+                    hidden += 1;
+                }
+            }
+        }
+        Ok(hidden)
+    }
+
+    pub fn chains(&self, filter: &QueryFilter) -> Result<Vec<ChainView>> {
+        if !self.caps.has_table("cross_layer_chains") {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state,
+                    src_pid, src_comm, src_runtime_actor, src_fd, src_endpoint, service_vip,
+                    dst_node, dst_pod_uid, dst_pod_name, dst_pod_state, dst_pid, dst_comm,
+                    dst_runtime_actor, dst_fd, dst_endpoint, data_artifacts_json,
+                    correlation_ids_json, payload_summary, confidence, basis_json
+             FROM cross_layer_chains
+             ORDER BY CASE scope WHEN 'cluster' THEN 0 ELSE 1 END, chain_kind, chain_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let src_node: Option<String> = r.get(3)?;
+            let dst_node: Option<String> = r.get(13)?;
+            let src_pod_uid = normalize_pod_uid(r.get::<_, Option<String>>(4)?.as_deref());
+            let dst_pod_uid = normalize_pod_uid(r.get::<_, Option<String>>(14)?.as_deref());
+            let src_pod_name: Option<String> = r.get(5)?;
+            let dst_pod_name: Option<String> = r.get(15)?;
+            let src_pid: Option<i64> = r.get(7)?;
+            let dst_pid: Option<i64> = r.get(17)?;
+            if let Some(ref nf) = filter.node {
+                let nl = nf.to_ascii_lowercase();
+                if !matches_q(src_node.as_deref(), &nl) && !matches_q(dst_node.as_deref(), &nl) {
+                    continue;
+                }
+            }
+            if let Some(ref pf) = filter.pod {
+                let pl = pf.to_ascii_lowercase();
+                let pnorm = normalize_pod_uid(Some(pf)).unwrap_or_else(|| pl.clone());
+                if !matches_q(src_pod_uid.as_deref(), &pnorm)
+                    && !matches_q(dst_pod_uid.as_deref(), &pnorm)
+                    && !matches_q(src_pod_name.as_deref(), &pl)
+                    && !matches_q(dst_pod_name.as_deref(), &pl)
+                {
+                    continue;
+                }
+            }
+            if let Some(fpid) = filter.pid {
+                if src_pid != Some(fpid) && dst_pid != Some(fpid) {
+                    continue;
+                }
+            }
+            let chain_id: String = r.get(0)?;
+            let scope: String = r.get(1)?;
+            let chain_kind: String = r.get(2)?;
+            let src_comm = r.get::<_, Option<String>>(8)?.map(|s| safe_text(&s));
+            let dst_comm = r.get::<_, Option<String>>(18)?.map(|s| safe_text(&s));
+            let src_runtime_actor = r.get::<_, Option<String>>(9)?.map(|s| safe_text(&s));
+            let dst_runtime_actor = r.get::<_, Option<String>>(19)?.map(|s| safe_text(&s));
+            let src_endpoint: Option<String> = r.get(11)?;
+            let service_vip: Option<String> = r.get(12)?;
+            let dst_endpoint: Option<String> = r.get(21)?;
+            let data_artifacts: Vec<String> = r
+                .get::<_, Option<String>>(22)?
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| safe_text(&s))
+                .collect();
+            let correlation_ids: Vec<String> = r
+                .get::<_, Option<String>>(23)?
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| safe_text(&s))
+                .collect();
+            let payload_summary = r.get::<_, Option<String>>(24)?.map(|s| safe_text(&s));
+            let confidence: String = r.get(25)?;
+            let basis = r
+                .get::<_, Option<String>>(26)?
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            if let Some(ref q) = filter.query {
+                let ql = q.to_ascii_lowercase();
+                let hit = chain_id.to_ascii_lowercase().contains(&ql)
+                    || chain_kind.to_ascii_lowercase().contains(&ql)
+                    || matches_q(src_pod_name.as_deref(), &ql)
+                    || matches_q(dst_pod_name.as_deref(), &ql)
+                    || matches_q(src_comm.as_deref(), &ql)
+                    || matches_q(dst_comm.as_deref(), &ql)
+                    || matches_q(src_runtime_actor.as_deref(), &ql)
+                    || matches_q(dst_runtime_actor.as_deref(), &ql)
+                    || matches_q(service_vip.as_deref(), &ql)
+                    || matches_q(src_endpoint.as_deref(), &ql)
+                    || matches_q(dst_endpoint.as_deref(), &ql)
+                    || matches_q(payload_summary.as_deref(), &ql)
+                    || data_artifacts
+                        .iter()
+                        .any(|a| a.to_ascii_lowercase().contains(&ql))
+                    || correlation_ids
+                        .iter()
+                        .any(|c| c.to_ascii_lowercase().contains(&ql));
+                if !hit {
+                    continue;
+                }
+            }
+            out.push(ChainView {
+                chain_id,
+                scope,
+                chain_kind,
+                src_node,
+                src_pod_uid,
+                src_pod_name,
+                src_pod_state: r.get(6)?,
+                src_pid,
+                src_comm,
+                src_runtime_actor,
+                src_fd: r.get(10)?,
+                src_endpoint,
+                service_vip,
+                dst_node,
+                dst_pod_uid,
+                dst_pod_name,
+                dst_pod_state: r.get(16)?,
+                dst_pid,
+                dst_comm,
+                dst_runtime_actor,
+                dst_fd: r.get(20)?,
+                dst_endpoint,
+                data_artifacts,
+                correlation_ids,
+                payload_summary,
+                confidence,
+                basis,
+            });
+        }
+        Ok(slice_vec(out, filter))
+    }
+
+    pub fn secrets(&self, filter: &QueryFilter) -> Result<Vec<SecretLineageView>> {
+        if !self.caps.has_table("secret_lineage") {
+            return Ok(Vec::new());
+        }
+        let mut sightings_by_secret: HashMap<String, Vec<SecretSightingView>> = HashMap::new();
+        if self.caps.has_table("secret_sightings") {
+            let mut s = self.conn.prepare(
+                "SELECT secret_id, node_name, pod_uid, pod_name, pod_namespace, host_pid, comm,
+                        location_kind, address_or_path, is_origin_pod, context_preview
+                 FROM secret_sightings
+                 ORDER BY secret_id, is_origin_pod DESC, id",
+            )?;
+            let mut rows = s.query([])?;
+            while let Some(r) = rows.next()? {
+                let sid: String = r.get(0)?;
+                sightings_by_secret
+                    .entry(sid)
+                    .or_default()
+                    .push(SecretSightingView {
+                        node_name: r.get(1)?,
+                        pod_uid: normalize_pod_uid(r.get::<_, Option<String>>(2)?.as_deref()),
+                        pod_name: r.get(3)?,
+                        pod_namespace: r.get(4)?,
+                        host_pid: r.get(5)?,
+                        comm: r.get::<_, Option<String>>(6)?.map(|x| safe_text(&x)),
+                        location_kind: r.get(7)?,
+                        address_or_path: r.get::<_, Option<String>>(8)?.map(|x| safe_text(&x)),
+                        is_origin_pod: r.get::<_, i64>(9)? != 0,
+                        context_preview: r.get::<_, Option<String>>(10)?.map(|x| safe_text(&x)),
+                    });
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT secret_id, secret_kind, key_or_label, sha256_prefix, raw_value, jwt_issuer,
+                    jwt_namespace, jwt_service_account, jwt_pod_name, jwt_pod_uid, jwt_exp,
+                    origin_node, origin_pod_uid, origin_pod_name, origin_source,
+                    sighting_count, cross_pod_spread, cross_node_spread, basis_json
+             FROM secret_lineage
+             ORDER BY cross_node_spread DESC, cross_pod_spread DESC, sighting_count DESC, secret_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let secret_id: String = r.get(0)?;
+            let secret_kind: String = r.get(1)?;
+            let key_or_label = safe_text(&r.get::<_, String>(2)?);
+            let sha256_prefix: String = r.get(3)?;
+            let raw_value = r.get::<_, Option<String>>(4)?.map(|s| safe_text(&s));
+            let jwt_issuer = r.get::<_, Option<String>>(5)?.map(|s| safe_text(&s));
+            let jwt_namespace: Option<String> = r.get(6)?;
+            let jwt_service_account: Option<String> = r.get(7)?;
+            let jwt_pod_name: Option<String> = r.get(8)?;
+            let jwt_pod_uid = normalize_pod_uid(r.get::<_, Option<String>>(9)?.as_deref());
+            let jwt_exp: Option<i64> = r.get(10)?;
+            let origin_node: Option<String> = r.get(11)?;
+            let origin_pod_uid = normalize_pod_uid(r.get::<_, Option<String>>(12)?.as_deref());
+            let origin_pod_name: Option<String> = r.get(13)?;
+            let origin_source = r.get::<_, Option<String>>(14)?.map(|s| safe_text(&s));
+            let sighting_count: i64 = r.get(15)?;
+            let cross_pod_spread = r.get::<_, i64>(16)? != 0;
+            let cross_node_spread = r.get::<_, i64>(17)? != 0;
+            let basis = r
+                .get::<_, Option<String>>(18)?
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let sightings = sightings_by_secret.remove(&secret_id).unwrap_or_default();
+
+            if let Some(ref nf) = filter.node {
+                let nl = nf.to_ascii_lowercase();
+                if !matches_q(origin_node.as_deref(), &nl)
+                    && !sightings
+                        .iter()
+                        .any(|sg| sg.node_name.to_ascii_lowercase().contains(&nl))
+                {
+                    continue;
+                }
+            }
+            if let Some(ref pf) = filter.pod {
+                let pl = pf.to_ascii_lowercase();
+                let pnorm = normalize_pod_uid(Some(pf)).unwrap_or_else(|| pl.clone());
+                let pod_hit = matches_q(origin_pod_uid.as_deref(), &pnorm)
+                    || matches_q(origin_pod_name.as_deref(), &pl)
+                    || matches_q(jwt_pod_uid.as_deref(), &pnorm)
+                    || matches_q(jwt_pod_name.as_deref(), &pl)
+                    || matches_q(jwt_namespace.as_deref(), &pl)
+                    || matches_q(jwt_service_account.as_deref(), &pl)
+                    || sightings.iter().any(|sg| {
+                        matches_q(sg.pod_uid.as_deref(), &pnorm)
+                            || matches_q(sg.pod_name.as_deref(), &pl)
+                    });
+                if !pod_hit {
+                    continue;
+                }
+            }
+            if let Some(fpid) = filter.pid {
+                if !sightings.iter().any(|sg| sg.host_pid == Some(fpid)) {
+                    continue;
+                }
+            }
+            if let Some(ref q) = filter.query {
+                let ql = q.to_ascii_lowercase();
+                let hit = secret_id.to_ascii_lowercase().contains(&ql)
+                    || secret_kind.to_ascii_lowercase().contains(&ql)
+                    || key_or_label.to_ascii_lowercase().contains(&ql)
+                    || sha256_prefix.to_ascii_lowercase().contains(&ql)
+                    || matches_q(raw_value.as_deref(), &ql)
+                    || matches_q(jwt_namespace.as_deref(), &ql)
+                    || matches_q(jwt_service_account.as_deref(), &ql)
+                    || matches_q(jwt_pod_name.as_deref(), &ql)
+                    || matches_q(origin_pod_name.as_deref(), &ql)
+                    || matches_q(origin_node.as_deref(), &ql)
+                    || matches_q(origin_source.as_deref(), &ql)
+                    || sightings.iter().any(|sg| {
+                        matches_q(sg.comm.as_deref(), &ql)
+                            || sg.location_kind.to_ascii_lowercase().contains(&ql)
+                            || matches_q(sg.address_or_path.as_deref(), &ql)
+                            || matches_q(sg.context_preview.as_deref(), &ql)
+                    });
+                if !hit {
+                    continue;
+                }
+            }
+
+            out.push(SecretLineageView {
+                secret_id,
+                secret_kind,
+                key_or_label,
+                sha256_prefix,
+                raw_value,
+                jwt_issuer,
+                jwt_namespace,
+                jwt_service_account,
+                jwt_pod_name,
+                jwt_pod_uid,
+                jwt_exp,
+                origin_node,
+                origin_pod_uid,
+                origin_pod_name,
+                origin_source,
+                sighting_count,
+                cross_pod_spread,
+                cross_node_spread,
+                sightings,
+                basis,
+            });
+        }
+        Ok(slice_vec(out, filter))
+    }
+
+    pub fn sessions(&self, filter: &QueryFilter) -> Result<Vec<SessionBufferView>> {
+        if !self.caps.has_table("session_buffers") {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, node_name, pod_uid, pod_name, pod_namespace, process_key, target_id,
+                    host_pid, comm, protocol, direction, source_kind, fd, sock_address,
+                    local_endpoint, remote_endpoint, peer_node, peer_pod_uid, peer_pod_name,
+                    method_or_status, path_or_uri, host_header, correlation_ids_json,
+                    byte_length, address_or_offset, preview_utf8, preview_hex, basis_json
+             FROM session_buffers
+             ORDER BY node_name, host_pid, session_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let session_id: String = r.get(0)?;
+            let node_name: String = r.get(1)?;
+            let pod_uid = normalize_pod_uid(r.get::<_, Option<String>>(2)?.as_deref());
+            let pod_name: Option<String> = r.get(3)?;
+            let pod_namespace: Option<String> = r.get(4)?;
+            let process_key: Option<String> = r.get(5)?;
+            let target_id: Option<String> = r.get(6)?;
+            let host_pid: Option<i64> = r.get(7)?;
+            let peer_node: Option<String> = r.get(16)?;
+            let peer_pod_uid = normalize_pod_uid(r.get::<_, Option<String>>(17)?.as_deref());
+            let peer_pod_name: Option<String> = r.get(18)?;
+            if let Some(ref nf) = filter.node {
+                let nl = nf.to_ascii_lowercase();
+                if !node_name.to_ascii_lowercase().contains(&nl)
+                    && !matches_q(peer_node.as_deref(), &nl)
+                {
+                    continue;
+                }
+            }
+            if let Some(ref pf) = filter.pod {
+                let pl = pf.to_ascii_lowercase();
+                let pnorm = normalize_pod_uid(Some(pf)).unwrap_or_else(|| pl.clone());
+                if !matches_q(pod_uid.as_deref(), &pnorm)
+                    && !matches_q(pod_name.as_deref(), &pl)
+                    && !matches_q(peer_pod_uid.as_deref(), &pnorm)
+                    && !matches_q(peer_pod_name.as_deref(), &pl)
+                {
+                    continue;
+                }
+            }
+            if let Some(fpid) = filter.pid {
+                if host_pid != Some(fpid) {
+                    continue;
+                }
+            }
+            if let Some(ref ft) = filter.target_id {
+                let bare_ft = ft.rsplit_once(':').map(|(_, b)| b).unwrap_or(ft);
+                let hit = target_id
+                    .as_deref()
+                    .map(|t| {
+                        let bt = t.rsplit_once(':').map(|(_, b)| b).unwrap_or(t);
+                        t == ft || bt == bare_ft
+                    })
+                    .unwrap_or(false);
+                if !hit {
+                    continue;
+                }
+            }
+            let comm = r.get::<_, Option<String>>(8)?.map(|s| safe_text(&s));
+            let protocol: String = r.get(9)?;
+            let direction: Option<String> = r.get(10)?;
+            let source_kind: String = r.get(11)?;
+            let local_endpoint: Option<String> = r.get(14)?;
+            let remote_endpoint: Option<String> = r.get(15)?;
+            let method_or_status = r.get::<_, Option<String>>(19)?.map(|s| safe_text(&s));
+            let path_or_uri = r.get::<_, Option<String>>(20)?.map(|s| safe_text(&s));
+            let host_header = r.get::<_, Option<String>>(21)?.map(|s| safe_text(&s));
+            let correlation_ids: Vec<String> = r
+                .get::<_, Option<String>>(22)?
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| safe_text(&s))
+                .collect();
+            let preview_utf8 = r.get::<_, Option<String>>(25)?.map(|s| safe_text(&s));
+            let preview_hex: Option<String> = r.get(26)?;
+            let basis = r
+                .get::<_, Option<String>>(27)?
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            if let Some(ref q) = filter.query {
+                let ql = q.to_ascii_lowercase();
+                let hit = session_id.to_ascii_lowercase().contains(&ql)
+                    || protocol.to_ascii_lowercase().contains(&ql)
+                    || matches_q(direction.as_deref(), &ql)
+                    || matches_q(pod_name.as_deref(), &ql)
+                    || matches_q(peer_pod_name.as_deref(), &ql)
+                    || matches_q(comm.as_deref(), &ql)
+                    || matches_q(method_or_status.as_deref(), &ql)
+                    || matches_q(path_or_uri.as_deref(), &ql)
+                    || matches_q(host_header.as_deref(), &ql)
+                    || matches_q(remote_endpoint.as_deref(), &ql)
+                    || matches_q(local_endpoint.as_deref(), &ql)
+                    || matches_q(preview_utf8.as_deref(), &ql)
+                    || correlation_ids
+                        .iter()
+                        .any(|c| c.to_ascii_lowercase().contains(&ql));
+                if !hit {
+                    continue;
+                }
+            }
+            out.push(SessionBufferView {
+                session_id,
+                node_name,
+                pod_uid,
+                pod_name,
+                pod_namespace,
+                process_key,
+                target_id,
+                host_pid,
+                comm,
+                protocol,
+                direction,
+                source_kind,
+                fd: r.get(12)?,
+                sock_address: r.get(13)?,
+                local_endpoint,
+                remote_endpoint,
+                peer_node,
+                peer_pod_uid,
+                peer_pod_name,
+                method_or_status,
+                path_or_uri,
+                host_header,
+                correlation_ids,
+                byte_length: r.get(23)?,
+                address_or_offset: r.get::<_, Option<String>>(24)?.map(|s| safe_text(&s)),
+                preview_utf8,
+                preview_hex,
+                basis,
+            });
+        }
+        Ok(slice_vec(out, filter))
+    }
+
+    pub fn drift(&self, filter: &QueryFilter) -> Result<Vec<DriftFileView>> {
+        if !self.caps.has_table("container_drift_files") {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT drift_id, node_name, pod_uid, pod_name, pod_namespace, container_id, host_pid,
+                    comm, drift_kind, backing_source, path, file_id, inode_address, unlinked,
+                    is_executable, elf_classification, size_bytes, recovered_bytes, sha256,
+                    reconstructed_unit_count, preview_text, basis_json
+             FROM container_drift_files
+             ORDER BY is_executable DESC, reconstructed_unit_count DESC, node_name, path, drift_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let drift_id: String = r.get(0)?;
+            let node_name: String = r.get(1)?;
+            let pod_uid = normalize_pod_uid(r.get::<_, Option<String>>(2)?.as_deref());
+            let pod_name: Option<String> = r.get(3)?;
+            let host_pid: Option<i64> = r.get(6)?;
+            if let Some(ref nf) = filter.node {
+                if !node_name
+                    .to_ascii_lowercase()
+                    .contains(&nf.to_ascii_lowercase())
+                {
+                    continue;
+                }
+            }
+            if let Some(ref pf) = filter.pod {
+                let pl = pf.to_ascii_lowercase();
+                let pnorm = normalize_pod_uid(Some(pf)).unwrap_or_else(|| pl.clone());
+                if !matches_q(pod_uid.as_deref(), &pnorm) && !matches_q(pod_name.as_deref(), &pl) {
+                    continue;
+                }
+            }
+            if let Some(fpid) = filter.pid {
+                if host_pid != Some(fpid) {
+                    continue;
+                }
+            }
+            let comm = r.get::<_, Option<String>>(7)?.map(|s| safe_text(&s));
+            let drift_kind: String = r.get(8)?;
+            let backing_source: String = r.get(9)?;
+            let path = safe_text(&r.get::<_, String>(10)?);
+            let file_id: Option<String> = r.get(11)?;
+            let elf_classification: Option<String> = r.get(15)?;
+            let sha256: Option<String> = r.get(18)?;
+            let preview_text = r.get::<_, Option<String>>(20)?.map(|s| safe_text(&s));
+            let basis = r
+                .get::<_, Option<String>>(21)?
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            if let Some(ref q) = filter.query {
+                let ql = q.to_ascii_lowercase();
+                let hit = drift_id.to_ascii_lowercase().contains(&ql)
+                    || drift_kind.to_ascii_lowercase().contains(&ql)
+                    || backing_source.to_ascii_lowercase().contains(&ql)
+                    || path.to_ascii_lowercase().contains(&ql)
+                    || matches_q(file_id.as_deref(), &ql)
+                    || matches_q(comm.as_deref(), &ql)
+                    || matches_q(pod_name.as_deref(), &ql)
+                    || matches_q(elf_classification.as_deref(), &ql)
+                    || matches_q(sha256.as_deref(), &ql)
+                    || matches_q(preview_text.as_deref(), &ql);
+                if !hit {
+                    continue;
+                }
+            }
+            out.push(DriftFileView {
+                drift_id,
+                node_name,
+                pod_uid,
+                pod_name,
+                pod_namespace: r.get(4)?,
+                container_id: r.get(5)?,
+                host_pid,
+                comm,
+                drift_kind,
+                backing_source,
+                path,
+                file_id,
+                inode_address: r.get(12)?,
+                unlinked: r.get::<_, i64>(13)? != 0,
+                is_executable: r.get::<_, i64>(14)? != 0,
+                elf_classification,
+                size_bytes: r.get(16)?,
+                recovered_bytes: r.get(17)?,
+                sha256,
+                reconstructed_unit_count: r.get(19)?,
+                preview_text,
+                basis,
+            });
+        }
+        Ok(slice_vec(out, filter))
+    }
+
+    /// Resolve a drift selector (`drift_id`, `file_id`, or `path`) into `(node_out_dir, raw_file_id)`.
+    pub fn resolve_drift_file_target(&self, selector: &str) -> Result<(PathBuf, String)> {
+        let all_drift = self.drift(&QueryFilter {
+            all: true,
+            ..Default::default()
+        })?;
+        let sel_lower = selector.to_ascii_lowercase();
+        let matched = all_drift
+            .iter()
+            .find(|d| {
+                d.drift_id == selector
+                    || d.file_id.as_deref() == Some(selector)
+                    || d.path == selector
+            })
+            .or_else(|| {
+                all_drift.iter().find(|d| {
+                    let bare_did = d
+                        .drift_id
+                        .rsplit_once(':')
+                        .map(|(_, b)| b)
+                        .unwrap_or(&d.drift_id);
+                    let bare_fid = d
+                        .file_id
+                        .as_deref()
+                        .and_then(|f| f.rsplit_once(':').map(|(_, b)| b));
+                    bare_did == selector || bare_fid == Some(selector)
+                })
+            })
+            .or_else(|| {
+                all_drift.iter().find(|d| {
+                    d.file_id.is_some()
+                        && (d.path.to_ascii_lowercase().ends_with(&sel_lower)
+                            || d.path.to_ascii_lowercase().contains(&sel_lower))
+                })
+            });
+
+        let Some(row) = matched else {
+            anyhow::bail!("No container drift artifact matching '{selector}'");
+        };
+        let Some(ref fid) = row.file_id else {
+            anyhow::bail!(
+                "Drift artifact '{}' ({}) does not have an associated dcache file_id for page-cache export",
+                row.drift_id,
+                row.path
+            );
+        };
+        if self.is_cluster() {
+            if let Some(sub) = self.sub_nodes.iter().find(|s| {
+                s.node_name == row.node_name || fid.starts_with(&format!("{}:", s.node_id))
+            }) {
+                let bare_fid = fid
+                    .split_once(':')
+                    .and_then(|(prefix, rest)| {
+                        if prefix == sub.node_id {
+                            Some(rest.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| fid.clone());
+                return Ok((sub.dir.clone(), bare_fid));
+            }
+        }
+        Ok((self.out_dir.clone(), fid.clone()))
     }
 
     pub fn timeline(&self, filter: &QueryFilter) -> Result<Vec<TimelineEntry>> {
@@ -3160,6 +4017,7 @@ impl AnalysisReader {
 
         // [05] Runtime decoded state (Go `go_value`, Rust `HashMap`/`dyn`/`Tokio`, C/C++)
         let mut runtime_objects = Vec::new();
+        let mut filtered_boilerplate_objects = 0usize;
         if caps.has_table("runtime_objects") && !pod_tids.is_empty() {
             let join_records = caps.has_table("record_refs");
             let sql = if join_records {
@@ -3183,6 +4041,10 @@ impl AnalysisReader {
                             .get::<_, Option<String>>(3)
                             .unwrap_or(None)
                             .map(|s| safe_text(&s));
+                        if is_runtime_boilerplate_object(&okind, tname.as_deref()) {
+                            filtered_boilerplate_objects += 1;
+                            continue;
+                        }
                         let detail = if let (Ok(Some(p)), Ok(Some(o)), Ok(Some(l))) = (
                             r.get::<_, Option<String>>(6),
                             r.get::<_, Option<i64>>(7),
@@ -3380,6 +4242,40 @@ impl AnalysisReader {
             caps,
         );
 
+        let norm_pod_uid =
+            normalize_pod_uid(Some(&pod.pod_uid)).unwrap_or_else(|| pod.pod_uid.clone());
+        let uid_eq = |opt: Option<&str>| -> bool {
+            normalize_pod_uid(opt).as_deref() == Some(norm_pod_uid.as_str())
+        };
+        let chains: Vec<ChainView> = sh
+            .chains
+            .iter()
+            .filter(|c| uid_eq(c.src_pod_uid.as_deref()) || uid_eq(c.dst_pod_uid.as_deref()))
+            .cloned()
+            .collect();
+        let secrets: Vec<SecretLineageView> = sh
+            .secrets
+            .iter()
+            .filter(|s| {
+                uid_eq(s.origin_pod_uid.as_deref())
+                    || uid_eq(s.jwt_pod_uid.as_deref())
+                    || s.sightings.iter().any(|sg| uid_eq(sg.pod_uid.as_deref()))
+            })
+            .cloned()
+            .collect();
+        let sessions: Vec<SessionBufferView> = sh
+            .sessions
+            .iter()
+            .filter(|s| uid_eq(s.pod_uid.as_deref()) || uid_eq(s.peer_pod_uid.as_deref()))
+            .cloned()
+            .collect();
+        let drift_files: Vec<DriftFileView> = sh
+            .drift_files
+            .iter()
+            .filter(|d| uid_eq(d.pod_uid.as_deref()))
+            .cloned()
+            .collect();
+
         Ok(PodCaseView {
             pod,
             capture_window_start,
@@ -3400,6 +4296,11 @@ impl AnalysisReader {
             vfs_residuals,
             carved_artifacts,
             evidence_gaps,
+            filtered_boilerplate_objects,
+            chains,
+            secrets,
+            sessions,
+            drift_files,
         })
     }
 }
@@ -3411,6 +4312,10 @@ struct PodCaseShared {
     sockets: Vec<SocketView>,
     timewait_sockets: Vec<TimewaitView>,
     vfs_residuals: Vec<VfsView>,
+    chains: Vec<ChainView>,
+    secrets: Vec<SecretLineageView>,
+    sessions: Vec<SessionBufferView>,
+    drift_files: Vec<DriftFileView>,
 }
 
 impl PodCaseShared {
@@ -3428,6 +4333,10 @@ impl PodCaseShared {
             sockets: net.sockets,
             timewait_sockets: net.timewait_sockets,
             vfs_residuals: reader.vfs(&all)?,
+            chains: reader.chains(&all)?,
+            secrets: reader.secrets(&all)?,
+            sessions: reader.sessions(&all)?,
+            drift_files: reader.drift(&all)?,
         })
     }
 }
