@@ -115,7 +115,7 @@ fn is_interesting_workload_artifact_path(path: &str) -> bool {
         return false;
     }
     let lower = path.to_ascii_lowercase();
-    if lower.starts_with("/usr/")
+    !(lower.starts_with("/usr/")
         || lower.starts_with("/lib/")
         || lower.starts_with("/lib64/")
         || lower.starts_with("/bin/")
@@ -126,11 +126,7 @@ fn is_interesting_workload_artifact_path(path: &str) -> bool {
         || lower.starts_with("/var/lib/containerd/")
         || lower.starts_with("/var/log/")
         || lower.contains("/..20")
-        || lower.contains(".so")
-    {
-        return false;
-    }
-    true
+        || lower.contains(".so"))
 }
 
 fn classify_text_session(
