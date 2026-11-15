@@ -151,6 +151,7 @@ pub struct SummaryCounts {
     pub cross_layer_chains: usize,
     pub secrets: usize,
     pub session_buffers: usize,
+    pub runtime_requests: usize,
     pub drift_files: usize,
     pub reconstructed_elfs: usize,
 }
@@ -1037,6 +1038,19 @@ impl AnalysisReader {
         !self.sub_nodes.is_empty()
     }
 
+    fn count_sessions(&self, typed: bool) -> usize {
+        if !self.caps.has_table("session_buffers") {
+            return 0;
+        }
+        self.conn
+            .query_row(
+                "SELECT count(*) FROM session_buffers WHERE (source_kind='go_http_request') = ?1",
+                [typed],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize
+    }
+
     fn count_table(&self, conn: &Connection, caps: &DbCapabilities, tbl: &str) -> usize {
         if !caps.has_table(tbl) {
             return 0;
@@ -1206,7 +1220,8 @@ impl AnalysisReader {
                 diagnostics: self.count_table(&self.conn, &self.caps, "diagnostics"),
                 cross_layer_chains: self.count_table(&self.conn, &self.caps, "cross_layer_chains"),
                 secrets: self.count_table(&self.conn, &self.caps, "secret_lineage"),
-                session_buffers: self.count_table(&self.conn, &self.caps, "session_buffers"),
+                session_buffers: self.count_sessions(false),
+                runtime_requests: self.count_sessions(true),
                 drift_files: self.count_table(&self.conn, &self.caps, "container_drift_files"),
                 reconstructed_elfs,
                 ..Default::default()
@@ -1265,7 +1280,8 @@ impl AnalysisReader {
                 diagnostics: self.count_table(&self.conn, &self.caps, "diagnostics"),
                 cross_layer_chains: self.count_table(&self.conn, &self.caps, "cross_layer_chains"),
                 secrets: self.count_table(&self.conn, &self.caps, "secret_lineage"),
-                session_buffers: self.count_table(&self.conn, &self.caps, "session_buffers"),
+                session_buffers: self.count_sessions(false),
+                runtime_requests: self.count_sessions(true),
                 drift_files: self.count_table(&self.conn, &self.caps, "container_drift_files"),
                 reconstructed_elfs,
                 core_processes: 0,
@@ -3061,7 +3077,19 @@ impl AnalysisReader {
         Ok(slice_vec(out, filter))
     }
 
+    pub fn requests(&self, filter: &QueryFilter) -> Result<Vec<SessionBufferView>> {
+        self.read_sessions(filter, true)
+    }
+
     pub fn sessions(&self, filter: &QueryFilter) -> Result<Vec<SessionBufferView>> {
+        self.read_sessions(filter, false)
+    }
+
+    fn read_sessions(
+        &self,
+        filter: &QueryFilter,
+        typed_only: bool,
+    ) -> Result<Vec<SessionBufferView>> {
         if !self.caps.has_table("session_buffers") {
             return Ok(Vec::new());
         }
@@ -3129,6 +3157,9 @@ impl AnalysisReader {
             let protocol: String = r.get(9)?;
             let direction: Option<String> = r.get(10)?;
             let source_kind: String = r.get(11)?;
+            if (source_kind == "go_http_request") != typed_only {
+                continue;
+            }
             let local_endpoint: Option<String> = r.get(14)?;
             let remote_endpoint: Option<String> = r.get(15)?;
             let method_or_status = r.get::<_, Option<String>>(19)?.map(|s| safe_text(&s));
@@ -3198,6 +3229,16 @@ impl AnalysisReader {
                 preview_utf8,
                 preview_hex,
                 basis,
+            });
+        }
+        if typed_only {
+            out.sort_by_key(|r| {
+                (
+                    r.node_name.clone(),
+                    r.host_pid,
+                    r.basis.as_ref().and_then(|b| b["request_state"].as_str()) != Some("current"),
+                    r.address_or_offset.clone(),
+                )
             });
         }
         Ok(slice_vec(out, filter))

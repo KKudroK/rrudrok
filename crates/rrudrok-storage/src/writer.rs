@@ -65,7 +65,7 @@ pub(crate) struct JsonlPackWriter {
 }
 
 impl JsonlPackWriter {
-    fn create(out_dir: &Path, rel_path: &str) -> Result<Self> {
+    pub(crate) fn create(out_dir: &Path, rel_path: &str) -> Result<Self> {
         let abs_path = out_dir.join(rel_path);
         if let Some(parent) = abs_path.parent() {
             fs::create_dir_all(parent)?;

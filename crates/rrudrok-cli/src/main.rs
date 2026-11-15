@@ -15,8 +15,9 @@ use render::{
     render_code, render_diagnostics, render_drift, render_fds, render_files, render_find,
     render_goroutines, render_memory_reads, render_net, render_nodes, render_objects,
     render_pod_case, render_pods, render_printk, render_process_detail, render_processes,
-    render_read_memory, render_save_file, render_secrets, render_sessions, render_single_analyze,
-    render_slab, render_summary, render_threads, render_timeline, render_vfs, Colorizer,
+    render_read_memory, render_requests, render_save_file, render_secrets, render_sessions,
+    render_single_analyze, render_slab, render_summary, render_threads, render_timeline,
+    render_vfs, Colorizer,
 };
 use rrudrok_core::capture::DumpCase;
 use rrudrok_core::elf_core::load_pod_manifest_detailed;
@@ -241,6 +242,8 @@ enum ShowView {
     Secrets { query: Option<String> },
     /// Plaintext HTTP and wire request/response session buffers with correlation IDs
     Sessions { query: Option<String> },
+    /// Typed Go HTTP/1 server requests, goroutine references, kernel sockets and peer Pods
+    Requests { query: Option<String> },
     /// Post-start container filesystem drift, memfd/unlinked executables, and kernel ELF64 reconstructions
     Drift {
         #[arg(
@@ -761,6 +764,18 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
                 render_secrets(&data, col);
+            }
+        }
+        ShowView::Requests { query } => {
+            let f = QueryFilter {
+                query: query.clone(),
+                ..base_filter
+            };
+            let data = reader.requests(&f)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render_requests(&data, col);
             }
         }
         ShowView::Sessions { query } => {

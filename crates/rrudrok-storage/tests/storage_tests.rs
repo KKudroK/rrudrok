@@ -52,6 +52,39 @@ fn open_initialized_v4_db(path: &std::path::Path) -> Connection {
 }
 
 #[test]
+fn typed_request_view_paginates_separately_from_plaintext_buffers() {
+    let td = TestDir::new("typed_requests");
+    let conn = open_initialized_v4_db(&td.path.join("analysis.db"));
+    conn.execute_batch("INSERT INTO analysis_runs VALUES ('run','0','1','partial','boot','node','6.8','{}',0,'summary.json');
+        INSERT INTO session_buffers(session_id,node_name,pod_name,host_pid,protocol,source_kind,path_or_uri) VALUES
+        ('a','node','server',10,'http','core_rw_buffer','/raw'),
+        ('b','node','server',10,'http','go_http_request','/first'),
+        ('c','node','server',10,'http','go_http_request','/second');").unwrap();
+    drop(conn);
+    let reader = AnalysisReader::open(&td.path).unwrap();
+    let counts = reader.summary().unwrap().counts;
+    assert_eq!(counts.runtime_requests, 2);
+    assert_eq!(counts.session_buffers, 1);
+    let rows = reader
+        .requests(&QueryFilter {
+            limit: 1,
+            offset: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path_or_uri.as_deref(), Some("/second"));
+    assert_eq!(reader.sessions(&QueryFilter::default()).unwrap().len(), 1);
+    assert!(reader
+        .requests(&QueryFilter {
+            pid: Some(99),
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn timeline_preserves_numeric_times_and_keeps_dead_task_addresses_undated() {
     let td = TestDir::new("timeline_domains");
     let conn = open_initialized_v4_db(&td.path.join("analysis.db"));

@@ -6,7 +6,7 @@ Pure-Rust Kubernetes kernel (`LiME` + `ISF`) and container runtime (`PodDump` EL
 
 - Detailed Korean scenario comparison (`kubectl` / logs vs. `rrudrok v0.3.0`): [docs/SCENARIO_ANALYSIS.md](docs/SCENARIO_ANALYSIS.md)
 
-## v0.5.0 빠른 시작
+## v0.6.0 빠른 시작
 
 Windows x64, Linux x64, macOS Apple Silicon·Intel 실행 파일을 [Releases](https://github.com/KKudroK/rrudrok/releases)에서 받습니다. macOS 파일은 별도 서명·공증을 제공하지 않습니다. 각 압축 파일의 SHA-256은 함께 제공하는 `.sha256` 파일로 확인할 수 있습니다.
 
@@ -19,6 +19,7 @@ rrudrok use result
 rrudrok show nodes
 rrudrok show pods
 rrudrok show chains
+rrudrok show requests --all
 rrudrok show sessions --pod web-gateway
 rrudrok show chains --detail
 ```
@@ -33,7 +34,7 @@ rrudrok show chains --detail
 
 단계별 시간은 결과 폴더의 `details/timings.json`에도 저장합니다. 병렬 작업과 그 안의 세부 작업은 시간이 겹치므로 각 시간을 더한 값이 전체 분석 시간은 아닙니다. `--json`과 `--quiet`는 진행 출력을 숨기며 시간 기록은 유지합니다.
 
-`--verify-hashes`를 넣으면 덤프 전체를 읽는 SHA-256 검사를 추가로 수행합니다. 이 옵션을 빼면 전체 덤프 해시 검사를 하지 않습니다. 입력 크기·노드 수·분석 기능·저장 장치·파일 캐시·해시 검사 여부가 다르면 전체 시간을 직접 비교할 수 없습니다. 특정 EC2·입력에서 측정한 약 4초는 모든 입력과 컴퓨터의 실행 시간 보장이 아닙니다.
+`--verify-hashes`를 넣으면 덤프 전체를 읽는 SHA-256 검사를 추가로 수행합니다. 이 옵션을 빼면 전체 덤프 해시 검사를 하지 않습니다. 입력 크기·노드 수·분석 기능·저장 장치·파일 캐시·해시 검사 여부가 다르면 전체 시간을 직접 비교할 수 없습니다. 이전의 약 4초 측정은 Go 서비스 분석을 검증한 수치가 아니며, 모든 입력의 실행 시간을 보장하지 않습니다.
 
 기본 화면은 핵심 항목을 표시하고 `--detail`로 근거와 긴 항목을 펼칩니다. 표는 터미널 너비에 맞춰 줄을 나눕니다. 원문 값은 자르거나 자동으로 가리지 않습니다. 자동 감지가 맞지 않으면 `--width 100`을 지정할 수 있습니다. `--json`은 줄바꿈용 화면 가공 없이 전체 데이터를 제공합니다.
 
@@ -43,8 +44,11 @@ rrudrok show chains --detail
 
 프로세스 메모리의 HTTP 문자열은 그 자체로 특정 소켓을 증명하지 않습니다. 소유한 소켓의 큐에서 같은 바이트가 하나로 확인될 때만 연결합니다. 같은 식별자가 연결된 여러 파드에서 발견된 결과는 `multi_hop_correlation / MEDIUM`으로 표시하며, `AT`·`AND`는 전송 방향을 뜻하지 않습니다. 전체 원문과 연결 근거는 `--json`으로 확인할 수 있습니다.
 
+Go의 실제 요청 연결은 `show requests`로 봅니다. 현재 HTTP/1 서버 요청을 가리키는 객체 주소, 고루틴의 스택 참조, 커널 소켓 양쪽 주소, 상대 소켓을 가진 Pod UID를 대조합니다. 같은 문자열이나 같은 프로세스라는 이유만으로 요청을 연결하지 않습니다. 실제 Go 1.26.8 서비스의 검증 범위와 제외 조건은 [Go 요청 분석](docs/go_request_analysis.md)에 적었습니다.
+
 ## Analysis capabilities
 
+- **Typed Go HTTP/1 server requests (`show requests`)**: Shows current and retained request objects, unique active-stack goroutine references, endpoint-checked kernel FDs and uniquely owned reverse-socket peer Pods. TLS, HTTP/2 and client request ownership remain unresolved.
 - **Cross-layer semantic evidence chains (`show chains`)**: Connects runtime state, open FDs, Linux `conntrack` DNAT (`Service VIP -> backend Pod IP`), 32-bit TCP sequence verification (`tcp_seq_check`), dead/terminated peer RAM hints, and shared correlation IDs across single-node and multi-node clusters.
 - **Credential & ServiceAccount JWT lineage (`show secrets`)**: Recovers Kubernetes ServiceAccount JWT claims (`sa`, `pod`, `iss`, `exp`), environment variables (`core_environ`), and heap/stack key-value copies (`core_rw_kv`, `core_rw_buffer`), deduplicating local sightings while tracking `CROSS_POD_SPREAD` / `CROSS_NODE_SPREAD` in full raw form (terminal control bytes escaped safely).
 - **Plaintext HTTP & wire session recovery (`show sessions`)**: Extracts request/response lines, hosts, socket FD peer metadata, and correlation tokens directly from heap/RW buffers and socket queues.

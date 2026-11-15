@@ -93,6 +93,17 @@ fn format_ep(ip: Option<&str>, port: Option<i64>) -> Option<String> {
     }
 }
 
+fn endpoint_matches(endpoint: Option<&str>, ip: Option<&str>, port: Option<i64>) -> bool {
+    let Some(endpoint) = endpoint else {
+        return false;
+    };
+    let (observed_ip, observed_port) = split_host_port(endpoint);
+    observed_ip.is_some()
+        && observed_port.is_some()
+        && observed_ip == normalize_ip(ip)
+        && observed_port == port
+}
+
 fn clean_preview(s: &str, max_len: usize) -> String {
     let mut out = String::with_capacity(s.len().min(max_len));
     for ch in s.chars() {
@@ -391,9 +402,10 @@ pub(crate) fn populate_handles_and_sessions(
     let mut proc_by_pid: HashMap<i64, ProcInfo> = HashMap::new();
     let mut proc_by_pkey: HashMap<String, ProcInfo> = HashMap::new();
     let mut proc_by_target: HashMap<String, ProcInfo> = HashMap::new();
+    let mut verified_target_ids = HashSet::new();
     {
         let mut s = tx.prepare(
-            "SELECT process_key, target_id, host_pid, comm, pod_uid, pod_name, pod_namespace FROM processes",
+            "SELECT process_key, target_id, host_pid, comm, pod_uid, pod_name, pod_namespace, starttime_ticks FROM processes",
         )?;
         let mut rows = s.query([])?;
         while let Some(r) = rows.next()? {
@@ -412,6 +424,14 @@ pub(crate) fn populate_handles_and_sessions(
             proc_by_pid.entry(pid).or_insert_with(|| info.clone());
             proc_by_pkey.insert(pk, info.clone());
             if let Some(t) = tid {
+                let kernel_start: Option<i64> = r.get(7)?;
+                let core_start = t.rsplit(':').next().and_then(|s| s.parse::<i64>().ok());
+                if kernel_start
+                    .zip(core_start)
+                    .is_some_and(|(k, c)| k > 0 && c > 0 && (k - c).abs() <= 2)
+                {
+                    verified_target_ids.insert(t.clone());
+                }
                 proc_by_target.insert(t, info);
             }
         }
@@ -692,6 +712,129 @@ pub(crate) fn populate_handles_and_sessions(
                     ])?;
                     bound_keys.insert((pm.process_key.clone(), fnum));
                 }
+            }
+        }
+
+        // A typed HTTP/1 request is associated with a socket only when the
+        // response is still conn.curReq, and BOTH endpoints agree with this
+        // process's kernel FD. Reused FDs, strings and process co-residence
+        // cannot establish request ownership.
+        for rec in rt.records.iter().filter(|r| r.kind == "go_http_request") {
+            let v = &rec.payload;
+            let fd = v.get("fd").and_then(Value::as_i64);
+            let fi = pmeta
+                .zip(fd)
+                .and_then(|(p, f)| fd_by_pkey_fd.get(&(p.process_key.clone(), f)));
+            let sk = fi
+                .and_then(|f| f.sk_address.as_ref())
+                .and_then(|a| sock_by_addr.get(a))
+                .map(|&i| &socks[i]);
+            let matched = sk.filter(|s| {
+                verified_target_ids.contains(tid)
+                    && v["request_state"] == "current"
+                    && s.protocol.eq_ignore_ascii_case("tcp")
+                    && s.state != "LISTEN"
+                    && s.state != "CLOSE"
+                    && pmeta.is_some_and(|p| s.owner_pids.contains(&p.host_pid))
+                    && endpoint_matches(
+                        v["local_endpoint"].as_str(),
+                        s.src_ip.as_deref(),
+                        s.src_port,
+                    )
+                    && endpoint_matches(
+                        v["remote_endpoint"].as_str(),
+                        s.dst_ip.as_deref(),
+                        s.dst_port,
+                    )
+                    && endpoint_matches(
+                        v["request_remote"].as_str(),
+                        s.dst_ip.as_deref(),
+                        s.dst_port,
+                    )
+            });
+            let mut peer_uids = BTreeSet::new();
+            if let Some(s) = matched {
+                for reverse in socks.iter().filter(|r| {
+                    r.protocol.eq_ignore_ascii_case("tcp")
+                        && r.src_ip == s.dst_ip
+                        && r.src_port == s.dst_port
+                        && r.dst_ip == s.src_ip
+                        && r.dst_port == s.src_port
+                }) {
+                    for pid in &reverse.owner_pids {
+                        if let Some(uid) = proc_by_pid.get(pid).and_then(|p| p.pod_uid.as_ref()) {
+                            peer_uids.insert(uid.clone());
+                        }
+                    }
+                }
+            }
+            let peer = if peer_uids.len() == 1 {
+                peer_uids.first().and_then(|uid| pod_by_uid.get(uid))
+            } else {
+                None
+            };
+            let mut basis = v.clone();
+            basis["socket_status"] = json!(if matched.is_some() {
+                "linked"
+            } else if v["request_state"] != "current" {
+                "not_current"
+            } else {
+                "unresolved"
+            });
+            basis["kernel_match_basis"] = json!("same target process + FD + TCP local/remote endpoints + Request.RemoteAddr; sequential captures, not an atomic snapshot");
+            basis["peer_basis"] = json!(if peer.is_some() {
+                "unique reverse kernel socket owner Pod UID"
+            } else {
+                "unresolved; no unique reverse socket owner"
+            });
+            sess_seq += 1;
+            stmt_sess.execute(params![
+                format!("sess:{sess_seq}:go_http"),
+                node_name,
+                pmeta.and_then(|p| p.pod_uid.as_deref()),
+                pmeta.and_then(|p| p.pod_name.as_deref()),
+                pmeta.and_then(|p| p.pod_namespace.as_deref()),
+                pmeta.map(|p| p.process_key.as_str()),
+                tid,
+                pmeta.map(|p| p.host_pid),
+                pmeta.map(|p| p.comm.as_str()),
+                "http",
+                "server_request",
+                "go_http_request",
+                matched.and(fd),
+                matched.map(|s| s.sock_address.as_str()),
+                matched.and_then(|s| format_ep(s.src_ip.as_deref(), s.src_port)),
+                matched.and_then(|s| format_ep(s.dst_ip.as_deref(), s.dst_port)),
+                peer.map(|_| node_name),
+                peer.map(|p| p.pod_uid.as_str()),
+                peer.and_then(|p| p.pod_name.as_deref()),
+                v["method"].as_str(),
+                v["uri"].as_str(),
+                v["host"].as_str(),
+                "[]",
+                0i64,
+                v["request_address"].as_str(),
+                Option::<String>::None,
+                Option::<String>::None,
+                basis.to_string()
+            ])?;
+            if let (Some(p), Some(s), Some(f)) = (pmeta, matched, fd) {
+                bind_seq += 1;
+                let rid = format!("rref:rbin:{bind_seq}");
+                append_rec(
+                    &rid,
+                    "runtime_resource_binding",
+                    &rt.engine,
+                    Some(tid),
+                    Some(input_id),
+                    "/go_http_request",
+                    &basis,
+                )?;
+                stmt_bind.execute(params![format!("rbin:{bind_seq}:{}",p.host_pid),rt.engine,tid,p.process_key,
+                    fi.and_then(|f|f.resource_id.as_deref()).filter(|id|valid_resources.contains(*id)),f,
+                    "go_http_request_socket","linked","HIGH",format!("Current typed HTTP response/request and both endpoints agree with kernel socket {}",s.sock_address),
+                    Option::<String>::None,Option::<String>::None,rid])?;
+                bound_keys.insert((p.process_key.clone(), f));
             }
         }
 
@@ -1527,6 +1670,7 @@ pub(crate) fn populate_cross_layer_chains(tx: &Transaction, node_name: &str) -> 
         }
     }
 
+    populate_typed_request_chains(tx)?;
     Ok(())
 }
 
@@ -1784,7 +1928,7 @@ pub(crate) fn populate_cluster_cross_layer(
                             normalize_pod_uid(r.get::<_, Option<String>>(17)?.as_deref());
                         let mut peer_name: Option<String> = r.get(18)?;
 
-                        if peer_uid.is_none() {
+                        if peer_uid.is_none() && r.get::<_, String>(11)? != "go_http_request" {
                             let (ep_ip, ep_port) = remote_ep
                                 .as_deref()
                                 .or(host_hdr.as_deref())
@@ -2244,5 +2388,127 @@ pub(crate) fn populate_cluster_cross_layer(
         ])?;
     }
 
+    populate_typed_request_chains(tx)?;
     Ok(())
+}
+
+fn populate_typed_request_chains(tx: &Transaction) -> Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO cross_layer_chains(
+            chain_id,scope,chain_kind,src_node,src_pod_uid,src_pod_name,src_pid,src_comm,
+            src_runtime_actor,src_fd,src_endpoint,dst_node,dst_pod_uid,dst_pod_name,dst_endpoint,
+            data_artifacts_json,correlation_ids_json,payload_summary,confidence,basis_json)
+         SELECT 'request:' || session_id,'intra_node','go_http_request_association',node_name,pod_uid,pod_name,host_pid,comm,
+            'goroutine ' || json_extract(basis_json,'$.goid') || ' request=' || address_or_offset,
+            fd,local_endpoint,peer_node,peer_pod_uid,peer_pod_name,remote_endpoint,'[]','[]',
+            method_or_status || ' ' || path_or_uri,'MEDIUM',json_set(basis_json,'$.direction_confirmed',json('false'))
+         FROM session_buffers WHERE source_kind='go_http_request' AND sock_address IS NOT NULL
+            AND peer_pod_uid IS NOT NULL AND json_extract(basis_json,'$.goid') IS NOT NULL",
+        [],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+    use crate::writer::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V4};
+
+    #[test]
+    fn typed_requests_require_current_response_process_identity_and_both_endpoints() {
+        for (start, ambiguous_peer) in [(100, false), (0, false), (100, true)] {
+            let mut db = Connection::open_in_memory().unwrap();
+            for schema in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4] {
+                db.execute_batch(schema).unwrap();
+            }
+            db.execute_batch("INSERT INTO analysis_runs(run_id,started_at,overall_status,boot_id,node_name) VALUES ('run','0','complete','boot','node');
+                INSERT INTO inputs(input_id,run_id,input_kind,file_path,sha256,size_bytes,capture_status) VALUES ('core','run','core','core','',1,'complete');
+                INSERT INTO processes(process_key,target_id,host_pid,comm,starttime_ticks,pod_uid,pod_name,match_status,detail_file,json_pointer)
+                VALUES ('p1','10:100',10,'server',100,'11111111-1111-1111-1111-111111111111','server','matched','',''),
+                       ('p2',NULL,20,'client',200,'22222222-2222-2222-2222-222222222222','client','kernel_only','',''),
+                       ('p3',NULL,30,'decoy',300,'33333333-3333-3333-3333-333333333333','decoy','kernel_only','','');
+                INSERT INTO pod_inventory(node_name,pod_uid,pod_name,state,confidence,basis_json) VALUES
+                ('node','11111111-1111-1111-1111-111111111111','server','active','HIGH','{}'),
+                ('node','22222222-2222-2222-2222-222222222222','client','active','HIGH','{}'),
+                ('node','33333333-3333-3333-3333-333333333333','decoy','active','HIGH','{}');
+                INSERT INTO kernel_fds(process_key,host_pid,fd,file_address,kind,path,sk_address,detail_file,json_pointer,binding_pointer)
+                VALUES ('p1',10,5,'file','socket','socket:[1]','sock1','','','');
+                INSERT INTO kernel_sockets(sock_address,protocol,state,src_ip,src_port,dst_ip,dst_port,owner_pids_json,detail_file,json_pointer) VALUES
+                ('sock1','TCP','ESTABLISHED','10.0.0.1',8080,'10.0.0.2',4567,'[10]','',''),
+                ('sock2','TCP','ESTABLISHED','10.0.0.2',4567,'10.0.0.1',8080,'[20]','','');").unwrap();
+            db.execute(
+                "UPDATE processes SET starttime_ticks=?1 WHERE process_key='p1'",
+                [start],
+            )
+            .unwrap();
+            if ambiguous_peer {
+                db.execute("UPDATE kernel_sockets SET owner_pids_json='[20,30]' WHERE sock_address='sock2'",[]).unwrap();
+            }
+            let base = json!({"goid":7,"request_state":"current","fd":5,"local_endpoint":"10.0.0.1:8080","remote_endpoint":"10.0.0.2:4567","request_remote":"10.0.0.2:4567","method":"GET","uri":"/shared-text","host":"same-token","request_address":"0x10000"});
+            let mut payloads = vec![base.clone(); 5];
+            payloads[1]["request_state"] = json!("not_current");
+            payloads[2]["remote_endpoint"] = json!("10.0.0.2:9999");
+            payloads[3]["local_endpoint"] = json!("10.0.0.1:8081");
+            payloads[4]["fd"] = json!(6);
+            let records: Vec<_> = payloads
+                .into_iter()
+                .enumerate()
+                .map(|(i, payload)| rrudrok_runtime::EvidenceRecordItem {
+                    record_id: format!("req{i}"),
+                    target_id: "10:100".into(),
+                    input_id: "core".into(),
+                    kind: "go_http_request".into(),
+                    detail_file: None,
+                    json_pointer: None,
+                    payload,
+                })
+                .collect();
+            let rt = TargetAnalysisResult {
+                target_id: "10:100".into(),
+                engine: "runtime".into(),
+                runtime: "go".into(),
+                version: Some("go1.26.8".into()),
+                status: "complete".into(),
+                records,
+                observations: vec![],
+                code_units: vec![],
+                code_reps: vec![],
+                blobs: vec![],
+                runtime_objects: vec![],
+                goroutines: vec![],
+                capabilities: vec![],
+                runtime_issues: vec![],
+                core_scan: None,
+            };
+            let temp = tempfile::tempdir().unwrap();
+            let mut pack = JsonlPackWriter::create(temp.path(), "records/details.jsonl").unwrap();
+            let tx = db.transaction().unwrap();
+            let mut count = 0;
+            let mut inserted = HashSet::new();
+            populate_handles_and_sessions(
+                &tx,
+                "node",
+                &[rt],
+                &HashMap::from([("10:100".into(), "core".into())]),
+                &mut pack,
+                &mut count,
+                &mut inserted,
+            )
+            .unwrap();
+            populate_typed_request_chains(&tx).unwrap();
+            let linked:i64=tx.query_row("SELECT count(*) FROM session_buffers WHERE source_kind='go_http_request' AND sock_address IS NOT NULL",[],|r|r.get(0)).unwrap();
+            assert_eq!(linked, if start == 100 { 1 } else { 0 });
+            let peer_count:i64=tx.query_row("SELECT count(*) FROM session_buffers WHERE source_kind='go_http_request' AND peer_pod_uid IS NOT NULL",[],|r|r.get(0)).unwrap();
+            let chains:i64=tx.query_row("SELECT count(*) FROM cross_layer_chains WHERE chain_kind='go_http_request_association'",[],|r|r.get(0)).unwrap();
+            assert_eq!(chains, peer_count);
+            assert_eq!(
+                peer_count,
+                if start == 100 && !ambiguous_peer {
+                    1
+                } else {
+                    0
+                }
+            );
+        }
+    }
 }

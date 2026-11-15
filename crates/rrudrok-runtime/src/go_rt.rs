@@ -1,7 +1,7 @@
 //! Go runtime analysis: unsupported-version guard + supported go1.26/go1.27 moduledata,
 //! gopclntab function table, runtime.allgs goroutine unwinding, and stack/heap observation.
 
-use crate::code_recon::{reconstruct_code, CodeReport};
+use crate::code_recon::{reconstruct_code_scoped, CodeReport};
 use crate::heap_glibc::extract_printable_runs;
 use crate::identify::RuntimeIdentity;
 use crate::{
@@ -91,12 +91,6 @@ pub fn analyze_go_with_progress(
     }
 
     stage.finish("complete");
-    let stage = progress.start("go", "functions / disassembly / pseudocode");
-    // 2. Reconstruct machine code for Go functions (prioritizing main package + runtime seeds).
-    let code = reconstruct_go_code(core, &ctx, mod_meta.as_ref());
-    issues.extend(code.issues.clone());
-
-    stage.finish("complete");
     let stage = progress.start("go", "goroutines / stack frames");
     // 3. Recover runtime.allgs + thread anchors + g stacks.
     let goroutines = if let Some(ref meta) = mod_meta {
@@ -104,6 +98,12 @@ pub fn analyze_go_with_progress(
     } else {
         Vec::new()
     };
+
+    stage.finish("complete");
+    let stage = progress.start("go", "functions / disassembly / pseudocode");
+    // 2. Reconstruct machine code for Go functions (prioritizing main package + runtime seeds).
+    let code = reconstruct_go_code(core, &ctx, mod_meta.as_ref(), &goroutines);
+    issues.extend(code.issues.clone());
 
     stage.finish("complete");
     let state_status = if mod_meta.is_some() && !goroutines.is_empty() && issues.is_empty() {
@@ -124,6 +124,9 @@ pub fn analyze_go_with_progress(
         "profile": identity.profile_key,
         "issues": issues,
         "execution_history": false,
+        "code_scope": "main package and functions observed on recovered goroutine stacks",
+        "function_catalog_count": mod_meta.as_ref().map(|m|m.functions.len()),
+        "decoded_function_count": code.functions.len(),
     });
     make_identity_observation(
         target,
@@ -148,6 +151,14 @@ pub fn analyze_go_with_progress(
         &mut code_reps,
         &mut blobs,
     );
+    if let Some(meta) = &mod_meta {
+        records.push(EvidenceRecordItem {
+            record_id:format!("{prefix}:function_catalog"),target_id:target.target_id.clone(),input_id:core_input_id.clone(),
+            kind:"go_function_catalog".into(),detail_file:None,json_pointer:None,
+            payload:serde_json::json!({"scope":"all recovered pclntab function boundaries; machine-code detail is scoped to main and observed stack functions",
+                "functions":meta.functions.iter().map(|f|serde_json::json!({"name":f.name,"start":format!("{:#x}",f.entry),"end":format!("{:#x}",f.end)})).collect::<Vec<_>>()})
+        });
+    }
 
     // Emit goroutines + per-goroutine frames observations
     for (idx, g) in goroutines.iter().enumerate() {
@@ -231,6 +242,9 @@ pub fn analyze_go_with_progress(
     };
 
     stage.finish("complete");
+    if go_recovery.truncated_values > 0 {
+        issues.push(format!("Go object decoding reached its bounded traversal budget; {} values explicitly marked truncated",go_recovery.truncated_values));
+    }
     for (t_idx, gty) in go_recovery.types.iter().enumerate() {
         let rec_id = format!("{prefix}:type:{t_idx}");
         records.push(EvidenceRecordItem {
@@ -305,6 +319,18 @@ pub fn analyze_go_with_progress(
             type_name: obj.type_name.clone(),
             object_kind: "go_value".to_string(),
             status: "observed".to_string(),
+        });
+    }
+
+    for (idx, request) in go_recovery.http_requests.iter().enumerate() {
+        records.push(EvidenceRecordItem {
+            record_id: format!("{prefix}:http_request:{idx}"),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.clone(),
+            kind: "go_http_request".to_string(),
+            detail_file: None,
+            json_pointer: None,
+            payload: request.clone(),
         });
     }
 
@@ -391,12 +417,23 @@ pub fn analyze_go_with_progress(
         },
     ];
 
+    let final_status = if !issues.is_empty() && state_status == "complete" {
+        "partial"
+    } else {
+        state_status
+    };
+    if let Some(identity_record) = records.iter_mut().find(|r| r.kind == "identity") {
+        identity_record.payload["status"] = serde_json::json!(final_status);
+        identity_record.payload["issues"] = serde_json::json!(issues);
+        identity_record.payload["truncated_object_values"] =
+            serde_json::json!(go_recovery.truncated_values);
+    }
     TargetAnalysisResult {
         target_id: target.target_id.clone(),
         engine: "runtime".to_string(),
         runtime: "go".to_string(),
         version: identity.version.clone(),
-        status: state_status.to_string(),
+        status: final_status.to_string(),
         records,
         observations,
         code_units,
@@ -603,20 +640,24 @@ fn reconstruct_go_code(
     core: &ElfCore,
     ctx: &ElfAnalysisContext,
     mod_meta: Option<&GoModuleMeta>,
+    goroutines: &[GoGoroutine],
 ) -> CodeReport {
-    let mut seeds = Vec::new();
+    let mut selected = HashSet::new();
     if let Some(m) = mod_meta {
         for f in &m.functions {
-            if f.name.starts_with("main.") || !f.name.starts_with("runtime.") {
-                seeds.push(f.entry);
-                if seeds.len() >= 1500 {
-                    break;
-                }
+            if f.name.starts_with("main.")
+                || goroutines
+                    .iter()
+                    .flat_map(|g| &g.frames)
+                    .any(|fr| fr.pc >= f.entry && fr.pc < f.end)
+            {
+                selected.insert(f.entry);
             }
         }
     }
+    let seeds: Vec<u64> = selected.iter().copied().collect();
     let _ = mod_meta.map(|m| (m.funcnames_base, m.text_base));
-    reconstruct_code(core, ctx, false, &seeds)
+    reconstruct_code_scoped(core, ctx, false, &seeds, Some(&selected))
 }
 
 struct GoFrame {

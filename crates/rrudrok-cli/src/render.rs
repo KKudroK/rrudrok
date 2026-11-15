@@ -372,6 +372,7 @@ pub fn render_summary(v: &SummaryView, col: &Colorizer) {
             ("Sockets", c.sockets),
             ("Evidence chains", c.cross_layer_chains),
             ("Session buffers", c.session_buffers),
+            ("Go HTTP requests", c.runtime_requests),
             ("Secrets", c.secrets),
             ("File / executable memory findings", c.drift_files),
             ("Code units", c.code_units),
@@ -1989,7 +1990,10 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
             col.badge(&c.confidence),
             col.dim(&c.scope)
         );
-        let correlated = c.chain_kind == "multi_hop_correlation";
+        let correlated = matches!(
+            c.chain_kind.as_str(),
+            "multi_hop_correlation" | "go_http_request_association"
+        );
         println!("  {}  {src}", if correlated { "AT  " } else { "FROM" });
         if let Some(vip) = c.service_vip.as_deref() {
             println!("  VIA   {}", col.yellow(vip));
@@ -2219,6 +2223,76 @@ pub fn render_sessions(sessions: &[SessionBufferView], col: &Colorizer) {
     );
     println!("{}", col.dim("Matching text is a correlation clue. A memory fragment alone does not prove transmission."));
     render_session_lines(sessions, sessions.len(), col);
+}
+
+pub fn render_requests(requests: &[SessionBufferView], col: &Colorizer) {
+    println!(
+        "{} ({} requests)",
+        col.bold("Go HTTP/1 Server Requests"),
+        requests.len()
+    );
+    println!("{}",col.dim("Current-response pointers and endpoint checks identify requests. Matching text is not used."));
+    for r in requests {
+        evidence_divider(
+            &format!(
+                "{}/{}  pid={}",
+                r.node_name,
+                r.pod_name.as_deref().unwrap_or("-"),
+                r.host_pid.map(|p| p.to_string()).unwrap_or_default()
+            ),
+            col,
+        );
+        recovered_text(
+            "REQUEST",
+            &format!(
+                "{} {}",
+                r.method_or_status.as_deref().unwrap_or("-"),
+                r.path_or_uri.as_deref().unwrap_or("-")
+            ),
+            col,
+        );
+        let b = r.basis.as_ref();
+        let get = |key: &str| {
+            b.and_then(|v| v.get(key))
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_str().map(safe_text).unwrap_or_else(|| v.to_string()))
+                .unwrap_or_else(|| "-".into())
+        };
+        println!(
+            "  STATE      {}  socket={}",
+            get("request_state"),
+            get("socket_status")
+        );
+        println!(
+            "  GOROUTINE  {}  request={}  response={}",
+            get("goid"),
+            get("request_address"),
+            get("response_address")
+        );
+        println!(
+            "  SOCKET     fd={}  {} -> {}",
+            r.fd.map(|f| f.to_string())
+                .unwrap_or_else(|| "unresolved".into()),
+            r.local_endpoint.as_deref().unwrap_or("-"),
+            r.remote_endpoint.as_deref().unwrap_or("-")
+        );
+        println!(
+            "  PEER POD   {}  uid={}",
+            r.peer_pod_name.as_deref().unwrap_or("unresolved"),
+            r.peer_pod_uid.as_deref().unwrap_or("-")
+        );
+        if col.detail {
+            for key in [
+                "basis",
+                "goroutine_basis",
+                "stack_references",
+                "kernel_match_basis",
+                "peer_basis",
+            ] {
+                recovered_text(key, &get(key), col);
+            }
+        }
+    }
 }
 
 fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {

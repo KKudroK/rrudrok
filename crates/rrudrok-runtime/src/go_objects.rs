@@ -5,6 +5,9 @@ use rrudrok_core::elf_core::ElfCore;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+#[path = "go_http.rs"]
+mod http;
+
 const KIND_MASK: u8 = 31;
 const KIND_DIRECT_IFACE: u8 = 1 << 5;
 const TFLAG_UNCOMMON: u8 = 1 << 0;
@@ -64,6 +67,32 @@ pub struct GoObjectRecovery {
     pub types: Vec<GoTypeSummary>,
     pub objects: Vec<GoDecodedObject>,
     pub total_catalog_types: usize,
+    pub http_requests: Vec<Value>,
+    pub truncated_values: usize,
+}
+
+// Depth alone does not bound a branching object graph. Keep a per-root and
+// per-target node budget; report omitted values instead of allocating gigabytes.
+struct DecodeGuard {
+    path: HashSet<(u64, u64)>,
+    root_left: usize,
+    total_left: usize,
+    truncated: usize,
+}
+
+impl DecodeGuard {
+    fn new() -> Self {
+        Self {
+            path: HashSet::new(),
+            root_left: 512,
+            total_left: 50_000,
+            truncated: 0,
+        }
+    }
+    fn clear(&mut self) {
+        self.path.clear();
+        self.root_left = 512;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -726,7 +755,7 @@ fn decode_go_value(
     addr: u64,
     from_direct_iface: bool,
     depth: usize,
-    visited: &mut HashSet<(u64, u64)>,
+    visited: &mut DecodeGuard,
 ) -> Value {
     let Some(ty) = cat.types.get(&type_va) else {
         return json!(format!("ptr({addr:#x})"));
@@ -737,7 +766,13 @@ fn decode_go_value(
     if depth > 6 {
         return json!(format!("<depth-limit:{}:{addr:#x}>", ty.name));
     }
-    if !visited.insert((type_va, addr)) {
+    if visited.root_left == 0 || visited.total_left == 0 {
+        visited.truncated += 1;
+        return json!({"status":"truncated", "reason":"decode_node_budget", "address":format!("{addr:#x}")});
+    }
+    visited.root_left -= 1;
+    visited.total_left -= 1;
+    if !visited.path.insert((type_va, addr)) {
         return json!(format!("<cycle:{}:{addr:#x}>", ty.name));
     }
 
@@ -822,7 +857,7 @@ fn decode_go_value(
                             .chars()
                             .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
                         {
-                            visited.remove(&(type_va, addr));
+                            visited.path.remove(&(type_va, addr));
                             return json!(s);
                         }
                     }
@@ -908,7 +943,7 @@ fn decode_go_value(
         _ => json!(format!("{}:{addr:#x}", ty.name)),
     };
 
-    visited.remove(&(type_va, addr));
+    visited.path.remove(&(type_va, addr));
     out
 }
 
@@ -918,7 +953,7 @@ fn decode_swiss_map(
     map_ty: &AbiTypeInfo,
     map_va: u64,
     depth: usize,
-    visited: &mut HashSet<(u64, u64)>,
+    visited: &mut DecodeGuard,
 ) -> Vec<Value> {
     let Some(ref layout) = map_ty.map_layout else {
         return Vec::new();
@@ -1038,7 +1073,7 @@ fn decode_hchan(
     cat: &TypeCatalog,
     ch_va: u64,
     depth: usize,
-    visited: &mut HashSet<(u64, u64)>,
+    visited: &mut DecodeGuard,
 ) -> Option<Value> {
     let bytes = core.read_virt(ch_va, 112)?;
     let qcount = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
@@ -1534,7 +1569,7 @@ fn push_chan_object(
     ch_va: u64,
     holder: String,
     explicit_type_name: Option<&str>,
-    visited_guard: &mut HashSet<(u64, u64)>,
+    visited_guard: &mut DecodeGuard,
 ) {
     if ch_va == 0 || collector.is_full() || collector.seen_chans.contains(&ch_va) {
         return;
@@ -1579,7 +1614,7 @@ fn promote_struct_children(
     struct_addr: u64,
     holder: &str,
     collector: &mut DecodeCollector,
-    visited_guard: &mut HashSet<(u64, u64)>,
+    visited_guard: &mut DecodeGuard,
 ) {
     if struct_ty.kind != KIND_STRUCT || collector.is_full() {
         return;
@@ -1657,8 +1692,17 @@ fn record_decoded_root(
     direct_iface: bool,
     holder: String,
     collector: &mut DecodeCollector,
-    visited_guard: &mut HashSet<(u64, u64)>,
+    visited_guard: &mut DecodeGuard,
 ) {
+    // A type-looking word next to a code pointer or an unaligned byte is not
+    // an allocated mutable Go object. Such pairs also occur in static tables.
+    if target_addr % u64::from(target_ty._align.max(1)) != 0
+        || core
+            .find_mapping(target_addr)
+            .is_none_or(|m| !m.is_readable() || !m.is_writable() || m.is_executable())
+    {
+        return;
+    }
     if collector.is_full() || !collector.can_accept(&target_ty.name) {
         return;
     }
@@ -1779,7 +1823,7 @@ pub fn recover_go_objects(
 
     let mspan_disc = discover_mspan_typed_slots(core, &cat);
     let mut collector = DecodeCollector::new();
-    let mut visited_guard: HashSet<(u64, u64)> = HashSet::new();
+    let mut visited_guard = DecodeGuard::new();
 
     for seed in &mspan_disc.seeds {
         if collector.is_full() {
@@ -2029,6 +2073,8 @@ pub fn recover_go_objects(
     });
 
     GoObjectRecovery {
+        truncated_values: visited_guard.truncated,
+        http_requests: http::recover(core, &cat, &collector.objects, goroutine_stacks),
         types: types_summary,
         objects: collector.objects,
         total_catalog_types: cat.types.len(),
