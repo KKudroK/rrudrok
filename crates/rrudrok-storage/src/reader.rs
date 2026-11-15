@@ -1953,7 +1953,7 @@ impl AnalysisReader {
             let Some(ip) = normalize_ip(ip_opt) else {
                 return false;
             };
-            if port_opt.unwrap_or(0) <= 0
+            !(port_opt.unwrap_or(0) <= 0
                 || ip == "0.0.0.0"
                 || ip == "::"
                 || ip.starts_with("127.")
@@ -1963,11 +1963,7 @@ impl AnalysisReader {
                 || known_pod_ips.contains(&ip)
                 || ip.starts_with("10.42.")
                 || ip.starts_with("10.43.")
-                || ip.starts_with("10.244.")
-            {
-                return false;
-            }
-            true
+                || ip.starts_with("10.244."))
         };
         let proto_match = |proto_opt: Option<&str>| -> bool {
             filter
