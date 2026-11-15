@@ -14,6 +14,7 @@ use code_recon::{CodeReport, ReconstructedFunction};
 use rayon::prelude::*;
 use rrudrok_core::elf_core::{ElfCore, PodTarget};
 use rrudrok_core::elf_image::safe_text;
+use rrudrok_core::progress::Reporter;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -142,24 +143,42 @@ pub fn analyze_targets(targets: &[PodTarget]) -> Vec<TargetAnalysisResult> {
 }
 
 pub fn analyze_target(target: &PodTarget) -> TargetAnalysisResult {
+    analyze_target_with_progress(target, &Reporter::default())
+}
+
+pub fn analyze_target_with_progress(
+    target: &PodTarget,
+    progress: &Reporter,
+) -> TargetAnalysisResult {
+    let progress = progress.for_target(target);
+    let stage = progress.start("runtime", "open Core");
     if !target.core_path.is_file() {
+        stage.finish("unavailable");
         return make_unavailable_target(target, "Target core dump missing");
     }
     let core = match ElfCore::open_with_mappings(&target.core_path, &target.manifest_mappings) {
         Ok(c) => c,
         Err(e) => {
-            return make_unavailable_target(target, &format!("Failed to parse Core ELF: {e}"))
+            stage.finish("unavailable");
+            return make_unavailable_target(target, &format!("Failed to parse Core ELF: {e}"));
         }
     };
-
+    stage.finish("complete");
+    let stage = progress.start("runtime", "HTTP buffers / credentials");
     let core_scan = Some(core_scan::scan_elf_core_generic(&core));
+    stage.finish("complete");
+    let stage = progress.start("runtime", "identify runtime / version");
     let identity = identify::identify_runtime(&core);
+    stage.finish("complete");
+    let progress = progress.with_runtime(&identity.kind, identity.version.as_deref());
+    let stage = progress.start("runtime", &format!("{} analysis", identity.kind));
     let mut res = match identity.kind.as_str() {
-        "native" => native_rt::analyze_native(target, &core, &identity),
-        "rust" => rust_rt::analyze_rust(target, &core, &identity),
-        "go" => go_rt::analyze_go(target, &core, &identity),
+        "native" => native_rt::analyze_native_with_progress(target, &core, &identity, &progress),
+        "rust" => rust_rt::analyze_rust_with_progress(target, &core, &identity, &progress),
+        "go" => go_rt::analyze_go_with_progress(target, &core, &identity, &progress),
         other => make_unsupported_managed(target, other, &identity),
     };
+    stage.finish(&res.status);
     res.core_scan = core_scan;
     res
 }

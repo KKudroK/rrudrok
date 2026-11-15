@@ -1,7 +1,9 @@
 pub mod carve;
 pub mod dcache;
+pub mod file_path;
 pub mod network;
 pub mod page_cache;
+pub mod page_layout;
 pub mod printk;
 pub mod processes;
 pub mod slab;
@@ -12,6 +14,7 @@ use anyhow::Result;
 use rrudrok_core::capture::DumpCase;
 use rrudrok_core::isf::Isf;
 use rrudrok_core::linux::LinuxKernel;
+use rrudrok_core::progress::Reporter;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -54,11 +57,23 @@ pub fn analyze_kernel_with_options(
     target_pids: &HashSet<i64>,
     daemon_cores: &[PathBuf],
 ) -> Result<KernelAnalysisReport> {
+    analyze_kernel_with_progress(case, isf, target_pids, daemon_cores, &Reporter::default())
+}
+
+pub fn analyze_kernel_with_progress(
+    case: Arc<DumpCase>,
+    isf: Arc<Isf>,
+    target_pids: &HashSet<i64>,
+    daemon_cores: &[PathBuf],
+    progress: &Reporter,
+) -> Result<KernelAnalysisReport> {
+    let stage = progress.start("kernel", "address translation");
     #[allow(clippy::arc_with_non_send_sync)]
     let kernel = Arc::new(LinuxKernel::initialize(
         Arc::clone(&case),
         Arc::clone(&isf),
     )?);
+    stage.finish("complete");
 
     let policy_summary = carve::summarize_capture_policy(&case);
     let banner = case.kernel_banner().unwrap_or("");
@@ -72,19 +87,43 @@ pub fn analyze_kernel_with_options(
         banner.chars().take(48).collect()
     };
 
+    let stage = progress.start("kernel", "processes / FDs / threads / memory maps");
     let proc_res = processes::scan_processes(&kernel, target_pids)?;
+    stage.finish("complete");
+    let stage = progress.start("kernel", "sockets / conntrack / network queues");
     let network_res = network::scan_network(&kernel, &proc_res.fds)?;
-    let dcache_res = dcache::scan_dcache_files(&kernel).unwrap_or(dcache::DcacheScanResult {
+    stage.finish("complete");
+    let stage = progress.start("kernel", "file cache / VFS");
+    let dcache_scan = dcache::scan_dcache_files(&kernel);
+    stage.finish(if dcache_scan.is_ok() {
+        "complete"
+    } else {
+        "unavailable"
+    });
+    let dcache_res = dcache_scan.unwrap_or(dcache::DcacheScanResult {
         files: Vec::new(),
         residuals: Vec::new(),
     });
-    let printk_events = printk::scan_printk(&kernel).unwrap_or_default();
-    let mut slab_res = slab::scan_slab(
+    let stage = progress.start("kernel", "printk logs");
+    let printk_scan = printk::scan_printk(&kernel);
+    stage.finish(if printk_scan.is_ok() {
+        "complete"
+    } else {
+        "unavailable"
+    });
+    let printk_events = printk_scan.unwrap_or_default();
+    let stage = progress.start("kernel", "SLAB / terminated task remnants");
+    let slab_scan = slab::scan_slab(
         &kernel,
         &proc_res.live_task_addrs,
         &proc_res.live_nsproxy_addrs,
-    )
-    .unwrap_or(slab::SlabScanResult {
+    );
+    stage.finish(if slab_scan.is_ok() {
+        "complete"
+    } else {
+        "unavailable"
+    });
+    let mut slab_res = slab_scan.unwrap_or(slab::SlabScanResult {
         dead_tasks: Vec::new(),
         namespaces: Vec::new(),
         vfs_residuals: Vec::new(),
@@ -122,12 +161,15 @@ pub fn analyze_kernel_with_options(
         }
     }
 
+    let stage = progress.start("kernel", "TTY buffers");
     let tty_buffers = tty::scan_tty_buffers(
         &kernel,
         &proc_res.processes,
         &proc_res.fds,
         &slab_res.dead_tasks,
     );
+    stage.finish("complete");
+    let stage = progress.start("kernel", "Pod / container remnants");
     let carved_artifacts = carve::scan_carved_artifacts(
         &kernel,
         &proc_res.processes,
@@ -136,6 +178,7 @@ pub fn analyze_kernel_with_options(
         &printk_events,
         daemon_cores,
     );
+    stage.finish("complete");
 
     Ok(KernelAnalysisReport {
         kernel: Arc::clone(&kernel),

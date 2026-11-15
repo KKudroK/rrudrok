@@ -1,5 +1,7 @@
 //! Command-line entrypoint for `rrudrok` (`analyze`, `show`, `inspect`, `read-memory`).
 
+mod analysis_progress;
+mod progress_view;
 mod read_mem;
 mod render;
 mod terminal;
@@ -19,8 +21,8 @@ use render::{
 use rrudrok_core::capture::DumpCase;
 use rrudrok_core::elf_core::load_pod_manifest_detailed;
 use rrudrok_storage::{
-    analyze_and_write_cluster, analyze_single_node, save_file, AnalysisReader, NodeInputSpec,
-    QueryFilter,
+    analyze_and_write_cluster_with_progress, analyze_single_node_with_progress,
+    save_file_with_limit, AnalysisReader, NodeInputSpec, QueryFilter,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -241,6 +243,11 @@ enum ShowView {
     Sessions { query: Option<String> },
     /// Post-start container filesystem drift, memfd/unlinked executables, and kernel ELF64 reconstructions
     Drift {
+        #[arg(
+            long,
+            help = "Maximum exported bytes; keep captured chunks that fit, report omitted ranges"
+        )]
+        max_bytes: Option<u64>,
         #[arg(help = "Drift ID, file_id, or VFS path filter (used directly or with --save-to)")]
         selector: Option<String>,
         #[arg(
@@ -274,6 +281,11 @@ enum ShowView {
     Threads,
     /// Cached dcache files, plus --save-to page-cache extent extraction
     Files {
+        #[arg(
+            long,
+            help = "Maximum exported bytes; keep captured chunks that fit, report omitted ranges"
+        )]
+        max_bytes: Option<u64>,
         #[arg(help = "File ID or VFS path (used directly or with --save-to)")]
         selector: Option<String>,
         #[arg(
@@ -305,7 +317,7 @@ enum ShowView {
     /// Runtime heap/async objects recovered from PodDump cores
     Objects { query: Option<String> },
     /// Kernel & capture timeline separated by clock domain (CAPTURE_UTC vs KERN_BOOT_NS)
-    Timeline,
+    Timeline { query: Option<String> },
     /// Engine warnings, unsupported runtime reasons, and pipeline diagnostics
     Diagnostics,
     /// Registered input files and output artifacts
@@ -478,12 +490,24 @@ fn distribute_manifests_to_nodes(cmd: &AnalyzeCmd) -> Result<Vec<NodeInputSpec>>
 
 fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer) -> Result<()> {
     let t0 = Instant::now();
+    let mut progress = analysis_progress::AnalysisProgress::new(
+        !quiet && !json_out && !cmd.check_inputs,
+        t0,
+        col.enabled(),
+    );
+    let stage = progress
+        .reporter
+        .start("input", "validate inputs / node and boot identity");
     let (cluster, specs) = if let Some(path) = &cmd.case_file {
         let (name, specs) = workspace::load_case(path, cmd.verify_hashes)?;
         (Some(name), specs)
     } else {
         (None, distribute_manifests_to_nodes(cmd)?)
     };
+    if !cmd.check_inputs {
+        progress.configure(&specs, cmd.verify_hashes)?;
+    }
+    stage.finish("complete");
     if cmd.check_inputs {
         if json_out {
             println!(
@@ -511,57 +535,83 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer
         "Output already exists: {}; choose a new -o directory",
         cmd.out.display()
     );
-    let mut progress = terminal::Progress::start(!quiet && !json_out, specs.len());
-    if specs.len() == 1 {
-        let sum = analyze_single_node(&specs[0], &cmd.out, None)?;
-        workspace::save_case_scope(&cmd.out, cluster.as_deref(), &specs)?;
-        progress.finish();
-        let elapsed_ms = t0.elapsed().as_millis();
-        if let Some(budget) = cmd.timeout {
-            if t0.elapsed().as_secs() > budget && !quiet && !json_out {
-                eprintln!(
-                    "warning: analysis exceeded soft --timeout {}s (took {}ms)",
-                    budget, elapsed_ms
+    let outcome = (|| -> Result<()> {
+        if specs.len() == 1 {
+            let sum =
+                analyze_single_node_with_progress(&specs[0], &cmd.out, None, &progress.reporter)?;
+            let finalizing = progress
+                .reporter
+                .start("finalize", "save case / timing records");
+            workspace::save_case_scope(&cmd.out, cluster.as_deref(), &specs)?;
+            finalizing.finish("complete");
+            progress.save(&cmd.out, cmd.verify_hashes, "finished")?;
+            progress.finish();
+            let elapsed_ms = t0.elapsed().as_millis();
+            if let Some(budget) = cmd.timeout {
+                if t0.elapsed().as_secs() > budget && !quiet && !json_out {
+                    eprintln!(
+                        "warning: analysis exceeded soft --timeout {}s (took {}ms)",
+                        budget, elapsed_ms
+                    );
+                }
+            }
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "mode": "single_node",
+                        "run_id": sum.run_id,
+                        "status": sum.overall_status,
+                        "node_name": sum.node_name,
+                        "boot_id": sum.boot_id,
+                        "kernel_release": sum.kernel_release,
+                        "capture_policy": sum.capture_policy,
+                        "post_analysis_hash_verified": sum.post_analysis_hash_verified,
+                        "record_count": sum.record_count,
+                        "warning_count": sum.warning_count,
+                        "error_count": sum.error_count,
+                        "output_dir": sum.out_dir,
+                        "elapsed_ms": elapsed_ms,
+                    }))?
                 );
+            } else if !quiet {
+                render_single_analyze(&sum, elapsed_ms, col);
+            }
+        } else {
+            let sum =
+                analyze_and_write_cluster_with_progress(&specs, &cmd.out, &progress.reporter)?;
+            let finalizing = progress
+                .reporter
+                .start("finalize", "save case / timing records");
+            workspace::save_case_scope(&cmd.out, cluster.as_deref(), &specs)?;
+            finalizing.finish("complete");
+            progress.save(&cmd.out, cmd.verify_hashes, "finished")?;
+            progress.finish();
+            let elapsed_ms = t0.elapsed().as_millis();
+            if json_out {
+                let mut val = serde_json::to_value(&sum)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("elapsed_ms".to_string(), json!(elapsed_ms));
+                }
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else if !quiet {
+                render_cluster_analyze(&sum, elapsed_ms, col);
             }
         }
-        if json_out {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "mode": "single_node",
-                    "run_id": sum.run_id,
-                    "status": sum.overall_status,
-                    "node_name": sum.node_name,
-                    "boot_id": sum.boot_id,
-                    "kernel_release": sum.kernel_release,
-                    "capture_policy": sum.capture_policy,
-                    "post_analysis_hash_verified": sum.post_analysis_hash_verified,
-                    "record_count": sum.record_count,
-                    "warning_count": sum.warning_count,
-                    "error_count": sum.error_count,
-                    "output_dir": sum.out_dir,
-                    "elapsed_ms": elapsed_ms,
-                }))?
-            );
-        } else if !quiet {
-            render_single_analyze(&sum, elapsed_ms, col);
-        }
-    } else {
-        let sum = analyze_and_write_cluster(&specs, &cmd.out)?;
-        workspace::save_case_scope(&cmd.out, cluster.as_deref(), &specs)?;
-        progress.finish();
-        let elapsed_ms = t0.elapsed().as_millis();
-        if json_out {
-            let mut val = serde_json::to_value(&sum)?;
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("elapsed_ms".to_string(), json!(elapsed_ms));
-            }
-            println!("{}", serde_json::to_string_pretty(&val)?);
-        } else if !quiet {
-            render_cluster_analyze(&sum, elapsed_ms, col);
-        }
-    }
+        Ok(())
+    })();
+    let saved = progress.save(
+        &cmd.out,
+        cmd.verify_hashes,
+        if outcome.is_ok() {
+            "finished"
+        } else {
+            "failed"
+        },
+    );
+    progress.finish();
+    outcome?;
+    saved?;
     Ok(())
 }
 
@@ -581,6 +631,7 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
     };
 
     if let Some(ShowView::Files {
+        max_bytes,
         selector,
         file_id,
         save_to: Some(save_dir),
@@ -591,7 +642,13 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
             .as_deref()
             .or(selector.as_deref())
             .context("--save-to requires <FILE_ID_OR_PATH> or --file-id <ID>")?;
-        let res = save_file(out_dir, fid, save_dir, kernel_dump.as_deref())?;
+        let res = save_file_with_limit(
+            out_dir,
+            fid,
+            save_dir,
+            kernel_dump.as_deref(),
+            max_bytes.unwrap_or(u64::MAX),
+        )?;
         if json_out {
             println!("{}", serde_json::to_string_pretty(&res)?);
         } else {
@@ -601,6 +658,7 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
     }
 
     if let Some(ShowView::Drift {
+        max_bytes,
         selector,
         file_id,
         save_to: Some(save_dir),
@@ -615,7 +673,13 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
         let (target_out_dir, raw_fid) = reader
             .resolve_drift_file_target(fid)
             .unwrap_or_else(|_| (out_dir.to_path_buf(), fid.to_string()));
-        let res = save_file(&target_out_dir, &raw_fid, save_dir, kernel_dump.as_deref())?;
+        let res = save_file_with_limit(
+            &target_out_dir,
+            &raw_fid,
+            save_dir,
+            kernel_dump.as_deref(),
+            max_bytes.unwrap_or(u64::MAX),
+        )?;
         if json_out {
             println!("{}", serde_json::to_string_pretty(&res)?);
         } else {
@@ -850,8 +914,11 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 render_objects(&data, hidden, col);
             }
         }
-        ShowView::Timeline => {
-            let data = reader.timeline(&base_filter)?;
+        ShowView::Timeline { query } => {
+            let data = reader.timeline(&QueryFilter {
+                query: query.clone(),
+                ..base_filter
+            })?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {

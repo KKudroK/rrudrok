@@ -215,6 +215,14 @@ fn ticks_match(a: Option<i64>, b: i64) -> bool {
 
 /// Write a complete Schema v4 analysis bundle (`analysis.db`, JSONL record packs, binary blobs, and manifests).
 pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSummary> {
+    write_analysis_outputs_with_progress(p, &rrudrok_core::progress::Reporter::default())
+}
+
+pub fn write_analysis_outputs_with_progress(
+    p: &WriteParams<'_>,
+    progress: &rrudrok_core::progress::Reporter,
+) -> Result<SingleNodeWriteSummary> {
+    let stage = progress.start("storage", "input fingerprints / evidence records");
     fs::create_dir_all(p.out_dir)?;
     fs::create_dir_all(p.out_dir.join("details/memory_reads"))?;
     fs::create_dir_all(p.out_dir.join("records"))?;
@@ -1313,6 +1321,7 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
                 "available_bytes": f.cached_bytes,
                 "unlinked": f.unlinked,
                 "status": f.status,
+                "issues": f.issues,
                 "extents": f.extents.iter().map(|e| serde_json::json!({
                     "file_offset": e.file_offset,
                     "phys_addr": norm_hex(e.phys_addr),
@@ -1463,8 +1472,8 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
         let mut stmt_vma = tx.prepare(
             "INSERT INTO kernel_vmas(
                 node_name, process_key, host_pid, start_va, end_va, flags, perms,
-                file_path, inode_address, unlinked, is_anon_exec
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                file_path, inode_address, unlinked, is_anon_exec, file_path_basis, file_path_error
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )?;
         for v in &p.kernel_report.vmas {
             let pkey = if inserted_process_keys.contains(&v.process_key) {
@@ -1488,6 +1497,8 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
                 v.inode_address,
                 if v.is_unlinked_exec { 1i64 } else { 0i64 },
                 if v.is_anonymous_exec { 1i64 } else { 0i64 },
+                v.file_path_basis,
+                v.file_path_error,
             ])?;
         }
     }
@@ -1963,6 +1974,8 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
         }
     }
 
+    stage.finish("complete");
+    let stage = progress.start("storage", "Pod inventory / intra-node relations");
     // 13. Derive Pod Inventory, backfill Pod metadata on live/dead tasks, and detect intra-node relations
     populate_pod_inventory_and_backfill(
         &tx,
@@ -1973,8 +1986,10 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
         &p.kernel_report.network.socket_payloads,
     )?;
     derive_intra_node_relations(&tx, &node_name, cap_started_utc.as_deref())?;
+    stage.finish("complete");
 
     // 14. Container drift, runtime handles, session buffers, secret lineage, and cross-layer semantic chains
+    let stage = progress.start("storage", "container drift / recovered ELF analysis");
     crate::drift::populate_container_drift(
         &tx,
         &node_name,
@@ -1984,6 +1999,8 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
         &mut record_count,
         &mut inserted_records,
     )?;
+    stage.finish("complete");
+    let stage = progress.start("storage", "sessions / secrets / evidence chains");
     crate::cross_layer::populate_handles_and_sessions(
         &tx,
         &node_name,
@@ -1995,6 +2012,8 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
     )?;
     crate::lineage::populate_secret_lineage(&tx, &node_name, p.kernel_report, p.runtime_results)?;
     crate::cross_layer::populate_cross_layer_chains(&tx, &node_name)?;
+    stage.finish("complete");
+    let stage = progress.start("storage", "flush records / commit database");
 
     // Flush pack writers and register every artifact in `artifacts`
     let (details_rel, details_sz, details_sha) = details_pack.finish()?;
@@ -2071,6 +2090,7 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
 
     tx.commit()?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
+    stage.finish("complete");
 
     Ok(SingleNodeWriteSummary {
         out_dir: p.out_dir.to_path_buf(),

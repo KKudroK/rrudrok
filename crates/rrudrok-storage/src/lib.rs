@@ -11,7 +11,8 @@ pub mod recovery;
 pub mod writer;
 
 pub use cluster::{
-    analyze_and_write_cluster, analyze_single_node, correlate_existing_node_dirs, correlate_nodes,
+    analyze_and_write_cluster, analyze_and_write_cluster_with_progress, analyze_single_node,
+    analyze_single_node_with_progress, correlate_existing_node_dirs, correlate_nodes,
     ClusterWriteSummary, ConntrackRow, CorrelatedRelation, NodeInputSpec, NodeNetworkEvidence,
     NodeRunSummary, PodRow, SocketRow, TimewaitRow,
 };
@@ -20,7 +21,7 @@ pub use reader::{
     PodCaseView, QueryFilter, SecretLineageView, SecretSightingView, SessionBufferView,
     SummaryView,
 };
-pub use recovery::{save_file, SaveFileResult};
+pub use recovery::{save_file, save_file_with_limit, SaveFileResult};
 pub use writer::{
     new_run_id, resolve_isf_for_kernel, write_analysis_outputs, SingleNodeWriteSummary, WriteParams,
 };

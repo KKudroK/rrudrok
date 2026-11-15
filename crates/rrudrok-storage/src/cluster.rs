@@ -6,6 +6,7 @@ use rayon::prelude::*;
 use rrudrok_core::capture::DumpCase;
 use rrudrok_core::elf_core::{load_pod_manifest_detailed, PodManifestLoaded, PodTarget};
 use rrudrok_core::isf::Isf;
+use rrudrok_core::progress::Reporter;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -21,8 +22,8 @@ use crate::net::{
     slugify_node,
 };
 use crate::writer::{
-    new_run_id, resolve_isf_for_kernel, write_analysis_outputs, SingleNodeWriteSummary,
-    WriteParams, SCHEMA_V1, SCHEMA_V2, SCHEMA_V4,
+    new_run_id, resolve_isf_for_kernel, write_analysis_outputs_with_progress,
+    SingleNodeWriteSummary, WriteParams, SCHEMA_V1, SCHEMA_V2, SCHEMA_V4,
 };
 
 /// Explicit analysis input specification for one cluster node.
@@ -148,13 +149,22 @@ pub struct CorrelatedRelation {
     pub flow_category: String,
 }
 
-/// Analyze a single node end-to-end (Kernel + PodDump runtimes in parallel via rayon + SQLite Schema v4 write).
+/// Analyze a node: kernel, parallel PodDump targets, then SQLite output.
 pub fn analyze_single_node(
     spec: &NodeInputSpec,
     out_dir: &Path,
     run_id: Option<&str>,
 ) -> Result<SingleNodeWriteSummary> {
-    analyze_single_node_inner(spec, out_dir, run_id, None)
+    analyze_single_node_with_progress(spec, out_dir, run_id, &Reporter::default())
+}
+
+pub fn analyze_single_node_with_progress(
+    spec: &NodeInputSpec,
+    out_dir: &Path,
+    run_id: Option<&str>,
+    progress: &Reporter,
+) -> Result<SingleNodeWriteSummary> {
+    analyze_single_node_inner(spec, out_dir, run_id, None, progress)
 }
 
 fn analyze_single_node_inner(
@@ -162,10 +172,19 @@ fn analyze_single_node_inner(
     out_dir: &Path,
     run_id: Option<&str>,
     preloaded_isf: Option<(PathBuf, Arc<Isf>)>,
+    progress: &Reporter,
 ) -> Result<SingleNodeWriteSummary> {
     let started_at = Utc::now().to_rfc3339();
     let rid = run_id.map(str::to_string).unwrap_or_else(new_run_id);
 
+    let stage = progress.start(
+        "input",
+        if spec.verify_hashes {
+            "KernelDump / SHA-256 verification"
+        } else {
+            "open KernelDump (no payload hash check)"
+        },
+    );
     let case = Arc::new(
         DumpCase::open(&spec.kernel_dump_dir, spec.verify_hashes).with_context(|| {
             format!(
@@ -174,6 +193,9 @@ fn analyze_single_node_inner(
             )
         })?,
     );
+    stage.finish("complete");
+    let progress = progress.for_node(case.source_node_name());
+    let stage = progress.start("input", "select / load ISF");
     let (isf_path, isf) = match preloaded_isf {
         Some((p, cached)) => (p, cached),
         None => {
@@ -184,27 +206,63 @@ fn analyze_single_node_inner(
             (p, loaded)
         }
     };
+    stage.finish("complete");
 
     let mut manifests: Vec<PodManifestLoaded> = Vec::new();
     let mut pod_targets: Vec<PodTarget> = Vec::new();
     for mp in &spec.pod_manifest_paths {
+        let stage = progress.start(
+            "input",
+            &format!(
+                "PodDump manifest{}: {}",
+                if spec.verify_hashes {
+                    " / SHA-256 verification"
+                } else {
+                    ""
+                },
+                mp.display()
+            ),
+        );
         let loaded = load_pod_manifest_detailed(mp, &spec.pod_core_dirs, spec.verify_hashes)?;
+        stage.finish("complete");
         pod_targets.extend(loaded.targets.iter().cloned());
         manifests.push(loaded);
     }
     let target_pids: HashSet<i64> = pod_targets.iter().map(|t| t.host_pid).collect();
 
-    let kernel_report = rrudrok_kernel::analyze_kernel_with_options(
+    let kernel_stage = progress.start("kernel", "kernel analysis");
+    let kernel_report = rrudrok_kernel::analyze_kernel_with_progress(
         case,
         isf,
         &target_pids,
         &spec.daemon_core_paths,
+        &progress,
     )?;
+    kernel_stage.finish("complete");
 
+    // Only show a recovered name when the same Pod UID has one unique name.
+    // Keep targets and stored analysis facts unchanged.
+    let mut pod_names: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for hint in &kernel_report.slab.pod_hints {
+        if let Some(name) = hint.pod_name.as_deref() {
+            pod_names.entry(&hint.pod_uid).or_default().insert(name);
+        }
+    }
     // Run PodDump ELF Core runtime analyses in parallel using rayon
     let runtime_results: Vec<rrudrok_runtime::TargetAnalysisResult> = pod_targets
         .par_iter()
-        .map(rrudrok_runtime::analyze_target)
+        .map(|target| {
+            let mut target_progress = progress.for_target(target);
+            if target.pod_name.is_none() {
+                if let Some(names) = target.pod_uid.as_deref().and_then(|uid| pod_names.get(uid)) {
+                    if names.len() == 1 {
+                        target_progress =
+                            target_progress.with_pod_name(names.iter().next().unwrap());
+                    }
+                }
+            }
+            rrudrok_runtime::analyze_target_with_progress(target, &target_progress)
+        })
         .collect();
 
     let finished_at = Utc::now().to_rfc3339();
@@ -221,13 +279,24 @@ fn analyze_single_node_inner(
         started_at: &started_at,
         finished_at: &finished_at,
     };
-    write_analysis_outputs(&wp)
+    let stage = progress.start("storage", "write node results / correlate evidence");
+    let result = write_analysis_outputs_with_progress(&wp, &progress)?;
+    stage.finish("complete");
+    Ok(result)
 }
 
 /// Analyze >= 2 nodes in parallel, merge node DBs into root `out_dir/analysis.db`, and run 4-tier correlation.
 pub fn analyze_and_write_cluster(
     node_specs: &[NodeInputSpec],
     out_dir: &Path,
+) -> Result<ClusterWriteSummary> {
+    analyze_and_write_cluster_with_progress(node_specs, out_dir, &Reporter::default())
+}
+
+pub fn analyze_and_write_cluster_with_progress(
+    node_specs: &[NodeInputSpec],
+    out_dir: &Path,
+    progress: &Reporter,
 ) -> Result<ClusterWriteSummary> {
     anyhow::ensure!(
         !node_specs.is_empty(),
@@ -244,6 +313,7 @@ pub fn analyze_and_write_cluster(
     let mut used_slugs: HashSet<String> = HashSet::new();
     let mut node_plans: Vec<(String, PathBuf, &NodeInputSpec)> =
         Vec::with_capacity(node_specs.len());
+    let stage = progress.start("input", "prepare node inputs");
     for (idx, spec) in node_specs.iter().enumerate() {
         let raw_name = DumpCase::open(&spec.kernel_dump_dir, false)
             .ok()
@@ -266,11 +336,14 @@ pub fn analyze_and_write_cluster(
         let sub_dir = out_dir.join("nodes").join(&slug);
         node_plans.push((slug, sub_dir, spec));
     }
+    stage.finish("complete");
 
     // Preload distinct resolved ISFs once so nodes sharing an ISF don't parse JSON multiple times.
     let mut isf_cache: HashMap<PathBuf, Arc<Isf>> = HashMap::new();
     let mut preloaded_isfs: Vec<Option<(PathBuf, Arc<Isf>)>> = Vec::with_capacity(node_plans.len());
-    for (_, _, spec) in &node_plans {
+    for (slug, _, spec) in &node_plans {
+        let node_progress = progress.for_node(slug);
+        let stage = node_progress.start("input", "resolve / parse shared ISF");
         let cached = if let Ok(c) = DumpCase::open(&spec.kernel_dump_dir, false) {
             if let Ok(p) = resolve_isf_for_kernel(&c, &spec.isf_candidates) {
                 let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
@@ -291,6 +364,7 @@ pub fn analyze_and_write_cluster(
             None
         };
         preloaded_isfs.push(cached);
+        stage.finish("complete");
     }
 
     // Run each node in parallel with rayon!
@@ -298,8 +372,13 @@ pub fn analyze_and_write_cluster(
         .par_iter()
         .zip(preloaded_isfs.par_iter())
         .map(|((slug, sub_dir, spec), isf_opt)| {
-            let summary =
-                analyze_single_node_inner(spec, sub_dir, Some(&cluster_run_id), isf_opt.clone())?;
+            let summary = analyze_single_node_inner(
+                spec,
+                sub_dir,
+                Some(&cluster_run_id),
+                isf_opt.clone(),
+                &progress.for_node(slug),
+            )?;
             Ok((slug.clone(), summary))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -309,7 +388,10 @@ pub fn analyze_and_write_cluster(
         .map(|(slug, sum)| (slug.clone(), sum.out_dir.clone()))
         .collect();
 
-    merge_and_correlate_node_dirs(out_dir, &cluster_run_id, &started_at, &sub_dirs)
+    let stage = progress.start("cluster", "merge nodes / cross-node evidence chains");
+    let result = merge_and_correlate_node_dirs(out_dir, &cluster_run_id, &started_at, &sub_dirs)?;
+    stage.finish("complete");
+    Ok(result)
 }
 
 /// Re-run merge and 4-tier correlation across existing per-node output directories.

@@ -49,6 +49,7 @@ jobs:
           mkdir -p dist/stage
           cp "target/${{ matrix.target }}/release/rrudrok" dist/stage/
           cp README.md Cargo.toml Cargo.lock dist/stage/
+          cp -r docs dist/stage/
           tar -C dist/stage -czf "dist/rrudrok-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" .
           (cd dist && shasum -a 256 "rrudrok-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" > "rrudrok-${{ github.ref_name }}-${{ matrix.target }}.sha256")
       - name: Package artifacts (Windows)
@@ -58,6 +59,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/rrudrok.exe" dist/stage/
           Copy-Item README.md, Cargo.toml, Cargo.lock dist/stage/
+          Copy-Item docs dist/stage/ -Recurse
           $zip = "dist/rrudrok-${{ github.ref_name }}-${{ matrix.target }}.zip"
           Compress-Archive -Path dist/stage/* -DestinationPath $zip -Force
           $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()

@@ -195,10 +195,7 @@ fn scan_secret_kvs_in_text(text: &str) -> Vec<(String, String, String)> {
             let Ok(key) = std::str::from_utf8(&bytes[k_start..k_end]) else {
                 continue;
             };
-            let key_lower = key.to_ascii_lowercase();
-            let interesting = key == "STOLEN_CLUSTER_CREDENTIALS"
-                || key_lower == "leaked_token"
-                || is_secret_key_name(key);
+            let interesting = is_secret_key_name(key);
             if !interesting {
                 continue;
             }

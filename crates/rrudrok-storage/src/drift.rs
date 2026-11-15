@@ -549,6 +549,9 @@ pub(crate) fn populate_container_drift(
             "elf_classification": elf_classification,
             "elf_detail": elf_detail,
             "reconstructed_unit_count": reconstructed_unit_count,
+            "page_cache_issues": dcache_rec.map(|d| &d.issues),
+            "contiguous_bytes_available": raw_bytes.is_some(),
+            "zero_padded": false,
             "extra": extra_basis,
         });
 

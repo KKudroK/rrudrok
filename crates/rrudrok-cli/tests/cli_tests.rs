@@ -128,6 +128,29 @@ fn cli_help_commands_work_and_read_memory_exposes_length_alias() {
     }
 }
 
+#[test]
+fn progress_reports_aborted_input_but_respects_json_and_quiet() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("invalid_case.json");
+    fs::write(&path, r#"{"version":1,"cluster":"lab","nodes":[]}"#).unwrap();
+    for flag in [None, Some("--json"), Some("--quiet")] {
+        let mut command = Command::new(bin());
+        command.args(["analyze", "--case"]).arg(&path);
+        if let Some(flag) = flag {
+            command.arg(flag);
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.contains("Step 1/4: Validating inputs"),
+            flag.is_none()
+        );
+        assert_eq!(stderr.contains("FAILED"), flag.is_none());
+        assert!(output.stdout.is_empty());
+    }
+}
+
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap() {
         let entry = entry.unwrap();

@@ -29,8 +29,24 @@ pub fn analyze_rust(
     core: &ElfCore,
     identity: &RuntimeIdentity,
 ) -> TargetAnalysisResult {
+    analyze_rust_with_progress(
+        target,
+        core,
+        identity,
+        &rrudrok_core::progress::Reporter::default(),
+    )
+}
+
+pub fn analyze_rust_with_progress(
+    target: &PodTarget,
+    core: &ElfCore,
+    identity: &RuntimeIdentity,
+    progress: &rrudrok_core::progress::Reporter,
+) -> TargetAnalysisResult {
+    let stage = progress.start("rust", "ELF images / symbols / function boundaries");
     let mut ctx = ElfAnalysisContext::build(core);
     discover_eh_less_functions(core, &mut ctx);
+    stage.finish("complete");
     let prefix = format!("runtime:core:{}", target.target_id);
     let core_input_id = format!("core:{}", target.target_id);
     let mut issues: Vec<String> = Vec::new();
@@ -46,6 +62,7 @@ pub fn analyze_rust(
         issues.push("no exact rustc std layout profile found for this commit/release".to_string());
     }
 
+    let stage = progress.start("rust", "thread stacks / saved CPU state");
     // 1. Thread stack unwinding (CFI + stack_scan + Rust demangling).
     let mut threads_json: Vec<serde_json::Value> = core
         .prstatus
@@ -69,10 +86,14 @@ pub fn analyze_rust(
         }
     }
 
+    stage.finish("complete");
+    let stage = progress.start("rust", "functions / disassembly / pseudocode");
     // 2. Machine code reconstruction with Rust (ptr, len) &str ABI handling.
     let code = reconstruct_code(core, &ctx, true, &frame_seed_pcs);
     issues.extend(code.issues.clone());
 
+    stage.finish("complete");
+    let stage = progress.start("rust", "heap / typed objects");
     // 3. glibc heap census (plus note foreign allocator if present).
     let mut heap = recover_heap(core);
     for m in &identity.markers {
@@ -90,9 +111,13 @@ pub fn analyze_rust(
     let vtables = find_dyn_vtables(core, &ctx, &fn_starts);
     let std_objects = infer_rust_objects(core, &ctx, &heap, profile, &vtables);
 
+    stage.finish("complete");
+    let stage = progress.start("rust", "Tokio tasks");
     // 5. Tokio tasks recovery.
     let tasks = recover_tokio_tasks(core, &ctx, &heap, &fn_starts);
 
+    stage.finish("complete");
+    let stage = progress.start("rust", "values / evidence records");
     // 6. Rust artifacts (envp, URLs, endpoints, typed strings, live/freed heap strings).
     let artifacts = extract_rust_artifacts(core, &heap, &std_objects);
 
@@ -490,6 +515,7 @@ pub fn analyze_rust(
     ];
     let _ = &mut capabilities;
 
+    stage.finish(state_status);
     TargetAnalysisResult {
         target_id: target.target_id.clone(),
         engine: "runtime".to_string(),

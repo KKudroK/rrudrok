@@ -52,6 +52,72 @@ fn open_initialized_v4_db(path: &std::path::Path) -> Connection {
 }
 
 #[test]
+fn timeline_preserves_numeric_times_and_keeps_dead_task_addresses_undated() {
+    let td = TestDir::new("timeline_domains");
+    let conn = open_initialized_v4_db(&td.path.join("analysis.db"));
+    conn.execute_batch("INSERT INTO analysis_runs VALUES ('run','2026-11-15T00:00:00Z','2026-11-15T00:00:01Z','partial','boot-a','node-a','6.18','{}',0,'summary.json');
+        INSERT INTO capture_nodes(node_id,node_name,boot_id,capture_started_utc,capture_finished_utc) VALUES ('node-a','node-a','boot-a','12000000000','13000000000');
+        INSERT INTO processes(process_key,target_id,host_pid,comm,starttime_ticks,match_status,detail_file,json_pointer,node_name)
+        VALUES ('p10','core10',10,'later',1000,'matched','details.json','/0','node-a'),
+               ('p9','core9',9,'earlier',900,'matched','details.json','/1','node-a'),
+               ('p1',NULL,1,'kernel',1,'kernel_only','details.json','/2','node-a');
+        INSERT INTO slab_dead_tasks(node_name,task_address,host_pid,comm,state,exit_code,pod_uid,pod_name)
+        VALUES ('node-a','0xffff888000123000',20,'exited','dead',0,'uid-gone','gone');").unwrap();
+    drop(conn);
+    let reader = AnalysisReader::open(&td.path).unwrap();
+    let counts = reader.summary().unwrap().counts;
+    assert_eq!(
+        (counts.core_processes, counts.kernel_only_processes),
+        (2, 1)
+    );
+    let rows = reader
+        .timeline(&QueryFilter {
+            all: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let starts: Vec<_> = rows
+        .iter()
+        .filter(|r| r.kind == "process_start")
+        .map(|r| r.timestamp_raw.as_str())
+        .collect();
+    assert_eq!(starts, vec!["9000000000", "10000000000"]);
+    let capture = rows.iter().find(|r| r.kind == "capture_start").unwrap();
+    assert_eq!(capture.timestamp_raw, "12000000000");
+    let dead = rows.iter().find(|r| r.kind == "slab_dead_task").unwrap();
+    assert_eq!(dead.clock_domain, "UNKNOWN_TIME");
+    assert!(dead.timestamp_raw.is_empty());
+    assert!(dead.summary.contains("0xffff888000123000"));
+    let conn = Connection::open(td.path.join("analysis.db")).unwrap();
+    conn.execute("INSERT INTO pod_inventory(node_name,pod_uid,state,confidence,basis_json) VALUES ('node-a','path-only-pod','dead','LOW','{}')", []).unwrap();
+    let residuals = reader
+        .timeline(&QueryFilter {
+            query: Some("pod_residual".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(residuals.len(), 1);
+    assert_eq!(residuals[0].clock_domain, "UNKNOWN_TIME");
+    assert!(residuals[0].summary.contains("confidence=LOW"));
+    assert!(reader
+        .timeline(&QueryFilter {
+            pid: Some(10),
+            query: Some("pod_residual".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty());
+    assert!(reader
+        .timeline(&QueryFilter {
+            node: Some("node-b".into()),
+            all: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn schema_v4_all_writer_and_reader_statements_prepare_cleanly() {
     let td = TestDir::new("schema_prepare");
     let conn = open_initialized_v4_db(&td.path.join("analysis.db"));

@@ -36,12 +36,29 @@ pub fn analyze_native(
     core: &ElfCore,
     identity: &RuntimeIdentity,
 ) -> TargetAnalysisResult {
+    analyze_native_with_progress(
+        target,
+        core,
+        identity,
+        &rrudrok_core::progress::Reporter::default(),
+    )
+}
+
+pub fn analyze_native_with_progress(
+    target: &PodTarget,
+    core: &ElfCore,
+    identity: &RuntimeIdentity,
+    progress: &rrudrok_core::progress::Reporter,
+) -> TargetAnalysisResult {
+    let stage = progress.start("native", "ELF images / symbols / function boundaries");
     let mut ctx = ElfAnalysisContext::build(core);
     discover_eh_less_functions(core, &mut ctx);
+    stage.finish("complete");
     let prefix = format!("runtime:core:{}", target.target_id);
     let core_input_id = format!("core:{}", target.target_id);
     let mut issues: Vec<String> = Vec::new();
 
+    let stage = progress.start("native", "thread stacks / saved CPU state");
     // 1. Thread stack unwinding (CFI + FP + call-site stack_scan fallback).
     let threads_json: Vec<serde_json::Value> = core
         .prstatus
@@ -65,20 +82,26 @@ pub fn analyze_native(
         }
     }
 
+    stage.finish("complete");
+    let stage = progress.start("native", "functions / disassembly / pseudocode");
     // 2. Machine code reconstruction (disassembly, CFG, pseudocode, byte blobs).
     let code = reconstruct_code(core, &ctx, false, &frame_seed_pcs);
     issues.extend(code.issues.clone());
 
+    stage.finish("complete");
+    let stage = progress.start("native", "heap / typed objects");
     // 3. glibc heap census + C++ RTTI / vptr discovery.
     let heap = recover_heap(core);
     issues.extend(heap.issues.iter().map(|s| format!("heap: {s}")));
     let (cpp_objects, rtti_issues) = discover_cpp_objects(core, &ctx, &heap);
     issues.extend(rtti_issues);
 
+    stage.finish("complete");
+    let stage = progress.start("native", "values / evidence records");
     // 4. Native artifacts & evidence links (envp unmasked, heap text, URLs, APIs, vptrs).
     let (artifacts, relations) = extract_native_artifacts(core, &heap, &cpp_objects, &code);
 
-    build_native_result(
+    let result = build_native_result(
         target,
         core,
         identity,
@@ -92,7 +115,9 @@ pub fn analyze_native(
         artifacts,
         relations,
         issues,
-    )
+    );
+    stage.finish(&result.status);
+    result
 }
 
 #[allow(clippy::too_many_arguments)]

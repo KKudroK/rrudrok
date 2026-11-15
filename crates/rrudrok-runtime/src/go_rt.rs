@@ -34,6 +34,20 @@ pub fn analyze_go(
     core: &ElfCore,
     identity: &RuntimeIdentity,
 ) -> TargetAnalysisResult {
+    analyze_go_with_progress(
+        target,
+        core,
+        identity,
+        &rrudrok_core::progress::Reporter::default(),
+    )
+}
+
+pub fn analyze_go_with_progress(
+    target: &PodTarget,
+    core: &ElfCore,
+    identity: &RuntimeIdentity,
+    progress: &rrudrok_core::progress::Reporter,
+) -> TargetAnalysisResult {
     let prefix = format!("runtime:core:{}", target.target_id);
     let core_input_id = format!("core:{}", target.target_id);
 
@@ -48,7 +62,9 @@ pub fn analyze_go(
         .map(|v| v.starts_with("go1.27"))
         .unwrap_or(false);
 
+    let stage = progress.start("go", "ELF images / symbols / function boundaries");
     let mut ctx = ElfAnalysisContext::build(core);
+    stage.finish("complete");
     let mut issues = Vec::new();
     let mut records = Vec::new();
     let mut observations = Vec::new();
@@ -57,6 +73,7 @@ pub fn analyze_go(
     let mut blobs = Vec::new();
     let mut goroutines_rows = Vec::new();
 
+    let stage = progress.start("go", "moduledata / function table");
     // 1. Find pcHeader & moduledata to recover Go function names and code bounds.
     let mod_meta = recover_go_moduledata(core, is_go127);
     if let Some(ref meta) = mod_meta {
@@ -73,10 +90,14 @@ pub fn analyze_go(
         issues.push("Go pcHeader/moduledata metadata unavailable".to_string());
     }
 
+    stage.finish("complete");
+    let stage = progress.start("go", "functions / disassembly / pseudocode");
     // 2. Reconstruct machine code for Go functions (prioritizing main package + runtime seeds).
     let code = reconstruct_go_code(core, &ctx, mod_meta.as_ref());
     issues.extend(code.issues.clone());
 
+    stage.finish("complete");
+    let stage = progress.start("go", "goroutines / stack frames");
     // 3. Recover runtime.allgs + thread anchors + g stacks.
     let goroutines = if let Some(ref meta) = mod_meta {
         recover_goroutines(core, meta)
@@ -84,6 +105,7 @@ pub fn analyze_go(
         Vec::new()
     };
 
+    stage.finish("complete");
     let state_status = if mod_meta.is_some() && !goroutines.is_empty() && issues.is_empty() {
         "complete"
     } else if !goroutines.is_empty() || !code.functions.is_empty() {
@@ -188,6 +210,7 @@ pub fn analyze_go(
 
     // Go runtime type catalog & recursive object recovery (structs, SwissMaps, channels, slices)
     let mut runtime_objects: Vec<RuntimeObjectRecord> = Vec::new();
+    let stage = progress.start("go", "heap objects / types / values");
     let go_recovery = if let Some(ref meta) = mod_meta {
         let g_stacks: Vec<(u64, u64, u64, u64)> = goroutines
             .iter()
@@ -207,6 +230,7 @@ pub fn analyze_go(
         crate::go_objects::GoObjectRecovery::default()
     };
 
+    stage.finish("complete");
     for (t_idx, gty) in go_recovery.types.iter().enumerate() {
         let rec_id = format!("{prefix}:type:{t_idx}");
         records.push(EvidenceRecordItem {

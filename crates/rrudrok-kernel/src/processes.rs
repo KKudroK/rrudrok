@@ -676,6 +676,9 @@ pub fn resolve_dentry_path(
     mut dentry_va: u64,
     mnt_va: Option<u64>,
 ) -> String {
+    if let Some(special) = crate::file_path::special_dentry(kernel, dentry_va, mnt_va) {
+        return special.unwrap_or_else(|e| format!("[special_path_unrendered: {e}]"));
+    }
     let d_parent_off = match kernel.isf.field_offset("dentry", "d_parent") {
         Some(o) => o,
         None => return String::new(),

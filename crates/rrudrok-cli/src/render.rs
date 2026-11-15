@@ -26,6 +26,9 @@ pub struct Colorizer {
 }
 
 impl Colorizer {
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
     pub fn new(mode: &str) -> Self {
         use std::io::IsTerminal;
         let enabled = match mode {
@@ -198,6 +201,26 @@ pub fn print_table(headers: &[&str], rows: &[Vec<String>], col: &Colorizer) {
         println!("0 rows");
         return;
     }
+    let styled: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(i, value)| {
+                    if headers.get(i).is_some_and(|h| {
+                        ["DATA", "VALUE", "PREVIEW", "MESSAGE", "CONTENT", "TEXT"]
+                            .iter()
+                            .any(|key| h.contains(key))
+                    }) {
+                        col.cyan(&crate::terminal::display_safe(value))
+                    } else {
+                        value.clone()
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let rows = styled.as_slice();
     let available = crate::terminal::width();
     let mut widths: Vec<usize> = headers.iter().map(|h| visible_width(h)).collect();
     for row in rows {
@@ -225,9 +248,7 @@ pub fn print_table(headers: &[&str], rows: &[Vec<String>], col: &Colorizer) {
             .unwrap_or(0)
             .min(20);
         for (index, row) in rows.iter().enumerate() {
-            if index > 0 {
-                println!();
-            }
+            evidence_divider(&format!("Record {} / {}", index + 1, rows.len()), col);
             for (i, value) in row.iter().enumerate().take(headers.len()) {
                 println!(
                     "{}  {}",
@@ -344,39 +365,25 @@ pub fn render_summary(v: &SummaryView, col: &Colorizer) {
             c.pods
         );
         println!();
-        let rows = vec![
-            vec![
-                "Processes".into(),
-                c.processes.to_string(),
-                "Sockets".into(),
-                c.sockets.to_string(),
-            ],
-            vec![
-                "Chains".into(),
-                c.cross_layer_chains.to_string(),
-                "Sessions".into(),
-                c.session_buffers.to_string(),
-            ],
-            vec![
-                "Secrets".into(),
-                c.secrets.to_string(),
-                "Drift files".into(),
-                c.drift_files.to_string(),
-            ],
-            vec![
-                "Code units".into(),
-                c.code_units.to_string(),
-                "Objects".into(),
-                c.runtime_objects.to_string(),
-            ],
-            vec![
-                "Diagnostics".into(),
-                c.diagnostics.to_string(),
-                "Inputs".into(),
-                c.inputs.to_string(),
-            ],
-        ];
-        print_table(&["EVIDENCE", "COUNT", "EVIDENCE", "COUNT"], &rows, col);
+        let rows: Vec<Vec<String>> = [
+            ("Processes with Core", c.core_processes),
+            ("Processes from kernel only", c.kernel_only_processes),
+            ("Processes total", c.processes),
+            ("Sockets", c.sockets),
+            ("Evidence chains", c.cross_layer_chains),
+            ("Session buffers", c.session_buffers),
+            ("Secrets", c.secrets),
+            ("File / executable memory findings", c.drift_files),
+            ("Code units", c.code_units),
+            ("Runtime objects", c.runtime_objects),
+            ("Diagnostics", c.diagnostics),
+            ("Input files", c.inputs),
+        ]
+        .into_iter()
+        .map(|(name, count)| vec![name.into(), count.to_string()])
+        .collect();
+        print_table(&["EVIDENCE", "COUNT"], &rows, col);
+        println!("{}", col.dim("Core = collected process memory. Kernel only = found in kernel memory, no Core input."));
         return;
     }
     println!("{}", col.bold("Analysis Summary"));
@@ -1323,7 +1330,12 @@ pub fn render_processes(procs: &[ProcessView], tree: bool, col: &Colorizer) {
                     .or(p.pod_uid.as_deref())
                     .map(|n| format!(" pod={n}"))
                     .unwrap_or_default();
-                println!("{indent}{} {}{}{}", p.host_pid, p.comm, rt, pod);
+                let source = if p.target_id.is_some() {
+                    "CORE"
+                } else {
+                    "KERNEL ONLY"
+                };
+                println!("{indent}{} {}{}{} [{source}]", p.host_pid, p.comm, rt, pod);
                 if let Some(ch) = children.get(&p.host_pid) {
                     for c in ch {
                         walk(c, depth + 1, children);
@@ -1337,42 +1349,54 @@ pub fn render_processes(procs: &[ProcessView], tree: bool, col: &Colorizer) {
         return;
     }
 
-    let rows: Vec<Vec<String>> = procs
-        .iter()
-        .map(|p| {
-            vec![
-                p.node_name.clone(),
-                p.host_pid.to_string(),
-                p.ppid
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "-".to_string()),
-                truncate_display(&p.comm, 24),
-                p.pod_name
-                    .clone()
-                    .or_else(|| p.pod_uid.clone())
-                    .unwrap_or_else(|| "-".to_string()),
-                p.match_status.clone(),
-                p.runtime_family.clone().unwrap_or_else(|| "-".to_string()),
-                p.runtime_version.clone().unwrap_or_else(|| "-".to_string()),
-                p.target_id.clone().unwrap_or_else(|| "-".to_string()),
-            ]
-        })
-        .collect();
-    print_table(
-        &[
-            "NODE",
-            "PID",
-            "PPID",
-            "COMM",
-            "POD",
-            "MATCH",
-            "RUNTIME",
-            "VERSION",
-            "TARGET_ID",
-        ],
-        &rows,
-        col,
-    );
+    for has_core in [true, false] {
+        let selected: Vec<_> = procs
+            .iter()
+            .filter(|p| p.target_id.is_some() == has_core)
+            .collect();
+        if selected.is_empty() {
+            continue;
+        }
+        evidence_divider(
+            &format!(
+                "{} ({} shown)",
+                if has_core {
+                    "Core analysis targets"
+                } else {
+                    "Kernel observations without Core"
+                },
+                selected.len()
+            ),
+            col,
+        );
+        let rows: Vec<Vec<String>> = selected
+            .iter()
+            .map(|p| {
+                vec![
+                    p.node_name.clone(),
+                    p.host_pid.to_string(),
+                    p.ppid
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    truncate_display(&p.comm, 24),
+                    p.pod_name
+                        .clone()
+                        .or_else(|| p.pod_uid.clone())
+                        .unwrap_or_else(|| "-".to_string()),
+                    p.match_status.clone(),
+                    p.runtime_family.clone().unwrap_or_else(|| "-".to_string()),
+                    p.runtime_version.clone().unwrap_or_else(|| "-".to_string()),
+                ]
+            })
+            .collect();
+        print_table(
+            &[
+                "NODE", "PID", "PPID", "COMM", "POD", "MATCH", "RUNTIME", "VERSION",
+            ],
+            &rows,
+            col,
+        );
+    }
 }
 
 pub fn render_process_detail(v: &ProcessDetailView, col: &Colorizer) {
@@ -1668,7 +1692,7 @@ pub fn render_files(files: &[DcacheFileView], col: &Colorizer) {
 }
 
 pub fn render_save_file(res: &SaveFileResult, col: &Colorizer) {
-    println!("{}", col.cyan("Page-cache file recovery complete"));
+    println!("{}", col.bold("Captured File Content Export"));
     println!("  file_id         : {}", res.file_id);
     println!("  source_path     : {}", safe_text(&res.path));
     println!("  status          : {}", res.status);
@@ -1680,6 +1704,9 @@ pub fn render_save_file(res: &SaveFileResult, col: &Colorizer) {
         println!("  sha256          : {s}");
     }
     println!("  report_path     : {}", res.report_path);
+    println!("  missing_ranges  : {}", res.missing_gaps.len());
+    println!("  output_limit    : {}", res.output_limit_reached);
+    println!("  read_failures   : {}", res.read_failures.len());
     for w in &res.written_files {
         println!("  written         : {w}");
     }
@@ -1955,7 +1982,7 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
     for c in chains.iter().take(limit) {
         let src = format_chain_side(c, false, col.detail);
         let dst = format_chain_side(c, true, col.detail);
-        println!();
+        evidence_divider(&c.chain_kind, col);
         println!(
             "{}  {}  {}",
             col.cyan(&c.chain_kind),
@@ -1969,7 +1996,7 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
         }
         println!("  {}  {dst}", if correlated { "AND " } else { "TO  " });
         if !c.correlation_ids.is_empty() {
-            println!("    correlation_ids : {}", c.correlation_ids.join(", "));
+            recovered_text("MATCHING TEXT", &c.correlation_ids.join(", "), col);
         }
         if col.detail && !c.data_artifacts.is_empty() {
             println!(
@@ -1978,7 +2005,7 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
             );
         }
         if let Some(ps) = c.payload_summary.as_ref().filter(|_| col.detail) {
-            println!("    payload_summary : {}", truncate_display(ps, 140));
+            recovered_text("PAYLOAD", ps, col);
         }
     }
     if chains.len() > limit {
@@ -2007,6 +2034,7 @@ pub fn render_chains(chains: &[ChainView], col: &Colorizer) {
 
 fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colorizer) {
     for s in secrets.iter().take(limit) {
+        evidence_divider("Secret", col);
         let mut flags = Vec::new();
         if s.cross_pod_spread {
             flags.push(col.yellow("CROSS_POD_SPREAD"));
@@ -2042,7 +2070,7 @@ fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colori
             );
         }
         if let Some(ref raw) = s.raw_value {
-            println!("    raw_value       : {raw}");
+            recovered_text("VALUE", raw, col);
         }
         for sg in s.sightings.iter() {
             let role = if sg.is_origin_pod {
@@ -2088,8 +2116,29 @@ pub fn render_secrets(secrets: &[SecretLineageView], col: &Colorizer) {
     render_secret_lines(secrets, secrets.len(), col);
 }
 
+fn evidence_divider(label: &str, col: &Colorizer) {
+    println!();
+    println!("{}", col.dim(&"─".repeat(crate::terminal::width().min(96))));
+    println!("{}", col.bold(label));
+}
+
+fn recovered_text(label: &str, value: &str, col: &Colorizer) {
+    println!("  {label}");
+    for line in value.lines() {
+        println!("    {}", col.cyan(&safe_text(line)));
+    }
+}
+
 fn render_session_lines(sessions: &[SessionBufferView], limit: usize, col: &Colorizer) {
-    for s in sessions.iter().take(limit) {
+    for (index, s) in sessions.iter().take(limit).enumerate() {
+        evidence_divider(
+            &format!(
+                "Session buffer {} / {}",
+                index + 1,
+                sessions.len().min(limit)
+            ),
+            col,
+        );
         let ep = format!(
             "{} -> {}",
             s.local_endpoint.as_deref().unwrap_or("-"),
@@ -2101,7 +2150,7 @@ fn render_session_lines(sessions: &[SessionBufferView], limit: usize, col: &Colo
             _ => String::new(),
         };
         println!(
-            "\n{}  {}  {}B  {}/{}  pid={}  {}",
+            "{}  {}  {}B  {}/{}  pid={}  {}",
             col.cyan(&s.protocol),
             s.direction.as_deref().unwrap_or("-"),
             s.byte_length,
@@ -2141,12 +2190,10 @@ fn render_session_lines(sessions: &[SessionBufferView], limit: usize, col: &Colo
             );
         }
         if !s.correlation_ids.is_empty() {
-            println!("  ID    {}", s.correlation_ids.join(", "));
+            recovered_text("MATCHING TEXT", &s.correlation_ids.join(", "), col);
         }
         if let Some(ref prev) = s.preview_utf8 {
-            if col.detail || s.direction.as_deref() != Some("request") {
-                println!("  DATA  {}", truncate_display(prev, 160));
-            }
+            recovered_text("RECOVERED DATA", prev, col);
         }
     }
     if sessions.len() > limit {
@@ -2170,14 +2217,16 @@ pub fn render_sessions(sessions: &[SessionBufferView], col: &Colorizer) {
         col.bold("Plaintext Session Buffers"),
         sessions.len()
     );
+    println!("{}", col.dim("Matching text is a correlation clue. A memory fragment alone does not prove transmission."));
     render_session_lines(sessions, sessions.len(), col);
 }
 
 fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
     if !col.detail {
         for d in items.iter().take(limit) {
+            evidence_divider(&d.drift_id, col);
             println!(
-                "\n{}/{}  {}",
+                "{}/{}  {}",
                 d.node_name,
                 d.pod_name
                     .as_deref()
@@ -2185,23 +2234,40 @@ fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
                     .unwrap_or("-"),
                 col.cyan(&d.path)
             );
+            let meaning = match d.drift_kind.as_str() {
+                "modified_exec_vma" if d.path.starts_with("anon_exec:") => {
+                    "Executable memory with no backing file; modification is not established"
+                }
+                "modified_exec_vma" => "Executable memory differs from its backing evidence",
+                "memfd_fileless" => "Memory-backed executable file (memfd)",
+                "unlinked_artifact" => "Unlinked file still referenced in memory",
+                "writable_container_artifact" => {
+                    "File in a writable container area; creation time is not established"
+                }
+                _ => "File or executable-memory evidence",
+            };
+            println!("  MEANING  {meaning}");
             println!(
-                "  TYPE  {}  {}",
+                "  TYPE     {}{}",
                 d.drift_kind,
-                if d.unlinked { "unlinked" } else { "" }
+                if d.unlinked { " (unlinked)" } else { "" }
             );
             println!(
-                "  FILE  {}  size={}B  recovered={}B",
-                d.file_id.as_deref().unwrap_or("-"),
+                "  FILE     {}\n  SIZE     {}\n  CONTENT  {}",
+                d.file_id.as_deref().unwrap_or("no cached file ID"),
                 d.size_bytes
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
+                    .map(|v| format!("{v} B"))
+                    .unwrap_or_else(|| "not established".into()),
                 d.recovered_bytes
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into())
+                    .map(|v| if v == 0 {
+                        "0 B recovered".into()
+                    } else {
+                        format!("{v} B captured")
+                    })
+                    .unwrap_or_else(|| "no recovered content recorded".into())
             );
             if let Some(prev) = &d.preview_text {
-                println!("  DATA  {}", safe_text(prev));
+                recovered_text("RECOVERED DATA", prev, col);
             }
         }
         return;
@@ -2266,30 +2332,30 @@ pub fn render_drift(items: &[DriftFileView], col: &Colorizer) {
     }
     println!(
         "{} ({} drift artifacts)",
-        col.bold("Post-Start Container Drift & Kernel ELF Reconstruction"),
+        col.bold("File & Executable Memory Findings (drift)"),
         items.len()
     );
+    println!("{}", col.dim("Observed file and memory state. Change since startup requires a baseline or other evidence."));
     render_drift_lines(items, items.len(), col);
 }
 
 pub fn render_timeline(entries: &[TimelineEntry], col: &Colorizer) {
-    let rows: Vec<Vec<String>> = entries
-        .iter()
-        .map(|e| {
-            vec![
-                e.clock_domain.clone(),
-                e.timestamp_display.clone(),
-                e.node_name.clone(),
-                e.kind.clone(),
-                truncate_display(&e.summary, 68),
-            ]
-        })
-        .collect();
-    print_table(
-        &["CLOCK_DOMAIN", "TIME", "NODE", "KIND", "SUMMARY"],
-        &rows,
-        col,
+    println!("{}", col.bold("Evidence Timeline"));
+    println!(
+        "{}",
+        col.dim("UTC capture times, per-node boot times, and undated remnants are separate.")
     );
+    let mut previous = None;
+    for e in entries {
+        let group = (&e.clock_domain, &e.node_name);
+        if previous != Some(group) {
+            evidence_divider(&format!("{} / {}", e.node_name, e.clock_domain), col);
+            previous = Some(group);
+        }
+        println!("  {}  {}", col.bold(&e.timestamp_display), e.kind);
+        recovered_text("EVIDENCE", &e.summary, col);
+        println!("    {}", col.dim(&e.time_basis));
+    }
 }
 
 pub fn render_diagnostics(diags: &[DiagnosticView], col: &Colorizer) {
@@ -2399,7 +2465,7 @@ pub fn render_read_memory(res: &ReadMemoryResult, col: &Colorizer) {
         &res.sha256[..16.min(res.sha256.len())]
     );
     for line in &res.hexdump_lines {
-        println!("{line}");
+        println!("{}", col.cyan(line));
     }
 }
 

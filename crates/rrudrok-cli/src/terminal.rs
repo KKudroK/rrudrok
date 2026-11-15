@@ -1,9 +1,7 @@
 //! Width-aware display. Only SGR styling can reach the terminal unescaped.
 
-use std::io::{IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use unicode_width::UnicodeWidthChar;
 
 static WIDTH: AtomicUsize = AtomicUsize::new(120);
@@ -117,46 +115,6 @@ pub fn line(args: std::fmt::Arguments<'_>) {
             eprintln!("output error: {error}");
             std::process::exit(1);
         }
-    }
-}
-
-pub struct Progress {
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Progress {
-    pub fn start(enabled: bool, nodes: usize) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = if enabled && std::io::stderr().is_terminal() {
-            let flag = stop.clone();
-            Some(std::thread::spawn(move || {
-                let start = Instant::now();
-                while !flag.load(Ordering::Relaxed) {
-                    eprint!(
-                        "\rAnalyzing  {nodes} nodes  {:.1}s",
-                        start.elapsed().as_secs_f32()
-                    );
-                    let _ = std::io::stderr().flush();
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                eprint!("\r\x1b[2K");
-            }))
-        } else {
-            None
-        };
-        Self { stop, thread }
-    }
-    pub fn finish(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-impl Drop for Progress {
-    fn drop(&mut self) {
-        self.finish();
     }
 }
 

@@ -24,6 +24,26 @@ struct TempDir {
     path: PathBuf,
 }
 
+#[test]
+fn isf_resolves_btf_and_dwarf_anonymous_members_without_decoding_unused_fields() {
+    for (name, marked) in [
+        ("unnamed_member_1", false),
+        ("unnamed_field_1", false),
+        ("anonymous_union", true),
+    ] {
+        let dir = TempDir::new("anonymous_isf");
+        let path = dir.path.join("isf.json");
+        let value = json!({"user_types": {
+            "page":{"size":64,"fields":{name:{"offset":8,"anonymous":marked,"type":{"kind":"union","name":"nested"}}}},
+            "nested":{"size":40,"fields":{"unnamed_member_0":{"offset":0,"anonymous":true,"type":{"kind":"struct","name":"body"}}}},
+            "body":{"size":40,"fields":{"mapping":{"offset":16,"type":{"kind":"pointer"}},"unused_bad_bitfield":{"offset":100,"type":{"kind":"bitfield"}}}}
+        }});
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let isf = rrudrok_core::isf::Isf::load(&path).unwrap();
+        assert_eq!(isf.field_offset("page", "mapping"), Some(24));
+    }
+}
+
 impl TempDir {
     fn new(name: &str) -> Self {
         static N: AtomicU64 = AtomicU64::new(1);

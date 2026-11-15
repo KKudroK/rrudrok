@@ -120,6 +120,8 @@ pub struct CaptureWindowEntry {
     pub clock_domain: String,
     pub started: String,
     pub finished: String,
+    pub started_raw: String,
+    pub finished_raw: String,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -127,6 +129,8 @@ pub struct SummaryCounts {
     pub nodes: usize,
     pub inputs: usize,
     pub processes: usize,
+    pub core_processes: usize,
+    pub kernel_only_processes: usize,
     pub matched_targets: usize,
     pub pods: usize,
     pub sockets: usize,
@@ -515,6 +519,7 @@ pub struct TimelineEntry {
     pub node_name: String,
     pub kind: String,
     pub summary: String,
+    pub time_basis: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1120,19 +1125,23 @@ impl AnalysisReader {
                     clock_domain: dom.unwrap_or("UNSPECIFIED").to_string(),
                     started: sdisp,
                     finished: edisp,
+                    started_raw: sraw.unwrap_or_default(),
+                    finished_raw: eraw.unwrap_or_default(),
                 });
             }
         } else {
-            let (dom, sdisp) = format_capture_timestamp(Some(&started_at));
+            let (_, sdisp) = format_capture_timestamp(Some(&started_at));
             capture_windows.push(CaptureWindowEntry {
                 node_name: node_name.clone().unwrap_or_else(|| "node".to_string()),
                 boot_id: boot_id.clone().unwrap_or_default(),
                 kernel_release: kernel_release.clone().unwrap_or_default(),
                 capture_policy: "v2_schema".to_string(),
                 atomic: false,
-                clock_domain: dom.unwrap_or("CAPTURE_UTC").to_string(),
+                clock_domain: "ANALYSIS_UTC".to_string(),
                 started: sdisp,
                 finished: ended_at.clone(),
+                started_raw: started_at.clone(),
+                finished_raw: ended_at.clone(),
             });
         }
 
@@ -1177,7 +1186,7 @@ impl AnalysisReader {
             0
         };
 
-        let counts = if self.is_cluster() {
+        let mut counts = if self.is_cluster() {
             let mut c = SummaryCounts {
                 nodes: self.sub_nodes.len(),
                 inputs: self.count_table(&self.conn, &self.caps, "inputs"),
@@ -1259,8 +1268,16 @@ impl AnalysisReader {
                 session_buffers: self.count_table(&self.conn, &self.caps, "session_buffers"),
                 drift_files: self.count_table(&self.conn, &self.caps, "container_drift_files"),
                 reconstructed_elfs,
+                core_processes: 0,
+                kernel_only_processes: 0,
             }
         };
+        if self.caps.has_table("processes") && self.caps.has_col("processes", "target_id") {
+            let (core, kernel_only): (usize, usize) = self.conn.query_row(
+                "SELECT COUNT(CASE WHEN target_id IS NOT NULL THEN 1 END), COUNT(CASE WHEN target_id IS NULL THEN 1 END) FROM processes", [], |r| Ok((r.get(0)?,r.get(1)?)))?;
+            counts.core_processes = core;
+            counts.kernel_only_processes = kernel_only;
+        }
 
         let inferred_ver = if self.caps.user_version > 0 {
             self.caps.user_version
@@ -1725,6 +1742,7 @@ impl AnalysisReader {
                 matches_q(p.pod_uid.as_deref(), &pl) || matches_q(p.pod_name.as_deref(), &pl)
             });
         }
+        out.sort_by_key(|p| (p.target_id.is_none(), p.node_name.clone(), p.host_pid));
         Ok(slice_vec(out, filter))
     }
 
@@ -3350,24 +3368,51 @@ impl AnalysisReader {
     pub fn timeline(&self, filter: &QueryFilter) -> Result<Vec<TimelineEntry>> {
         let mut entries = Vec::new();
         for w in self.summary()?.capture_windows {
+            let (start_kind, end_kind, basis) = if w.clock_domain == "ANALYSIS_UTC" {
+                (
+                    "analysis_start",
+                    "analysis_finish",
+                    "analysis run record; capture time unavailable",
+                )
+            } else {
+                (
+                    "capture_start",
+                    "capture_finish",
+                    "collector capture record; sequential capture",
+                )
+            };
+            if filter
+                .node
+                .as_ref()
+                .is_some_and(|n| !w.node_name.to_lowercase().contains(&n.to_lowercase()))
+            {
+                continue;
+            }
             if !w.started.is_empty() {
                 entries.push(TimelineEntry {
                     clock_domain: w.clock_domain.clone(),
-                    timestamp_raw: w.started.clone(),
+                    timestamp_raw: w.started_raw,
                     timestamp_display: w.started,
                     node_name: w.node_name.clone(),
-                    kind: "capture_start".to_string(),
+                    kind: start_kind.to_string(),
                     summary: format!("policy={} kernel={}", w.capture_policy, w.kernel_release),
+                    time_basis: basis.into(),
                 });
             }
             if !w.finished.is_empty() {
                 entries.push(TimelineEntry {
                     clock_domain: w.clock_domain,
-                    timestamp_raw: w.finished.clone(),
+                    timestamp_raw: w.finished_raw,
                     timestamp_display: w.finished,
                     node_name: w.node_name,
-                    kind: "capture_finish".to_string(),
-                    summary: "capture completed".to_string(),
+                    kind: end_kind.to_string(),
+                    summary: if end_kind == "analysis_finish" {
+                        "analysis completed"
+                    } else {
+                        "capture completed"
+                    }
+                    .to_string(),
+                    time_basis: basis.into(),
                 });
             }
         }
@@ -3379,18 +3424,36 @@ impl AnalysisReader {
             })?
             .dead_tasks
         {
+            if !filter.all && filter.pid.is_none() && dt.pod_uid.is_none() {
+                continue;
+            }
+            if filter.pid.is_some_and(|pid| dt.host_pid != Some(pid)) {
+                continue;
+            }
+            if filter.pod.as_ref().is_some_and(|q| {
+                !matches_q(dt.pod_uid.as_deref(), &q.to_lowercase())
+                    && !matches_q(dt.pod_name.as_deref(), &q.to_lowercase())
+            }) {
+                continue;
+            }
             entries.push(TimelineEntry {
-                clock_domain: "KERN_BOOT_NS".to_string(),
-                timestamp_raw: dt.task_address.clone(),
-                timestamp_display: "slab_residual".to_string(),
+                clock_domain: "UNKNOWN_TIME".to_string(),
+                timestamp_raw: String::new(),
+                timestamp_display: "exit time unknown".to_string(),
                 node_name: dt.node_name,
                 kind: "slab_dead_task".to_string(),
                 summary: format!(
-                    "pid={} comm={} exit={}",
+                    "pid={} comm={} exit={} pod={} task={}",
                     dt.host_pid.unwrap_or(-1),
                     dt.comm.as_deref().unwrap_or("-"),
-                    dt.exit_code.unwrap_or(-1)
+                    dt.exit_code.unwrap_or(-1),
+                    dt.pod_name
+                        .as_deref()
+                        .or(dt.pod_uid.as_deref())
+                        .unwrap_or("unresolved"),
+                    dt.task_address,
                 ),
+                time_basis: "SLAB residual observed in capture; not an exit timestamp".into(),
             });
         }
         for pk in self.printk(&QueryFilter {
@@ -3399,6 +3462,9 @@ impl AnalysisReader {
             ..Default::default()
         })? {
             let low = pk.message.to_ascii_lowercase();
+            if filter.pod.is_some() || filter.pid.is_some() {
+                continue;
+            }
             if low.contains("killed")
                 || low.contains("oom")
                 || low.contains("taint")
@@ -3411,9 +3477,85 @@ impl AnalysisReader {
                     node_name: pk.node_name,
                     kind: "printk".to_string(),
                     summary: pk.message,
+                    time_basis: "kernel printk timestamp; compare within this node".into(),
                 });
             }
         }
+        for p in self.processes(&QueryFilter {
+            all: true,
+            node: filter.node.clone(),
+            pod: filter.pod.clone(),
+            pid: filter.pid,
+            ..Default::default()
+        })? {
+            if p.target_id.is_none() && filter.pid.is_none() && filter.pod.is_none() {
+                continue;
+            }
+            if let Some(ticks) = p.starttime_ticks.filter(|t| *t > 0) {
+                if let Some(ns) = ticks.checked_mul(10_000_000) {
+                    entries.push(TimelineEntry {
+                        clock_domain: "KERN_BOOT_NS".into(),
+                        timestamp_raw: ns.to_string(),
+                        timestamp_display: format!("+{:.3}s", ns as f64 / 1e9),
+                        node_name: p.node_name,
+                        kind: "process_start".into(),
+                        summary: format!(
+                            "pid={} {} pod={} source={}",
+                            p.host_pid,
+                            p.comm,
+                            p.pod_name
+                                .as_deref()
+                                .or(p.pod_uid.as_deref())
+                                .unwrap_or("unresolved"),
+                            if p.target_id.is_some() {
+                                "Core target"
+                            } else {
+                                "kernel only"
+                            }
+                        ),
+                        time_basis:
+                            "start_boottime converted from stored 100 Hz ticks; 10 ms precision"
+                                .into(),
+                    });
+                }
+            }
+        }
+        for pod in self.pods(&QueryFilter {
+            all: true,
+            node: filter.node.clone(),
+            pod: filter.pod.clone(),
+            ..Default::default()
+        })? {
+            if filter.pid.is_none()
+                && pod.live_proc_count == 0
+                && (pod.dead_slab_count > 0 || pod.state.eq_ignore_ascii_case("dead"))
+            {
+                entries.push(TimelineEntry { clock_domain:"UNKNOWN_TIME".into(),timestamp_raw:String::new(),timestamp_display:"end time unknown".into(),
+                    node_name:pod.node_name,kind:"pod_residual".into(),
+                    summary:format!("{} uid={} state={} dead_tasks={} confidence={}",pod.pod_name.as_deref().unwrap_or("unnamed Pod"),pod.pod_uid,pod.state,pod.dead_slab_count,pod.confidence),
+                    time_basis:"Pod identity reconstructed from residual evidence; not an observed deletion event".into() });
+            }
+        }
+        if let Some(query) = &filter.query {
+            let q = query.to_lowercase();
+            entries.retain(|e| {
+                e.summary.to_lowercase().contains(&q) || e.kind.to_lowercase().contains(&q)
+            });
+        }
+        entries.sort_by(|a, b| {
+            (&a.clock_domain, &a.node_name)
+                .cmp(&(&b.clock_domain, &b.node_name))
+                .then_with(|| {
+                    match (
+                        a.timestamp_raw.parse::<u64>(),
+                        b.timestamp_raw.parse::<u64>(),
+                    ) {
+                        (Ok(a), Ok(b)) => a.cmp(&b),
+                        _ => a.timestamp_raw.cmp(&b.timestamp_raw),
+                    }
+                })
+                .then_with(|| a.kind.cmp(&b.kind))
+        });
         Ok(slice_vec(entries, filter))
     }
 
