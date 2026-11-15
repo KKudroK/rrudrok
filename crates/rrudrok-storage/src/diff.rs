@@ -1,0 +1,990 @@
+//! Replica baseline comparison and Pod-to-Pod differential analysis (`rrudrok show diff`).
+
+use anyhow::Result;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use crate::net::normalize_ip;
+use crate::reader::{
+    is_runtime_boilerplate_object, AnalysisReader, ChainView, DriftFileView, PodView, ProcessView,
+    QueryFilter, RuntimeObjectView, SecretLineageView, SessionBufferView,
+};
+
+#[derive(Debug, Clone, Default)]
+pub struct DiffOptions {
+    pub left: Option<String>,
+    pub right: Option<String>,
+    pub namespace: Option<String>,
+    pub node: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiffView {
+    pub mode: String,
+    pub pairs: Vec<PodDiffPair>,
+    pub unmatched_groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PodRefSummary {
+    pub node_name: String,
+    pub pod_uid: String,
+    pub pod_name: Option<String>,
+    pub pod_namespace: Option<String>,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcessDiffItem {
+    pub kind: String,
+    pub side: String,
+    pub host_pid: Option<i64>,
+    pub comm: String,
+    pub exe_path: Option<String>,
+    pub go_module_path: Option<String>,
+    pub details: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DriftDiffItem {
+    pub side: String,
+    pub drift_kind: String,
+    pub path: String,
+    pub elf_classification: Option<String>,
+    pub sha256: Option<String>,
+    pub preview_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GoObjectFieldDiff {
+    pub type_name: String,
+    pub category: Option<String>,
+    pub field_path: String,
+    pub left_value: Option<String>,
+    pub right_value: Option<String>,
+    pub side: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GoroutineDiffSummary {
+    pub left_count: usize,
+    pub right_count: usize,
+    pub left_only_funcs: Vec<String>,
+    pub right_only_funcs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkDiffItem {
+    pub side: String,
+    pub kind: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CredentialDiffItem {
+    pub side: String,
+    pub secret_id: String,
+    pub secret_kind: String,
+    pub key_or_label: String,
+    pub anomaly_code: Option<String>,
+    pub details: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PodDiffPair {
+    pub workload_stem: String,
+    pub baseline: PodRefSummary,
+    pub target: PodRefSummary,
+    pub total_differences: usize,
+    pub process_diffs: Vec<ProcessDiffItem>,
+    pub drift_diffs: Vec<DriftDiffItem>,
+    pub go_object_diffs: Vec<GoObjectFieldDiff>,
+    pub goroutine_diffs: GoroutineDiffSummary,
+    pub network_diffs: Vec<NetworkDiffItem>,
+    pub credential_diffs: Vec<CredentialDiffItem>,
+}
+
+pub fn compute_diff(reader: &AnalysisReader, opts: &DiffOptions) -> Result<DiffView> {
+    let mut pod_filter = QueryFilter {
+        all: true,
+        node: opts.node.clone(),
+        ..Default::default()
+    };
+    if let Some(ref ns) = opts.namespace {
+        pod_filter.pod = None;
+        let _ = ns;
+    }
+    let mut pods = reader.pods(&pod_filter)?;
+    if let Some(ref ns) = opts.namespace {
+        let nsl = ns.to_ascii_lowercase();
+        pods.retain(|p| {
+            p.pod_namespace
+                .as_deref()
+                .map(|s| s.to_ascii_lowercase() == nsl)
+                .unwrap_or(false)
+        });
+    }
+
+    match (&opts.left, &opts.right) {
+        (Some(l_sel), Some(r_sel)) => {
+            let left_pod = resolve_pod_selector(&pods, l_sel)?;
+            let right_pod = resolve_pod_selector(&pods, r_sel)?;
+            let stem = left_pod
+                .pod_name
+                .as_deref()
+                .and_then(derive_workload_stem)
+                .unwrap_or_else(|| "explicit_pair".to_string());
+            let pair = diff_two_pods(reader, &stem, &left_pod, &right_pod)?;
+            Ok(DiffView {
+                mode: "explicit".to_string(),
+                pairs: vec![pair],
+                unmatched_groups: Vec::new(),
+            })
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("Both <LEFT> and <RIGHT> pod selectors must be provided, or omit both for automatic replica baseline diff");
+        }
+        (None, None) => {
+            let mut groups: BTreeMap<(String, String), Vec<PodView>> = BTreeMap::new();
+            for p in pods {
+                if is_dead_state(&p.state) {
+                    continue;
+                }
+                let ns = p.pod_namespace.clone().unwrap_or_else(|| "default".into());
+                if opts.namespace.is_none() && ns == "kube-system" {
+                    continue;
+                }
+                let Some(ref pname) = p.pod_name else {
+                    continue;
+                };
+                if is_infra_name(pname) {
+                    continue;
+                }
+                let Some(stem) = derive_workload_stem(pname) else {
+                    continue;
+                };
+                groups.entry((ns, stem)).or_default().push(p);
+            }
+
+            let mut pairs = Vec::new();
+            let mut unmatched_groups = Vec::new();
+            for ((ns, stem), mut group) in groups {
+                if group.len() < 2 {
+                    unmatched_groups.push(format!("{ns}/{stem} (replicas={})", group.len()));
+                    continue;
+                }
+                // Pick cleanest replica as baseline using drift + mismatch score
+                let mut scored: Vec<(usize, String, PodView)> = Vec::new();
+                for p in group.drain(..) {
+                    let score = anomaly_score(reader, &p)?;
+                    let pname = p.pod_name.clone().unwrap_or_default();
+                    scored.push((score, pname, p));
+                }
+                scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let baseline = scored.remove(0).2;
+                for (_, _, target) in scored {
+                    let pair = diff_two_pods(reader, &format!("{ns}/{stem}"), &baseline, &target)?;
+                    pairs.push(pair);
+                }
+            }
+            Ok(DiffView {
+                mode: "auto_replicas".to_string(),
+                pairs,
+                unmatched_groups,
+            })
+        }
+    }
+}
+
+fn is_dead_state(state: &str) -> bool {
+    let low = state.to_ascii_lowercase();
+    low.contains("dead") || low.contains("terminat") || low.contains("exit")
+}
+
+fn is_infra_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.starts_with("coredns-")
+        || low.starts_with("local-path-provisioner-")
+        || low.starts_with("metrics-server-")
+        || low.starts_with("svclb-")
+}
+
+/// Strip Kubernetes ReplicaSet/Pod or StatefulSet suffixes to group replicas.
+pub fn derive_workload_stem(pod_name: &str) -> Option<String> {
+    let parts: Vec<&str> = pod_name.split('-').collect();
+    if parts.len() >= 3 {
+        let pod_hash = parts[parts.len() - 1];
+        let rs_hash = parts[parts.len() - 2];
+        let is_rs_hash =
+            (6..=12).contains(&rs_hash.len()) && rs_hash.chars().all(|c| c.is_ascii_alphanumeric());
+        let is_5char_hash_with_digit = (5..=12).contains(&rs_hash.len())
+            && rs_hash.chars().all(|c| c.is_ascii_alphanumeric())
+            && rs_hash.chars().any(|c| c.is_ascii_digit());
+        if ((4..=6).contains(&pod_hash.len())
+            && pod_hash.chars().all(|c| c.is_ascii_alphanumeric())
+            && is_rs_hash)
+            || (is_5char_hash_with_digit
+                && !pod_hash.is_empty()
+                && pod_hash.chars().all(|c| c.is_ascii_alphanumeric()))
+        {
+            return Some(parts[..parts.len() - 2].join("-"));
+        }
+    }
+    if parts.len() >= 2 {
+        let tail = parts[parts.len() - 1];
+        if (!tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()))
+            || (tail.len() == 5 && tail.chars().all(|c| c.is_ascii_alphanumeric()))
+        {
+            return Some(parts[..parts.len() - 1].join("-"));
+        }
+    }
+    None
+}
+
+fn resolve_pod_selector(pods: &[PodView], selector: &str) -> Result<PodView> {
+    let sel_lower = selector.to_ascii_lowercase();
+    let matches: Vec<&PodView> = pods
+        .iter()
+        .filter(|p| {
+            let full_name = format!(
+                "{}/{}",
+                p.pod_namespace.as_deref().unwrap_or(""),
+                p.pod_name.as_deref().unwrap_or("")
+            )
+            .to_ascii_lowercase();
+            p.pod_uid.eq_ignore_ascii_case(selector)
+                || p.pod_uid.to_ascii_lowercase().starts_with(&sel_lower)
+                || p.pod_name
+                    .as_deref()
+                    .is_some_and(|n| n.to_ascii_lowercase() == sel_lower)
+                || full_name == sel_lower
+        })
+        .collect();
+    if matches.len() == 1 {
+        return Ok(matches[0].clone());
+    }
+    let substr: Vec<&PodView> = pods
+        .iter()
+        .filter(|p| {
+            p.pod_name
+                .as_deref()
+                .is_some_and(|n| n.to_ascii_lowercase().contains(&sel_lower))
+        })
+        .collect();
+    if substr.len() == 1 {
+        return Ok(substr[0].clone());
+    }
+    anyhow::bail!(
+        "Pod selector '{}' did not resolve uniquely (found {} exact, {} partial matches)",
+        selector,
+        matches.len(),
+        substr.len()
+    );
+}
+
+fn anomaly_score(reader: &AnalysisReader, pod: &PodView) -> Result<usize> {
+    let drift = reader.drift(&QueryFilter {
+        all: true,
+        pod: Some(pod.pod_uid.clone()),
+        ..Default::default()
+    })?;
+    let secrets = reader.secrets(&QueryFilter {
+        all: true,
+        pod: Some(pod.pod_uid.clone()),
+        mismatch_only: true,
+        ..Default::default()
+    })?;
+    let procs = reader.processes(&QueryFilter {
+        all: true,
+        pod: Some(pod.pod_uid.clone()),
+        ..Default::default()
+    })?;
+    let mut score = drift.len() * 10 + secrets.len() * 10;
+    for p in procs {
+        if let Ok(det) = reader.process_detail(&p.process_key) {
+            if let Some(id) = det.identity_record {
+                if id.get("is_shim_exec_child").and_then(Value::as_bool) == Some(true) {
+                    score += 10;
+                }
+                if id.get("exe_unlinked").and_then(Value::as_bool) == Some(true) {
+                    score += 5;
+                }
+            }
+        }
+    }
+    Ok(score)
+}
+
+#[derive(Clone, Debug)]
+struct ProcSig {
+    host_pid: i64,
+    comm: String,
+    exe_path: Option<String>,
+    argv0: Option<String>,
+    stack_argv0: Option<String>,
+    go_module_path: Option<String>,
+    is_shim_exec_child: bool,
+    exe_unlinked: bool,
+}
+
+fn collect_proc_sigs(reader: &AnalysisReader, pod: &PodView) -> Result<Vec<ProcSig>> {
+    let procs: Vec<ProcessView> = reader.processes(&QueryFilter {
+        all: true,
+        pod: Some(pod.pod_uid.clone()),
+        ..Default::default()
+    })?;
+    let mut out = Vec::new();
+    for p in procs {
+        if p.comm.eq_ignore_ascii_case("pause") {
+            continue;
+        }
+        let mut sig = ProcSig {
+            host_pid: p.host_pid,
+            comm: p.comm.clone(),
+            exe_path: None,
+            argv0: None,
+            stack_argv0: None,
+            go_module_path: None,
+            is_shim_exec_child: false,
+            exe_unlinked: false,
+        };
+        if let Ok(det) = reader.process_detail(&p.process_key) {
+            if let Some(id) = det.identity_record {
+                sig.exe_path = id
+                    .get("exe_path")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                sig.argv0 = id
+                    .get("argv")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                sig.stack_argv0 = id
+                    .get("stack_argv")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                sig.go_module_path = id
+                    .get("go_module_path")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                sig.is_shim_exec_child = id
+                    .get("is_shim_exec_child")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                sig.exe_unlinked = id
+                    .get("exe_unlinked")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            }
+        }
+        out.push(sig);
+    }
+    Ok(out)
+}
+
+fn pod_ref(p: &PodView) -> PodRefSummary {
+    PodRefSummary {
+        node_name: p.node_name.clone(),
+        pod_uid: p.pod_uid.clone(),
+        pod_name: p.pod_name.clone(),
+        pod_namespace: p.pod_namespace.clone(),
+        state: p.state.clone(),
+    }
+}
+
+fn diff_two_pods(
+    reader: &AnalysisReader,
+    stem: &str,
+    left: &PodView,
+    right: &PodView,
+) -> Result<PodDiffPair> {
+    let process_diffs = diff_processes(reader, left, right)?;
+    let drift_diffs = diff_drift(reader, left, right)?;
+    let go_object_diffs = diff_go_objects(reader, left, right)?;
+    let goroutine_diffs = diff_goroutines(reader, left, right)?;
+    let network_diffs = diff_network(reader, left, right)?;
+    let credential_diffs = diff_credentials(reader, left, right)?;
+
+    let total_differences = process_diffs.len()
+        + drift_diffs.len()
+        + go_object_diffs.len()
+        + goroutine_diffs.left_only_funcs.len()
+        + goroutine_diffs.right_only_funcs.len()
+        + network_diffs.len()
+        + credential_diffs.len();
+
+    Ok(PodDiffPair {
+        workload_stem: stem.to_string(),
+        baseline: pod_ref(left),
+        target: pod_ref(right),
+        total_differences,
+        process_diffs,
+        drift_diffs,
+        go_object_diffs,
+        goroutine_diffs,
+        network_diffs,
+        credential_diffs,
+    })
+}
+
+fn diff_processes(
+    reader: &AnalysisReader,
+    left: &PodView,
+    right: &PodView,
+) -> Result<Vec<ProcessDiffItem>> {
+    let lprocs = collect_proc_sigs(reader, left)?;
+    let rprocs = collect_proc_sigs(reader, right)?;
+    let mut diffs = Vec::new();
+    let proc_key = |p: &ProcSig| -> (String, String, bool, Option<String>) {
+        (
+            p.comm.clone(),
+            p.exe_path.clone().unwrap_or_default(),
+            p.is_shim_exec_child,
+            p.go_module_path.clone(),
+        )
+    };
+    let mut r_matched = vec![false; rprocs.len()];
+    for lp in &lprocs {
+        let lk = proc_key(lp);
+        if let Some((idx, _)) = rprocs
+            .iter()
+            .enumerate()
+            .find(|(i, rp)| !r_matched[*i] && proc_key(rp) == lk)
+        {
+            r_matched[idx] = true;
+            continue;
+        }
+        diffs.push(ProcessDiffItem {
+            kind: if lp.is_shim_exec_child {
+                "shim_exec_child".into()
+            } else if lp.exe_unlinked {
+                "unlinked_process".into()
+            } else {
+                "extra_process".into()
+            },
+            side: "left_only".into(),
+            host_pid: Some(lp.host_pid),
+            comm: lp.comm.clone(),
+            exe_path: lp.exe_path.clone(),
+            go_module_path: lp.go_module_path.clone(),
+            details: format!(
+                "argv0={} stack_argv0={}",
+                lp.argv0.as_deref().unwrap_or("-"),
+                lp.stack_argv0.as_deref().unwrap_or("-"),
+            ),
+        });
+    }
+    for (idx, rp) in rprocs.iter().enumerate() {
+        if r_matched[idx] {
+            continue;
+        }
+        diffs.push(ProcessDiffItem {
+            kind: if rp.is_shim_exec_child {
+                "shim_exec_child".into()
+            } else if rp.exe_unlinked {
+                "unlinked_process".into()
+            } else {
+                "extra_process".into()
+            },
+            side: "right_only".into(),
+            host_pid: Some(rp.host_pid),
+            comm: rp.comm.clone(),
+            exe_path: rp.exe_path.clone(),
+            go_module_path: rp.go_module_path.clone(),
+            details: format!(
+                "argv0={} stack_argv0={}",
+                rp.argv0.as_deref().unwrap_or("-"),
+                rp.stack_argv0.as_deref().unwrap_or("-"),
+            ),
+        });
+    }
+    Ok(diffs)
+}
+
+fn diff_drift(
+    reader: &AnalysisReader,
+    left: &PodView,
+    right: &PodView,
+) -> Result<Vec<DriftDiffItem>> {
+    let ldrifts: Vec<DriftFileView> = reader.drift(&QueryFilter {
+        all: true,
+        pod: Some(left.pod_uid.clone()),
+        ..Default::default()
+    })?;
+    let rdrifts: Vec<DriftFileView> = reader.drift(&QueryFilter {
+        all: true,
+        pod: Some(right.pod_uid.clone()),
+        ..Default::default()
+    })?;
+    let key = |d: &DriftFileView| {
+        (
+            d.drift_kind.clone(),
+            d.path.clone(),
+            d.elf_classification.clone(),
+            d.sha256.clone(),
+        )
+    };
+    let lset: BTreeSet<_> = ldrifts.iter().map(key).collect();
+    let rset: BTreeSet<_> = rdrifts.iter().map(key).collect();
+    let mut diffs = Vec::new();
+    for d in &ldrifts {
+        if !rset.contains(&key(d)) {
+            diffs.push(DriftDiffItem {
+                side: "left_only".into(),
+                drift_kind: d.drift_kind.clone(),
+                path: d.path.clone(),
+                elf_classification: d.elf_classification.clone(),
+                sha256: d.sha256.clone(),
+                preview_text: d.preview_text.clone(),
+            });
+        }
+    }
+    for d in &rdrifts {
+        if !lset.contains(&key(d)) {
+            diffs.push(DriftDiffItem {
+                side: "right_only".into(),
+                drift_kind: d.drift_kind.clone(),
+                path: d.path.clone(),
+                elf_classification: d.elf_classification.clone(),
+                sha256: d.sha256.clone(),
+                preview_text: d.preview_text.clone(),
+            });
+        }
+    }
+    Ok(diffs)
+}
+
+fn is_ephemeral_field_or_ptr(field_path: &str, val_str: &str) -> bool {
+    let tail = field_path
+        .rsplit('.')
+        .next()
+        .unwrap_or(field_path)
+        .to_ascii_lowercase();
+    if matches!(
+        tail.as_str(),
+        "address" | "pointer" | "ptr" | "sysfd" | "fd" | "goid" | "conn" | "pfd" | "mu" | "mutex"
+    ) {
+        return true;
+    }
+    if val_str.starts_with("<depth-limit:") {
+        return true;
+    }
+    if let Some(hex) = val_str.strip_prefix("0x") {
+        if hex.len() >= 8 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_diff_string(s: &str) -> String {
+    if s.starts_with("func(") {
+        if let Some((head, hex_part)) = s.rsplit_once(":0x") {
+            if hex_part.len() >= 6 && hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
+                return head.to_string();
+            }
+        }
+    }
+    s.to_string()
+}
+
+fn collect_leaf_fields(prefix: &str, v: &Value, out: &mut BTreeMap<String, String>) {
+    match v {
+        Value::Null => {}
+        Value::Bool(b) => {
+            if !is_ephemeral_field_or_ptr(prefix, "") {
+                out.insert(prefix.to_string(), b.to_string());
+            }
+        }
+        Value::Number(n) => {
+            if !is_ephemeral_field_or_ptr(prefix, &n.to_string()) {
+                out.insert(prefix.to_string(), n.to_string());
+            }
+        }
+        Value::String(s) => {
+            if !is_ephemeral_field_or_ptr(prefix, s) {
+                out.insert(prefix.to_string(), normalize_diff_string(s));
+            }
+        }
+        Value::Array(arr) => {
+            let s = serde_json::to_string(arr).unwrap_or_default();
+            if !is_ephemeral_field_or_ptr(prefix, &s) {
+                out.insert(prefix.to_string(), s);
+            }
+        }
+        Value::Object(map) => {
+            for (k, sub) in map {
+                let next = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                collect_leaf_fields(&next, sub, out);
+            }
+        }
+    }
+}
+
+fn extract_obj_fields(obj: &RuntimeObjectView) -> (Option<String>, BTreeMap<String, String>) {
+    let mut fields = BTreeMap::new();
+    let Some(ref det) = obj.detail else {
+        return (None, fields);
+    };
+    let cat = det
+        .get("category")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(f) = det.get("fields") {
+        collect_leaf_fields("", f, &mut fields);
+    } else if let Some(e) = det.get("entries") {
+        collect_leaf_fields("entries", e, &mut fields);
+    } else if let Some(v) = det.get("value") {
+        collect_leaf_fields("value", v, &mut fields);
+    }
+    (cat, fields)
+}
+
+fn clean_type_name(raw: Option<&str>) -> String {
+    raw.unwrap_or("-")
+        .trim_start_matches(['*', '[', ']'])
+        .trim()
+        .to_string()
+}
+
+fn diff_go_objects(
+    reader: &AnalysisReader,
+    left: &PodView,
+    right: &PodView,
+) -> Result<Vec<GoObjectFieldDiff>> {
+    let lobjs = reader.objects(&QueryFilter {
+        all: true,
+        pod: Some(left.pod_uid.clone()),
+        detail: true,
+        ..Default::default()
+    })?;
+    let robjs = reader.objects(&QueryFilter {
+        all: true,
+        pod: Some(right.pod_uid.clone()),
+        detail: true,
+        ..Default::default()
+    })?;
+
+    type ObjEntry = (Option<String>, BTreeMap<String, String>);
+    let mut l_by_type: BTreeMap<String, Vec<ObjEntry>> = BTreeMap::new();
+    for o in &lobjs {
+        if is_runtime_boilerplate_object(&o.object_kind, o.type_name.as_deref()) {
+            continue;
+        }
+        let tname = clean_type_name(o.type_name.as_deref());
+        let (cat, fields) = extract_obj_fields(o);
+        if !fields.is_empty() {
+            l_by_type.entry(tname).or_default().push((cat, fields));
+        }
+    }
+    let mut r_by_type: BTreeMap<String, Vec<ObjEntry>> = BTreeMap::new();
+    for o in &robjs {
+        if is_runtime_boilerplate_object(&o.object_kind, o.type_name.as_deref()) {
+            continue;
+        }
+        let tname = clean_type_name(o.type_name.as_deref());
+        let (cat, fields) = extract_obj_fields(o);
+        if !fields.is_empty() {
+            r_by_type.entry(tname).or_default().push((cat, fields));
+        }
+    }
+
+    let mut all_types: BTreeSet<String> = l_by_type.keys().cloned().collect();
+    all_types.extend(r_by_type.keys().cloned());
+
+    let mut diffs = Vec::new();
+    for tname in all_types {
+        let lvec = l_by_type.get(&tname).map(Vec::as_slice).unwrap_or(&[]);
+        let rvec = r_by_type.get(&tname).map(Vec::as_slice).unwrap_or(&[]);
+        if lvec.len() == 1 && rvec.len() == 1 {
+            let (ref cat, ref lf) = lvec[0];
+            let (ref rcat, ref rf) = rvec[0];
+            let eff_cat = cat.clone().or_else(|| rcat.clone());
+            let mut keys: BTreeSet<&String> = lf.keys().collect();
+            keys.extend(rf.keys());
+            for k in keys {
+                let lv = lf.get(k);
+                let rv = rf.get(k);
+                if lv != rv {
+                    let side = match (lv, rv) {
+                        (Some(_), Some(_)) => "changed",
+                        (Some(_), None) => "left_only",
+                        (None, Some(_)) => "right_only",
+                        (None, None) => unreachable!(),
+                    };
+                    diffs.push(GoObjectFieldDiff {
+                        type_name: tname.clone(),
+                        category: eff_cat.clone(),
+                        field_path: k.clone(),
+                        left_value: lv.cloned(),
+                        right_value: rv.cloned(),
+                        side: side.to_string(),
+                    });
+                }
+            }
+        } else if lvec.is_empty() && !rvec.is_empty() {
+            let (cat, rf) = &rvec[0];
+            diffs.push(GoObjectFieldDiff {
+                type_name: tname,
+                category: cat.clone(),
+                field_path: "<struct>".into(),
+                left_value: None,
+                right_value: Some(format!("{} fields", rf.len())),
+                side: "right_only".into(),
+            });
+        } else if !lvec.is_empty() && rvec.is_empty() {
+            let (cat, lf) = &lvec[0];
+            diffs.push(GoObjectFieldDiff {
+                type_name: tname,
+                category: cat.clone(),
+                field_path: "<struct>".into(),
+                left_value: Some(format!("{} fields", lf.len())),
+                right_value: None,
+                side: "left_only".into(),
+            });
+        }
+    }
+    Ok(diffs)
+}
+
+fn diff_goroutines(
+    reader: &AnalysisReader,
+    left: &PodView,
+    right: &PodView,
+) -> Result<GoroutineDiffSummary> {
+    let lg = reader.goroutines(&QueryFilter {
+        all: true,
+        pod: Some(left.pod_uid.clone()),
+        ..Default::default()
+    })?;
+    let rg = reader.goroutines(&QueryFilter {
+        all: true,
+        pod: Some(right.pod_uid.clone()),
+        ..Default::default()
+    })?;
+    let lfuncs: BTreeSet<String> = lg
+        .goroutines
+        .iter()
+        .filter_map(|g| g.top_func_name.clone())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let rfuncs: BTreeSet<String> = rg
+        .goroutines
+        .iter()
+        .filter_map(|g| g.top_func_name.clone())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Ok(GoroutineDiffSummary {
+        left_count: lg.goroutines.len(),
+        right_count: rg.goroutines.len(),
+        left_only_funcs: lfuncs.difference(&rfuncs).cloned().collect(),
+        right_only_funcs: rfuncs.difference(&lfuncs).cloned().collect(),
+    })
+}
+
+fn pod_network_signatures(
+    reader: &AnalysisReader,
+    pod: &PodView,
+    known_pod_ips: &BTreeSet<String>,
+) -> Result<BTreeMap<(String, String), String>> {
+    let mut sigs = BTreeMap::new();
+    let chains: Vec<ChainView> = reader.chains(&QueryFilter {
+        all: true,
+        pod: Some(pod.pod_uid.clone()),
+        ..Default::default()
+    })?;
+    for c in chains {
+        if matches!(
+            c.chain_kind.as_str(),
+            "conntrack_snat_egress"
+                | "intra_pod_loopback"
+                | "intra_pod_unix"
+                | "tls_egress_chain"
+                | "cri_exec_chain"
+                | "cri_control_chain"
+        ) {
+            let desc = c
+                .dst_endpoint
+                .clone()
+                .or_else(|| c.payload_summary.clone())
+                .unwrap_or_else(|| c.chain_kind.clone());
+            sigs.insert(
+                (c.chain_kind.clone(), desc.clone()),
+                c.payload_summary.unwrap_or(desc),
+            );
+        }
+    }
+    let sessions: Vec<SessionBufferView> = reader.sessions(&QueryFilter {
+        all: true,
+        pod: Some(pod.pod_uid.clone()),
+        ..Default::default()
+    })?;
+    for s in sessions {
+        if s.source_kind == "go_http_client" {
+            let dest = s
+                .host_header
+                .clone()
+                .or_else(|| s.path_or_uri.clone())
+                .or_else(|| s.remote_endpoint.clone())
+                .unwrap_or_else(|| "-".into());
+            sigs.insert(
+                ("outbound_http_client".into(), dest.clone()),
+                format!(
+                    "{} {}",
+                    s.method_or_status.as_deref().unwrap_or("CLIENT"),
+                    dest
+                ),
+            );
+        }
+    }
+    // Check external sockets directly via PIDs of this Pod
+    let procs = reader.processes(&QueryFilter {
+        all: true,
+        pod: Some(pod.pod_uid.clone()),
+        ..Default::default()
+    })?;
+    for p in procs {
+        let net = reader.net(&QueryFilter {
+            all: true,
+            pid: Some(p.host_pid),
+            ..Default::default()
+        })?;
+        for sk in net.sockets {
+            if let (Some(dip), Some(dp)) = (normalize_ip(sk.dst_ip.as_deref()), sk.dst_port) {
+                if dp > 0
+                    && !dip.starts_with("127.")
+                    && dip != "::1"
+                    && !known_pod_ips.contains(&dip)
+                {
+                    let ep = format!("{dip}:{dp}");
+                    sigs.insert(
+                        ("external_socket".into(), ep.clone()),
+                        format!("{} {} -> {}", p.comm, sk.protocol, ep),
+                    );
+                }
+            }
+        }
+    }
+    Ok(sigs)
+}
+
+fn diff_network(
+    reader: &AnalysisReader,
+    left: &PodView,
+    right: &PodView,
+) -> Result<Vec<NetworkDiffItem>> {
+    let all_pods = reader.pods(&QueryFilter {
+        all: true,
+        ..Default::default()
+    })?;
+    let known_pod_ips: BTreeSet<String> = all_pods
+        .iter()
+        .filter_map(|p| normalize_ip(p.pod_ip.as_deref()))
+        .collect();
+    let lsigs = pod_network_signatures(reader, left, &known_pod_ips)?;
+    let rsigs = pod_network_signatures(reader, right, &known_pod_ips)?;
+    let mut diffs = Vec::new();
+    for (k, v) in &lsigs {
+        if !rsigs.contains_key(k) {
+            diffs.push(NetworkDiffItem {
+                side: "left_only".into(),
+                kind: k.0.clone(),
+                summary: v.clone(),
+            });
+        }
+    }
+    for (k, v) in &rsigs {
+        if !lsigs.contains_key(k) {
+            diffs.push(NetworkDiffItem {
+                side: "right_only".into(),
+                kind: k.0.clone(),
+                summary: v.clone(),
+            });
+        }
+    }
+    Ok(diffs)
+}
+
+fn collect_pod_notable_secrets(
+    reader: &AnalysisReader,
+    pod: &PodView,
+) -> Result<HashMap<String, SecretLineageView>> {
+    let secs = reader.secrets(&QueryFilter {
+        all: true,
+        pod: Some(pod.pod_uid.clone()),
+        ..Default::default()
+    })?;
+    let mut out = HashMap::new();
+    for s in secs {
+        let holder_mismatch = s
+            .basis
+            .as_ref()
+            .and_then(|b| b.get("holder_mismatch"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_own_sa_jwt = s.secret_kind == "k8s_sa_jwt"
+            && !holder_mismatch
+            && s.jwt_pod_uid.as_deref() == Some(pod.pod_uid.as_str());
+        if is_own_sa_jwt {
+            continue;
+        }
+        let sig = format!("{}:{}", s.secret_kind, s.sha256_prefix);
+        out.insert(sig, s);
+    }
+    Ok(out)
+}
+
+fn diff_credentials(
+    reader: &AnalysisReader,
+    left: &PodView,
+    right: &PodView,
+) -> Result<Vec<CredentialDiffItem>> {
+    let lmap = collect_pod_notable_secrets(reader, left)?;
+    let rmap = collect_pod_notable_secrets(reader, right)?;
+    let mut diffs = Vec::new();
+    for (sig, s) in &lmap {
+        if !rmap.contains_key(sig) {
+            let ac = s
+                .basis
+                .as_ref()
+                .and_then(|b| b.get("anomaly_code"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            diffs.push(CredentialDiffItem {
+                side: "left_only".into(),
+                secret_id: s.secret_id.clone(),
+                secret_kind: s.secret_kind.clone(),
+                key_or_label: s.key_or_label.clone(),
+                anomaly_code: ac,
+                details: format!("sightings={}", s.sighting_count),
+            });
+        }
+    }
+    for (sig, s) in &rmap {
+        if !lmap.contains_key(sig) {
+            let ac = s
+                .basis
+                .as_ref()
+                .and_then(|b| b.get("anomaly_code"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            diffs.push(CredentialDiffItem {
+                side: "right_only".into(),
+                secret_id: s.secret_id.clone(),
+                secret_kind: s.secret_kind.clone(),
+                key_or_label: s.key_or_label.clone(),
+                anomaly_code: ac,
+                details: format!("sightings={}", s.sighting_count),
+            });
+        }
+    }
+    Ok(diffs)
+}

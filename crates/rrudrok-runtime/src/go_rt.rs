@@ -118,6 +118,9 @@ pub fn analyze_go_with_progress(
         "runtime": "go",
         "identification": identity,
         "go_version": identity.version,
+        "go_module_path": identity.go_module_path,
+        "go_main_module": identity.go_main_module,
+        "go_dependencies": identity.go_dependencies,
         "status": state_status,
         "capture_status": target.capture_status,
         "routing": { "status": identity.routing_status, "version": identity.version },
@@ -285,7 +288,41 @@ pub fn analyze_go_with_progress(
             "value": obj.value,
             "basis": "abi.Type catalog + eface/iface/hchan root decode",
         });
+        let obj_category = if obj.type_name.contains("aes.")
+            || obj.type_name.contains("cipher.")
+            || obj.type_name.ends_with("tls.halfConn")
+            || obj.type_name.contains("hmac.")
+        {
+            Some("crypto")
+        } else if obj.type_name.ends_with("tls.Conn") || obj.type_name.ends_with("tls.Config") {
+            Some("tls")
+        } else if obj.type_name.ends_with("net.TCPConn")
+            || obj.type_name.ends_with("net.UnixConn")
+            || obj.type_name.ends_with("net.UDPConn")
+            || obj.type_name.ends_with("net.netFD")
+            || obj.type_name.ends_with("http.persistConn")
+            || obj.type_name.ends_with("http.conn")
+            || obj.type_name.ends_with("http.Request")
+        {
+            Some("net")
+        } else if obj.type_name.ends_with("ExecSyncRequest")
+            || obj.type_name.ends_with("ExecSyncResponse")
+            || obj.type_name.ends_with("RunPodSandboxRequest")
+            || obj.type_name.ends_with("CreateContainerRequest")
+        {
+            Some("cri")
+        } else if obj.type_name.ends_with("ServeMux")
+            || obj.type_name.to_ascii_lowercase().contains("config")
+            || obj.type_name.to_ascii_lowercase().contains("route")
+        {
+            Some("config")
+        } else {
+            None
+        };
         if let Some(m) = payload.as_object_mut() {
+            if let Some(cat) = obj_category {
+                m.insert("category".to_string(), serde_json::json!(cat));
+            }
             if let Some(ref fields) = obj.fields {
                 m.insert("fields".to_string(), fields.clone());
             }
@@ -334,8 +371,49 @@ pub fn analyze_go_with_progress(
         });
     }
 
-    // Extract string/URL artifacts from RW segments + Go decoded objects
+    for (idx, client) in go_recovery.http_clients.iter().enumerate() {
+        records.push(EvidenceRecordItem {
+            record_id: format!("{prefix}:http_client:{idx}"),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.clone(),
+            kind: "go_http_client".to_string(),
+            detail_file: None,
+            json_pointer: None,
+            payload: client.clone(),
+        });
+    }
+
+    for (idx, cri) in go_recovery.cri_objects.iter().enumerate() {
+        records.push(EvidenceRecordItem {
+            record_id: format!("{prefix}:cri_object:{idx}"),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.clone(),
+            kind: "go_cri_object".to_string(),
+            detail_file: None,
+            json_pointer: None,
+            payload: cri.clone(),
+        });
+    }
+
+    // Extract stack argv + string/URL artifacts from RW segments + Go decoded objects
     let mut artifacts = extract_go_artifacts(core);
+    if let Some(pvec) = crate::native_rt::extract_initial_stack_argv(core) {
+        records.push(EvidenceRecordItem {
+            record_id: format!("{prefix}:process_vector"),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.clone(),
+            kind: "native_process_vector".to_string(),
+            detail_file: Some("artifacts.json".to_string()),
+            json_pointer: Some("/process_vector".to_string()),
+            payload: pvec.clone(),
+        });
+        artifacts.push(serde_json::json!({
+            "kind": "process_argv",
+            "value": pvec,
+            "source": "elf_core:[stack]",
+            "status": "observed",
+        }));
+    }
     let mut seen_art_vals: HashSet<String> = artifacts
         .iter()
         .filter_map(|a| {

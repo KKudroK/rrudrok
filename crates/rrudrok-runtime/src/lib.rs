@@ -246,12 +246,32 @@ pub fn reconstruct_elf_image_bytes(
         &mut code_reps,
         &mut blobs,
     );
+    let (go_hits, _) = identify::scan_go_buildinfo_bytes(0, bytes);
+    let go_version = go_hits.first().map(|h| h.raw_version.clone());
+    if let Some(hit) = go_hits.first() {
+        records.push(EvidenceRecordItem {
+            record_id: format!("{prefix}:buildinfo"),
+            target_id: target_id.to_string(),
+            input_id: input_id.to_string(),
+            kind: "elf_buildinfo".to_string(),
+            detail_file: None,
+            json_pointer: None,
+            payload: serde_json::json!({
+                "go_version": hit.raw_version,
+                "go_release": hit.release,
+                "go_module_path": hit.module_path,
+                "go_main_module": hit.main_module,
+                "go_dependencies": hit.dependencies,
+                "basis": "reconstructed_elf_go_buildinfo",
+            }),
+        });
+    }
 
     Ok(Some(TargetAnalysisResult {
         target_id: target_id.to_string(),
         engine: "kernel_elf".to_string(),
         runtime: "elf64".to_string(),
-        version: None,
+        version: go_version,
         status: code.status,
         records,
         observations: Vec::new(),

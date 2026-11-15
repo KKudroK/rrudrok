@@ -107,6 +107,9 @@ pub struct RuntimeIdentity {
     pub go_buildinfo_addr: Option<u64>,
     pub go_search: Option<String>,
     pub go_search_reasons: Vec<String>,
+    pub go_module_path: Option<String>,
+    pub go_main_module: Option<String>,
+    pub go_dependencies: Vec<String>,
 }
 
 pub fn identify_runtime(core: &ElfCore) -> RuntimeIdentity {
@@ -148,6 +151,9 @@ pub fn identify_runtime(core: &ElfCore) -> RuntimeIdentity {
             go_buildinfo_addr: Some(best.address),
             go_search: Some("found".to_string()),
             go_search_reasons: go_reasons,
+            go_module_path: best.module_path.clone(),
+            go_main_module: best.main_module.clone(),
+            go_dependencies: best.dependencies.clone(),
         };
     }
 
@@ -217,6 +223,9 @@ pub fn identify_runtime(core: &ElfCore) -> RuntimeIdentity {
             go_buildinfo_addr: None,
             go_search: Some("unknown".to_string()),
             go_search_reasons: go_reasons,
+            go_module_path: None,
+            go_main_module: None,
+            go_dependencies: Vec::new(),
         };
     }
 
@@ -241,6 +250,9 @@ pub fn identify_runtime(core: &ElfCore) -> RuntimeIdentity {
             go_buildinfo_addr: None,
             go_search: Some("unknown".to_string()),
             go_search_reasons: go_reasons,
+            go_module_path: None,
+            go_main_module: None,
+            go_dependencies: Vec::new(),
         };
     }
 
@@ -268,6 +280,9 @@ pub fn identify_runtime(core: &ElfCore) -> RuntimeIdentity {
         go_buildinfo_addr: None,
         go_search: Some("unknown".to_string()),
         go_search_reasons: go_reasons,
+        go_module_path: None,
+        go_main_module: None,
+        go_dependencies: Vec::new(),
     }
 }
 
@@ -364,12 +379,16 @@ fn collect_image_ranges<'a>(core: &'a ElfCore, main_path: Option<&str>) -> Vec<&
         .collect()
 }
 
-struct GoBuildInfoHit {
-    address: u64,
-    raw_version: String,
-    release: String,
-    experiment_suffix: Option<String>,
-    settings: BTreeMap<String, String>,
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GoBuildInfoHit {
+    pub address: u64,
+    pub raw_version: String,
+    pub release: String,
+    pub experiment_suffix: Option<String>,
+    pub settings: BTreeMap<String, String>,
+    pub module_path: Option<String>,
+    pub main_module: Option<String>,
+    pub dependencies: Vec<String>,
 }
 
 fn read_uvarint_slice(buf: &[u8]) -> Option<(u64, usize)> {
@@ -386,86 +405,117 @@ fn read_uvarint_slice(buf: &[u8]) -> Option<(u64, usize)> {
     None
 }
 
+pub fn scan_go_buildinfo_bytes(base_va: u64, data: &[u8]) -> (Vec<GoBuildInfoHit>, Vec<String>) {
+    let mut hits = Vec::new();
+    let mut reasons = Vec::new();
+    let re = regex::Regex::new(r"^(go\d+\.\d+\.\d+)(?: X:([^\r\n]+))?$").unwrap();
+
+    let mut off = 0usize;
+    while off + 32 <= data.len() {
+        if let Some(pos) = memmem(&data[off..], GO_BUILDINFO_MAGIC) {
+            let abs_off = off + pos;
+            let addr = base_va + abs_off as u64;
+            off = abs_off + 16;
+            if addr % 16 != 0 {
+                continue;
+            }
+            if abs_off + 32 > data.len() {
+                continue;
+            }
+            if data[abs_off + 14] != 8 || data[abs_off + 15] != 2 {
+                reasons.push(format!(
+                    "BuildInfo at {addr:#x} has unsupported ptrSize/flags ({}, {})",
+                    data[abs_off + 14],
+                    data[abs_off + 15]
+                ));
+                continue;
+            }
+            let mut cur = abs_off + 32;
+            let Some((vlen, nread)) = read_uvarint_slice(&data[cur..]) else {
+                continue;
+            };
+            cur += nread;
+            let vlen = vlen as usize;
+            if vlen == 0 || vlen > 256 || cur + vlen > data.len() {
+                continue;
+            }
+            let Ok(ver_str) = std::str::from_utf8(&data[cur..cur + vlen]) else {
+                continue;
+            };
+            let Some(caps) = re.captures(ver_str) else {
+                continue;
+            };
+            cur += vlen;
+            let mut settings = BTreeMap::new();
+            let mut module_path = None;
+            let mut main_module = None;
+            let mut dependencies = Vec::new();
+            if let Some((slen, snread)) = read_uvarint_slice(&data[cur..]) {
+                cur += snread;
+                let slen = slen as usize;
+                if (33..=(1 << 20)).contains(&slen)
+                    && cur + slen <= data.len()
+                    && data[cur..cur + 16] == GO_SETTINGS_START
+                    && data[cur + slen - 16..cur + slen] == GO_SETTINGS_END
+                {
+                    if let Ok(stxt) = std::str::from_utf8(&data[cur + 16..cur + slen - 16]) {
+                        for line in stxt.lines() {
+                            if let Some(rest) = line.strip_prefix("path\t") {
+                                let p = rest.trim();
+                                if !p.is_empty() {
+                                    module_path = Some(p.to_string());
+                                }
+                            } else if let Some(rest) = line.strip_prefix("mod\t") {
+                                let m = rest.trim();
+                                if !m.is_empty() {
+                                    main_module = Some(m.to_string());
+                                }
+                            } else if let Some(rest) = line.strip_prefix("dep\t") {
+                                let d = rest.trim();
+                                if !d.is_empty() && dependencies.len() < 64 {
+                                    dependencies.push(d.to_string());
+                                }
+                            } else if let Some(rest) = line.strip_prefix("build\t") {
+                                if let Some((k, v)) = rest.split_once('=') {
+                                    settings.insert(k.to_string(), v.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            hits.push(GoBuildInfoHit {
+                address: addr,
+                raw_version: ver_str.to_string(),
+                release: caps[1].to_string(),
+                experiment_suffix: caps.get(2).map(|m| m.as_str().to_string()),
+                settings,
+                module_path,
+                main_module,
+                dependencies,
+            });
+        } else {
+            break;
+        }
+    }
+    (hits, reasons)
+}
+
 fn scan_go_buildinfo(
     core: &ElfCore,
     main_ranges: &[&MappingInfo],
 ) -> (Vec<GoBuildInfoHit>, Vec<String>) {
     let mut hits = Vec::new();
     let mut reasons = Vec::new();
-    let re = regex::Regex::new(r"^(go\d+\.\d+\.\d+)(?: X:([^\r\n]+))?$").unwrap();
 
     for m in main_ranges {
         let span = (m.end - m.start).min(16 << 20);
         let Some(data) = core.read_virt(m.start, span as usize) else {
             continue;
         };
-        let mut off = 0usize;
-        while off + 32 <= data.len() {
-            if let Some(pos) = memmem(&data[off..], GO_BUILDINFO_MAGIC) {
-                let abs_off = off + pos;
-                let addr = m.start + abs_off as u64;
-                off = abs_off + 16;
-                if addr % 16 != 0 {
-                    continue;
-                }
-                if abs_off + 32 > data.len() {
-                    continue;
-                }
-                if data[abs_off + 14] != 8 || data[abs_off + 15] != 2 {
-                    reasons.push(format!(
-                        "BuildInfo at {addr:#x} has unsupported ptrSize/flags ({}, {})",
-                        data[abs_off + 14],
-                        data[abs_off + 15]
-                    ));
-                    continue;
-                }
-                let mut cur = abs_off + 32;
-                let Some((vlen, nread)) = read_uvarint_slice(&data[cur..]) else {
-                    continue;
-                };
-                cur += nread;
-                let vlen = vlen as usize;
-                if vlen == 0 || vlen > 256 || cur + vlen > data.len() {
-                    continue;
-                }
-                let Ok(ver_str) = std::str::from_utf8(&data[cur..cur + vlen]) else {
-                    continue;
-                };
-                let Some(caps) = re.captures(ver_str) else {
-                    continue;
-                };
-                cur += vlen;
-                let mut settings = BTreeMap::new();
-                if let Some((slen, snread)) = read_uvarint_slice(&data[cur..]) {
-                    cur += snread;
-                    let slen = slen as usize;
-                    if (33..=(1 << 20)).contains(&slen)
-                        && cur + slen <= data.len()
-                        && data[cur..cur + 16] == GO_SETTINGS_START
-                        && data[cur + slen - 16..cur + slen] == GO_SETTINGS_END
-                    {
-                        if let Ok(stxt) = std::str::from_utf8(&data[cur + 16..cur + slen - 16]) {
-                            for line in stxt.lines() {
-                                if let Some(rest) = line.strip_prefix("build\t") {
-                                    if let Some((k, v)) = rest.split_once('=') {
-                                        settings.insert(k.to_string(), v.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                hits.push(GoBuildInfoHit {
-                    address: addr,
-                    raw_version: ver_str.to_string(),
-                    release: caps[1].to_string(),
-                    experiment_suffix: caps.get(2).map(|m| m.as_str().to_string()),
-                    settings,
-                });
-            } else {
-                break;
-            }
-        }
+        let (h, r) = scan_go_buildinfo_bytes(m.start, &data);
+        hits.extend(h);
+        reasons.extend(r);
     }
     (hits, reasons)
 }
@@ -730,4 +780,58 @@ pub fn memmem(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_uvarint(out: &mut Vec<u8>, mut v: usize) {
+        while v >= 0x80 {
+            out.push(((v as u8) & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    #[test]
+    fn parses_go_buildinfo_module_path_main_mod_deps_and_settings() {
+        let mut blob = vec![0u8; 32];
+        blob[..14].copy_from_slice(GO_BUILDINFO_MAGIC);
+        blob[14] = 8;
+        blob[15] = 2;
+        let ver = b"go1.26.8";
+        push_uvarint(&mut blob, ver.len());
+        blob.extend_from_slice(ver);
+        let info = concat!(
+            "path\texample.com/cmd/fake-agent\n",
+            "mod\texample.com/cmd/fake-agent\t(devel)\t\n",
+            "dep\tk8s.io/cri-api\tv0.31.0\th1:abc=\n",
+            "build\t-compiler=gc\n",
+            "build\tCGO_ENABLED=0\n",
+        );
+        let mut sblk = Vec::new();
+        sblk.extend_from_slice(&GO_SETTINGS_START);
+        sblk.extend_from_slice(info.as_bytes());
+        sblk.extend_from_slice(&GO_SETTINGS_END);
+        push_uvarint(&mut blob, sblk.len());
+        blob.extend_from_slice(&sblk);
+
+        let (hits, reasons) = scan_go_buildinfo_bytes(0x400000, &blob);
+        assert!(reasons.is_empty());
+        assert_eq!(hits.len(), 1);
+        let h = &hits[0];
+        assert_eq!(h.raw_version, "go1.26.8");
+        assert_eq!(h.module_path.as_deref(), Some("example.com/cmd/fake-agent"));
+        assert_eq!(
+            h.main_module.as_deref(),
+            Some("example.com/cmd/fake-agent\t(devel)")
+        );
+        assert_eq!(
+            h.dependencies,
+            vec!["k8s.io/cri-api\tv0.31.0\th1:abc=".to_string()]
+        );
+        assert_eq!(h.settings.get("-compiler").map(String::as_str), Some("gc"));
+        assert_eq!(h.settings.get("CGO_ENABLED").map(String::as_str), Some("0"));
+    }
 }

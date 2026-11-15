@@ -6,6 +6,7 @@ macro_rules! println {
 }
 
 use rrudrok_core::elf_image::safe_text;
+use rrudrok_storage::diff::DiffView;
 use rrudrok_storage::reader::{
     ArtifactsView, BetweenView, CaseProcessEntry, ChainView, CodeUnitView, DcacheFileView,
     DiagnosticView, DriftFileView, FdView, FindView, GoroutinesView, MemoryReadArtifactView,
@@ -1427,8 +1428,36 @@ pub fn render_process_detail(v: &ProcessDetailView, col: &Colorizer) {
         v.process.runtime_version.as_deref().unwrap_or("")
     );
     if let Some(ref id) = v.identity_record {
+        if let Some(pcomm) = id.get("parent_comm").and_then(|x| x.as_str()) {
+            let shim = id
+                .get("is_shim_exec_child")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let delta = id.get("delta_ticks_after_sandbox").and_then(|x| x.as_u64());
+            println!(
+                "  parent_comm : {}  shim_exec_child={}  delta_ticks_after_sandbox={}",
+                safe_text(pcomm),
+                shim,
+                delta
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            );
+        }
         if let Some(exe) = id.get("exe_path").and_then(|x| x.as_str()) {
-            println!("  exe_path    : {}", safe_text(exe));
+            let unlinked = id
+                .get("exe_unlinked")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let spoof = id
+                .get("spoofed_comm")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            println!(
+                "  exe_path    : {}{}{}",
+                safe_text(exe),
+                if unlinked { " (unlinked)" } else { "" },
+                if spoof { " [COMM_EXE_DIVERGENCE]" } else { "" }
+            );
         }
         if let Some(argv) = id.get("argv").and_then(|x| x.as_array()) {
             let joined: Vec<String> = argv
@@ -1438,6 +1467,61 @@ pub fn render_process_detail(v: &ProcessDetailView, col: &Colorizer) {
                 .collect();
             if !joined.is_empty() {
                 println!("  argv        : {}", joined.join(" "));
+            }
+        }
+        if let Some(sargv) = id.get("stack_argv").and_then(|x| x.as_array()) {
+            let joined: Vec<String> = sargv
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(safe_text)
+                .collect();
+            if !joined.is_empty() {
+                println!("  stack_argv  : {}", joined.join(" "));
+            }
+        }
+        if let Some(gmod) = id.get("go_module_path").and_then(|x| x.as_str()) {
+            let gmain = id
+                .get("go_main_module")
+                .and_then(|x| x.as_str())
+                .unwrap_or("-");
+            println!(
+                "  go_module   : {} (main={})",
+                safe_text(gmod),
+                safe_text(gmain)
+            );
+        }
+        if let Some(mounts) = id.get("host_mounts").and_then(|x| x.as_array()) {
+            if !mounts.is_empty() {
+                println!("  host_mounts ({}):", mounts.len());
+                for m in mounts {
+                    let dst = m
+                        .get("mountpoint")
+                        .or_else(|| m.get("mount_point"))
+                        .or_else(|| m.get("destination"))
+                        .or_else(|| m.get("container_path"))
+                        .or_else(|| m.get("path"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("-");
+                    let src = m
+                        .get("source_path")
+                        .or_else(|| m.get("source"))
+                        .or_else(|| m.get("root"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("-");
+                    let kind = m
+                        .get("exposure_kind")
+                        .or_else(|| m.get("kind"))
+                        .or_else(|| m.get("fs_type"))
+                        .or_else(|| m.get("reason"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("-");
+                    println!(
+                        "    {} <- {} ({})",
+                        safe_text(dst),
+                        safe_text(src),
+                        safe_text(kind)
+                    );
+                }
             }
         }
         if let Some(env) = id.get("environ").and_then(|x| x.as_array()) {
@@ -2002,6 +2086,48 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
         if !c.correlation_ids.is_empty() {
             recovered_text("MATCHING TEXT", &c.correlation_ids.join(", "), col);
         }
+        if let Some(ref b) = c.basis {
+            let mut basis_parts = Vec::new();
+            if let Some(cs) = b.get("caller_scope").and_then(Value::as_str) {
+                basis_parts.push(format!("caller_scope={cs}"));
+            }
+            if let Some(m) = b.get("cri_method").and_then(Value::as_str) {
+                basis_parts.push(format!("cri_method={m}"));
+            }
+            if let Some(ew) = b.get("exit_code_wire_present").and_then(Value::as_bool) {
+                basis_parts.push(format!("exit_code_wire_present={ew}"));
+            }
+            if let Some(sni) = b.get("sni").and_then(Value::as_str) {
+                basis_parts.push(format!("sni={}", safe_text(sni)));
+            }
+            if let Some(cipher) = b.get("cipher_suite").and_then(Value::as_str) {
+                basis_parts.push(format!("cipher={}", safe_text(cipher)));
+            }
+            if let Some(snat) = b.get("snat_reply_dst").and_then(Value::as_str) {
+                basis_parts.push(format!("snat_reply_dst={}", safe_text(snat)));
+            }
+            if !basis_parts.is_empty() {
+                println!("    basis           : {}", basis_parts.join("  "));
+            }
+            if col.detail {
+                if let Some(cv) = b.get("command_verification").and_then(Value::as_object) {
+                    let parts: Vec<String> = cv
+                        .iter()
+                        .map(|(k, v)| {
+                            let state = if v == "unobserved" {
+                                "unobserved".to_string()
+                            } else {
+                                truncate_display(&safe_text(&v.to_string()), 64)
+                            };
+                            format!("{k}={state}")
+                        })
+                        .collect();
+                    if !parts.is_empty() {
+                        println!("    cmd_verify      : {}", parts.join(" | "));
+                    }
+                }
+            }
+        }
         if col.detail && !c.data_artifacts.is_empty() {
             println!(
                 "    data_artifacts  : {}",
@@ -2046,6 +2172,20 @@ fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colori
         if s.cross_node_spread {
             flags.push(col.red("CROSS_NODE_SPREAD"));
         }
+        let holder_mismatch = s
+            .basis
+            .as_ref()
+            .and_then(|b| b.get("holder_mismatch"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || s.basis
+                .as_ref()
+                .and_then(|b| b.get("anomaly_code"))
+                .and_then(Value::as_str)
+                == Some("TOKEN_POD_UID_MISMATCH");
+        if holder_mismatch {
+            flags.push(col.red("TOKEN_POD_UID_MISMATCH"));
+        }
         let flag_str = if flags.is_empty() {
             col.green("LOCAL")
         } else {
@@ -2064,6 +2204,21 @@ fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colori
                 .unwrap_or("-"),
             flag_str,
         );
+        if let Some(holders) = s
+            .basis
+            .as_ref()
+            .and_then(|b| b.get("mismatched_holder_pods"))
+            .and_then(Value::as_array)
+        {
+            let vals: Vec<String> = holders
+                .iter()
+                .filter_map(Value::as_str)
+                .map(safe_text)
+                .collect();
+            if !vals.is_empty() {
+                println!("    holder_mismatch : {}", vals.join(", "));
+            }
+        }
         if let (Some(ns), Some(sa)) = (s.jwt_namespace.as_deref(), s.jwt_service_account.as_deref())
         {
             println!(
@@ -2318,6 +2473,12 @@ fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
                 "writable_container_artifact" => {
                     "File in a writable container area; creation time is not established"
                 }
+                "host_socket_mount" => {
+                    "Host runtime socket or sensitive host path mounted inside container"
+                }
+                "identity_mismatch" => {
+                    "Process comm, argv, exe path, or Go module identity fields diverge"
+                }
                 _ => "File or executable-memory evidence",
             };
             println!("  MEANING  {meaning}");
@@ -2525,6 +2686,149 @@ pub fn render_find(v: &FindView, col: &Colorizer) {
     if !v.diagnostics.is_empty() {
         println!("\n[Diagnostics]");
         render_diagnostics(&v.diagnostics, col);
+    }
+}
+
+pub fn render_diff(v: &DiffView, col: &Colorizer) {
+    if v.pairs.is_empty() {
+        println!("0 pod diff pairs (mode={})", v.mode);
+        if !v.unmatched_groups.is_empty() {
+            println!("  unmatched_groups: {}", v.unmatched_groups.join(", "));
+        }
+        return;
+    }
+    println!(
+        "{} (mode={}, {} pair(s))",
+        col.bold("Pod Differential Analysis"),
+        v.mode,
+        v.pairs.len()
+    );
+    for pair in &v.pairs {
+        evidence_divider(&pair.workload_stem, col);
+        println!(
+            "  BASELINE  {}/{}/{} [{}]",
+            pair.baseline.node_name,
+            pair.baseline.pod_namespace.as_deref().unwrap_or("-"),
+            pair.baseline.pod_name.as_deref().unwrap_or("-"),
+            pair.baseline.pod_uid,
+        );
+        println!(
+            "  TARGET    {}/{}/{} [{}]",
+            pair.target.node_name,
+            pair.target.pod_namespace.as_deref().unwrap_or("-"),
+            pair.target.pod_name.as_deref().unwrap_or("-"),
+            pair.target.pod_uid,
+        );
+        println!("  total_differences: {}", pair.total_differences);
+        if !pair.process_diffs.is_empty() {
+            let rows: Vec<Vec<String>> = pair
+                .process_diffs
+                .iter()
+                .map(|p| {
+                    vec![
+                        p.side.clone(),
+                        p.kind.clone(),
+                        p.host_pid
+                            .map(|x| x.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        safe_text(&p.comm),
+                        safe_text(p.exe_path.as_deref().unwrap_or("-")),
+                        safe_text(p.go_module_path.as_deref().unwrap_or("-")),
+                    ]
+                })
+                .collect();
+            println!("\n  [Process Differences]");
+            print_table(
+                &["SIDE", "KIND", "PID", "COMM", "EXE", "GO_MODULE"],
+                &rows,
+                col,
+            );
+        }
+        if !pair.drift_diffs.is_empty() {
+            let rows: Vec<Vec<String>> = pair
+                .drift_diffs
+                .iter()
+                .map(|d| {
+                    vec![
+                        d.side.clone(),
+                        d.drift_kind.clone(),
+                        safe_text(&d.path),
+                        d.elf_classification.clone().unwrap_or_else(|| "-".into()),
+                    ]
+                })
+                .collect();
+            println!("\n  [Drift Differences]");
+            print_table(&["SIDE", "KIND", "PATH", "ELF_CLASS"], &rows, col);
+        }
+        if !pair.go_object_diffs.is_empty() {
+            let rows: Vec<Vec<String>> = pair
+                .go_object_diffs
+                .iter()
+                .map(|g| {
+                    vec![
+                        g.side.clone(),
+                        g.category.clone().unwrap_or_else(|| "-".into()),
+                        safe_text(&g.type_name),
+                        safe_text(&g.field_path),
+                        safe_text(g.left_value.as_deref().unwrap_or("-")),
+                        safe_text(g.right_value.as_deref().unwrap_or("-")),
+                    ]
+                })
+                .collect();
+            println!("\n  [Go Struct Field Differences]");
+            print_table(
+                &["SIDE", "CAT", "TYPE", "FIELD", "BASELINE", "TARGET"],
+                &rows,
+                col,
+            );
+        }
+        if !pair.goroutine_diffs.left_only_funcs.is_empty()
+            || !pair.goroutine_diffs.right_only_funcs.is_empty()
+            || pair.goroutine_diffs.left_count != pair.goroutine_diffs.right_count
+        {
+            println!(
+                "\n  [Goroutine Differences] baseline={} target={}",
+                pair.goroutine_diffs.left_count, pair.goroutine_diffs.right_count
+            );
+            if !pair.goroutine_diffs.left_only_funcs.is_empty() {
+                println!(
+                    "    baseline_only : {}",
+                    pair.goroutine_diffs.left_only_funcs.join(", ")
+                );
+            }
+            if !pair.goroutine_diffs.right_only_funcs.is_empty() {
+                println!(
+                    "    target_only   : {}",
+                    pair.goroutine_diffs.right_only_funcs.join(", ")
+                );
+            }
+        }
+        if !pair.network_diffs.is_empty() {
+            let rows: Vec<Vec<String>> = pair
+                .network_diffs
+                .iter()
+                .map(|n| vec![n.side.clone(), n.kind.clone(), safe_text(&n.summary)])
+                .collect();
+            println!("\n  [Network Differences]");
+            print_table(&["SIDE", "KIND", "SUMMARY"], &rows, col);
+        }
+        if !pair.credential_diffs.is_empty() {
+            let rows: Vec<Vec<String>> = pair
+                .credential_diffs
+                .iter()
+                .map(|c| {
+                    vec![
+                        c.side.clone(),
+                        c.secret_kind.clone(),
+                        safe_text(&c.key_or_label),
+                        c.anomaly_code.clone().unwrap_or_else(|| "-".into()),
+                        safe_text(&c.details),
+                    ]
+                })
+                .collect();
+            println!("\n  [Credential Differences]");
+            print_table(&["SIDE", "KIND", "LABEL", "ANOMALY", "DETAILS"], &rows, col);
+        }
     }
 }
 

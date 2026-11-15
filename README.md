@@ -6,7 +6,7 @@ Pure-Rust Kubernetes kernel (`LiME` + `ISF`) and container runtime (`PodDump` EL
 
 - Detailed Korean scenario comparison (`kubectl` / logs vs. `rrudrok v0.3.0`): [docs/SCENARIO_ANALYSIS.md](docs/SCENARIO_ANALYSIS.md)
 
-## v0.6.0 빠른 시작
+## v0.7.0 빠른 시작
 
 Windows x64, Linux x64, macOS Apple Silicon·Intel 실행 파일을 [Releases](https://github.com/KKudroK/rrudrok/releases)에서 받습니다. macOS 파일은 별도 서명·공증을 제공하지 않습니다. 각 압축 파일의 SHA-256은 함께 제공하는 `.sha256` 파일로 확인할 수 있습니다.
 
@@ -49,12 +49,13 @@ Go의 실제 요청 연결은 `show requests`로 봅니다. 현재 HTTP/1 서버
 ## Analysis capabilities
 
 - **Typed Go HTTP/1 server requests (`show requests`)**: Shows current and retained request objects, unique active-stack goroutine references, endpoint-checked kernel FDs and uniquely owned reverse-socket peer Pods. TLS, HTTP/2 and client request ownership remain unresolved.
-- **Cross-layer semantic evidence chains (`show chains`)**: Connects runtime state, open FDs, Linux `conntrack` DNAT (`Service VIP -> backend Pod IP`), 32-bit TCP sequence verification (`tcp_seq_check`), dead/terminated peer RAM hints, and shared correlation IDs across single-node and multi-node clusters.
-- **Credential & ServiceAccount JWT lineage (`show secrets`)**: Recovers Kubernetes ServiceAccount JWT claims (`sa`, `pod`, `iss`, `exp`), environment variables (`core_environ`), and heap/stack key-value copies (`core_rw_kv`, `core_rw_buffer`), deduplicating local sightings while tracking `CROSS_POD_SPREAD` / `CROSS_NODE_SPREAD` in full raw form (terminal control bytes escaped safely).
-- **Plaintext HTTP & wire session recovery (`show sessions`)**: Extracts request/response lines, hosts, socket FD peer metadata, and correlation tokens directly from heap/RW buffers and socket queues.
-- **File/memory findings & extent recovery (`show drift`)**: Surfaces `/memfd:...` fileless executables (`memfd_fileless`), anonymous executable VMAs (`modified_exec_vma`), `unlinked_artifact`, and `writable_container_artifact` entries. Export captured page-cache bytes with `--file-id <ID> --save-to <DIR>`; missing ranges remain explicit and are never zero-filled. Change since startup requires separate baseline evidence.
+- **Cross-layer semantic evidence chains (`show chains`)**: Connects runtime state, open FDs, Linux `conntrack` DNAT (`Service VIP -> backend Pod IP`) and SNAT egress (masquerade NAT paired with TLS ClientHello SNI), 32-bit TCP sequence verification (`tcp_seq_check`), intra-Pod loopback/Unix links, CRI control/exec wire activity, `containerd-shim` child lineage, dead/terminated peer RAM hints, and shared correlation IDs across single-node and multi-node clusters.
+- **Credential & ServiceAccount JWT lineage (`show secrets`)**: Recovers Kubernetes ServiceAccount JWT claims (`sa`, `pod`, `pod_uid`, `iss`, `exp`), flags `TOKEN_POD_UID_MISMATCH` when a JWT's `pod_uid` differs from its host Pod UID (`--mismatch-only`), and extracts environment variables (`core_environ`) plus heap/stack key-value copies (`core_rw_kv`, `core_rw_buffer`), deduplicating local sightings while tracking `CROSS_POD_SPREAD` / `CROSS_NODE_SPREAD` in full raw form (terminal control bytes escaped safely).
+- **Plaintext HTTP, TLS ClientHello & CRI wire session recovery (`show sessions`)**: Extracts HTTP/1 request/response lines, TLS ClientHello SNI/ALPN metadata, CRI `RuntimeService`/`ImageService` gRPC-HTTP/2 wire frames (`ExecSync`, `Exec`, `Attach`), hosts, socket FD peer metadata, and correlation tokens directly from heap/RW buffers and socket queues.
+- **File/memory findings, runtime sockets & identity checks (`show drift`)**: Surfaces `/memfd:...` fileless executables (`memfd_fileless`), `containerd-shim` child identity mismatches (`identity_mismatch` where `comm`/`cmdline` diverge from `exe`), exposed host runtime/kubelet socket mounts (`host_socket_mount`, recognizing containerd/CRI and k3s tmpfs paths while suppressing own-Pod kubelet mounts), anonymous executable VMAs (`modified_exec_vma`), `unlinked_artifact`, and `writable_container_artifact` entries. Export captured page-cache bytes with `--file-id <ID> --save-to <DIR>`; missing ranges remain explicit and are never zero-filled. Change since startup requires separate baseline evidence.
+- **Pod replica baseline comparison (`show diff`)**: Automatically compares Pod replicas sharing a derived workload stem against the cleanest baseline peer (`show diff`), or compares two explicit Pods (`show diff <BASELINE_POD> <TARGET_POD>`), across processes, drift findings, network endpoints, secrets, and Go runtime object fields.
 - **12-section Pod Case Dossier (`show pod <POD>`)**: Unifies sections `[01]`–`[12]` (`boundary`, `slab`, `tree`, `tty`, `runtime`, `net`, `vfs`, `gaps`, `chains`, `secrets`, `sessions`, `drift`) alongside 4-state pod lifecycle classification (`SANDBOX_ALIVE`, `OOM_KILL_CANDIDATE`, `RESTART_STAGED`, `POLICY_BOUNDARY_ONLY`).
-- **Go / Native / Rust runtime analysis & Schema compatibility**: Decodes Go `1.26`/`1.27` (`go_value`, `goroutines`) and Native/Rust (`C`/`C++`/`Rust`/`Tokio`: `rust_vec`, `rust_string`, `rust_hashmap`, `rust_tokio_task`, `rust_box_dyn`, `rust_arc_dyn`, `rust_ref_dyn`, `cpp_object_candidate`, `heap_block`), filters runtime stdlib boilerplate by default (`show objects --all` to inspect all), gates unsupported heap layouts (e.g., `CPython`, `Go 1.22`) explicitly as `unsupported`, and writes `Schema v4` SQLite + JSONL packs while preserving read-only `Schema v2` compatibility.
+- **Go / Native / Rust runtime analysis & Schema compatibility**: Decodes Go `1.26`/`1.27` (`go_value`, `goroutines`) and Native/Rust (`C`/`C++`/`Rust`/`Tokio`: `rust_vec`, `rust_string`, `rust_hashmap`, `rust_tokio_task`, `rust_box_dyn`, `rust_arc_dyn`, `rust_ref_dyn`, `cpp_object_candidate`, `heap_block`), categorizes heap objects (`--category tls|crypto|http|config|...`), filters runtime stdlib boilerplate by default (`show objects --all` to inspect all), gates unsupported heap layouts (e.g., `CPython`, `Go 1.22`) explicitly as `unsupported`, and writes `Schema v4` SQLite + JSONL packs while preserving read-only `Schema v2` compatibility.
 
 ## Workspace Structure
 
@@ -107,18 +108,22 @@ Optional flags:
 
 ### 2. Inspect analysis findings (`show`)
 
+`rrudrok show --help` organizes subcommands into four groups (`Overview & Dossiers`, `Cross-Layer Semantic`, `Runtime & Processes`, `Kernel & Artifacts`):
+
 ```bash
-# Run summary, nodes, pods, cross-node pod relations
+# Run summary, nodes, pods, pod relations, and replica diffs
 rrudrok show --out <OUT_DIR>
 rrudrok show --out <OUT_DIR> nodes
 rrudrok show --out <OUT_DIR> pods
 rrudrok show --out <OUT_DIR> between
+rrudrok show --out <OUT_DIR> diff [<BASELINE_POD> <TARGET_POD>]
 
-# v0.3.0 cross-layer views
-rrudrok show --out <OUT_DIR> chains [QUERY]
-rrudrok show --out <OUT_DIR> secrets [QUERY]
-rrudrok show --out <OUT_DIR> sessions [QUERY]
-rrudrok show --out <OUT_DIR> drift [SELECTOR]
+# Cross-layer semantic views & orthogonal filters
+rrudrok show --out <OUT_DIR> chains [QUERY] [--kind <KIND>] [--scope <SCOPE>]
+rrudrok show --out <OUT_DIR> secrets [QUERY] [--kind <KIND>] [--mismatch-only]
+rrudrok show --out <OUT_DIR> requests [QUERY]
+rrudrok show --out <OUT_DIR> sessions [QUERY] [--protocol <PROTO>] [--source <SOURCE>]
+rrudrok show --out <OUT_DIR> drift [SELECTOR] [--kind <KIND>]
 rrudrok show --out <OUT_DIR> drift --file-id <FILE_ID> --save-to <EXTRACT_DIR>
 
 # Pod case dossier ([01]..[12])
@@ -127,20 +132,23 @@ rrudrok show --out <OUT_DIR> pod <POD> --section 3,4,9,10,12
 rrudrok show --out <OUT_DIR> cases --section chains,secrets
 
 # Runtime objects & low-level views
-rrudrok show --out <OUT_DIR> objects [QUERY] [--all]
+rrudrok show --out <OUT_DIR> objects [QUERY] [--category <CATEGORY>] [--all]
+rrudrok show --out <OUT_DIR> goroutines [QUERY]
 rrudrok show --out <OUT_DIR> processes [--tree]
 rrudrok show --out <OUT_DIR> process <PID|TARGET_ID|COMM>
-rrudrok show --out <OUT_DIR> net
+rrudrok show --out <OUT_DIR> net [--protocol <PROTO>] [--external-only]
 rrudrok show --out <OUT_DIR> fds [QUERY]
+rrudrok show --out <OUT_DIR> threads
 rrudrok show --out <OUT_DIR> slab
 rrudrok show --out <OUT_DIR> vfs
 rrudrok show --out <OUT_DIR> files [SELECTOR] [--file-id <ID> --save-to <DIR>]
+rrudrok show --out <OUT_DIR> printk
 rrudrok show --out <OUT_DIR> timeline
 rrudrok show --out <OUT_DIR> diagnostics
 rrudrok show --out <OUT_DIR> find <QUERY>
 ```
 
-Global `show` filters include `--node`, `--pod`, `--pid`, `--target-id`, `--limit`, `--offset`, `--all`, and `--detail`; top-level output controls are `--json`, `--quiet`, and `--color <auto|always|never>`.
+Global `show` filters include `--node`, `--pod`, `--pid`, `--target-id`, `--limit`, `--offset`, `--all`, and `--detail`; top-level output controls are `--json`, `--quiet`, `--width`, and `--color <auto|always|never>`.
 
 ### 3. Direct record & raw memory inspection (`inspect`, `read-memory`)
 

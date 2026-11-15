@@ -2,6 +2,7 @@
 
 pub mod cluster;
 pub(crate) mod cross_layer;
+pub mod diff;
 pub(crate) mod drift;
 pub(crate) mod lineage;
 pub mod net;

@@ -2059,6 +2059,7 @@ fn merge_and_correlate_node_dirs(
 
     crate::cross_layer::populate_cluster_cross_layer(&tx, node_dirs)?;
     crate::lineage::merge_cluster_secret_lineage(&tx, node_dirs)?;
+    crate::cross_layer::populate_credential_mismatch_chains_from_db(&tx, "cluster", None)?;
 
     let no_cross_link_nodes: Vec<String> = node_summaries
         .iter()

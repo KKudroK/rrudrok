@@ -1,4 +1,5 @@
 pub mod carve;
+pub mod cri_wire;
 pub mod dcache;
 pub mod file_path;
 pub mod network;

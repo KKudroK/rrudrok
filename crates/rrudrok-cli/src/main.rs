@@ -12,8 +12,8 @@ use clap::{Args, Parser, Subcommand};
 use read_mem::{execute_read_memory, ReadMemoryArgs};
 use render::{
     render_artifacts, render_between, render_cases, render_chains, render_cluster_analyze,
-    render_code, render_diagnostics, render_drift, render_fds, render_files, render_find,
-    render_goroutines, render_memory_reads, render_net, render_nodes, render_objects,
+    render_code, render_diagnostics, render_diff, render_drift, render_fds, render_files,
+    render_find, render_goroutines, render_memory_reads, render_net, render_nodes, render_objects,
     render_pod_case, render_pods, render_printk, render_process_detail, render_processes,
     render_read_memory, render_requests, render_save_file, render_secrets, render_sessions,
     render_single_analyze, render_slab, render_summary, render_threads, render_timeline,
@@ -21,6 +21,7 @@ use render::{
 };
 use rrudrok_core::capture::DumpCase;
 use rrudrok_core::elf_core::load_pod_manifest_detailed;
+use rrudrok_storage::diff::DiffOptions;
 use rrudrok_storage::{
     analyze_and_write_cluster_with_progress, analyze_single_node_with_progress,
     save_file_with_limit, AnalysisReader, NodeInputSpec, QueryFilter,
@@ -141,6 +142,9 @@ struct AnalyzeCmd {
 }
 
 #[derive(Args)]
+#[command(
+    after_help = "View Groups:\n  Overview & Dossiers : summary, nodes, pods, pod <POD>, cases, between, diff [LEFT] [RIGHT]\n  Cross-Layer Semantic: chains [--kind|--scope], secrets [--kind|--mismatch-only], requests, sessions [--protocol|--source], drift [--kind]\n  Runtime & Processes : processes [--tree], process <SEL>, objects [--category], goroutines, code\n  Kernel & Artifacts  : net [--protocol|--external-only], fds, threads, files, vfs, slab, printk, timeline, diagnostics, artifacts, memory-reads, find"
+)]
 struct ShowCmd {
     #[arg(
         long = "out",
@@ -234,14 +238,59 @@ enum ShowView {
     /// Cross-node and intra-node pod communication relations + NO_CROSS_LINK summary
     #[command(visible_alias = "relations")]
     Between,
+    /// Compare Pod replicas against cleanest peer baseline or compare two explicit Pods
+    Diff {
+        /// Optional baseline Pod selector (UID, name, or namespace/name)
+        left: Option<String>,
+        /// Optional target Pod selector (requires LEFT)
+        right: Option<String>,
+        #[arg(long, help = "Restrict auto-replica comparison to a namespace")]
+        namespace: Option<String>,
+    },
     /// Cross-layer semantic evidence chains (runtime -> FD -> socket/conntrack -> peer / dead-pod RAM)
     #[command(visible_alias = "chain")]
-    Chains { query: Option<String> },
+    Chains {
+        query: Option<String>,
+        #[arg(
+            long,
+            help = "Filter by chain kind (e.g. cri_exec_chain, conntrack_snat_egress, tls_egress_chain, credential_pod_mismatch, intra_pod_loopback, intra_pod_unix)"
+        )]
+        kind: Option<String>,
+        #[arg(
+            long,
+            help = "Filter by chain scope (single_node, intra_node, cross_node, cluster)"
+        )]
+        scope: Option<String>,
+    },
     /// Recovered ServiceAccount JWTs and environment/KV secret lineage across pods and nodes
     #[command(visible_alias = "lineage")]
-    Secrets { query: Option<String> },
+    Secrets {
+        query: Option<String>,
+        #[arg(
+            long,
+            help = "Filter by secret kind (k8s_sa_jwt, env_secret, runtime_credential)"
+        )]
+        kind: Option<String>,
+        #[arg(
+            long = "mismatch-only",
+            help = "Show only secrets with holder Pod UID mismatch or cross-Pod spread"
+        )]
+        mismatch_only: bool,
+    },
     /// Plaintext HTTP and wire request/response session buffers with correlation IDs
-    Sessions { query: Option<String> },
+    Sessions {
+        query: Option<String>,
+        #[arg(
+            long,
+            help = "Filter by session protocol (http, https, cri_grpc, http2)"
+        )]
+        protocol: Option<String>,
+        #[arg(
+            long,
+            help = "Filter by buffer source (e.g. go_http_client, kernel_cri_skb, core_rw_buffer)"
+        )]
+        source: Option<String>,
+    },
     /// Typed Go HTTP/1 server requests, goroutine references, kernel sockets and peer Pods
     Requests { query: Option<String> },
     /// Post-start container filesystem drift, memfd/unlinked executables, and kernel ELF64 reconstructions
@@ -268,6 +317,11 @@ enum ShowView {
             help = "Optional override path to original KernelDump directory"
         )]
         kernel_dump: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Filter by drift kind (memfd_fileless, modified_exec_vma, host_socket_mount, identity_mismatch, unlinked_artifact, writable_container_artifact)"
+        )]
+        kind: Option<String>,
     },
     /// Live and core_only processes (optionally rendered as --tree)
     Processes {
@@ -277,7 +331,15 @@ enum ShowView {
     /// Detailed view for one process (PID, process_key, target_id, or comm)
     Process { selector: String },
     /// Kernel sockets, socket queue payloads, TIME_WAIT, conntrack, and ARP neighbors
-    Net,
+    Net {
+        #[arg(long, help = "Filter sockets/conntrack by protocol (tcp, udp, unix)")]
+        protocol: Option<String>,
+        #[arg(
+            long = "external-only",
+            help = "Show only non-cluster external endpoints"
+        )]
+        external_only: bool,
+    },
     /// Open file descriptors reconstructed from task fdtable
     Fds { query: Option<String> },
     /// Kernel threads, syscall activities, and captured syscall buffers
@@ -318,7 +380,14 @@ enum ShowView {
     /// Native / Rust / runtime recovered code units and address ranges
     Code { query: Option<String> },
     /// Runtime heap/async objects recovered from PodDump cores
-    Objects { query: Option<String> },
+    Objects {
+        query: Option<String>,
+        #[arg(
+            long,
+            help = "Filter runtime objects by category (tls, crypto, net, cri, config, runtime)"
+        )]
+        category: Option<String>,
+    },
     /// Kernel & capture timeline separated by clock domain (CAPTURE_UTC vs KERN_BOOT_NS)
     Timeline { query: Option<String> },
     /// Engine warnings, unsupported runtime reasons, and pipeline diagnostics
@@ -631,6 +700,7 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
         target_id: cmd.target_id.clone(),
         query: None,
         detail: cmd.detail,
+        ..Default::default()
     };
 
     if let Some(ShowView::Files {
@@ -666,6 +736,7 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
         file_id,
         save_to: Some(save_dir),
         kernel_dump,
+        ..
     }) = &cmd.view
     {
         let fid = file_id
@@ -742,9 +813,11 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 render_between(&data, col);
             }
         }
-        ShowView::Chains { query } => {
+        ShowView::Chains { query, kind, scope } => {
             let f = QueryFilter {
                 query: query.clone(),
+                kind: kind.clone(),
+                scope: scope.clone(),
                 ..base_filter
             };
             let data = reader.chains(&f)?;
@@ -754,9 +827,33 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 render_chains(&data, col);
             }
         }
-        ShowView::Secrets { query } => {
+        ShowView::Diff {
+            left,
+            right,
+            namespace,
+        } => {
+            let opts = DiffOptions {
+                left: left.clone(),
+                right: right.clone(),
+                namespace: namespace.clone(),
+                node: cmd.node.clone(),
+            };
+            let data = reader.diff(&opts)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render_diff(&data, col);
+            }
+        }
+        ShowView::Secrets {
+            query,
+            kind,
+            mismatch_only,
+        } => {
             let f = QueryFilter {
                 query: query.clone(),
+                kind: kind.clone(),
+                mismatch_only: *mismatch_only,
                 ..base_filter
             };
             let data = reader.secrets(&f)?;
@@ -778,9 +875,15 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 render_requests(&data, col);
             }
         }
-        ShowView::Sessions { query } => {
+        ShowView::Sessions {
+            query,
+            protocol,
+            source,
+        } => {
             let f = QueryFilter {
                 query: query.clone(),
+                protocol: protocol.clone(),
+                source: source.clone(),
                 ..base_filter
             };
             let data = reader.sessions(&f)?;
@@ -791,11 +894,15 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
             }
         }
         ShowView::Drift {
-            selector, file_id, ..
+            selector,
+            file_id,
+            kind,
+            ..
         } => {
             let q = file_id.clone().or_else(|| selector.clone());
             let f = QueryFilter {
                 query: q,
+                kind: kind.clone(),
                 ..base_filter
             };
             let data = reader.drift(&f)?;
@@ -821,8 +928,16 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 render_process_detail(&data, col);
             }
         }
-        ShowView::Net => {
-            let data = reader.net(&base_filter)?;
+        ShowView::Net {
+            protocol,
+            external_only,
+        } => {
+            let f = QueryFilter {
+                protocol: protocol.clone(),
+                external_only: *external_only,
+                ..base_filter
+            };
+            let data = reader.net(&f)?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
@@ -912,16 +1027,17 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 render_code(&data, col);
             }
         }
-        ShowView::Objects { query } => {
+        ShowView::Objects { query, category } => {
             let f = QueryFilter {
                 query: query.clone(),
+                category: category.clone(),
                 ..base_filter
             };
             let data = reader.objects(&f)?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
-                let hidden = if !f.all && f.query.is_none() {
+                let hidden = if !f.all && f.query.is_none() && f.category.is_none() {
                     reader.count_filtered_boilerplate_objects(&f).unwrap_or(0)
                 } else {
                     0

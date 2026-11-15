@@ -68,6 +68,8 @@ pub struct GoObjectRecovery {
     pub objects: Vec<GoDecodedObject>,
     pub total_catalog_types: usize,
     pub http_requests: Vec<Value>,
+    pub http_clients: Vec<Value>,
+    pub cri_objects: Vec<Value>,
     pub truncated_values: usize,
 }
 
@@ -1194,6 +1196,62 @@ fn build_semantic_summary(type_name: &str, kind: &str, val: &Value) -> Option<St
                         ));
                     }
                 }
+                if type_name.ends_with("net.TCPConn")
+                    || type_name.ends_with("net.UnixConn")
+                    || type_name.ends_with("net.UDPConn")
+                {
+                    if let Some(fd_obj) = obj.get("conn").and_then(|c| c.get("fd")) {
+                        let sysfd = fd_obj
+                            .get("pfd")
+                            .and_then(|p| p.get("Sysfd"))
+                            .and_then(|v| v.as_i64());
+                        let net = fd_obj.get("net").and_then(|v| v.as_str()).unwrap_or("");
+                        if let Some(fd) = sysfd {
+                            return Some(format!("{type_name} Sysfd={fd} net={net}"));
+                        }
+                    }
+                }
+                if type_name.ends_with("net.netFD") {
+                    let sysfd = obj
+                        .get("pfd")
+                        .and_then(|p| p.get("Sysfd"))
+                        .and_then(|v| v.as_i64());
+                    let net = obj.get("net").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(fd) = sysfd {
+                        return Some(format!("netFD Sysfd={fd} net={net}"));
+                    }
+                }
+                if type_name.contains("aes.Block")
+                    || type_name.contains("aes.aesCipher")
+                    || type_name.ends_with("cipher.gcm")
+                    || type_name.ends_with("tls.halfConn")
+                {
+                    let rounds = obj
+                        .get("rounds")
+                        .and_then(|v| v.as_i64())
+                        .map(|r| format!(" rounds={r}"))
+                        .unwrap_or_default();
+                    return Some(format!("crypto state ({type_name}{rounds})"));
+                }
+                if type_name.ends_with("ExecSyncRequest") {
+                    let cid = obj
+                        .get("ContainerId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let cmd = obj
+                        .get("Cmd")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default();
+                    if !cid.is_empty() || !cmd.is_empty() {
+                        return Some(format!("ExecSync container={cid} cmd={cmd}"));
+                    }
+                }
                 let mut pairs = Vec::new();
                 for (k, v) in obj.iter().take(4) {
                     let s = match v {
@@ -2072,9 +2130,12 @@ pub fn recover_go_objects(
         (u8::from(!is_user), u8::from(!is_stack), o.address)
     });
 
+    let http_cri = http::recover_all(core, &cat, &collector.objects, goroutine_stacks);
     GoObjectRecovery {
         truncated_values: visited_guard.truncated,
-        http_requests: http::recover(core, &cat, &collector.objects, goroutine_stacks),
+        http_requests: http_cri.requests,
+        http_clients: http_cri.clients,
+        cri_objects: http_cri.cri_objects,
         types: types_summary,
         objects: collector.objects,
         total_catalog_types: cat.types.len(),

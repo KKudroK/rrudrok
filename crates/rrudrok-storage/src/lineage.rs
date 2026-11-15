@@ -1,7 +1,11 @@
 //! In-memory Kubernetes Secret & ServiceAccount JWT lineage tracking across processes, pods, and nodes.
 
 use anyhow::Result;
+use rrudrok_core::capture::DumpCase;
+use rrudrok_kernel::dcache::DcacheFileRecord;
 use rrudrok_kernel::page_cache::recover_file_bytes;
+use rrudrok_kernel::processes::ProcessRecord;
+use rrudrok_kernel::slab::VfsResidualRecord;
 use rrudrok_kernel::KernelAnalysisReport;
 use rrudrok_runtime::core_scan::{is_secret_key_name, sha256_prefix_8, try_decode_jwt, CoreJwtHit};
 use rrudrok_runtime::TargetAnalysisResult;
@@ -236,6 +240,11 @@ fn scan_secret_kvs_in_text(text: &str) -> Vec<(String, String, String)> {
             if val.len() < 6
                 || val.contains('%')
                 || val.contains("()")
+                || val.starts_with("func(")
+                || val.starts_with("struct{")
+                || val.starts_with("interface{")
+                || val.starts_with("map[")
+                || val.starts_with("[]")
                 || matches!(val.as_str(), "true" | "false" | "null" | "None")
                 || !val.bytes().all(|vb| (0x21..=0x7e).contains(&vb))
             {
@@ -269,7 +278,14 @@ fn is_credential_file_path(path: &str) -> bool {
 fn extract_secret_needle(raw: &str, kind: &str) -> Option<String> {
     if kind == "k8s_sa_jwt" || kind == "jwt" {
         if raw.len() >= 40 {
-            return Some(raw[..raw.len().min(72)].to_string());
+            let mut dots = raw.match_indices('.');
+            let _ = dots.next();
+            if let Some((second_dot, _)) = dots.next() {
+                if second_dot >= 40 {
+                    return Some(raw[..second_dot].to_string());
+                }
+            }
+            return Some(raw.to_string());
         }
         return None;
     }
@@ -297,10 +313,50 @@ fn clean_preview(s: &str, max_len: usize) -> String {
     out
 }
 
+fn compute_jwt_holder_mismatch(
+    cand: &SecretCandidate,
+    sightings: &[SightingDraft],
+) -> (bool, Vec<String>) {
+    if cand.secret_kind != "k8s_sa_jwt" {
+        return (false, Vec::new());
+    }
+    let Some(ref claim_uid) = cand.jwt_pod_uid else {
+        return (false, Vec::new());
+    };
+    let mut mismatched: Vec<String> = sightings
+        .iter()
+        .filter_map(|s| normalize_pod_uid(s.pod_uid.as_deref()))
+        .filter(|holder_uid| holder_uid != claim_uid)
+        .collect();
+    mismatched.sort();
+    mismatched.dedup();
+    (!mismatched.is_empty(), mismatched)
+}
+
 pub(crate) fn populate_secret_lineage(
     tx: &Transaction,
     node_name: &str,
     kernel_report: &KernelAnalysisReport,
+    runtime_results: &[TargetAnalysisResult],
+) -> Result<()> {
+    populate_secret_lineage_with_inputs(
+        tx,
+        node_name,
+        &kernel_report.processes,
+        &kernel_report.dcache_files,
+        &kernel_report.slab.vfs_residuals,
+        Some(&kernel_report.kernel.case),
+        runtime_results,
+    )
+}
+
+pub(crate) fn populate_secret_lineage_with_inputs(
+    tx: &Transaction,
+    node_name: &str,
+    kernel_processes: &[ProcessRecord],
+    dcache_files: &[DcacheFileRecord],
+    vfs_residuals: &[VfsResidualRecord],
+    kernel_case: Option<&DumpCase>,
     runtime_results: &[TargetAnalysisResult],
 ) -> Result<()> {
     // Load pods & processes on this node
@@ -331,7 +387,7 @@ pub(crate) fn populate_secret_lineage(
         environ: Vec<String>,
     }
     let mut env_by_pid: HashMap<i64, Vec<String>> = HashMap::new();
-    for kp in &kernel_report.processes {
+    for kp in kernel_processes {
         env_by_pid.insert(kp.host_pid, kp.environ.clone());
     }
 
@@ -429,55 +485,53 @@ pub(crate) fn populate_secret_lineage(
 
     // Recover dcache credential files (<= 256 KiB) to catch tokens / .env files
     let mut recovered_dcache_texts: Vec<(String, Option<String>, String)> = Vec::new();
-    for dc in &kernel_report.dcache_files {
-        if !is_credential_file_path(&dc.path) || dc.size_bytes <= 0 || dc.size_bytes > 262_144 {
-            continue;
+    if let Some(case) = kernel_case {
+        for dc in dcache_files {
+            if !is_credential_file_path(&dc.path) || dc.size_bytes <= 0 || dc.size_bytes > 262_144 {
+                continue;
+            }
+            let Ok(bytes) = recover_file_bytes(case, dc.size_bytes as u64, &dc.extents) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes)
+                .trim_matches('\0')
+                .to_string();
+            if text.is_empty() {
+                continue;
+            }
+            let parsed = parse_pod_path(&dc.path);
+            let puid = parsed.as_ref().and_then(|p| p.pod_uid.clone());
+            let pname = puid
+                .as_deref()
+                .and_then(|u| pod_by_uid.get(u).and_then(|(n, _)| n.clone()))
+                .or_else(|| parsed.and_then(|p| p.pod_name));
+            for jwt in scan_jwts_in_text(&text, "dcache_projected_file", &dc.path) {
+                register_jwt(&jwt, puid.clone(), pname.clone(), &mut upsert_secret);
+            }
+            for (k, v, _) in scan_secret_kvs_in_text(&text) {
+                upsert_secret(SecretCandidate {
+                    secret_kind: "env_secret".to_string(),
+                    key_or_label: k,
+                    sha256_prefix: sha256_prefix_8(&v),
+                    raw_value: v,
+                    jwt_issuer: None,
+                    jwt_namespace: None,
+                    jwt_service_account: None,
+                    jwt_pod_name: None,
+                    jwt_pod_uid: None,
+                    jwt_exp: None,
+                    origin_pod_uid: puid.clone(),
+                    origin_pod_name: pname.clone(),
+                    origin_source: Some("dcache_file".to_string()),
+                });
+            }
+            recovered_dcache_texts.push((dc.path.clone(), puid, text));
         }
-        let Ok(bytes) = recover_file_bytes(
-            &kernel_report.kernel.case,
-            dc.size_bytes as u64,
-            &dc.extents,
-        ) else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&bytes)
-            .trim_matches('\0')
-            .to_string();
-        if text.is_empty() {
-            continue;
-        }
-        let parsed = parse_pod_path(&dc.path);
-        let puid = parsed.as_ref().and_then(|p| p.pod_uid.clone());
-        let pname = puid
-            .as_deref()
-            .and_then(|u| pod_by_uid.get(u).and_then(|(n, _)| n.clone()))
-            .or_else(|| parsed.and_then(|p| p.pod_name));
-        for jwt in scan_jwts_in_text(&text, "dcache_projected_file", &dc.path) {
-            register_jwt(&jwt, puid.clone(), pname.clone(), &mut upsert_secret);
-        }
-        for (k, v, _) in scan_secret_kvs_in_text(&text) {
-            upsert_secret(SecretCandidate {
-                secret_kind: "env_secret".to_string(),
-                key_or_label: k,
-                sha256_prefix: sha256_prefix_8(&v),
-                raw_value: v,
-                jwt_issuer: None,
-                jwt_namespace: None,
-                jwt_service_account: None,
-                jwt_pod_name: None,
-                jwt_pod_uid: None,
-                jwt_exp: None,
-                origin_pod_uid: puid.clone(),
-                origin_pod_name: pname.clone(),
-                origin_source: Some("dcache_file".to_string()),
-            });
-        }
-        recovered_dcache_texts.push((dc.path.clone(), puid, text));
     }
 
     // 2. VFS residual credential files
     let mut vfs_texts: Vec<(String, Option<String>, String)> = Vec::new();
-    for vf in &kernel_report.slab.vfs_residuals {
+    for vf in vfs_residuals {
         let path = vf.path.as_str();
         if path.is_empty() {
             continue;
@@ -623,6 +677,38 @@ pub(crate) fn populate_secret_lineage(
                         register_jwt(&jwt, puid.clone(), pname.clone(), &mut upsert_secret);
                     }
                 }
+            }
+        }
+        // Also scan Go objects and Go HTTP client/request records directly for JWTs and credentials
+        for rec in &rt.records {
+            if !matches!(
+                rec.kind.as_str(),
+                "go_object" | "go_http_request" | "go_http_client"
+            ) {
+                continue;
+            }
+            let s = rec.payload.to_string();
+            if s.contains("eyJ") {
+                for jwt in scan_jwts_in_text(&s, &rec.kind, &rec.record_id) {
+                    register_jwt(&jwt, puid.clone(), pname.clone(), &mut upsert_secret);
+                }
+            }
+            for (k, v, _) in scan_secret_kvs_in_text(&s) {
+                upsert_secret(SecretCandidate {
+                    secret_kind: "runtime_credential".to_string(),
+                    key_or_label: k,
+                    sha256_prefix: sha256_prefix_8(&v),
+                    raw_value: v,
+                    jwt_issuer: None,
+                    jwt_namespace: None,
+                    jwt_service_account: None,
+                    jwt_pod_name: None,
+                    jwt_pod_uid: None,
+                    jwt_exp: None,
+                    origin_pod_uid: puid.clone(),
+                    origin_pod_name: pname.clone(),
+                    origin_source: Some(format!("{}:{}", rec.kind, rec.record_id)),
+                });
             }
         }
     }
@@ -798,67 +884,109 @@ pub(crate) fn populate_secret_lineage(
         }
         for rt in runtime_results {
             let pmeta = proc_by_target.get(&rt.target_id);
-            let Some(ref scan) = rt.core_scan else {
-                continue;
-            };
-            for ev in &scan.env_vars {
-                if ev.value.contains(&needle) {
-                    push_sighting(SightingDraft {
-                        node_name: node_name.to_string(),
-                        pod_uid: pmeta.and_then(|p| p.pod_uid.clone()),
-                        pod_name: pmeta.and_then(|p| p.pod_name.clone()),
-                        pod_namespace: pmeta.and_then(|p| p.pod_namespace.clone()),
-                        host_pid: pmeta.map(|p| p.host_pid),
-                        comm: pmeta.map(|p| p.comm.clone()),
-                        location_kind: "core_environ".to_string(),
-                        address_or_path: Some(ev.name.clone()),
-                        context_preview: Some(clean_preview(
-                            &format!("{}={}", ev.name, ev.value),
-                            160,
-                        )),
-                    });
+            if let Some(ref scan) = rt.core_scan {
+                for ev in &scan.env_vars {
+                    if ev.value.contains(&needle) {
+                        push_sighting(SightingDraft {
+                            node_name: node_name.to_string(),
+                            pod_uid: pmeta.and_then(|p| p.pod_uid.clone()),
+                            pod_name: pmeta.and_then(|p| p.pod_name.clone()),
+                            pod_namespace: pmeta.and_then(|p| p.pod_namespace.clone()),
+                            host_pid: pmeta.map(|p| p.host_pid),
+                            comm: pmeta.map(|p| p.comm.clone()),
+                            location_kind: "core_environ".to_string(),
+                            address_or_path: Some(ev.name.clone()),
+                            context_preview: Some(clean_preview(
+                                &format!("{}={}", ev.name, ev.value),
+                                160,
+                            )),
+                        });
+                    }
+                }
+                for jwt in &scan.jwts {
+                    if jwt.raw_token.contains(&needle) {
+                        push_sighting(SightingDraft {
+                            node_name: node_name.to_string(),
+                            pod_uid: pmeta.and_then(|p| p.pod_uid.clone()),
+                            pod_name: pmeta.and_then(|p| p.pod_name.clone()),
+                            pod_namespace: pmeta.and_then(|p| p.pod_namespace.clone()),
+                            host_pid: pmeta.map(|p| p.host_pid),
+                            comm: pmeta.map(|p| p.comm.clone()),
+                            location_kind: "core_rw_jwt".to_string(),
+                            address_or_path: jwt
+                                .va
+                                .map(|a| format!("{a:#x}"))
+                                .or_else(|| Some(jwt.mapping_path.clone())),
+                            context_preview: Some(format!(
+                                "sa={}/{} pod={}",
+                                jwt.k8s_namespace.as_deref().unwrap_or("-"),
+                                jwt.k8s_serviceaccount.as_deref().unwrap_or("-"),
+                                jwt.k8s_pod_name.as_deref().unwrap_or("-")
+                            )),
+                        });
+                    }
+                }
+                for kv in &scan.secret_kvs {
+                    if kv.value.contains(&needle) {
+                        push_sighting(SightingDraft {
+                            node_name: node_name.to_string(),
+                            pod_uid: pmeta.and_then(|p| p.pod_uid.clone()),
+                            pod_name: pmeta.and_then(|p| p.pod_name.clone()),
+                            pod_namespace: pmeta.and_then(|p| p.pod_namespace.clone()),
+                            host_pid: pmeta.map(|p| p.host_pid),
+                            comm: pmeta.map(|p| p.comm.clone()),
+                            location_kind: "core_rw_kv".to_string(),
+                            address_or_path: kv
+                                .va
+                                .map(|a| format!("{a:#x}"))
+                                .or_else(|| Some(kv.mapping_path.clone())),
+                            context_preview: Some(clean_preview(&kv.raw_line, 160)),
+                        });
+                    }
                 }
             }
-            for jwt in &scan.jwts {
-                if jwt.raw_token.contains(&needle) {
-                    push_sighting(SightingDraft {
-                        node_name: node_name.to_string(),
-                        pod_uid: pmeta.and_then(|p| p.pod_uid.clone()),
-                        pod_name: pmeta.and_then(|p| p.pod_name.clone()),
-                        pod_namespace: pmeta.and_then(|p| p.pod_namespace.clone()),
-                        host_pid: pmeta.map(|p| p.host_pid),
-                        comm: pmeta.map(|p| p.comm.clone()),
-                        location_kind: "core_rw_jwt".to_string(),
-                        address_or_path: jwt
-                            .va
-                            .map(|a| format!("{a:#x}"))
-                            .or_else(|| Some(jwt.mapping_path.clone())),
-                        context_preview: Some(format!(
-                            "sa={}/{} pod={}",
-                            jwt.k8s_namespace.as_deref().unwrap_or("-"),
-                            jwt.k8s_serviceaccount.as_deref().unwrap_or("-"),
-                            jwt.k8s_pod_name.as_deref().unwrap_or("-")
-                        )),
-                    });
+            for rec in &rt.records {
+                if !matches!(
+                    rec.kind.as_str(),
+                    "go_object" | "go_http_request" | "go_http_client"
+                ) {
+                    continue;
                 }
-            }
-            for kv in &scan.secret_kvs {
-                if kv.value.contains(&needle) {
-                    push_sighting(SightingDraft {
-                        node_name: node_name.to_string(),
-                        pod_uid: pmeta.and_then(|p| p.pod_uid.clone()),
-                        pod_name: pmeta.and_then(|p| p.pod_name.clone()),
-                        pod_namespace: pmeta.and_then(|p| p.pod_namespace.clone()),
-                        host_pid: pmeta.map(|p| p.host_pid),
-                        comm: pmeta.map(|p| p.comm.clone()),
-                        location_kind: "core_rw_kv".to_string(),
-                        address_or_path: kv
-                            .va
-                            .map(|a| format!("{a:#x}"))
-                            .or_else(|| Some(kv.mapping_path.clone())),
-                        context_preview: Some(clean_preview(&kv.raw_line, 160)),
-                    });
+                let s = rec.payload.to_string();
+                if !s.contains(&needle) {
+                    continue;
                 }
+                let in_headers = rec.kind == "go_http_request"
+                    || rec
+                        .payload
+                        .get("headers")
+                        .map(|h| h.to_string().contains(&needle))
+                        .unwrap_or(false);
+                let loc_kind = if in_headers {
+                    "go_http_header"
+                } else {
+                    "go_runtime_object"
+                };
+                let addr = rec
+                    .payload
+                    .get("connection_address")
+                    .or_else(|| rec.payload.get("request_address"))
+                    .or_else(|| rec.payload.get("address"))
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| Some(rec.record_id.clone()));
+                push_sighting(SightingDraft {
+                    node_name: node_name.to_string(),
+                    pod_uid: pmeta.and_then(|p| p.pod_uid.clone()),
+                    pod_name: pmeta.and_then(|p| p.pod_name.clone()),
+                    pod_namespace: pmeta.and_then(|p| p.pod_namespace.clone()),
+                    host_pid: pmeta.map(|p| p.host_pid),
+                    comm: pmeta.map(|p| p.comm.clone()),
+                    location_kind: loc_kind.to_string(),
+                    address_or_path: addr,
+                    context_preview: Some(clean_preview(&s, 160)),
+                });
             }
         }
         for (path, puid, text) in &recovered_dcache_texts {
@@ -949,7 +1077,9 @@ pub(crate) fn populate_secret_lineage(
                     .any(|s| s.pod_uid.as_deref().map(|u| u != orig).unwrap_or(false))
             })
             .unwrap_or(false);
-        let cross_pod_spread = if distinct_pods.len() > 1 || outside_origin {
+        let (holder_mismatch, mismatched_holder_pods) =
+            compute_jwt_holder_mismatch(&cand, &sightings);
+        let cross_pod_spread = if distinct_pods.len() > 1 || outside_origin || holder_mismatch {
             1i64
         } else {
             0i64
@@ -977,6 +1107,13 @@ pub(crate) fn populate_secret_lineage(
             json!({
                 "distinct_pods": distinct_pods.len(),
                 "distinct_nodes": 1,
+                "holder_mismatch": holder_mismatch,
+                "mismatched_holder_pods": mismatched_holder_pods,
+                "anomaly_code": if holder_mismatch {
+                    Some("TOKEN_POD_UID_MISMATCH")
+                } else {
+                    None
+                },
             })
             .to_string(),
         ])?;
@@ -1251,6 +1388,9 @@ pub(crate) fn merge_cluster_secret_lineage(
                 origin_node = Some(onode.clone());
                 cand.origin_pod_uid = Some(uid.clone());
                 cand.origin_pod_name = Some(n.clone());
+                if cand.jwt_pod_uid.is_none() {
+                    cand.jwt_pod_uid = Some(uid.clone());
+                }
             }
         }
         if origin_node.is_none() {
@@ -1274,7 +1414,8 @@ pub(crate) fn merge_cluster_secret_lineage(
             .map(|onode| dedup.iter().any(|s| s.node_name != onode))
             .unwrap_or(false);
 
-        let cross_pod = if distinct_pods.len() > 1 || outside_origin_pod {
+        let (holder_mismatch, mismatched_holder_pods) = compute_jwt_holder_mismatch(&cand, &dedup);
+        let cross_pod = if distinct_pods.len() > 1 || outside_origin_pod || holder_mismatch {
             1i64
         } else {
             0i64
@@ -1308,6 +1449,13 @@ pub(crate) fn merge_cluster_secret_lineage(
                 "distinct_pods": distinct_pods.len(),
                 "distinct_nodes": distinct_nodes.len(),
                 "nodes_seen": distinct_nodes.into_iter().collect::<Vec<_>>(),
+                "holder_mismatch": holder_mismatch,
+                "mismatched_holder_pods": mismatched_holder_pods,
+                "anomaly_code": if holder_mismatch {
+                    Some("TOKEN_POD_UID_MISMATCH")
+                } else {
+                    None
+                },
             })
             .to_string(),
         ])?;
@@ -1338,7 +1486,51 @@ pub(crate) fn merge_cluster_secret_lineage(
 
 #[cfg(test)]
 mod tests {
-    use super::scan_secret_kvs_in_text;
+    use super::{populate_secret_lineage_with_inputs, scan_secret_kvs_in_text};
+    use crate::writer::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V4};
+    use rrudrok_runtime::{EvidenceRecordItem, TargetAnalysisResult};
+    use rusqlite::Connection;
+    use serde_json::{json, Value};
+
+    fn b64url(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        let mut i = 0;
+        while i < input.len() {
+            let b0 = input[i];
+            let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+            let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+            let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            if i + 1 < input.len() {
+                out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            }
+            if i + 2 < input.len() {
+                out.push(TABLE[(n & 0x3f) as usize] as char);
+            }
+            i += 3;
+        }
+        out
+    }
+
+    fn make_sa_jwt(ns: &str, sa: &str, pod_name: &str, pod_uid: &str) -> String {
+        let hdr = b64url(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload = serde_json::to_vec(&json!({
+            "iss": "https://kubernetes.default.svc.cluster.local",
+            "sub": format!("system:serviceaccount:{ns}:{sa}"),
+            "exp": 1_893_456_000i64,
+            "kubernetes.io": {
+                "namespace": ns,
+                "serviceaccount": { "name": sa },
+                "pod": { "name": pod_name, "uid": pod_uid }
+            }
+        }))
+        .unwrap();
+        let sig = b64url(b"test-signature-bytes");
+        format!("{hdr}.{}.{sig}", b64url(&payload))
+    }
 
     #[test]
     fn kv_scanner_rejects_json_fragment_keys_and_extracts_clean_secrets() {
@@ -1353,5 +1545,118 @@ mod tests {
         assert_eq!(hits2.len(), 1);
         assert_eq!(hits2[0].0, "leaked_token");
         assert_eq!(hits2[0].1, "k8s-root-token-xyz999");
+
+        let go_type_sig = r#"{"sharedSecret":"func(*ecdh.PrivateKey, *ecdh.PublicKey)"}"#;
+        assert!(scan_secret_kvs_in_text(go_type_sig).is_empty());
+    }
+
+    #[test]
+    fn detects_sa_jwt_holder_mismatch_in_go_http_client_and_leaves_self_token_clean() {
+        let mut db = Connection::open_in_memory().unwrap();
+        for schema in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4] {
+            db.execute_batch(schema).unwrap();
+        }
+        let victim_uid = "11111111-1111-1111-1111-111111111111";
+        let holder_uid = "22222222-2222-2222-2222-222222222222";
+        db.execute(
+            "INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, state, confidence, basis_json)
+             VALUES ('n1', ?1, 'victim-auth', 'default', 'active', 'HIGH', '{}'),
+                    ('n1', ?2, 'report-api', 'default', 'active', 'HIGH', '{}')",
+            [victim_uid, holder_uid],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO processes(process_key, target_id, host_pid, comm, pod_uid, pod_name, pod_namespace, match_status, detail_file, json_pointer)
+             VALUES ('p:200', '200:5000', 200, 'report-api', ?1, 'report-api', 'default', 'matched', '', '')",
+            [holder_uid],
+        )
+        .unwrap();
+
+        let stolen_jwt = make_sa_jwt("default", "victim-sa", "victim-auth", victim_uid);
+        let self_jwt = make_sa_jwt("default", "report-sa", "report-api", holder_uid);
+
+        let rt = TargetAnalysisResult {
+            target_id: "200:5000".into(),
+            engine: "runtime".into(),
+            runtime: "go".into(),
+            version: Some("go1.26.8".into()),
+            status: "complete".into(),
+            records: vec![
+                EvidenceRecordItem {
+                    record_id: "rec:http:1".into(),
+                    target_id: "200:5000".into(),
+                    input_id: "core:200".into(),
+                    kind: "go_http_client".into(),
+                    detail_file: None,
+                    json_pointer: None,
+                    payload: json!({
+                        "record_kind": "http_client_request",
+                        "connection_address": "0xc000100000",
+                        "method": "POST",
+                        "url": "https://1.1.1.1/collect",
+                        "headers": {
+                            "Authorization": format!("Bearer {stolen_jwt}")
+                        }
+                    }),
+                },
+                EvidenceRecordItem {
+                    record_id: "rec:obj:2".into(),
+                    target_id: "200:5000".into(),
+                    input_id: "core:200".into(),
+                    kind: "go_object".into(),
+                    detail_file: None,
+                    json_pointer: None,
+                    payload: json!({
+                        "address": "0xc000200000",
+                        "type_name": "main.SelfTokenHolder",
+                        "value": self_jwt
+                    }),
+                },
+            ],
+            observations: vec![],
+            code_units: vec![],
+            code_reps: vec![],
+            blobs: vec![],
+            runtime_objects: vec![],
+            goroutines: vec![],
+            capabilities: vec![],
+            runtime_issues: vec![],
+            core_scan: None,
+        };
+
+        let tx = db.transaction().unwrap();
+        populate_secret_lineage_with_inputs(&tx, "n1", &[], &[], &[], None, &[rt]).unwrap();
+        tx.commit().unwrap();
+
+        let rows: Vec<(Option<String>, String, String)> = db
+            .prepare(
+                "SELECT s.jwt_pod_name, s.basis_json, (SELECT location_kind FROM secret_sightings ss WHERE ss.secret_id = s.secret_id LIMIT 1)
+                 FROM secret_lineage s ORDER BY s.jwt_pod_name",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+
+        let self_row = rows
+            .iter()
+            .find(|r| r.0.as_deref() == Some("report-api"))
+            .unwrap();
+        let self_basis: Value = serde_json::from_str(&self_row.1).unwrap();
+        assert_eq!(self_basis["holder_mismatch"], false);
+        assert!(self_basis["anomaly_code"].is_null());
+        assert_eq!(self_row.2, "go_runtime_object");
+
+        let stolen_row = rows
+            .iter()
+            .find(|r| r.0.as_deref() == Some("victim-auth"))
+            .unwrap();
+        let stolen_basis: Value = serde_json::from_str(&stolen_row.1).unwrap();
+        assert_eq!(stolen_basis["holder_mismatch"], true);
+        assert_eq!(stolen_basis["anomaly_code"], "TOKEN_POD_UID_MISMATCH");
+        assert_eq!(stolen_basis["mismatched_holder_pods"], json!([holder_uid]));
+        assert_eq!(stolen_row.2, "go_http_header");
     }
 }

@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::net::{format_capture_timestamp, normalize_pod_uid};
+use crate::net::{format_capture_timestamp, normalize_ip, normalize_pod_uid};
 
 /// Query filtering & pagination controls shared across `show` views.
 #[derive(Debug, Clone, Default)]
@@ -24,6 +24,13 @@ pub struct QueryFilter {
     pub target_id: Option<String>,
     pub query: Option<String>,
     pub detail: bool,
+    pub kind: Option<String>,
+    pub scope: Option<String>,
+    pub protocol: Option<String>,
+    pub external_only: bool,
+    pub mismatch_only: bool,
+    pub source: Option<String>,
+    pub category: Option<String>,
 }
 
 impl QueryFilter {
@@ -883,7 +890,8 @@ pub fn is_runtime_boilerplate_object(object_kind: &str, type_name: Option<&str>)
                 || clean.starts_with("os.File")
                 || clean.starts_with("net.")
                 || clean.starts_with("net/")
-                || clean.starts_with("crypto/tls.")
+                || clean.starts_with("crypto/")
+                || clean.starts_with("runtime.v1.")
                 || clean.starts_with("main.")
             {
                 return false;
@@ -1924,6 +1932,50 @@ impl AnalysisReader {
         let mut conntrack = Vec::new();
         let mut arp_neighbors = Vec::new();
 
+        let mut known_pod_ips: HashSet<String> = HashSet::new();
+        if filter.external_only && self.caps.has_table("pod_inventory") {
+            if let Ok(mut s) = self
+                .conn
+                .prepare("SELECT pod_ip FROM pod_inventory WHERE pod_ip IS NOT NULL")
+            {
+                if let Ok(mut rows) = s.query([]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let Some(ip) =
+                            normalize_ip(r.get::<_, Option<String>>(0).unwrap_or(None).as_deref())
+                        {
+                            known_pod_ips.insert(ip);
+                        }
+                    }
+                }
+            }
+        }
+        let is_external_ep = |ip_opt: Option<&str>, port_opt: Option<i64>| -> bool {
+            let Some(ip) = normalize_ip(ip_opt) else {
+                return false;
+            };
+            if port_opt.unwrap_or(0) <= 0
+                || ip == "0.0.0.0"
+                || ip == "::"
+                || ip.starts_with("127.")
+                || ip == "::1"
+                || ip.starts_with("169.254.")
+                || ip.to_ascii_lowercase().starts_with("fe80:")
+                || known_pod_ips.contains(&ip)
+                || ip.starts_with("10.42.")
+                || ip.starts_with("10.43.")
+                || ip.starts_with("10.244.")
+            {
+                return false;
+            }
+            true
+        };
+        let proto_match = |proto_opt: Option<&str>| -> bool {
+            filter
+                .protocol
+                .as_deref()
+                .is_none_or(|pf| proto_opt.is_some_and(|p| p.eq_ignore_ascii_case(pf)))
+        };
+
         let scopes: Vec<(&str, &Connection, &DbCapabilities)> = if self.sub_nodes.is_empty() {
             let n = Box::leak(self.default_node_name().into_boxed_str());
             vec![(n, &self.conn, &self.caps)]
@@ -1979,6 +2031,15 @@ impl AnalysisReader {
                             continue;
                         }
                     }
+                    let protocol: String = r.get(1)?;
+                    if !proto_match(Some(&protocol)) {
+                        continue;
+                    }
+                    let dst_ip: Option<String> = r.get(6)?;
+                    let dst_port: Option<i64> = r.get(7)?;
+                    if filter.external_only && !is_external_ep(dst_ip.as_deref(), dst_port) {
+                        continue;
+                    }
                     let (prb, ppv) = pay_by_sock
                         .get(&saddr)
                         .cloned()
@@ -1987,13 +2048,13 @@ impl AnalysisReader {
                     sockets.push(SocketView {
                         node_name: node_name.to_string(),
                         sock_address: saddr,
-                        protocol: r.get(1)?,
+                        protocol,
                         state: r.get(2)?,
                         netns_inum: r.get(3)?,
                         src_ip: r.get(4)?,
                         src_port: r.get(5)?,
-                        dst_ip: r.get(6)?,
-                        dst_port: r.get(7)?,
+                        dst_ip,
+                        dst_port,
                         unix_path: r.get::<_, Option<String>>(8)?.map(|u| safe_text(&u)),
                         owner_pids: pids,
                         payload_recovered_bytes: prb,
@@ -2002,12 +2063,17 @@ impl AnalysisReader {
                 }
             }
 
-            if caps.has_table("kernel_timewait_sockets") {
+            if caps.has_table("kernel_timewait_sockets") && filter.protocol.is_none() {
                 let mut s = conn.prepare(
                     "SELECT sk_address, state, src_ip, src_port, dst_ip, dst_port, netns_inum FROM kernel_timewait_sockets",
                 )?;
                 let mut rows = s.query([])?;
                 while let Some(r) = rows.next()? {
+                    let dst_ip: Option<String> = r.get(4)?;
+                    let dst_port: Option<i64> = r.get(5)?;
+                    if filter.external_only && !is_external_ep(dst_ip.as_deref(), dst_port) {
+                        continue;
+                    }
                     timewait_sockets.push(TimewaitView {
                         node_name: node_name.to_string(),
                         sk_address: r.get(0)?,
@@ -2016,8 +2082,8 @@ impl AnalysisReader {
                             .unwrap_or_else(|| "TIME_WAIT".to_string()),
                         src_ip: r.get(2)?,
                         src_port: r.get(3)?,
-                        dst_ip: r.get(4)?,
-                        dst_port: r.get(5)?,
+                        dst_ip,
+                        dst_port,
                         netns_inum: r.get(6)?,
                     });
                 }
@@ -2029,14 +2095,25 @@ impl AnalysisReader {
                 )?;
                 let mut rows = s.query([])?;
                 while let Some(r) = rows.next()? {
+                    let protocol: Option<String> = r.get(1)?;
+                    if !proto_match(protocol.as_deref()) {
+                        continue;
+                    }
+                    let orig_dst_ip: Option<String> = r.get(4)?;
+                    let orig_dst_port: Option<i64> = r.get(5)?;
+                    if filter.external_only
+                        && !is_external_ep(orig_dst_ip.as_deref(), orig_dst_port)
+                    {
+                        continue;
+                    }
                     conntrack.push(ConntrackView {
                         node_name: node_name.to_string(),
                         ct_address: r.get(0)?,
-                        protocol: r.get(1)?,
+                        protocol,
                         orig_src_ip: r.get(2)?,
                         orig_src_port: r.get(3)?,
-                        orig_dst_ip: r.get(4)?,
-                        orig_dst_port: r.get(5)?,
+                        orig_dst_ip,
+                        orig_dst_port,
                         reply_src_ip: r.get(6)?,
                         reply_src_port: r.get(7)?,
                         reply_dst_ip: r.get(8)?,
@@ -2046,7 +2123,10 @@ impl AnalysisReader {
                 }
             }
 
-            if caps.has_table("kernel_arp_neighbors") {
+            if caps.has_table("kernel_arp_neighbors")
+                && filter.protocol.is_none()
+                && !filter.external_only
+            {
                 let mut s = conn.prepare(
                     "SELECT neighbour_address, ip_address, mac_address, nud_state, interface FROM kernel_arp_neighbors",
                 )?;
@@ -2457,7 +2537,42 @@ impl AnalysisReader {
         Ok(slice_vec(out, filter))
     }
 
+    fn target_filter_pairs(&self, filter: &QueryFilter) -> Result<Option<Vec<(String, String)>>> {
+        if filter.pod.is_none() && filter.pid.is_none() {
+            return Ok(None);
+        }
+        let procs = self.processes(&QueryFilter {
+            all: true,
+            node: filter.node.clone(),
+            pod: filter.pod.clone(),
+            pid: filter.pid,
+            ..Default::default()
+        })?;
+        let pairs = procs
+            .into_iter()
+            .filter_map(|p| p.target_id.map(|tid| (p.node_name, tid)))
+            .collect();
+        Ok(Some(pairs))
+    }
+
+    fn matches_target_pair(
+        allowed: Option<&[(String, String)]>,
+        node_name: &str,
+        tid: &str,
+    ) -> bool {
+        let Some(pairs) = allowed else {
+            return true;
+        };
+        pairs.iter().any(|(pn, pt)| {
+            (pn == node_name || pn.is_empty() || node_name.is_empty())
+                && (pt == tid
+                    || pt.ends_with(&format!(":{tid}"))
+                    || tid.ends_with(&format!(":{pt}")))
+        })
+    }
+
     pub fn goroutines(&self, filter: &QueryFilter) -> Result<GoroutinesView> {
+        let target_pairs = self.target_filter_pairs(filter)?;
         let mut goroutines = Vec::new();
         let def_node = self.default_node_name();
         if self.caps.has_table("goroutines") {
@@ -2481,6 +2596,17 @@ impl AnalysisReader {
                             .map(|sn| sn.node_name.clone())
                     })
                     .unwrap_or_else(|| def_node.clone());
+                if let Some(ref nf) = filter.node {
+                    if !node_name
+                        .to_ascii_lowercase()
+                        .contains(&nf.to_ascii_lowercase())
+                    {
+                        continue;
+                    }
+                }
+                if !Self::matches_target_pair(target_pairs.as_deref(), &node_name, &tid) {
+                    continue;
+                }
                 let goid: String = r.get(1)?;
                 let df: String = r.get(8)?;
                 let mut detail = None;
@@ -2563,6 +2689,7 @@ impl AnalysisReader {
     }
 
     pub fn code(&self, filter: &QueryFilter) -> Result<Vec<CodeUnitView>> {
+        let target_pairs = self.target_filter_pairs(filter)?;
         let mut out = Vec::new();
         let def_node = self.default_node_name();
         let scopes: Vec<(&str, &Path, &Connection, &DbCapabilities)> = if self.sub_nodes.is_empty()
@@ -2597,6 +2724,9 @@ impl AnalysisReader {
             while let Some(r) = rows.next()? {
                 let uid: String = r.get(0)?;
                 let tid: String = r.get(1)?;
+                if !Self::matches_target_pair(target_pairs.as_deref(), node_name, &tid) {
+                    continue;
+                }
                 if let Some(ref ft) = filter.target_id {
                     let bare_ft = ft.rsplit_once(':').map(|(_, b)| b).unwrap_or(ft);
                     if tid != *ft && tid != bare_ft {
@@ -2665,6 +2795,7 @@ impl AnalysisReader {
     }
 
     pub fn objects(&self, filter: &QueryFilter) -> Result<Vec<RuntimeObjectView>> {
+        let target_pairs = self.target_filter_pairs(filter)?;
         let mut out = Vec::new();
         let def_node = self.default_node_name();
         let scopes: Vec<(&str, &Path, &Connection, &DbCapabilities)> = if self.sub_nodes.is_empty()
@@ -2698,6 +2829,9 @@ impl AnalysisReader {
             let mut rows = s.query([])?;
             while let Some(r) = rows.next()? {
                 let tid: String = r.get(1)?;
+                if !Self::matches_target_pair(target_pairs.as_deref(), node_name, &tid) {
+                    continue;
+                }
                 if let Some(ref ft) = filter.target_id {
                     let bare_ft = ft.rsplit_once(':').map(|(_, b)| b).unwrap_or(ft);
                     if tid != *ft && tid != bare_ft {
@@ -2708,6 +2842,7 @@ impl AnalysisReader {
                 let okind: String = r.get(4)?;
                 if !filter.all
                     && filter.query.is_none()
+                    && filter.category.is_none()
                     && is_runtime_boilerplate_object(&okind, tname.as_deref())
                 {
                     continue;
@@ -2720,7 +2855,7 @@ impl AnalysisReader {
                         continue;
                     }
                 }
-                let detail = if filter.detail {
+                let detail = if filter.detail || filter.category.is_some() {
                     if let (Ok(Some(p)), Ok(Some(o)), Ok(Some(l))) = (
                         r.get::<_, Option<String>>(6),
                         r.get::<_, Option<i64>>(7),
@@ -2733,6 +2868,13 @@ impl AnalysisReader {
                 } else {
                     None
                 };
+                if let Some(ref want_cat) = filter.category {
+                    let cat =
+                        Self::infer_object_category(&okind, tname.as_deref(), detail.as_ref());
+                    if !cat.eq_ignore_ascii_case(want_cat) {
+                        continue;
+                    }
+                }
                 out.push(RuntimeObjectView {
                     node_name: node_name.to_string(),
                     object_id: r.get(0)?,
@@ -2748,7 +2890,92 @@ impl AnalysisReader {
         Ok(slice_vec(out, filter))
     }
 
+    fn infer_object_category(
+        okind: &str,
+        tname: Option<&str>,
+        detail: Option<&Value>,
+    ) -> &'static str {
+        if let Some(raw_cat) = detail
+            .and_then(|d| d.get("category"))
+            .and_then(|v| v.as_str())
+        {
+            let lc = raw_cat.to_ascii_lowercase();
+            if lc == "tls" {
+                return "tls";
+            }
+            if lc == "crypto" {
+                return "crypto";
+            }
+            if lc == "cri" {
+                return "cri";
+            }
+            if lc == "config" {
+                return "config";
+            }
+            if lc == "net" || lc == "http" {
+                return "net";
+            }
+        }
+        if okind == "go_cri_object" {
+            return "cri";
+        }
+        let tl = tname.unwrap_or_default().to_ascii_lowercase();
+        if tl.contains("crypto/tls") || tl.contains("*tls.") || tl.starts_with("tls.") {
+            "tls"
+        } else if tl.contains("crypto/")
+            || tl.contains("cipher.")
+            || tl.contains("aes.")
+            || tl.contains("gcm.")
+            || tl.contains("aead")
+            || tl.contains("chacha20")
+            || tl.contains("poly1305")
+            || tl.contains("hmac")
+            || tl.contains("sha256")
+            || tl.contains("sha512")
+            || tl.contains("rsa.")
+            || tl.contains("ecdsa.")
+            || tl.contains("ed25519.")
+        {
+            "crypto"
+        } else if tl.contains("runtime.v1.")
+            || tl.contains("cri/")
+            || tl.contains("k8s.io/cri")
+            || tl.contains("containerd")
+            || tl.contains("grpc.")
+        {
+            "cri"
+        } else if okind == "go_http_client"
+            || okind == "go_http_request"
+            || tl.contains("net/http")
+            || tl.contains("net.")
+            || tl.contains("http.")
+            || tl.contains("url.")
+        {
+            "net"
+        } else if tl.contains("config")
+            || tl.contains("route")
+            || tl.contains("router")
+            || tl.contains("auth")
+            || tl.contains("policy")
+            || tl.contains("handler")
+            || tl.contains("acl")
+            || tl.contains("jwt")
+            || tl.contains("token")
+            || tl.contains("gin.")
+            || tl.contains("mux.")
+            || tl.contains("echo.")
+            || tl.contains("chi.")
+        {
+            "config"
+        } else {
+            "runtime"
+        }
+    }
+
     pub fn count_filtered_boilerplate_objects(&self, filter: &QueryFilter) -> Result<usize> {
+        if filter.all || filter.query.is_some() || filter.category.is_some() {
+            return Ok(0);
+        }
         let mut hidden = 0usize;
         let def_node = self.default_node_name();
         let scopes: Vec<(&str, &Connection, &DbCapabilities)> = if self.sub_nodes.is_empty() {
@@ -2841,6 +3068,19 @@ impl AnalysisReader {
             let chain_id: String = r.get(0)?;
             let scope: String = r.get(1)?;
             let chain_kind: String = r.get(2)?;
+            if let Some(ref want_scope) = filter.scope {
+                if !scope.eq_ignore_ascii_case(want_scope) {
+                    continue;
+                }
+            }
+            if let Some(ref want_kind) = filter.kind {
+                if !chain_kind
+                    .to_ascii_lowercase()
+                    .contains(&want_kind.to_ascii_lowercase())
+                {
+                    continue;
+                }
+            }
             let src_comm = r.get::<_, Option<String>>(8)?.map(|s| safe_text(&s));
             let dst_comm = r.get::<_, Option<String>>(18)?.map(|s| safe_text(&s));
             let src_runtime_actor = r.get::<_, Option<String>>(9)?.map(|s| safe_text(&s));
@@ -2993,6 +3233,21 @@ impl AnalysisReader {
                 .get::<_, Option<String>>(18)?
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            if let Some(ref want_kind) = filter.kind {
+                if !secret_kind.eq_ignore_ascii_case(want_kind) {
+                    continue;
+                }
+            }
+            if filter.mismatch_only {
+                let holder_mismatch = basis
+                    .as_ref()
+                    .and_then(|b| b.get("holder_mismatch"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !holder_mismatch && !cross_pod_spread {
+                    continue;
+                }
+            }
             let sightings = sightings_by_secret.remove(&secret_id).unwrap_or_default();
 
             if let Some(ref nf) = filter.node {
@@ -3160,6 +3415,19 @@ impl AnalysisReader {
             if (source_kind == "go_http_request") != typed_only {
                 continue;
             }
+            if let Some(ref want_proto) = filter.protocol {
+                if !protocol.eq_ignore_ascii_case(want_proto) {
+                    continue;
+                }
+            }
+            if let Some(ref want_source) = filter.source {
+                if !source_kind
+                    .to_ascii_lowercase()
+                    .contains(&want_source.to_ascii_lowercase())
+                {
+                    continue;
+                }
+            }
             let local_endpoint: Option<String> = r.get(14)?;
             let remote_endpoint: Option<String> = r.get(15)?;
             let method_or_status = r.get::<_, Option<String>>(19)?.map(|s| safe_text(&s));
@@ -3286,6 +3554,11 @@ impl AnalysisReader {
             }
             let comm = r.get::<_, Option<String>>(7)?.map(|s| safe_text(&s));
             let drift_kind: String = r.get(8)?;
+            if let Some(ref want_kind) = filter.kind {
+                if !drift_kind.eq_ignore_ascii_case(want_kind) {
+                    continue;
+                }
+            }
             let backing_source: String = r.get(9)?;
             let path = safe_text(&r.get::<_, String>(10)?);
             let file_id: Option<String> = r.get(11)?;
@@ -3692,6 +3965,10 @@ impl AnalysisReader {
             scan_dir(&sub.node_name, &sub.dir);
         }
         Ok(out)
+    }
+
+    pub fn diff(&self, opts: &crate::diff::DiffOptions) -> Result<crate::diff::DiffView> {
+        crate::diff::compute_diff(self, opts)
     }
 
     pub fn find(&self, query: &str, filter: &QueryFilter) -> Result<FindView> {
