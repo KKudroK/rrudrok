@@ -2174,6 +2174,38 @@ pub fn render_sessions(sessions: &[SessionBufferView], col: &Colorizer) {
 }
 
 fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
+    if !col.detail {
+        for d in items.iter().take(limit) {
+            println!(
+                "\n{}/{}  {}",
+                d.node_name,
+                d.pod_name
+                    .as_deref()
+                    .or(d.pod_uid.as_deref())
+                    .unwrap_or("-"),
+                col.cyan(&d.path)
+            );
+            println!(
+                "  TYPE  {}  {}",
+                d.drift_kind,
+                if d.unlinked { "unlinked" } else { "" }
+            );
+            println!(
+                "  FILE  {}  size={}B  recovered={}B",
+                d.file_id.as_deref().unwrap_or("-"),
+                d.size_bytes
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+                d.recovered_bytes
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into())
+            );
+            if let Some(prev) = &d.preview_text {
+                println!("  DATA  {}", safe_text(prev));
+            }
+        }
+        return;
+    }
     let rows: Vec<Vec<String>> = items
         .iter()
         .take(limit)
