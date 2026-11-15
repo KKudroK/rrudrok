@@ -5,6 +5,21 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[test]
+fn isf_preserves_unsigned_64_bit_enum_constants() {
+    let dir = TempDir::new("wide_enum");
+    let path = dir.path.join("kernel.json");
+    fs::write(&path, r#"{"enums":{"flags":{"size":8,"constants":{"high":18446744069414584320,"negative":-1,"small":4}}}}"#).unwrap();
+    let isf = rrudrok_core::isf::Isf::load(&path).unwrap();
+    assert_eq!(
+        isf.enums["flags"].constants["high"],
+        18446744069414584320_i128
+    );
+    assert_eq!(isf.enum_value("flags", "negative"), Some(-1));
+    assert_eq!(isf.enum_value("flags", "small"), Some(4));
+    assert_eq!(isf.enum_value("flags", "high"), None);
+}
+
 struct TempDir {
     path: PathBuf,
 }

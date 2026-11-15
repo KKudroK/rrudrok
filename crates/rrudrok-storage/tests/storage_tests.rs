@@ -921,6 +921,12 @@ fn v4_precision_regression_active_conntrack_isolated_peer_and_secret_dedup() {
         ).unwrap();
     }
 
+    // An unrelated socket buffer in the same process must not enrich the real flow.
+    {
+        let c = Connection::open(n1_dir.join("analysis.db")).unwrap();
+        c.execute("INSERT INTO session_buffers(session_id,node_name,pod_uid,pod_name,host_pid,comm,protocol,direction,source_kind,fd,local_endpoint,remote_endpoint,correlation_ids_json,byte_length,preview_utf8) VALUES ('unrelated','worker-1','uid-front-1','frontend-pod',100,'frontend','http','request','kernel_socket_queue',99,'10.244.1.5:49999','192.0.2.10:8080','[\"UNRELATED-REQUEST\"]',32,'GET /unrelated HTTP/1.1')", []).unwrap();
+    }
+
     // Node 2: target backend pod, duplicate secret as runtime_credential
     {
         let c = seed_node(&n2_dir, "worker-2", "worker-2");
@@ -1004,6 +1010,11 @@ fn v4_precision_regression_active_conntrack_isolated_peer_and_secret_dedup() {
         .expect("frontend->backend chain");
     assert_eq!(front_back.chain_kind, "conntrack_dnat_chain");
     assert_eq!(front_back.dst_comm.as_deref(), Some("backend"));
+    assert_ne!(front_back.src_fd, Some(99));
+    assert!(!front_back
+        .correlation_ids
+        .iter()
+        .any(|id| id == "UNRELATED-REQUEST"));
 
     assert!(chains
         .iter()

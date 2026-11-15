@@ -7,6 +7,74 @@ fn bin() -> &'static str {
 }
 
 #[test]
+fn case_template_is_valid_and_never_overwrites_existing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("case.json");
+    let output = Command::new(bin()).arg("init").arg(&path).output().unwrap();
+    assert!(output.status.success());
+    let before = fs::read(&path).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    assert_eq!(value["version"], 1);
+    assert!(value["nodes"][0]["pod_manifests"].is_array());
+    assert!(!Command::new(bin())
+        .arg("init")
+        .arg(&path)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(before, fs::read(&path).unwrap());
+}
+
+#[test]
+fn local_selection_resolves_show_and_explicit_path_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = dir.path().join("result");
+    fs::create_dir(&result).unwrap();
+    let conn = rusqlite::Connection::open(result.join("analysis.db")).unwrap();
+    conn.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT); INSERT INTO meta VALUES('schema_version','4');").unwrap();
+    drop(conn);
+    let run = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir.path())
+            .env_remove("RRUDROK_OUT")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["use", "result"]).status.success());
+    assert!(run(&["show", "pods", "--json"]).status.success());
+    assert!(!run(&["show", "pods", "-o", "missing"]).status.success());
+    assert!(!run(&["use", "missing"]).status.success());
+    assert!(run(&["show", "pods", "--json"]).status.success());
+}
+
+#[test]
+fn case_conflicts_and_unknown_fields_fail_before_analysis() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad.json");
+    fs::write(
+        &path,
+        r#"{"version":1,"cluster":"a","nodes":[],"clusters":["b"]}"#,
+    )
+    .unwrap();
+    let output = Command::new(bin())
+        .current_dir(dir.path())
+        .args(["analyze", "--case", "bad.json", "--check-inputs"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown field"));
+    assert!(!dir.path().join("result").exists());
+    let output = Command::new(bin())
+        .args(["analyze", "--case", "bad.json", "--kernel-dump", "other"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
+}
+
+#[test]
 fn cli_help_commands_work_and_read_memory_exposes_length_alias() {
     for args in [
         &["--help"][..],

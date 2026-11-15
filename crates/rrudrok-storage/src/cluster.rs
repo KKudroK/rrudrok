@@ -2043,7 +2043,7 @@ fn merge_and_correlate_node_dirs(
         )?;
     }
     tx.commit()?;
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
 
     Ok(ClusterWriteSummary {
         out_dir: out_dir.to_path_buf(),

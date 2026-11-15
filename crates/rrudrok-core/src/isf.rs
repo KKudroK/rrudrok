@@ -35,7 +35,7 @@ pub struct IsfBaseType {
 #[derive(Debug, Clone)]
 pub struct IsfEnum {
     pub size: u64,
-    pub constants: HashMap<String, i64>,
+    pub constants: HashMap<String, i128>,
 }
 
 pub struct Isf {
@@ -98,7 +98,7 @@ struct RawEnum {
     #[serde(default)]
     size: u64,
     #[serde(default)]
-    constants: HashMap<String, i64>,
+    constants: HashMap<String, i128>,
 }
 
 impl Isf {
@@ -372,6 +372,7 @@ impl Isf {
         self.enums
             .get(enum_name)
             .and_then(|e| e.constants.get(const_name).copied())
+            .and_then(|value| i64::try_from(value).ok())
     }
 
     pub fn bitfield_info(&self, type_name: &str, field_name: &str) -> Option<(u64, u32, u32)> {

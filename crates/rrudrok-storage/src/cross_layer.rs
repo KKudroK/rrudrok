@@ -491,26 +491,6 @@ pub(crate) fn populate_handles_and_sessions(
         }
     }
 
-    // Build conntrack VIP mapping: (orig_dst_ip, orig_dst_port) -> (reply_src_ip, reply_src_port)
-    let mut ct_dnat: HashMap<(String, i64), Vec<(String, i64)>> = HashMap::new();
-    {
-        let mut s = tx.prepare(
-            "SELECT orig_dst_ip, orig_dst_port, reply_src_ip, reply_src_port
-             FROM kernel_conntrack WHERE orig_dst_ip IS NOT NULL AND reply_src_ip IS NOT NULL",
-        )?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            if let (Some(odi), Some(odp), Some(rsi), Some(rsp)) = (
-                normalize_ip(r.get::<_, Option<String>>(0)?.as_deref()),
-                r.get::<_, Option<i64>>(1)?,
-                normalize_ip(r.get::<_, Option<String>>(2)?.as_deref()),
-                r.get::<_, Option<i64>>(3)?,
-            ) {
-                ct_dnat.entry((odi, odp)).or_default().push((rsi, rsp));
-            }
-        }
-    }
-
     let mut stmt_rref = tx.prepare(
         "INSERT OR REPLACE INTO record_refs(
             record_id, kind, engine, target_id, input_id, path, byte_offset, byte_length, sha256,
@@ -567,34 +547,6 @@ pub(crate) fn populate_handles_and_sessions(
     let mut bind_seq = 0usize;
     let mut sess_seq = 0usize;
     let mut bound_keys: HashSet<(String, i64)> = HashSet::new();
-
-    // Index timewait sockets for request matching when TCP socket already moved to TIME_WAIT
-    #[derive(Clone)]
-    struct TwRow {
-        sk_addr: String,
-        src_ip: Option<String>,
-        src_port: Option<i64>,
-        dst_ip: Option<String>,
-        dst_port: Option<i64>,
-        netns_inum: Option<i64>,
-    }
-    let mut timewaits = Vec::new();
-    {
-        let mut s = tx.prepare(
-            "SELECT sk_address, src_ip, src_port, dst_ip, dst_port, netns_inum FROM kernel_timewait_sockets",
-        )?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            timewaits.push(TwRow {
-                sk_addr: r.get(0)?,
-                src_ip: normalize_ip(r.get::<_, Option<String>>(1)?.as_deref()),
-                src_port: r.get(2)?,
-                dst_ip: normalize_ip(r.get::<_, Option<String>>(3)?.as_deref()),
-                dst_port: r.get(4)?,
-                netns_inum: r.get(5)?,
-            });
-        }
-    }
 
     for rt in runtime_results {
         let tid = &rt.target_id;
@@ -754,90 +706,23 @@ pub(crate) fn populate_handles_and_sessions(
                 .as_deref()
                 .and_then(|u| pod_by_uid.get(u))
                 .and_then(|p| p.pod_ip.clone());
-            let pod_netns = pod_uid
-                .as_deref()
-                .and_then(|u| pod_by_uid.get(u))
-                .and_then(|p| p.netns_inum);
-
             for hit in &scan.session_hits {
-                let (h_ip, h_port) = hit
-                    .host_header
-                    .as_deref()
-                    .map(split_host_port)
-                    .unwrap_or((None, None));
-                let mut matched_sock: Option<&SockInfo> = None;
-                let mut matched_tw: Option<&TwRow> = None;
-
-                if let Some(hpid) = pid {
-                    if let Some(idxs) = socks_by_pid.get(&hpid) {
-                        for &idx in idxs {
-                            let sk = &socks[idx];
-                            if sk.state == "LISTEN" {
-                                continue;
-                            }
-                            if let Some(ref hip) = h_ip {
-                                let port_ok = h_port.is_none() || sk.dst_port == h_port;
-                                let dnat_ok = h_port
-                                    .and_then(|hp| ct_dnat.get(&(hip.clone(), hp)))
-                                    .map(|targets| {
-                                        targets.iter().any(|(rip, rport)| {
-                                            sk.dst_ip.as_deref() == Some(rip.as_str())
-                                                && sk.dst_port == Some(*rport)
-                                        })
-                                    })
-                                    .unwrap_or(false);
-                                if (sk.dst_ip.as_deref() == Some(hip.as_str()) && port_ok)
-                                    || dnat_ok
-                                {
-                                    matched_sock = Some(sk);
-                                    break;
-                                }
-                            } else if (hit.direction == "request"
-                                && sk.dst_port.unwrap_or(0) > 0
-                                && !is_loopback_or_unspecified(sk.dst_ip.as_deref()))
-                                || (hit.direction == "response" && sk.dst_port.unwrap_or(0) > 0)
-                            {
-                                matched_sock = Some(sk);
-                                break;
-                            }
-                        }
-                        if matched_sock.is_none() && hit.direction == "request" {
-                            // Check single non-LISTEN TCP socket fallback on same process
-                            let active: Vec<&SockInfo> = idxs
-                                .iter()
-                                .map(|&i| &socks[i])
-                                .filter(|s| s.state != "LISTEN" && s.dst_port.unwrap_or(0) > 0)
-                                .collect();
-                            if active.len() == 1 {
-                                matched_sock = Some(active[0]);
-                            }
-                        }
-                    }
-                }
-                if matched_sock.is_none() {
-                    if let Some(ref hip) = h_ip {
-                        matched_tw = timewaits.iter().find(|tw| {
-                            let same_src_pod = (tw.netns_inum.is_some()
-                                && tw.netns_inum == pod_netns
-                                && pod_netns.is_some_and(|ni| netns_counts.get(&ni) == Some(&1)))
-                                || (pod_ip.is_some()
-                                    && tw.src_ip == pod_ip
-                                    && pod_ip
-                                        .as_deref()
-                                        .is_some_and(|ip| ip_counts.get(ip) == Some(&1)));
-                            let same_dst = tw.dst_ip.as_deref() == Some(hip.as_str())
-                                || h_port
-                                    .and_then(|hp| ct_dnat.get(&(hip.clone(), hp)))
-                                    .map(|t| {
-                                        t.iter().any(|(ri, _)| {
-                                            tw.dst_ip.as_deref() == Some(ri.as_str())
-                                        })
-                                    })
-                                    .unwrap_or(false);
-                            same_src_pod && same_dst
+                // A buffer in process memory does not identify a socket. Link only
+                // when its bytes also occur in exactly one owned kernel queue.
+                let matched_sock = pid
+                    .and_then(|hpid| socks_by_pid.get(&hpid))
+                    .and_then(|idxs| {
+                        let mut matches = idxs.iter().map(|&i| &socks[i]).filter(|sk| {
+                            sk.state != "LISTEN"
+                                && hit.preview_utf8.len() >= 16
+                                && sk
+                                    .payload_preview
+                                    .as_deref()
+                                    .is_some_and(|payload| payload.contains(&hit.preview_utf8))
                         });
-                    }
-                }
+                        let first = matches.next()?;
+                        matches.next().is_none().then_some(first)
+                    });
 
                 let matched_fd = matched_sock.and_then(|sk| {
                     pkey.and_then(|pk| {
@@ -846,31 +731,13 @@ pub(crate) fn populate_handles_and_sessions(
                             .copied()
                     })
                 });
-                let sock_addr = matched_sock
-                    .map(|s| s.sock_address.clone())
-                    .or_else(|| matched_tw.map(|t| t.sk_addr.clone()));
+                let sock_addr = matched_sock.map(|sk| sk.sock_address.clone());
                 let local_ep = matched_sock
-                    .and_then(|s| format_ep(s.src_ip.as_deref(), s.src_port))
-                    .or_else(|| matched_tw.and_then(|t| format_ep(t.src_ip.as_deref(), t.src_port)))
+                    .and_then(|sk| format_ep(sk.src_ip.as_deref(), sk.src_port))
                     .or_else(|| pod_ip.clone());
-                let remote_ep = matched_sock
-                    .and_then(|s| format_ep(s.dst_ip.as_deref(), s.dst_port))
-                    .or_else(|| matched_tw.and_then(|t| format_ep(t.dst_ip.as_deref(), t.dst_port)))
-                    .or_else(|| hit.host_header.clone());
-
-                let peer_ip = matched_sock
-                    .and_then(|s| s.dst_ip.clone())
-                    .or_else(|| matched_tw.and_then(|t| t.dst_ip.clone()))
-                    .or_else(|| {
-                        if let (Some(hip), Some(hp)) = (&h_ip, h_port) {
-                            ct_dnat
-                                .get(&(hip.clone(), hp))
-                                .and_then(|v| v.first().map(|(ri, _)| ri.clone()))
-                                .or_else(|| Some(hip.clone()))
-                        } else {
-                            h_ip.clone()
-                        }
-                    });
+                let remote_ep =
+                    matched_sock.and_then(|sk| format_ep(sk.dst_ip.as_deref(), sk.dst_port));
+                let peer_ip = matched_sock.and_then(|sk| sk.dst_ip.clone());
                 let peer_pod = peer_ip.as_deref().and_then(|ip| ip_to_pod.get(ip));
                 let peer_node = peer_pod.map(|_| node_name.to_string());
 
@@ -997,6 +864,7 @@ pub(crate) fn populate_handles_and_sessions(
                     json!({
                         "summary": hit.summary,
                         "mapping": hit.mapping_path,
+                        "socket_attribution": if matched_sock.is_some() { "unique_queue_payload_match" } else { "unresolved" },
                     })
                     .to_string(),
                 ])?;
@@ -1993,7 +1861,6 @@ pub(crate) fn populate_cluster_cross_layer(
         fd: Option<i64>,
         local_ep: Option<String>,
         remote_ep: Option<String>,
-        peer_uid: Option<String>,
         method_or_status: Option<String>,
         path_or_uri: Option<String>,
         correlation_ids: Vec<String>,
@@ -2022,7 +1889,6 @@ pub(crate) fn populate_cluster_cross_layer(
                 fd: r.get(5)?,
                 local_ep: r.get(6)?,
                 remote_ep: r.get(7)?,
-                peer_uid: normalize_pod_uid(r.get::<_, Option<String>>(8)?.as_deref()),
                 method_or_status: r.get(9)?,
                 path_or_uri: r.get(10)?,
                 correlation_ids: corr,
@@ -2158,10 +2024,14 @@ pub(crate) fn populate_cluster_cross_layer(
             for sb in &csessions {
                 let s_match = src_uid.is_some()
                     && sb.pod_uid == src_uid
-                    && (sb.peer_uid.is_none() || sb.peer_uid == dst_uid);
+                    && sb.fd.is_some()
+                    && sb.local_ep == src_ep
+                    && (sb.remote_ep == dst_ep || sb.remote_ep == vip);
                 let d_match = dst_uid.is_some()
                     && sb.pod_uid == dst_uid
-                    && (sb.peer_uid.is_none() || sb.peer_uid == src_uid);
+                    && sb.fd.is_some()
+                    && sb.local_ep == dst_ep
+                    && sb.remote_ep == src_ep;
                 if s_match || d_match {
                     if s_match && src_fd.is_none() {
                         src_fd = sb.fd;
@@ -2355,7 +2225,7 @@ pub(crate) fn populate_cluster_cross_layer(
                 .and_then(|u| actors_by_pod.get(u))
                 .cloned(),
             last.fd,
-            last.remote_ep.clone().or_else(|| last.local_ep.clone()),
+            last.local_ep,
             serde_json::to_string(&data_arts)?,
             serde_json::to_string(&vec![&cid])?,
             Some(format!(
@@ -2364,8 +2234,9 @@ pub(crate) fn populate_cluster_cross_layer(
                 node_order.join(" -> "),
                 cid
             )),
-            "HIGH",
+            "MEDIUM",
             json!({
+                "direction_confirmed": false,
                 "correlation_id": cid,
                 "hops": hops,
             })

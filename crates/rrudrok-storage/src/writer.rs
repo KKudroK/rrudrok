@@ -2070,7 +2070,7 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
     )?;
 
     tx.commit()?;
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
 
     Ok(SingleNodeWriteSummary {
         out_dir: p.out_dir.to_path_buf(),

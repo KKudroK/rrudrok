@@ -1,5 +1,10 @@
 //! Neutral Unicode-aware terminal rendering for `show`, `inspect`, `analyze`, and `read-memory`.
 
+macro_rules! println {
+    () => { crate::terminal::line(format_args!("")) };
+    ($($arg:tt)*) => { crate::terminal::line(format_args!($($arg)*)) };
+}
+
 use rrudrok_core::elf_image::safe_text;
 use rrudrok_storage::reader::{
     ArtifactsView, BetweenView, CaseProcessEntry, ChainView, CodeUnitView, DcacheFileView,
@@ -17,6 +22,7 @@ use crate::read_mem::ReadMemoryResult;
 
 pub struct Colorizer {
     enabled: bool,
+    pub detail: bool,
 }
 
 impl Colorizer {
@@ -27,7 +33,10 @@ impl Colorizer {
             "never" => false,
             _ => std::io::stdout().is_terminal(),
         };
-        Self { enabled }
+        Self {
+            enabled,
+            detail: false,
+        }
     }
 
     pub fn bold(&self, s: &str) -> String {
@@ -180,56 +189,103 @@ fn pad_display(s: &str, target_w: usize) -> String {
     }
 }
 
-fn truncate_display(s: &str, max_w: usize) -> String {
-    let clean = safe_text(s);
-    if UnicodeWidthStr::width(clean.as_str()) <= max_w {
-        return clean;
-    }
-    let mut out = String::new();
-    let mut cur = 0usize;
-    for ch in clean.chars() {
-        let cw = UnicodeWidthStr::width(ch.encode_utf8(&mut [0u8; 4]) as &str);
-        if cur + cw + 3 > max_w {
-            out.push_str("...");
-            break;
-        }
-        out.push(ch);
-        cur += cw;
-    }
-    out
+fn truncate_display(s: &str, _max_w: usize) -> String {
+    safe_text(s)
 }
 
 pub fn print_table(headers: &[&str], rows: &[Vec<String>], col: &Colorizer) {
     if rows.is_empty() {
-        println!("(no rows)");
+        println!("0 rows");
         return;
     }
+    let available = crate::terminal::width();
     let mut widths: Vec<usize> = headers.iter().map(|h| visible_width(h)).collect();
     for row in rows {
-        for (i, cell) in row.iter().enumerate() {
-            if i < widths.len() {
-                widths[i] = widths[i].max(visible_width(cell.as_str()));
-            }
+        for (i, cell) in row.iter().enumerate().take(widths.len()) {
+            widths[i] = widths[i].max(
+                crate::terminal::display_safe(cell)
+                    .lines()
+                    .map(visible_width)
+                    .max()
+                    .unwrap_or(0),
+            );
         }
     }
-    let hdr_line: Vec<String> = headers
+    let minimum: Vec<usize> = headers
+        .iter()
+        .enumerate()
+        .map(|(i, h)| widths[i].min(visible_width(h).max(10)))
+        .collect();
+    let gaps = headers.len().saturating_sub(1) * 3;
+    if minimum.iter().sum::<usize>() + gaps > available {
+        let key_width = headers
+            .iter()
+            .map(|h| visible_width(h))
+            .max()
+            .unwrap_or(0)
+            .min(20);
+        for (index, row) in rows.iter().enumerate() {
+            if index > 0 {
+                println!();
+            }
+            for (i, value) in row.iter().enumerate().take(headers.len()) {
+                println!(
+                    "{}  {}",
+                    col.dim(&pad_display(headers[i], key_width)),
+                    value
+                );
+            }
+        }
+        return;
+    }
+    while widths.iter().sum::<usize>() + gaps > available {
+        let index = (0..widths.len())
+            .filter(|i| widths[*i] > minimum[*i])
+            .max_by_key(|i| widths[*i])
+            .unwrap();
+        widths[index] -= 1;
+    }
+    let header = headers
         .iter()
         .enumerate()
         .map(|(i, h)| pad_display(h, widths[i]))
-        .collect();
-    println!("{}", col.bold(&hdr_line.join("  ")));
-    let sep_line: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
-    println!("{}", sep_line.join("  "));
+        .collect::<Vec<_>>()
+        .join("   ");
+    println!("{}", col.cyan(&col.bold(&header)));
+    println!(
+        "{}",
+        col.dim(
+            &widths
+                .iter()
+                .map(|w| "─".repeat(*w))
+                .collect::<Vec<_>>()
+                .join("   ")
+        )
+    );
     for row in rows {
-        let cells: Vec<String> = row
+        let wrapped = headers
             .iter()
             .enumerate()
-            .map(|(i, c)| {
-                let w = *widths.get(i).unwrap_or(&0);
-                pad_display(c, w)
+            .map(|(i, _)| {
+                crate::terminal::wrap(row.get(i).map(String::as_str).unwrap_or(""), widths[i])
             })
-            .collect();
-        println!("{}", cells.join("  "));
+            .collect::<Vec<_>>();
+        let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+        for line in 0..height {
+            println!(
+                "{}",
+                wrapped
+                    .iter()
+                    .enumerate()
+                    .map(|(i, lines)| pad_display(
+                        lines.get(line).map(String::as_str).unwrap_or(""),
+                        widths[i]
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("   ")
+                    .trim_end()
+            );
+        }
     }
 }
 
@@ -278,6 +334,51 @@ pub fn render_cluster_analyze(res: &ClusterWriteSummary, elapsed_ms: u128, col: 
 }
 
 pub fn render_summary(v: &SummaryView, col: &Colorizer) {
+    if !col.detail {
+        let c = &v.counts;
+        println!(
+            "{}  {}  {} nodes  {} pods",
+            col.bold("RRUDROK"),
+            col.badge(&v.overall_status),
+            c.nodes,
+            c.pods
+        );
+        println!();
+        let rows = vec![
+            vec![
+                "Processes".into(),
+                c.processes.to_string(),
+                "Sockets".into(),
+                c.sockets.to_string(),
+            ],
+            vec![
+                "Chains".into(),
+                c.cross_layer_chains.to_string(),
+                "Sessions".into(),
+                c.session_buffers.to_string(),
+            ],
+            vec![
+                "Secrets".into(),
+                c.secrets.to_string(),
+                "Drift files".into(),
+                c.drift_files.to_string(),
+            ],
+            vec![
+                "Code units".into(),
+                c.code_units.to_string(),
+                "Objects".into(),
+                c.runtime_objects.to_string(),
+            ],
+            vec![
+                "Diagnostics".into(),
+                c.diagnostics.to_string(),
+                "Inputs".into(),
+                c.inputs.to_string(),
+            ],
+        ];
+        print_table(&["EVIDENCE", "COUNT", "EVIDENCE", "COUNT"], &rows, col);
+        return;
+    }
     println!("{}", col.bold("Analysis Summary"));
     println!("  run_id        : {}", v.run_id);
     println!(
@@ -363,6 +464,22 @@ pub fn render_summary(v: &SummaryView, col: &Colorizer) {
 }
 
 pub fn render_nodes(nodes: &[NodeView], col: &Colorizer) {
+    if !col.detail {
+        let rows = nodes
+            .iter()
+            .map(|n| {
+                vec![
+                    n.node_name.clone(),
+                    n.pod_count.to_string(),
+                    n.poddump_count.to_string(),
+                    n.cross_node_links.to_string(),
+                    col.badge(&n.isolation_status),
+                ]
+            })
+            .collect::<Vec<_>>();
+        print_table(&["NODE", "PODS", "DUMPS", "LINKS", "STATE"], &rows, col);
+        return;
+    }
     let rows: Vec<Vec<String>> = nodes
         .iter()
         .map(|n| {
@@ -397,6 +514,27 @@ pub fn render_nodes(nodes: &[NodeView], col: &Colorizer) {
 }
 
 pub fn render_pods(pods: &[PodView], col: &Colorizer) {
+    if !col.detail {
+        let rows = pods
+            .iter()
+            .map(|p| {
+                vec![
+                    p.node_name.clone(),
+                    p.pod_namespace.clone().unwrap_or_else(|| "-".into()),
+                    p.pod_name.clone().unwrap_or_else(|| p.pod_uid.clone()),
+                    p.pod_ip.clone().unwrap_or_else(|| "-".into()),
+                    col.badge(&p.state),
+                    p.target_dump_count.to_string(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        print_table(
+            &["NODE", "NAMESPACE", "POD", "IP", "STATE", "DUMPS"],
+            &rows,
+            col,
+        );
+        return;
+    }
     let rows: Vec<Vec<String>> = pods
         .iter()
         .map(|p| {
@@ -1757,14 +1895,12 @@ pub fn render_objects(objs: &[RuntimeObjectView], hidden_boilerplate: usize, col
     if hidden_boilerplate > 0 {
         println!(
             "  {}",
-            col.dim(&format!(
-                "... +{hidden_boilerplate} runtime stdlib boilerplate objects hidden by default (pass --all to include)"
-            ))
+            col.dim(&format!("stdlib hidden: {hidden_boilerplate}  (--all)"))
         );
     }
 }
 
-fn format_chain_side(c: &ChainView, is_dst: bool) -> String {
+fn format_chain_side(c: &ChainView, is_dst: bool, detail: bool) -> String {
     let (node, pod, state, pid, comm, actor, fd, endpoint) = if is_dst {
         (
             c.dst_node.as_deref(),
@@ -1803,7 +1939,7 @@ fn format_chain_side(c: &ChainView, is_dst: bool) -> String {
     if proc_lbl != "-" {
         parts.push(proc_lbl);
     }
-    if let Some(a) = actor {
+    if let Some(a) = actor.filter(|_| detail) {
         parts.push(format!("actor={}", truncate_display(a, 42)));
     }
     if let Some(f) = fd {
@@ -1817,29 +1953,31 @@ fn format_chain_side(c: &ChainView, is_dst: bool) -> String {
 
 fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
     for c in chains.iter().take(limit) {
-        let src = format_chain_side(c, false);
-        let dst = format_chain_side(c, true);
-        let vip = c
-            .service_vip
-            .as_deref()
-            .map(|v| format!(" --[vip:{v}]--> "))
-            .unwrap_or_else(|| " ---> ".to_string());
+        let src = format_chain_side(c, false, col.detail);
+        let dst = format_chain_side(c, true, col.detail);
+        println!();
         println!(
-            "  [{} | {} | {}] {src}{vip}{dst}",
-            col.magenta(&c.scope),
+            "{}  {}  {}",
             col.cyan(&c.chain_kind),
             col.badge(&c.confidence),
+            col.dim(&c.scope)
         );
+        let correlated = c.chain_kind == "multi_hop_correlation";
+        println!("  {}  {src}", if correlated { "AT  " } else { "FROM" });
+        if let Some(vip) = c.service_vip.as_deref() {
+            println!("  VIA   {}", col.yellow(vip));
+        }
+        println!("  {}  {dst}", if correlated { "AND " } else { "TO  " });
         if !c.correlation_ids.is_empty() {
             println!("    correlation_ids : {}", c.correlation_ids.join(", "));
         }
-        if !c.data_artifacts.is_empty() {
+        if col.detail && !c.data_artifacts.is_empty() {
             println!(
                 "    data_artifacts  : {}",
                 truncate_display(&c.data_artifacts.join("; "), 140)
             );
         }
-        if let Some(ref ps) = c.payload_summary {
+        if let Some(ps) = c.payload_summary.as_ref().filter(|_| col.detail) {
             println!("    payload_summary : {}", truncate_display(ps, 140));
         }
     }
@@ -1856,7 +1994,7 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
 
 pub fn render_chains(chains: &[ChainView], col: &Colorizer) {
     if chains.is_empty() {
-        println!("(no cross-layer chains found)");
+        println!("0 chains");
         return;
     }
     println!(
@@ -1906,7 +2044,7 @@ fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colori
         if let Some(ref raw) = s.raw_value {
             println!("    raw_value       : {raw}");
         }
-        for sg in s.sightings.iter().take(8) {
+        for sg in s.sightings.iter() {
             let role = if sg.is_origin_pod {
                 col.green("ORIGIN")
             } else {
@@ -1939,7 +2077,7 @@ fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colori
 
 pub fn render_secrets(secrets: &[SecretLineageView], col: &Colorizer) {
     if secrets.is_empty() {
-        println!("(no secrets or ServiceAccount JWT lineage records found)");
+        println!("0 secrets");
         return;
     }
     println!(
@@ -1963,7 +2101,7 @@ fn render_session_lines(sessions: &[SessionBufferView], limit: usize, col: &Colo
             _ => String::new(),
         };
         println!(
-            "  [{} | {} | {}B] {}/{} pid={:?} comm={} {} {} {}",
+            "\n{}  {}  {}B  {}/{}  pid={}  {}",
             col.cyan(&s.protocol),
             s.direction.as_deref().unwrap_or("-"),
             s.byte_length,
@@ -1972,25 +2110,43 @@ fn render_session_lines(sessions: &[SessionBufferView], limit: usize, col: &Colo
                 .as_deref()
                 .or(s.pod_uid.as_deref())
                 .unwrap_or("-"),
-            s.host_pid,
-            s.comm.as_deref().unwrap_or("-"),
-            ep,
-            peer,
-            s.fd.map(|f| format!("fd={f}")).unwrap_or_default(),
+            s.host_pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".into()),
+            s.source_kind,
         );
-        if s.method_or_status.is_some() || s.path_or_uri.is_some() || s.host_header.is_some() {
+        if s.fd.is_some() || col.detail {
             println!(
-                "    http            : {} {} (Host={})",
-                s.method_or_status.as_deref().unwrap_or("-"),
-                s.path_or_uri.as_deref().unwrap_or("-"),
-                s.host_header.as_deref().unwrap_or("-"),
+                "  SOCKET  {}  {}  {}",
+                ep,
+                peer,
+                s.fd.map(|f| format!("fd={f}"))
+                    .unwrap_or_else(|| "unresolved".into())
+            );
+        }
+        if s.method_or_status.is_some() || s.path_or_uri.is_some() || s.host_header.is_some() {
+            let path = s
+                .path_or_uri
+                .as_deref()
+                .map(|p| format!(" {p}"))
+                .unwrap_or_default();
+            let host = s
+                .host_header
+                .as_deref()
+                .map(|h| format!("  Host={h}"))
+                .unwrap_or_default();
+            println!(
+                "  HTTP  {}{path}{host}",
+                col.cyan(s.method_or_status.as_deref().unwrap_or("-"))
             );
         }
         if !s.correlation_ids.is_empty() {
-            println!("    correlation_ids : {}", s.correlation_ids.join(", "));
+            println!("  ID    {}", s.correlation_ids.join(", "));
         }
         if let Some(ref prev) = s.preview_utf8 {
-            println!("    preview         : {}", truncate_display(prev, 160));
+            if col.detail || s.direction.as_deref() != Some("request") {
+                println!("  DATA  {}", truncate_display(prev, 160));
+            }
         }
     }
     if sessions.len() > limit {
@@ -2006,7 +2162,7 @@ fn render_session_lines(sessions: &[SessionBufferView], limit: usize, col: &Colo
 
 pub fn render_sessions(sessions: &[SessionBufferView], col: &Colorizer) {
     if sessions.is_empty() {
-        println!("(no plaintext session buffers found)");
+        println!("0 session buffers");
         return;
     }
     println!(
@@ -2073,7 +2229,7 @@ fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
 
 pub fn render_drift(items: &[DriftFileView], col: &Colorizer) {
     if items.is_empty() {
-        println!("(no post-start container drift artifacts found)");
+        println!("0 drift files");
         return;
     }
     println!(
@@ -2222,7 +2378,7 @@ mod tests {
     #[test]
     fn ansi_stripping_and_visible_width_preserve_table_column_alignment() {
         let plain = "SANDBOX_DEAD_RESIDUAL";
-        let colored = Colorizer { enabled: true }.badge(plain);
+        let colored = Colorizer::new("always").badge(plain);
         assert_ne!(colored, plain);
         assert_eq!(strip_ansi(&colored), plain);
         assert_eq!(visible_width(&colored), plain.len());

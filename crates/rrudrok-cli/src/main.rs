@@ -2,6 +2,8 @@
 
 mod read_mem;
 mod render;
+mod terminal;
+mod workspace;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -28,7 +30,8 @@ use std::time::Instant;
 #[command(
     name = "rrudrok",
     version,
-    about = "Rust Kubernetes kernel + container runtime memory forensics analyzer"
+    about = "Kubernetes memory forensics",
+    after_help = "Start: rrudrok init case.json\nAnalyze: rrudrok analyze --case case.json -o result\nBrowse: rrudrok use result && rrudrok show pods"
 )]
 struct Cli {
     #[arg(long, global = true, help = "Emit machine-readable JSON")]
@@ -46,12 +49,22 @@ struct Cli {
     )]
     color: String,
 
+    #[arg(long, global = true, value_parser = clap::value_parser!(u16).range(40..=500), help = "Display width (default: terminal width)")]
+    width: Option<u16>,
+
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Create an editable input bundle (existing files are preserved)
+    Init {
+        #[arg(default_value = "case.json")]
+        path: PathBuf,
+    },
+    /// Select a result directory for subsequent commands in this directory
+    Use { path: PathBuf },
     /// Analyze one node or multiple nodes (>=2 --kernel-dump triggers cluster mode)
     Analyze(AnalyzeCmd),
     /// Inspect stored SQLite analysis outputs (supports Schema v4 and Schema v2)
@@ -65,16 +78,25 @@ enum Commands {
 
 #[derive(Args)]
 struct AnalyzeCmd {
+    #[arg(long = "case", conflicts_with_all = ["kernel_dumps", "isf", "pod_manifests", "pod_core_dirs", "daemon_cores"], help = "JSON bundle with explicit node-to-input mapping; paths relative to this file")]
+    case_file: Option<PathBuf>,
+
+    #[arg(
+        long,
+        help = "Validate input structure and node attribution without running analysis"
+    )]
+    check_inputs: bool,
+
     #[arg(
         long = "kernel-dump",
-        required = true,
+        required_unless_present = "case_file",
         help = "KernelDump directory (repeatable for multi-node)"
     )]
     kernel_dumps: Vec<PathBuf>,
 
     #[arg(
         long = "isf",
-        required = true,
+        required_unless_present = "case_file",
         help = "ISF JSON/XZ symbol file or symbols directory"
     )]
     isf: Vec<PathBuf>,
@@ -97,7 +119,12 @@ struct AnalyzeCmd {
     )]
     daemon_cores: Vec<PathBuf>,
 
-    #[arg(long = "out", required = true, help = "Output analysis directory")]
+    #[arg(
+        long = "out",
+        short = 'o',
+        default_value = "result",
+        help = "New output analysis directory"
+    )]
     out: PathBuf,
 
     #[arg(
@@ -112,7 +139,12 @@ struct AnalyzeCmd {
 
 #[derive(Args)]
 struct ShowCmd {
-    #[arg(long = "out", global = true, help = "Analysis output directory")]
+    #[arg(
+        long = "out",
+        short = 'o',
+        global = true,
+        help = "Result directory (or use `rrudrok use <DIR>`)"
+    )]
     out: Option<PathBuf>,
 
     #[arg(
@@ -290,8 +322,8 @@ enum ShowView {
 
 #[derive(Args)]
 struct InspectCmd {
-    #[arg(long = "out", required = true, help = "Analysis output directory")]
-    out: PathBuf,
+    #[arg(long = "out", short = 'o', help = "Result directory")]
+    out: Option<PathBuf>,
 
     #[arg(help = "Target record_id, blob_id, file_id, pod, PID, unit_id, or object_id")]
     target: String,
@@ -299,7 +331,7 @@ struct InspectCmd {
 
 #[derive(Args)]
 struct ReadMemoryCmd {
-    #[arg(long = "out", help = "Analysis output directory")]
+    #[arg(long = "out", short = 'o', help = "Result directory")]
     out: Option<PathBuf>,
 
     #[arg(
@@ -375,101 +407,115 @@ fn ancestor_match(a: &Path, b: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn distribute_manifests_to_nodes(cmd: &AnalyzeCmd) -> Vec<NodeInputSpec> {
-    let n = cmd.kernel_dumps.len();
-    if n == 1 {
-        return vec![NodeInputSpec {
-            kernel_dump_dir: cmd.kernel_dumps[0].clone(),
-            isf_candidates: cmd.isf.clone(),
-            pod_manifest_paths: cmd.pod_manifests.clone(),
-            pod_core_dirs: cmd.pod_core_dirs.clone(),
-            daemon_core_paths: cmd.daemon_cores.clone(),
-            verify_hashes: cmd.verify_hashes,
-        }];
-    }
-
-    let node_meta: Vec<(String, String)> = cmd
+fn distribute_manifests_to_nodes(cmd: &AnalyzeCmd) -> Result<Vec<NodeInputSpec>> {
+    let mut specs: Vec<NodeInputSpec> = cmd
         .kernel_dumps
         .iter()
-        .map(|kd| {
-            DumpCase::open(kd, false)
-                .map(|c| {
-                    (
-                        c.source_node_name().to_ascii_lowercase(),
-                        c.source_boot_id().to_ascii_lowercase(),
-                    )
-                })
-                .unwrap_or_default()
-        })
-        .collect();
-
-    let mut per_node_manifests: Vec<Vec<PathBuf>> = vec![Vec::new(); n];
-    for (m_idx, mp) in cmd.pod_manifests.iter().enumerate() {
-        let mut matched_idx = None;
-        if let Ok(loaded) = load_pod_manifest_detailed(mp, &cmd.pod_core_dirs, false) {
-            if let Some(ref bid) = loaded.boot_id {
-                let b = bid.to_ascii_lowercase();
-                if !b.is_empty() {
-                    matched_idx = node_meta.iter().position(|(_, nb)| nb == &b);
-                }
-            }
-            if matched_idx.is_none() {
-                if let Some(ref mnode) = loaded.node {
-                    let mn = mnode.to_ascii_lowercase();
-                    if !mn.is_empty() {
-                        matched_idx = node_meta.iter().position(|(nn, _)| nn == &mn);
-                    }
-                }
-            }
-        }
-        if matched_idx.is_none() {
-            matched_idx = cmd
-                .kernel_dumps
-                .iter()
-                .position(|kd| ancestor_match(mp, kd));
-        }
-        let idx = matched_idx.unwrap_or(if cmd.pod_manifests.len() == n {
-            m_idx
-        } else {
-            0
-        });
-        per_node_manifests[idx].push(mp.clone());
-    }
-
-    let mut per_node_daemons: Vec<Vec<PathBuf>> = vec![Vec::new(); n];
-    for dc in &cmd.daemon_cores {
-        if let Some(idx) = cmd
-            .kernel_dumps
-            .iter()
-            .position(|kd| ancestor_match(dc, kd))
-        {
-            per_node_daemons[idx].push(dc.clone());
-        } else {
-            for slot in &mut per_node_daemons {
-                slot.push(dc.clone());
-            }
-        }
-    }
-
-    cmd.kernel_dumps
-        .iter()
-        .enumerate()
-        .map(|(i, kd)| NodeInputSpec {
+        .map(|kd| NodeInputSpec {
             kernel_dump_dir: kd.clone(),
             isf_candidates: cmd.isf.clone(),
-            pod_manifest_paths: per_node_manifests[i].clone(),
             pod_core_dirs: cmd.pod_core_dirs.clone(),
-            daemon_core_paths: per_node_daemons[i].clone(),
             verify_hashes: cmd.verify_hashes,
+            ..Default::default()
         })
-        .collect()
+        .collect();
+    if specs.len() == 1 {
+        specs[0].pod_manifest_paths = cmd.pod_manifests.clone();
+        specs[0].daemon_core_paths = cmd.daemon_cores.clone();
+    } else {
+        let meta = cmd
+            .kernel_dumps
+            .iter()
+            .map(|p| {
+                DumpCase::open(p, false).map(|c| {
+                    (
+                        c.source_node_name().to_owned(),
+                        c.source_boot_id().to_owned(),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for path in &cmd.pod_manifests {
+            let pod = load_pod_manifest_detailed(path, &cmd.pod_core_dirs, false)?;
+            let candidates = meta
+                .iter()
+                .enumerate()
+                .filter(|(_, (name, boot))| {
+                    let known_boot = pod.boot_id.as_deref().filter(|s| !s.is_empty());
+                    let known_node = pod.node.as_deref().filter(|s| !s.is_empty());
+                    (known_boot.is_some() || known_node.is_some())
+                        && known_boot.is_none_or(|s| s.eq_ignore_ascii_case(boot))
+                        && known_node.is_none_or(|s| s.eq_ignore_ascii_case(name))
+                })
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                candidates.len() == 1,
+                "Cannot uniquely assign PodDump {}; use --case with explicit node inputs",
+                path.display()
+            );
+            specs[candidates[0]].pod_manifest_paths.push(path.clone());
+        }
+        for path in &cmd.daemon_cores {
+            let matches = cmd
+                .kernel_dumps
+                .iter()
+                .enumerate()
+                .filter(|(_, kd)| ancestor_match(path, kd))
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                matches.len() == 1,
+                "Cannot uniquely assign daemon core {}; use --case",
+                path.display()
+            );
+            specs[matches[0]].daemon_core_paths.push(path.clone());
+        }
+    }
+    workspace::validate_specs(&specs)?;
+    Ok(specs)
 }
 
 fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer) -> Result<()> {
     let t0 = Instant::now();
-    let specs = distribute_manifests_to_nodes(cmd);
+    let (cluster, specs) = if let Some(path) = &cmd.case_file {
+        let (name, specs) = workspace::load_case(path, cmd.verify_hashes)?;
+        (Some(name), specs)
+    } else {
+        (None, distribute_manifests_to_nodes(cmd)?)
+    };
+    if cmd.check_inputs {
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "status": "input_structure_valid", "cluster": cluster,
+                    "nodes": specs.len(), "payload_hash_verified": false,
+                    "pod_manifests": specs.iter().map(|s| s.pod_manifest_paths.len()).sum::<usize>()
+                }))?
+            );
+        } else if !quiet {
+            println!(
+                "INPUTS  {} nodes  {} PodDump manifests  structure valid",
+                specs.len(),
+                specs
+                    .iter()
+                    .map(|s| s.pod_manifest_paths.len())
+                    .sum::<usize>()
+            );
+        }
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !cmd.out.exists(),
+        "Output already exists: {}; choose a new -o directory",
+        cmd.out.display()
+    );
+    let mut progress = terminal::Progress::start(!quiet && !json_out, specs.len());
     if specs.len() == 1 {
         let sum = analyze_single_node(&specs[0], &cmd.out, None)?;
+        workspace::save_case_scope(&cmd.out, cluster.as_deref(), &specs)?;
+        progress.finish();
         let elapsed_ms = t0.elapsed().as_millis();
         if let Some(budget) = cmd.timeout {
             if t0.elapsed().as_secs() > budget && !quiet && !json_out {
@@ -503,6 +549,8 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer
         }
     } else {
         let sum = analyze_and_write_cluster(&specs, &cmd.out)?;
+        workspace::save_case_scope(&cmd.out, cluster.as_deref(), &specs)?;
+        progress.finish();
         let elapsed_ms = t0.elapsed().as_millis();
         if json_out {
             let mut val = serde_json::to_value(&sum)?;
@@ -518,10 +566,8 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer
 }
 
 fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
-    let out_dir = cmd
-        .out
-        .as_ref()
-        .context("Missing required --out <DIR> for `show`")?;
+    let resolved_out = workspace::resolve_output(cmd.out.as_deref())?;
+    let out_dir = &resolved_out;
     let base_filter = QueryFilter {
         limit: cmd.limit,
         offset: cmd.offset,
@@ -854,20 +900,43 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let col = Colorizer::new(&cli.color);
+    terminal::configure(cli.width);
+    let mut col = Colorizer::new(&cli.color);
+    if let Commands::Show(cmd) = &cli.command {
+        col.detail = cmd.detail;
+    }
 
     match &cli.command {
+        Commands::Init { path } => {
+            workspace::init_case(path)?;
+            if !cli.quiet {
+                println!("{}", serde_json::to_string(&json!({"case": path}))?);
+            }
+            Ok(())
+        }
+        Commands::Use { path } => {
+            let out = workspace::select_output(path)?;
+            if !cli.quiet {
+                println!("{}", serde_json::to_string(&json!({"out": out}))?);
+            }
+            Ok(())
+        }
         Commands::Analyze(cmd) => handle_analyze(cmd, cli.json, cli.quiet, &col),
         Commands::Show(cmd) => handle_show(cmd, cli.json, &col),
         Commands::Inspect(cmd) => {
-            let reader = AnalysisReader::open(&cmd.out)?;
+            let out = workspace::resolve_output(cmd.out.as_deref())?;
+            let reader = AnalysisReader::open(&out)?;
             let data = reader.inspect(&cmd.target)?;
             println!("{}", serde_json::to_string_pretty(&data)?);
             Ok(())
         }
         Commands::ReadMemory(cmd) => {
             let res = execute_read_memory(&ReadMemoryArgs {
-                out_dir: cmd.out.clone(),
+                out_dir: if cmd.core_file.is_some() || cmd.kernel_dump.is_some() {
+                    cmd.out.clone()
+                } else {
+                    Some(workspace::resolve_output(cmd.out.as_deref())?)
+                },
                 input_id: cmd.input_id.clone(),
                 space: cmd.space.clone(),
                 address: cmd.address.clone(),

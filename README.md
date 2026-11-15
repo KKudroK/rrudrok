@@ -6,7 +6,32 @@ Pure-Rust Kubernetes kernel (`LiME` + `ISF`) and container runtime (`PodDump` EL
 
 - Detailed Korean scenario comparison (`kubectl` / logs vs. `rrudrok v0.3.0`): [docs/SCENARIO_ANALYSIS.md](docs/SCENARIO_ANALYSIS.md)
 
-## Highlights (v0.3.0)
+## v0.4.0 빠른 시작
+
+Windows x64, Linux x64, macOS Apple Silicon·Intel 실행 파일을 [Releases](https://github.com/KKudroK/rrudrok/releases)에서 받습니다. macOS 파일은 별도 서명·공증을 제공하지 않습니다. 각 압축 파일의 SHA-256은 함께 제공하는 `.sha256` 파일로 확인할 수 있습니다.
+
+```bash
+rrudrok init case.json
+# case.json에 노드별 KernelDump·ISF·PodDump manifest 경로를 적습니다.
+rrudrok analyze --case case.json --check-inputs
+rrudrok analyze --case case.json --verify-hashes -o result
+rrudrok use result
+rrudrok show nodes
+rrudrok show pods
+rrudrok show chains
+rrudrok show sessions --pod web-gateway
+rrudrok show chains --detail
+```
+
+`case.json`의 상대 경로는 그 파일이 있는 폴더를 기준으로 읽습니다. 한 파일에는 한 클러스터의 노드를 넣습니다. 다른 클러스터는 별도 파일과 결과 폴더로 분석하고 `rrudrok use`로 바꿉니다. 같은 노드 이름이 중복되거나 PodDump의 노드·부팅 식별자가 KernelDump와 다르면 분석 전에 멈춥니다. `--check-inputs`는 입력 구성과 귀속 검사이며 덤프 전체 해시·ISF 해석 성공을 보장하지 않습니다.
+
+`use`는 현재 폴더의 `.rrudrok.json`에 선택한 결과를 저장합니다. 조회 경로는 `-o` → `RRUDROK_OUT` → 현재 폴더의 `analysis.db` → `.rrudrok.json` 순서로 선택합니다. 기존 결과 폴더는 덮어쓰지 않습니다.
+
+기본 화면은 핵심 항목을 표시하고 `--detail`로 근거와 긴 항목을 펼칩니다. 표는 터미널 너비에 맞춰 줄을 나눕니다. 원문 값은 자르거나 자동으로 가리지 않습니다. 자동 감지가 맞지 않으면 `--width 100`을 지정할 수 있습니다. `--json`은 줄바꿈용 화면 가공 없이 전체 데이터를 제공합니다.
+
+프로세스 메모리의 HTTP 문자열은 그 자체로 특정 소켓을 증명하지 않습니다. 소유한 소켓의 큐에서 같은 바이트가 하나로 확인될 때만 연결합니다. 같은 식별자가 연결된 여러 파드에서 발견된 결과는 `multi_hop_correlation / MEDIUM`으로 표시하며, `AT`·`AND`는 전송 방향을 뜻하지 않습니다. 전체 원문과 연결 근거는 `--json`으로 확인할 수 있습니다.
+
+## Analysis capabilities
 
 - **Cross-layer semantic evidence chains (`show chains`)**: Connects runtime state, open FDs, Linux `conntrack` DNAT (`Service VIP -> backend Pod IP`), 32-bit TCP sequence verification (`tcp_seq_check`), dead/terminated peer RAM hints, and shared correlation IDs across single-node and multi-node clusters.
 - **Credential & ServiceAccount JWT lineage (`show secrets`)**: Recovers Kubernetes ServiceAccount JWT claims (`sa`, `pod`, `iss`, `exp`), environment variables (`core_environ`), and heap/stack key-value copies (`core_rw_kv`, `core_rw_buffer`), deduplicating local sightings while tracking `CROSS_POD_SPREAD` / `CROSS_NODE_SPREAD` in full raw form (terminal control bytes escaped safely).
