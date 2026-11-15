@@ -1,4 +1,6 @@
 pub mod capture;
+pub mod control_protocol;
+pub mod control_socket;
 pub mod elf_core;
 pub mod elf_image;
 pub mod isf;

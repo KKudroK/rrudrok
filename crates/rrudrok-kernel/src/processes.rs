@@ -523,7 +523,7 @@ pub fn read_kernfs_path(kernel: &LinuxKernel, mut kn_va: u64) -> Option<String> 
     Some(format!("/{}", parts.join("/")))
 }
 
-fn collect_process_fds(
+pub(crate) fn collect_process_fds(
     kernel: &LinuxKernel,
     process_key: &str,
     host_pid: i64,

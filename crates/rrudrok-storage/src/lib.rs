@@ -1,6 +1,7 @@
 //! Storage, multi-node cluster orchestration, Schema v4/v2 queries, and file recovery.
 
 pub mod cluster;
+pub mod control_socket;
 pub(crate) mod cross_layer;
 pub(crate) mod drift;
 pub(crate) mod lineage;

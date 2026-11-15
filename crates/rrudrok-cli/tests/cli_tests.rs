@@ -186,3 +186,66 @@ fn show_help_lists_v030_semantic_subcommands() {
         );
     }
 }
+
+#[test]
+fn control_socket_old_bundle_has_visible_unavailable_and_json() {
+    let d = tempfile::tempdir().unwrap();
+    rusqlite::Connection::open(d.path().join("analysis.db"))
+        .unwrap()
+        .execute_batch("PRAGMA user_version=4")
+        .unwrap();
+    for extra in [
+        vec!["--detail", "--color", "always", "--width", "60"],
+        vec!["--json"],
+    ] {
+        let out = Command::new(bin())
+            .args(["show", "control-sockets", "-o"])
+            .arg(d.path())
+            .args(&extra)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.to_ascii_lowercase().contains("unavailable"));
+        assert!(text.contains("raw_not_preserved"));
+    }
+}
+
+#[test]
+fn control_socket_table_escapes_untrusted_terminal_sequences() {
+    use rrudrok_core::control_socket::*;
+    let d = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(d.path().join("analysis.db")).unwrap();
+    db.execute_batch(include_str!("../../rrudrok-storage/sql/schema_v5.sql"))
+        .unwrap();
+    let c = ControlConnection {
+        id: "control:test".into(),
+        scope: CaptureScope {
+            node_name: "node\x1b[31m".into(),
+            ..Default::default()
+        },
+        holders: vec![SocketHolder {
+            comm: "process\x1b[32m".into(),
+            host_pid: 1,
+            ..Default::default()
+        }],
+        candidate_paths: vec!["/run/custom\x1b[33m.sock".into()],
+        ..Default::default()
+    };
+    let bytes = serde_json::to_vec(&c).unwrap();
+    fs::create_dir(d.path().join("records")).unwrap();
+    fs::write(d.path().join("records/details.jsonl"), &bytes).unwrap();
+    db.execute("INSERT INTO control_socket_connections VALUES ('control:test','control:test','node','records/details.jsonl',0,?1)",[bytes.len()]).unwrap();
+    drop(db);
+    let output = Command::new(bin())
+        .args(["show", "control-sockets", "--color", "never", "-o"])
+        .arg(d.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(!output.stdout.contains(&27));
+}

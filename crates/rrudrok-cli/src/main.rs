@@ -67,7 +67,7 @@ enum Commands {
     Use { path: PathBuf },
     /// Analyze one node or multiple nodes (>=2 --kernel-dump triggers cluster mode)
     Analyze(AnalyzeCmd),
-    /// Inspect stored SQLite analysis outputs (supports Schema v4 and Schema v2)
+    /// Inspect stored SQLite analysis outputs (supports Schema v5, v4, and v2)
     Show(ShowCmd),
     /// Inspect a specific record_id, blob_id, file_id, pod, process, or code unit
     Inspect(InspectCmd),
@@ -135,6 +135,12 @@ struct AnalyzeCmd {
 
     #[arg(long = "timeout", help = "Soft analysis timeout budget in seconds")]
     timeout: Option<u64>,
+
+    #[arg(
+        long = "control-socket-path",
+        help = "Additional exact pathname candidate (repeatable)"
+    )]
+    control_socket_paths: Vec<String>,
 }
 
 #[derive(Args)]
@@ -203,28 +209,30 @@ struct ShowCmd {
 
 #[derive(Subcommand)]
 enum ShowView {
+    /// Runtime control socket peer links, FD holders and recovered CRI calls
+    ControlSockets,
     /// Run, node, capture window, and evidence count overview
     Summary,
     /// Per-node capture metadata, pod counts, and cross-node isolation status
     Nodes,
     /// Reconstructed Kubernetes pod inventory
     Pods,
-    /// Full Section 01-12 forensic case dossier for a single pod (UID, name, or namespace/name)
+    /// Full Section 01-13 forensic case dossier for a single pod (UID, name, or namespace/name)
     Pod {
         selector: String,
         #[arg(
             long = "section",
             value_delimiter = ',',
-            help = "Comma-separated case sections to show (01..12 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift)"
+            help = "Comma-separated case sections to show (01..13 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift,control)"
         )]
         sections: Vec<String>,
     },
-    /// Section 01-12 forensic case dossiers across pods
+    /// Section 01-13 forensic case dossiers across pods
     Cases {
         #[arg(
             long = "section",
             value_delimiter = ',',
-            help = "Comma-separated case sections to show (01..12 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift)"
+            help = "Comma-separated case sections to show (01..13 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift,control)"
         )]
         sections: Vec<String>,
     },
@@ -478,12 +486,17 @@ fn distribute_manifests_to_nodes(cmd: &AnalyzeCmd) -> Result<Vec<NodeInputSpec>>
 
 fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer) -> Result<()> {
     let t0 = Instant::now();
-    let (cluster, specs) = if let Some(path) = &cmd.case_file {
+    let (cluster, mut specs) = if let Some(path) = &cmd.case_file {
         let (name, specs) = workspace::load_case(path, cmd.verify_hashes)?;
         (Some(name), specs)
     } else {
         (None, distribute_manifests_to_nodes(cmd)?)
     };
+    for spec in &mut specs {
+        spec.control_socket_options
+            .endpoint_rules
+            .extend(cmd.control_socket_paths.iter().cloned());
+    }
     if cmd.check_inputs {
         if json_out {
             println!(
@@ -627,6 +640,14 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
     let reader = AnalysisReader::open(out_dir)?;
     let view = cmd.view.as_ref().unwrap_or(&ShowView::Summary);
     match view {
+        ShowView::ControlSockets => {
+            let data = reader.control_sockets(&base_filter)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render::render_control_sockets(&data, col);
+            }
+        }
         ShowView::Summary => {
             let data = reader.summary()?;
             if json_out {

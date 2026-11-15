@@ -112,6 +112,7 @@ impl Colorizer {
         if matches!(
             u.as_str(),
             "HIGH"
+                | "AVAILABLE"
                 | "COMPLETE"
                 | "LINKED"
                 | "RECOVERED"
@@ -123,6 +124,7 @@ impl Colorizer {
         } else if matches!(
             u.as_str(),
             "MEDIUM"
+                | "UNAVAILABLE"
                 | "PARTIAL"
                 | "UNSUPPORTED"
                 | "NO_CROSS_LINK"
@@ -1181,6 +1183,148 @@ pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
             render_drift_lines(&v.drift_files, 20, col);
         }
     }
+    if section_enabled(sections, "13", &["control", "control-sockets"]) {
+        section_header("13", "Runtime Control Sockets", col);
+        render_control_sockets(&v.control, col);
+    }
+}
+
+pub fn render_control_sockets(
+    v: &rrudrok_storage::control_socket::ControlSocketView,
+    col: &Colorizer,
+) {
+    println!("{}", col.cyan("RRUDROK  Runtime control sockets"));
+    println!("{}", col.badge(&v.feature_status.to_uppercase()));
+    for r in &v.reasons {
+        println!("  {}", safe_text(r));
+    }
+    let rows: Vec<Vec<String>> = v
+        .connections
+        .iter()
+        .map(|c| {
+            vec![
+                safe_text(&c.scope.node_name),
+                c.holders
+                    .iter()
+                    .map(|h| {
+                        format!(
+                            "{}  {} pid={} fd={:?}",
+                            safe_text(
+                                h.pod_name
+                                    .as_deref()
+                                    .or(h.pod_uid.as_deref())
+                                    .unwrap_or("host")
+                            ),
+                            safe_text(&h.comm),
+                            h.host_pid,
+                            h.fds
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                c.candidate_paths
+                    .iter()
+                    .map(|p| safe_text(p))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                if c.facts.iter().any(|f| f == "bidirectional_peer_observed") {
+                    "reciprocal"
+                } else if c.facts.iter().any(|f| f == "peer_link_observed") {
+                    "observed"
+                } else {
+                    "unknown"
+                }
+                .into(),
+                safe_text(&c.status),
+            ]
+        })
+        .collect();
+    print_table(
+        &[
+            "NODE",
+            "FD HOLDERS",
+            "ENDPOINT CANDIDATE",
+            "PEER",
+            "COVERAGE",
+        ],
+        &rows,
+        col,
+    );
+    for c in &v.connections {
+        println!("\n{}", col.cyan(&safe_text(&c.id)));
+        if col.detail {
+            for e in &c.endpoints {
+                println!(
+                    "  Socket {:#x}  peer={}  name={}",
+                    e.socket,
+                    e.peer
+                        .map(|p| format!("{p:#x}"))
+                        .unwrap_or("unknown".into()),
+                    safe_text(&e.name.display())
+                );
+            }
+            println!("  Facts   {}", safe_text(&c.facts.join(", ")));
+            println!("  Limits  {}", safe_text(&c.reasons.join(", ")));
+            for h in &c.holders {
+                println!(
+                    "  Holder  pid={} fd={:?} role={} process={}",
+                    h.host_pid,
+                    h.fds,
+                    safe_text(&h.caller_role),
+                    safe_text(&h.process_key)
+                );
+            }
+        }
+        for call in v.calls.iter().filter(|call| call.connection_id == c.id) {
+            println!(
+                "  {}  stream={}  {}",
+                safe_text(call.method.as_deref().unwrap_or("method unknown")),
+                call.stream_id,
+                col.badge(&call.status)
+            );
+            println!(
+                "  RPC status={}  command exit={}  response={}",
+                call.grpc_status
+                    .map(|n| n.to_string())
+                    .unwrap_or("unknown".into()),
+                call.exit_code
+                    .map(|n| n.to_string())
+                    .unwrap_or("unknown".into()),
+                safe_text(call.response_semantics.as_deref().unwrap_or("unknown"))
+            );
+            println!("  Bytes {}", safe_text(&call.byte_coverage.join(", ")));
+            if col.detail {
+                for (label, value) in [("Request", &call.request), ("Response", &call.response)] {
+                    if let Some(v) = value {
+                        println!("  {label} {}", safe_text(&v.to_string()));
+                    }
+                }
+                println!("  Limits {}", safe_text(&call.reasons.join(", ")));
+            }
+            println!(
+                "  {}",
+                col.dim(&format!("Evidence {}", safe_text(&call.id)))
+            );
+        }
+        if !v.calls.iter().any(|call| call.connection_id == c.id) {
+            println!("  RPC unavailable: no decodable request/response retained");
+        }
+        if col.detail {
+            for e in v.evidence.iter().filter(|e| e.connection_id == c.id) {
+                println!(
+                    "  {}",
+                    col.dim(&format!(
+                        "Evidence {}  {} bytes  consumed={:?}  {}",
+                        e.id, e.original_length, e.consumed_offset, e.status
+                    ))
+                );
+            }
+        }
+    }
+    println!(
+        "{}",
+        col.dim("FD holder != proven sender. Retained bytes are not a complete call history.")
+    );
 }
 
 fn render_case_process(cp: &CaseProcessEntry, col: &Colorizer) {

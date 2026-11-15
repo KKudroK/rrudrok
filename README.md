@@ -31,21 +31,31 @@ rrudrok show chains --detail
 
 프로세스 메모리의 HTTP 문자열은 그 자체로 특정 소켓을 증명하지 않습니다. 소유한 소켓의 큐에서 같은 바이트가 하나로 확인될 때만 연결합니다. 같은 식별자가 연결된 여러 파드에서 발견된 결과는 `multi_hop_correlation / MEDIUM`으로 표시하며, `AT`·`AND`는 전송 방향을 뜻하지 않습니다. 전체 원문과 연결 근거는 `--json`으로 확인할 수 있습니다.
 
+## 런타임 제어 소켓 추적
+
+```bash
+rrudrok show control-sockets --pod namespace/pod --detail
+rrudrok show pod namespace/pod --section control
+rrudrok inspect <연결 또는 호출 ID>
+```
+
+KernelDump의 UNIX peer·FD 보유자·원본 수신 큐를 연결하고, 남아 있는 HTTP/2 gRPC CRI 요청·응답을 복원합니다. RPC 상태와 명령 종료 코드를 분리하며 공유 FD·누락 바이트·HPACK 문맥 유실은 불확실성으로 표시합니다. 사용자 소켓 경로는 `analyze --control-socket-path <PATH>`로 추가합니다. [로직·지원 범위·실제 K3s 검증](docs/CONTROL_SOCKETS.md)을 참고하세요.
+
 ## Analysis capabilities
 
 - **Cross-layer semantic evidence chains (`show chains`)**: Connects runtime state, open FDs, Linux `conntrack` DNAT (`Service VIP -> backend Pod IP`), 32-bit TCP sequence verification (`tcp_seq_check`), dead/terminated peer RAM hints, and shared correlation IDs across single-node and multi-node clusters.
 - **Credential & ServiceAccount JWT lineage (`show secrets`)**: Recovers Kubernetes ServiceAccount JWT claims (`sa`, `pod`, `iss`, `exp`), environment variables (`core_environ`), and heap/stack key-value copies (`core_rw_kv`, `core_rw_buffer`), deduplicating local sightings while tracking `CROSS_POD_SPREAD` / `CROSS_NODE_SPREAD` in full raw form (terminal control bytes escaped safely).
 - **Plaintext HTTP & wire session recovery (`show sessions`)**: Extracts request/response lines, hosts, socket FD peer metadata, and correlation tokens directly from heap/RW buffers and socket queues.
 - **Post-start drift & extent recovery (`show drift`)**: Surfaces `/memfd:...` fileless executables (`memfd_fileless`), anonymous executable VMAs (`modified_exec_vma`), `unlinked_artifact`, and `writable_container_artifact` entries, with lossless page-cache extraction via `--file-id <ID> --save-to <DIR>`.
-- **12-section Pod Case Dossier (`show pod <POD>`)**: Unifies sections `[01]`–`[12]` (`boundary`, `slab`, `tree`, `tty`, `runtime`, `net`, `vfs`, `gaps`, `chains`, `secrets`, `sessions`, `drift`) alongside 4-state pod lifecycle classification (`SANDBOX_ALIVE`, `OOM_KILL_CANDIDATE`, `RESTART_STAGED`, `POLICY_BOUNDARY_ONLY`).
-- **Go / Native / Rust runtime analysis & Schema compatibility**: Decodes Go `1.26`/`1.27` (`go_value`, `goroutines`) and Native/Rust (`C`/`C++`/`Rust`/`Tokio`: `rust_vec`, `rust_string`, `rust_hashmap`, `rust_tokio_task`, `rust_box_dyn`, `rust_arc_dyn`, `rust_ref_dyn`, `cpp_object_candidate`, `heap_block`), filters runtime stdlib boilerplate by default (`show objects --all` to inspect all), gates unsupported heap layouts (e.g., `CPython`, `Go 1.22`) explicitly as `unsupported`, and writes `Schema v4` SQLite + JSONL packs while preserving read-only `Schema v2` compatibility.
+- **13-section Pod Case Dossier (`show pod <POD>`)**: Unifies sections `[01]`–`[13]` (`boundary`, `slab`, `tree`, `tty`, `runtime`, `net`, `vfs`, `gaps`, `chains`, `secrets`, `sessions`, `drift`, `control`) alongside 4-state pod lifecycle classification (`SANDBOX_ALIVE`, `OOM_KILL_CANDIDATE`, `RESTART_STAGED`, `POLICY_BOUNDARY_ONLY`).
+- **Go / Native / Rust runtime analysis & Schema compatibility**: Decodes Go `1.26`/`1.27` (`go_value`, `goroutines`) and Native/Rust (`C`/`C++`/`Rust`/`Tokio`: `rust_vec`, `rust_string`, `rust_hashmap`, `rust_tokio_task`, `rust_box_dyn`, `rust_arc_dyn`, `rust_ref_dyn`, `cpp_object_candidate`, `heap_block`), filters runtime stdlib boilerplate by default (`show objects --all` to inspect all), gates unsupported heap layouts (e.g., `CPython`, `Go 1.22`) explicitly as `unsupported`, and writes `Schema v5` SQLite + JSONL packs while preserving read-only `Schema v2`/`v4` compatibility.
 
 ## Workspace Structure
 
-- `crates/rrudrok-core`: Dump ingestion (`LiME`, ELF cores, manifests), strict Kubernetes Pod UUID parsing, `Schema v2`/`v4` shared models
+- `crates/rrudrok-core`: Dump ingestion (`LiME`, ELF cores, manifests), strict Kubernetes Pod UUID parsing, shared models for Schema v2/v4/v5 and control sockets
 - `crates/rrudrok-kernel`: Linux kernel `ISF` parsing, socket/`conntrack`/TCP sequence, `dcache`/page cache, `PTY/TTY`, `SLAB` dead-task & `VFS` residual extraction
 - `crates/rrudrok-runtime`: `Go` (`1.26`/`1.27`), `Native` (`C`/`C++`/`Rust`/`Tokio`) object & unwind recovery, boundary pseudocode lifting, and RW core credential/session scanning
-- `crates/rrudrok-storage`: `Schema v4` SQLite writer/reader (`Schema v2` read-only compatible), cluster merger, `cross_layer` chains, secret `lineage`, `drift` builder, and page-cache extraction (`--save-to`)
+- `crates/rrudrok-storage`: `Schema v5` SQLite writer/reader (`Schema v2`/`v4` read-only compatible), cluster merger, `cross_layer` chains, secret `lineage`, `drift` builder, and page-cache extraction (`--save-to`)
 - `crates/rrudrok-cli`: CLI (`analyze`, `show`, `inspect`, `read-memory`) and terminal/JSON renderers
 
 ## Build & Test

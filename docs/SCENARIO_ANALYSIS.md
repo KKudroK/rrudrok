@@ -176,3 +176,10 @@ Plaintext Session Buffers (10 session buffers)
 
 - **결론**: 이전 버전에서 만든 `Schema v2` SQLite 분석 디렉터리도 재분석 없이 `rrudrok v0.3.0`의 `show` 명령으로 바로 조회할 수 있습니다.
 - **관측 결과**: `show` 요약에서 `status: partial (schema v2)`, `nodes=1 pods=3 processes=7 (matched_targets=7)`, `goroutines=36`, `code_units=10879`, `runtime_objects=82716`을 읽었고, `show pod pod-c --section 5`에서 `goroutines=9`, `code_units=2720`, `go_value=15582`건과 필터링된 표준 라이브러리 보일러플레이트 `5079`건을 정상 표시했습니다.
+
+
+## 런타임 제어 소켓 사용 추적 (2026-11-15)
+
+로컬 K3s에 호출용 client, 명령 대상 worker, 문자열만 가진 decoy를 구성하고 지정한 PodDump·KernelDump로 새 메모리를 수집했습니다. 제어된 큐 보존 실험에서 실제 containerd의 CRI 요청·응답 5개를 복원했고 ExecSync 종료 코드 0과 7, Exec URL 응답을 구분했습니다. 자연 연결에서는 요청이 이미 사라진 응답을 unknown/partial로 남겼고 decoy 연결은 0개였습니다.
+
+`show control-sockets --pod rrudrok-control/client --detail`, `show pod rrudrok-control/client --section control`, `inspect <ID>`로 연결 → Pod 문맥 → 원본 근거를 조회합니다. [구현 로직과 실증 범위](CONTROL_SOCKETS.md), [재현 fixture와 검증기](../tests/runtime-control-sockets/README.md)에 상세를 정리했습니다.
