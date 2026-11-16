@@ -285,17 +285,18 @@ pub fn extract_correlation_ids(text: &str) -> Vec<String> {
 
 fn trim_http_message(slice: &[u8]) -> &[u8] {
     // Capture up to header terminator + optional bounded body
-    let hdr_end = slice
+    let nul_pos = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    let header_bytes = &slice[..nul_pos];
+    let hdr_end = header_bytes
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|p| (p + 4, true))
         .or_else(|| {
-            slice
+            header_bytes
                 .windows(2)
                 .position(|w| w == b"\n\n")
                 .map(|p| (p + 2, false))
         });
-    let nul_pos = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
     let limit = if let Some((he, _)) = hdr_end {
         let hdr_str = String::from_utf8_lossy(&slice[..he]);
         let content_len = hdr_str
@@ -508,9 +509,12 @@ pub fn scan_elf_core_generic(core: &ElfCore) -> CoreGenericScan {
                         }
                     }
                     if value.starts_with("eyJ") {
-                        if let Some(jwt) =
-                            try_decode_jwt(&value, "process_environ", Some(va), "[stack]")
-                        {
+                        if let Some(jwt) = try_decode_jwt(
+                            &value,
+                            "process_environ",
+                            Some(tail_start + caps.get(2).unwrap().start() as u64),
+                            "[stack]",
+                        ) {
                             if seen_jwt.insert(jwt.raw_token.clone()) {
                                 scan.jwts.push(jwt);
                             }
@@ -748,4 +752,16 @@ pub fn scan_elf_core_generic(core: &ElfCore) -> CoreGenericScan {
     }
 
     scan
+}
+
+#[cfg(test)]
+mod api_capture_regressions {
+    #[test]
+    fn nul_before_header_terminator_does_not_cross_memory_string_boundary() {
+        let input = b"GET /api/v1/pods HTTP/1.1\r\nHost: kubernetes\0unrelated\r\n\r\n";
+        assert_eq!(
+            super::trim_http_message(input),
+            b"GET /api/v1/pods HTTP/1.1\r\nHost: kubernetes"
+        );
+    }
 }

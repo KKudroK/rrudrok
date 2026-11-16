@@ -23,6 +23,7 @@ use crate::pod_inventory::{derive_intra_node_relations, populate_pod_inventory_a
 
 pub const SCHEMA_V1: &str = include_str!("../sql/schema.sql");
 pub const SCHEMA_V2: &str = include_str!("../sql/schema_v2.sql");
+pub const SCHEMA_V7: &str = include_str!("../sql/schema_v7.sql");
 pub const SCHEMA_V6: &str = include_str!("../sql/schema_v6.sql");
 pub const SCHEMA_V5: &str = include_str!("../sql/schema_v5.sql");
 pub const SCHEMA_V4: &str = include_str!("../sql/schema_v4.sql");
@@ -242,6 +243,7 @@ pub fn write_analysis_outputs_with_progress(
     conn.execute_batch(SCHEMA_V4)?;
     conn.execute_batch(SCHEMA_V5)?;
     conn.execute_batch(SCHEMA_V6)?;
+    conn.execute_batch(SCHEMA_V7)?;
 
     let case = &p.kernel_report.kernel.case;
     let node_name = if p.kernel_report.node_name.is_empty() {
@@ -2081,7 +2083,7 @@ pub fn write_analysis_outputs_with_progress(
         &mut record_count,
         &mut inserted_records,
     )?;
-    crate::lineage::populate_secret_lineage(&tx, &node_name, p.kernel_report, p.runtime_results)?;
+    record_count += crate::credentials::populate_credentials(&tx, p)?;
     crate::cross_layer::populate_cross_layer_chains(
         &tx,
         &node_name,
@@ -2144,7 +2146,7 @@ pub fn write_analysis_outputs_with_progress(
         }));
     }
     let manifest_val = json!({
-        "storage_version": 6,
+        "storage_version": 7,
         "packs": packs,
         "record_count": record_count,
     });

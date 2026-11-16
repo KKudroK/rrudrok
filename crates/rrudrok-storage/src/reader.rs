@@ -31,6 +31,8 @@ pub struct QueryFilter {
     pub mismatch_only: bool,
     pub source: Option<String>,
     pub category: Option<String>,
+    pub service_account: Option<String>,
+    pub token: Option<String>,
 }
 
 impl QueryFilter {
@@ -714,6 +716,7 @@ pub struct EvidenceGapEntry {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PodCaseView {
+    pub api: crate::api_usage::ApiUsageView,
     pub share_host: crate::isolation::IsolationView,
     pub host_access: crate::isolation::HostAccessView,
     pub control: crate::control_socket::ControlSocketView,
@@ -810,6 +813,8 @@ pub struct SecretLineageView {
     pub cross_node_spread: bool,
     pub sightings: Vec<SecretSightingView>,
     pub basis: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_usage: Option<crate::api_usage::ApiUsageView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3198,6 +3203,28 @@ impl AnalysisReader {
         if !self.caps.has_table("secret_lineage") {
             return Ok(Vec::new());
         }
+        let scoped = filter.pod.is_some()
+            || filter.node.is_some()
+            || filter.pid.is_some()
+            || filter.target_id.is_some();
+        let mut api = if filter.detail || scoped {
+            Some(self.api_usage(
+                &QueryFilter {
+                    all: true,
+                    offset: 0,
+                    ..filter.clone()
+                },
+                filter.service_account.as_deref(),
+                filter.token.as_deref(),
+            )?)
+        } else {
+            None
+        };
+        let api_ids: HashSet<_> = api
+            .as_ref()
+            .into_iter()
+            .flat_map(|v| v.tokens.iter().map(|t| t.id.clone()))
+            .collect();
         let mut sightings_by_secret: HashMap<String, Vec<SecretSightingView>> = HashMap::new();
         if self.caps.has_table("secret_sightings") {
             let mut s = self.conn.prepare(
@@ -3260,6 +3287,23 @@ impl AnalysisReader {
                 .get::<_, Option<String>>(18)?
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            if filter.token.as_ref().is_some_and(|id| id != &secret_id)
+                || filter.service_account.as_ref().is_some_and(|sa| {
+                    format!(
+                        "{}/{}",
+                        jwt_namespace.as_deref().unwrap_or(""),
+                        jwt_service_account.as_deref().unwrap_or("")
+                    ) != *sa
+                })
+            {
+                continue;
+            }
+            let canonical_scoped = scoped
+                && secret_id.starts_with("api:token:")
+                && self.caps.has_table("api_usage_records");
+            if canonical_scoped && !api_ids.contains(&secret_id) {
+                continue;
+            }
             if let Some(ref want_kind) = filter.kind {
                 if !secret_kind.eq_ignore_ascii_case(want_kind) {
                     continue;
@@ -3277,36 +3321,46 @@ impl AnalysisReader {
             }
             let sightings = sightings_by_secret.remove(&secret_id).unwrap_or_default();
 
-            if let Some(ref nf) = filter.node {
-                let nl = nf.to_ascii_lowercase();
-                if !matches_q(origin_node.as_deref(), &nl)
-                    && !sightings
-                        .iter()
-                        .any(|sg| sg.node_name.to_ascii_lowercase().contains(&nl))
-                {
-                    continue;
+            if !canonical_scoped {
+                if let Some(ref nf) = filter.node {
+                    let nl = nf.to_ascii_lowercase();
+                    if !matches_q(origin_node.as_deref(), &nl)
+                        && !sightings
+                            .iter()
+                            .any(|sg| sg.node_name.to_ascii_lowercase().contains(&nl))
+                    {
+                        continue;
+                    }
                 }
-            }
-            if let Some(ref pf) = filter.pod {
-                let pl = pf.to_ascii_lowercase();
-                let pnorm = normalize_pod_uid(Some(pf)).unwrap_or_else(|| pl.clone());
-                let pod_hit = matches_q(origin_pod_uid.as_deref(), &pnorm)
-                    || matches_q(origin_pod_name.as_deref(), &pl)
-                    || matches_q(jwt_pod_uid.as_deref(), &pnorm)
-                    || matches_q(jwt_pod_name.as_deref(), &pl)
-                    || matches_q(jwt_namespace.as_deref(), &pl)
-                    || matches_q(jwt_service_account.as_deref(), &pl)
-                    || sightings.iter().any(|sg| {
-                        matches_q(sg.pod_uid.as_deref(), &pnorm)
-                            || matches_q(sg.pod_name.as_deref(), &pl)
-                    });
-                if !pod_hit {
-                    continue;
+                if let Some(ref pf) = filter.pod {
+                    let pl = pf.to_ascii_lowercase();
+                    let pnorm = normalize_pod_uid(Some(pf)).unwrap_or_else(|| pl.clone());
+                    let pod_hit = if let Some((ns, name)) = pf.split_once('/') {
+                        sightings.iter().any(|sg| {
+                            sg.pod_namespace.as_deref() == Some(ns)
+                                && sg.pod_name.as_deref() == Some(name)
+                        }) || (jwt_namespace.as_deref() == Some(ns)
+                            && jwt_pod_name.as_deref() == Some(name))
+                    } else {
+                        matches_q(origin_pod_uid.as_deref(), &pnorm)
+                            || matches_q(origin_pod_name.as_deref(), &pl)
+                            || matches_q(jwt_pod_uid.as_deref(), &pnorm)
+                            || matches_q(jwt_pod_name.as_deref(), &pl)
+                            || matches_q(jwt_namespace.as_deref(), &pl)
+                            || matches_q(jwt_service_account.as_deref(), &pl)
+                            || sightings.iter().any(|sg| {
+                                matches_q(sg.pod_uid.as_deref(), &pnorm)
+                                    || matches_q(sg.pod_name.as_deref(), &pl)
+                            })
+                    };
+                    if !pod_hit {
+                        continue;
+                    }
                 }
-            }
-            if let Some(fpid) = filter.pid {
-                if !sightings.iter().any(|sg| sg.host_pid == Some(fpid)) {
-                    continue;
+                if let Some(fpid) = filter.pid {
+                    if !sightings.iter().any(|sg| sg.host_pid == Some(fpid)) {
+                        continue;
+                    }
                 }
             }
             if let Some(ref q) = filter.query {
@@ -3354,9 +3408,42 @@ impl AnalysisReader {
                 cross_node_spread,
                 sightings,
                 basis,
+                api_usage: None,
             });
         }
-        Ok(slice_vec(out, filter))
+        let mut out = slice_vec(out, filter);
+        if filter.detail {
+            if let Some(view) = api.take() {
+                let mut tokens: HashMap<_, _> =
+                    view.tokens.into_iter().map(|t| (t.id.clone(), t)).collect();
+                let mut requests: HashMap<String, Vec<crate::api_usage::ApiRequestRecord>> =
+                    HashMap::new();
+                for r in view.requests {
+                    requests.entry(r.token_id.clone()).or_default().push(r);
+                }
+                for secret in &mut out {
+                    if secret.secret_kind != "k8s_sa_jwt" {
+                        continue;
+                    }
+                    let token = tokens.remove(&secret.secret_id);
+                    let observed = requests.remove(&secret.secret_id).unwrap_or_default();
+                    let status = if token.is_some() {
+                        view.feature_status.clone()
+                    } else {
+                        "unavailable".into()
+                    };
+                    secret.api_usage = Some(crate::api_usage::ApiUsageView {
+                        feature_status: status,
+                        reasons: view.reasons.clone(),
+                        total_tokens: usize::from(token.is_some()),
+                        total_requests: observed.len(),
+                        tokens: token.into_iter().collect(),
+                        requests: observed,
+                    });
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn requests(&self, filter: &QueryFilter) -> Result<Vec<SessionBufferView>> {
@@ -4284,6 +4371,9 @@ impl AnalysisReader {
     }
 
     pub fn inspect(&self, target: &str) -> Result<Value> {
+        if target.starts_with("api:") {
+            return self.inspect_api_usage(target);
+        }
         if target.starts_with("isolation:") || target.starts_with("host-access:") {
             return self.inspect_isolation(target);
         }
@@ -5000,7 +5090,9 @@ impl AnalysisReader {
         };
         let share_host = self.isolation(&isolation_filter)?;
         let host_access = self.host_access(&isolation_filter)?;
+        let api = self.api_usage(&isolation_filter, None, None)?;
         Ok(PodCaseView {
+            api,
             share_host,
             host_access,
             control,

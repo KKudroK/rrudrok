@@ -5,6 +5,9 @@ use rrudrok_core::elf_core::ElfCore;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+#[path = "go_api.rs"]
+mod api;
+
 #[path = "go_http.rs"]
 mod http;
 
@@ -69,6 +72,8 @@ pub struct GoObjectRecovery {
     pub total_catalog_types: usize,
     pub http_requests: Vec<Value>,
     pub http_clients: Vec<Value>,
+    pub api_requests: Vec<Value>,
+    pub api_tokens: Vec<Value>,
     pub cri_objects: Vec<Value>,
     pub truncated_values: usize,
 }
@@ -1919,6 +1924,7 @@ pub fn recover_go_objects(
 
     // Collect scan regions: goroutine stacks -> .data/.bss -> ASLR/Go heap mappings.
     let mut regions: Vec<(u64, String, Vec<u8>)> = Vec::new();
+    let mut api_string_roots = HashSet::new();
     let mut stack_ranges: Vec<(u64, u64)> = Vec::new();
     for &(goid, stack_lo, stack_hi, active_sp) in goroutine_stacks {
         if stack_lo == 0 || stack_hi <= stack_lo {
@@ -2068,6 +2074,11 @@ pub fn recover_go_objects(
             let Some(ty) = cat.types.get(&concrete_va) else {
                 continue;
             };
+            // Primitive string efaces are typed roots too, but do not add them
+            // to the legacy object/preview output or consume its object quota.
+            if ty.kind == KIND_STRING && w1 != 0 && w1 % 8 == 0 && api_string_roots.len() < 50_000 {
+                api_string_roots.insert((w1, ty.addr));
+            }
             if !is_interesting_root_type(ty) {
                 continue;
             }
@@ -2131,10 +2142,15 @@ pub fn recover_go_objects(
     });
 
     let http_cri = http::recover_all(core, &cat, &collector.objects, goroutine_stacks);
+    let mut api_string_roots: Vec<_> = api_string_roots.into_iter().collect();
+    api_string_roots.sort_unstable();
+    let api = api::recover_all(core, &cat, &collector.objects, &api_string_roots);
     GoObjectRecovery {
         truncated_values: visited_guard.truncated,
         http_requests: http_cri.requests,
         http_clients: http_cri.clients,
+        api_requests: api.requests,
+        api_tokens: api.tokens,
         cri_objects: http_cri.cri_objects,
         types: types_summary,
         objects: collector.objects,

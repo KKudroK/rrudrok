@@ -24,6 +24,7 @@ use crate::net::{
 use crate::writer::{
     new_run_id, resolve_isf_for_kernel, write_analysis_outputs_with_progress,
     SingleNodeWriteSummary, WriteParams, SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
+    SCHEMA_V7,
 };
 
 /// Explicit analysis input specification for one cluster node.
@@ -1417,6 +1418,7 @@ fn merge_and_correlate_node_dirs(
     conn.execute_batch(SCHEMA_V4)?;
     conn.execute_batch(SCHEMA_V5)?;
     conn.execute_batch(SCHEMA_V6)?;
+    conn.execute_batch(SCHEMA_V7)?;
 
     let finished_at = Utc::now().to_rfc3339();
     let tx = conn.transaction()?;
@@ -1539,6 +1541,7 @@ fn merge_and_correlate_node_dirs(
         }
 
         crate::isolation::merge_isolation_tables(&tx, &ndb, &sub_rel)?;
+        crate::api_usage::merge_api_usage(&tx, &ndb, slug)?;
 
         // Copy `processes`
         {
@@ -2116,7 +2119,7 @@ fn merge_and_correlate_node_dirs(
     )?;
 
     let manifest_bytes = serde_json::to_vec_pretty(&json!({
-        "storage_version": 6,
+        "storage_version": 7,
         "cluster": true,
         "node_count": node_summaries.len(),
         "packs": [],

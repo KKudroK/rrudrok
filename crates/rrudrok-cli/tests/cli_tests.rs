@@ -609,3 +609,245 @@ fn show_diff_and_orthogonal_filters_work_end_to_end() {
     assert_eq!(socks.len(), 1);
     assert_eq!(socks[0]["dst_ip"], "1.1.1.1");
 }
+
+#[test]
+fn token_inspect_renders_evidence_without_limits() {
+    let d = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(d.path().join("analysis.db")).unwrap();
+    db.execute_batch(include_str!("../../rrudrok-storage/sql/schema_v7.sql"))
+        .unwrap();
+    let token = serde_json::json!({"id":"api:token:abc","fingerprint":"abc","claims":{"namespace":"prod","service_account":"reader","audiences":[],"raw_claims":{}},"signature":"not_verified","locations":[{"id":"loc","host_pid":123,"pod_uid":"uid","pod_name":"web","namespace":"prod","source":"process_memory","evidence":[{"input_id":"lime:primary","address":4096,"length":8,"kind":"physical_file_bytes"}],"scope":{"node_name":"n","capture_id":"c","boot_id":"b"}}],"request_ids":[],"findings":[]});
+    db.execute(
+        "INSERT INTO api_usage_records VALUES('stored','token','n','c','b',?1)",
+        [token.to_string()],
+    )
+    .unwrap();
+    drop(db);
+    let args = ["inspect", "api:token:abc"];
+    let out = Command::new(bin())
+        .args(args)
+        .args(["--out", d.path().to_str().unwrap(), "--color", "never"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("api:token:abc"), "{text}");
+    assert!(text.contains("prod/reader"), "{text}");
+    assert!(text.contains("PA 0x1000"), "{text}");
+    assert!(!text.contains("Limits"), "{text}");
+}
+
+#[test]
+fn secrets_filters_join_scoped_api_relations_without_changing_default_shape() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("analysis.db")).unwrap();
+    for schema in [
+        include_str!("../../rrudrok-storage/sql/schema.sql"),
+        include_str!("../../rrudrok-storage/sql/schema_v2.sql"),
+        include_str!("../../rrudrok-storage/sql/schema_v4.sql"),
+        include_str!("../../rrudrok-storage/sql/schema_v7.sql"),
+    ] {
+        db.execute_batch(schema).unwrap();
+    }
+    for (id, kind, ns, sa) in [
+        ("api:token:a", "k8s_sa_jwt", "prod", "reader"),
+        ("api:token:b", "k8s_sa_jwt", "prod", "reader"),
+        ("sec:password", "env_secret", "", ""),
+    ] {
+        db.execute("INSERT INTO secret_lineage(secret_id,secret_kind,key_or_label,sha256_prefix,jwt_namespace,jwt_service_account) VALUES(?1,?2,?1,'test',?3,?4)",rusqlite::params![id,kind,ns,sa]).unwrap();
+    }
+    let scope = json!({"node_name":"n1","capture_id":"c1","boot_id":"boot"});
+    for (token, pid, pod, ns) in [
+        ("a", 10, "web", "prod"),
+        ("a", 20, "debug", "prod"),
+        ("b", 30, "web", "other"),
+    ] {
+        let id = format!("api:token:{token}");
+        let holder = json!({"id":format!("loc:{pid}"),"scope":scope,"host_pid":pid,"process_key":format!("{pid}:1"),"target_id":format!("target:{pid}"),"pod_uid":format!("uid:{pid}"),"pod_name":pod,"namespace":ns,"source":"go_typed_request","request_ids":[]});
+        let t = json!({"id":id,"fingerprint":token,"claims":{"namespace":"prod","service_account":"reader","audiences":[],"raw_claims":{}},"locations":[holder],"signature":"not_verified"});
+        db.execute(
+            "INSERT INTO api_usage_records VALUES(?1,'token','n1','c1','boot',?2)",
+            rusqlite::params![format!("stored:{pid}"), t.to_string()],
+        )
+        .unwrap();
+        db.execute("INSERT INTO secret_sightings(secret_id,node_name,pod_uid,pod_name,pod_namespace,host_pid,location_kind) VALUES(?1,'n1',?2,?3,?4,?5,'go_typed_request')",rusqlite::params![id,format!("uid:{pid}"),pod,ns,pid]).unwrap();
+        for i in 0..if pid == 10 {
+            2
+        } else if pid == 20 {
+            1
+        } else {
+            0
+        } {
+            let r = json!({"id":format!("api:request:{pid}:{i}"),"scope":scope,"holder":holder,"token_id":id,"artifact":{"method":"GET","url":format!("https://kubernetes.default/api/v1/pods?pid={pid}&i={i}"),"source":"go_typed_request","headers":{},"evidence":[],"reasons":[],"response":{"status":403,"headers":{},"body_complete":false,"evidence":[]}},"server_identity":"candidate"});
+            db.execute(
+                "INSERT INTO api_usage_records VALUES(?1,'request','n1','c1','boot',?2)",
+                rusqlite::params![r["id"].as_str().unwrap(), r.to_string()],
+            )
+            .unwrap();
+        }
+    }
+    let run = |view: &str, args: &[&str]| {
+        let o = Command::new(bin())
+            .args([
+                "show",
+                view,
+                "--out",
+                dir.path().to_str().unwrap(),
+                "--color",
+                "never",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let plain: Value = serde_json::from_str(&run("secrets", &["--json", "--all"])).unwrap();
+    assert_eq!(plain.as_array().unwrap().len(), 3);
+    assert!(plain
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r.get("api_usage").is_none()));
+    let detail = run(
+        "secrets",
+        &[
+            "--pod",
+            "prod/web",
+            "--service-account",
+            "prod/reader",
+            "--token",
+            "api:token:a",
+            "--detail",
+            "--limit",
+            "1",
+            "--json",
+        ],
+    );
+    let parsed: Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(parsed.as_array().unwrap().len(), 1);
+    assert_eq!(
+        parsed[0]["api_usage"]["total_requests"], 2,
+        "secret pagination must not truncate this token's requests"
+    );
+    assert_eq!(
+        parsed[0]["api_usage"]["requests"][0]["holder"]["host_pid"],
+        10
+    );
+    assert_eq!(
+        parsed[0]["api_usage"]["requests"][0]["artifact"]["response"]["status"],
+        403
+    );
+    assert_eq!(
+        run(
+            "lineage",
+            &[
+                "--pod",
+                "prod/web",
+                "--service-account",
+                "prod/reader",
+                "--token",
+                "api:token:a",
+                "--detail",
+                "--limit",
+                "1",
+                "--json"
+            ]
+        ),
+        detail
+    );
+    for args in [
+        vec!["--pod", "prod/web", "--pid", "20"],
+        vec!["--pod", "prod/web", "--token", "api:token:b"],
+        vec!["--service-account", "prod/missing"],
+        vec!["--kind", "env_secret", "--service-account", "prod/reader"],
+        vec!["--pod", "prod/web", "--target-id", "target:20"],
+    ] {
+        let mut a = args;
+        a.push("--json");
+        assert_eq!(
+            serde_json::from_str::<Value>(&run("secrets", &a)).unwrap(),
+            json!([])
+        );
+    }
+    let human = run(
+        "secrets",
+        &["--token", "api:token:a", "--pod", "prod/web", "--detail"],
+    );
+    assert!(human.contains("API usage"), "{human}");
+    assert!(human.contains("HTTP status   403"), "{human}");
+    assert!(!human.contains("Limits"));
+    assert!(!human.contains("api:request:20"));
+    let namespace: Value =
+        serde_json::from_str(&run("secrets", &["--pod", "prod", "--detail", "--json"])).unwrap();
+    assert_eq!(
+        namespace.as_array().unwrap().len(),
+        1,
+        "namespace selection uses observed namespace"
+    );
+    let token_only: Value = serde_json::from_str(&run(
+        "secrets",
+        &["--token", "api:token:b", "--detail", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(token_only[0]["api_usage"]["total_requests"], 0);
+    assert_ne!(token_only[0]["api_usage"]["feature_status"], "unavailable");
+    // Old bundles still show credentials, with API availability distinguished from no requests.
+    db.execute_batch("DROP TABLE api_usage_records").unwrap();
+    let old: Value = serde_json::from_str(&run(
+        "secrets",
+        &[
+            "--token",
+            "api:token:a",
+            "--service-account",
+            "prod/reader",
+            "--detail",
+            "--json",
+        ],
+    ))
+    .unwrap();
+    assert_eq!(old[0]["api_usage"]["feature_status"], "unavailable");
+    let generic: Value = serde_json::from_str(&run(
+        "secrets",
+        &["--kind", "env_secret", "--detail", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(generic.as_array().unwrap().len(), 1);
+    assert!(generic[0].get("api_usage").is_none());
+}
+
+#[test]
+fn api_usage_command_is_removed_and_secrets_filters_remain_available() {
+    let removed = Command::new(bin())
+        .args(["show", "api-usage", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        !removed.status.success(),
+        "removed command must not remain as an alias"
+    );
+    assert!(String::from_utf8_lossy(&removed.stderr).contains("unrecognized subcommand"));
+    let help = Command::new(bin())
+        .args(["show", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    assert!(!String::from_utf8_lossy(&help.stdout).contains("api-usage"));
+    let secrets = Command::new(bin())
+        .args(["show", "secrets", "--help"])
+        .output()
+        .unwrap();
+    assert!(secrets.status.success());
+    let text = String::from_utf8(secrets.stdout).unwrap();
+    assert!(text.contains("--service-account"));
+    assert!(text.contains("--token"));
+}

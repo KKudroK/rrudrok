@@ -1,3 +1,5 @@
+pub mod api_usage;
+
 pub mod capture;
 pub mod control_protocol;
 pub mod control_socket;

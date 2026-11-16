@@ -383,6 +383,44 @@ pub fn analyze_go_with_progress(
         });
     }
 
+    for (idx, request) in go_recovery.api_requests.iter().enumerate() {
+        let mut payload = request.clone();
+        for evidence in ["/evidence", "/response/evidence"] {
+            if let Some(items) = payload.pointer_mut(evidence).and_then(|v| v.as_array_mut()) {
+                for item in items {
+                    item["input_id"] = serde_json::json!(core_input_id);
+                }
+            }
+        }
+        records.push(EvidenceRecordItem {
+            record_id: format!("{prefix}:api_request:{idx}"),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.clone(),
+            kind: "go_api_request".to_string(),
+            detail_file: None,
+            json_pointer: None,
+            payload,
+        });
+    }
+
+    for (idx, token) in go_recovery.api_tokens.iter().enumerate() {
+        let mut payload = token.clone();
+        if let Some(items) = payload.get_mut("evidence").and_then(|v| v.as_array_mut()) {
+            for item in items {
+                item["input_id"] = serde_json::json!(core_input_id);
+            }
+        }
+        records.push(EvidenceRecordItem {
+            record_id: format!("{prefix}:api_token:{idx}"),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.clone(),
+            kind: "go_api_token".to_string(),
+            detail_file: None,
+            json_pointer: None,
+            payload,
+        });
+    }
+
     for (idx, cri) in go_recovery.cri_objects.iter().enumerate() {
         records.push(EvidenceRecordItem {
             record_id: format!("{prefix}:cri_object:{idx}"),

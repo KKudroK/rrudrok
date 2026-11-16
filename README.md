@@ -68,6 +68,21 @@ rrudrok inspect <태스크 또는 호스트 접근 ID>
 
 태스크별 namespace와 자격 정보를 호스트 기준과 비교하고, mount/dentry 관계와 보유 FD로 호스트 자원 연결을 복원합니다. 자원 노출, FD 보유, 완료된 I/O를 구분합니다. [로직과 검증 범위](docs/ISOLATION_HOST_ACCESS.md)를 참고하세요. `inspect`와 `show cases`는 기존 사용법을 위한 호환 명령으로 유지합니다.
 
+## ServiceAccount 토큰 API 요청 분석
+
+```sh
+rrudrok show secrets --pod namespace/pod --kind k8s_sa_jwt --detail
+rrudrok show secrets --service-account namespace/name --detail
+rrudrok show secrets --token <토큰 ID> --detail
+rrudrok show pod namespace/pod --section api
+rrudrok inspect <요청 또는 토큰 ID>
+```
+
+SA 토큰의 식별·발견 위치·소유 UID 불일치는 기존 자격 증명 분석과 공통으로 처리한다. `show secrets --detail`은 같은 `api:token:<SHA-256>` ID에 요청·응답 관계를 연결해 보여준다. `--service-account`와 `--token`으로 좁혀 볼 수 있다. 경계가 불명확한 JWT 조각은 별도 후보로 남긴다.
+
+
+토큰의 발견 위치와 완전한 Authorization 헤더를 연결하고, Go 응답의 요청 참조에서 HTTP 상태를 복원합니다. 토큰 보유와 요청·응답 관찰을 구분합니다. [분석 로직과 실제 K8s 실험](docs/API_USAGE.md)을 참고하세요.
+
 ## Analysis capabilities
 
 - **Typed Go HTTP/1 server requests (`show requests`)**: Shows current and retained request objects, unique active-stack goroutine references, endpoint-checked kernel FDs and uniquely owned reverse-socket peer Pods. TLS, HTTP/2 and client request ownership remain unresolved.
@@ -76,15 +91,15 @@ rrudrok inspect <태스크 또는 호스트 접근 ID>
 - **Plaintext HTTP, TLS ClientHello & CRI wire session recovery (`show sessions`)**: Extracts HTTP/1 request/response lines, TLS ClientHello SNI/ALPN metadata, CRI `RuntimeService`/`ImageService` gRPC-HTTP/2 wire frames (`ExecSync`, `Exec`, `Attach`), hosts, socket FD peer metadata, and correlation tokens directly from heap/RW buffers and socket queues.
 - **File/memory findings, runtime sockets & identity checks (`show drift`)**: Surfaces `/memfd:...` fileless executables (`memfd_fileless`), `containerd-shim` child identity mismatches (`identity_mismatch` where `comm`/`cmdline` diverge from `exe`), exposed host runtime/kubelet socket mounts (`host_socket_mount`, recognizing containerd/CRI and k3s tmpfs paths while suppressing own-Pod kubelet mounts), anonymous executable VMAs (`modified_exec_vma`), `unlinked_artifact`, and `writable_container_artifact` entries. Export captured page-cache bytes with `--file-id <ID> --save-to <DIR>`; missing ranges remain explicit and are never zero-filled. Change since startup requires separate baseline evidence.
 - **Pod replica baseline comparison (`show diff`)**: Automatically compares Pod replicas sharing a derived workload stem against the cleanest baseline peer (`show diff`), or compares two explicit Pods (`show diff <BASELINE_POD> <TARGET_POD>`), across processes, drift findings, network endpoints, secrets, and Go runtime object fields.
-- **15-section Pod Case Dossier (`show pod <POD>`)**: Unifies sections `[01]`–`[15]` (`boundary`, `slab`, `tree`, `tty`, `runtime`, `net`, `vfs`, `gaps`, `chains`, `secrets`, `sessions`, `drift`, `control`, `share-host`, `host-access`) alongside 4-state pod lifecycle classification (`SANDBOX_ALIVE`, `OOM_KILL_CANDIDATE`, `RESTART_STAGED`, `POLICY_BOUNDARY_ONLY`).
-- **Go / Native / Rust runtime analysis & Schema compatibility**: Decodes Go `1.26`/`1.27` (`go_value`, `goroutines`) and Native/Rust (`C`/`C++`/`Rust`/`Tokio`: `rust_vec`, `rust_string`, `rust_hashmap`, `rust_tokio_task`, `rust_box_dyn`, `rust_arc_dyn`, `rust_ref_dyn`, `cpp_object_candidate`, `heap_block`), categorizes heap objects (`--category tls|crypto|http|config|...`), filters runtime stdlib boilerplate by default (`show objects --all` to inspect all), gates unsupported heap layouts (e.g., `CPython`, `Go 1.22`) explicitly as `unsupported`, and writes `Schema v6` SQLite + JSONL packs while preserving read-only `Schema v2`/`v4`/`v5` compatibility.
+- **16-section Pod Case Dossier (`show pod <POD>`)**: Unifies sections `[01]`–`[16]` (`boundary`, `slab`, `tree`, `tty`, `runtime`, `net`, `vfs`, `gaps`, `chains`, `secrets`, `sessions`, `drift`, `control`, `share-host`, `host-access`, `api`) alongside 4-state pod lifecycle classification (`SANDBOX_ALIVE`, `OOM_KILL_CANDIDATE`, `RESTART_STAGED`, `POLICY_BOUNDARY_ONLY`).
+- **Go / Native / Rust runtime analysis & Schema compatibility**: Decodes Go `1.26`/`1.27` (`go_value`, `goroutines`) and Native/Rust (`C`/`C++`/`Rust`/`Tokio`: `rust_vec`, `rust_string`, `rust_hashmap`, `rust_tokio_task`, `rust_box_dyn`, `rust_arc_dyn`, `rust_ref_dyn`, `cpp_object_candidate`, `heap_block`), categorizes heap objects (`--category tls|crypto|http|config|...`), filters runtime stdlib boilerplate by default (`show objects --all` to inspect all), gates unsupported heap layouts (e.g., `CPython`, `Go 1.22`) explicitly as `unsupported`, and writes `Schema v7` SQLite + JSONL packs while preserving read-only `Schema v2`/`v4`/`v5`/`v6` compatibility.
 
 ## Workspace Structure
 
 - `crates/rrudrok-core`: Dump ingestion (`LiME`, ELF cores, manifests), strict Kubernetes Pod UUID parsing, shared models for Schema v2/v4/v5 and control sockets
 - `crates/rrudrok-kernel`: Linux kernel `ISF` parsing, socket/`conntrack`/TCP sequence, `dcache`/page cache, `PTY/TTY`, `SLAB` dead-task & `VFS` residual extraction
 - `crates/rrudrok-runtime`: `Go` (`1.26`/`1.27`), `Native` (`C`/`C++`/`Rust`/`Tokio`) object & unwind recovery, boundary pseudocode lifting, and RW core credential/session scanning
-- `crates/rrudrok-storage`: `Schema v6` SQLite writer/reader (`Schema v2`/`v4`/`v5` read-only compatible), cluster merger, `cross_layer` chains, secret `lineage`, `drift` builder, and page-cache extraction (`--save-to`)
+- `crates/rrudrok-storage`: `Schema v7` SQLite writer/reader (`Schema v2`/`v4`/`v5`/`v6` read-only compatible), cluster merger, `cross_layer` chains, secret `lineage`, `drift` builder, and page-cache extraction (`--save-to`)
 - `crates/rrudrok-cli`: CLI (`init`, `analyze`, `use`, `show`, `read-memory`) and terminal/JSON renderers
 
 ## Build & Test
