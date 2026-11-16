@@ -41,6 +41,12 @@ rrudrok inspect <연결 또는 호출 ID>
 
 KernelDump의 UNIX peer·FD 보유자·원본 수신 큐를 연결하고, 남아 있는 HTTP/2 gRPC CRI 요청·응답을 복원합니다. RPC 상태와 명령 종료 코드를 분리하며 공유 FD·누락 바이트·HPACK 문맥 유실은 불확실성으로 표시합니다. 사용자 소켓 경로는 `analyze --control-socket-path <PATH>`로 추가합니다. [로직·지원 범위·실제 K3s 검증](docs/CONTROL_SOCKETS.md)을 참고하세요.
 
+## 분석 대상 필터
+
+`--target-id`에는 분석 결과에 저장된 PodDump 대상 ID(일반적으로 `PID:시작시각 ticks`)를 사용합니다. 여러 노드의 ID가 같으면 `--node` 또는 노드 접두사가 포함된 ID로 구분합니다. 커널 FD·호스트 자원은 같은 노드와 수집·부팅 범위에 연결된 프로세스만 선택하며, 컨테이너 ID나 ID 마지막 숫자로 대체 매칭하지 않습니다. PodDump 수집 여부와 관계없이 호스트 PID로 조회하려면 `--pid`를 사용합니다.
+
+대상 ID와 세대 정보를 보존하지 않은 일반 자격 증명 위치는 `--target-id` 결과에서 제외하며, 필터를 생략하면 기존대로 조회됩니다.
+
 ## Analysis capabilities
 
 - **Cross-layer semantic evidence chains (`show chains`)**: Connects runtime state, open FDs, Linux `conntrack` DNAT (`Service VIP -> backend Pod IP`), 32-bit TCP sequence verification (`tcp_seq_check`), dead/terminated peer RAM hints, and shared correlation IDs across single-node and multi-node clusters.

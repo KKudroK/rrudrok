@@ -222,6 +222,7 @@ fn read_rows<T: DeserializeOwned>(reader: &AnalysisReader, table: &str) -> Resul
 }
 impl AnalysisReader {
     pub fn control_sockets(&self, filter: &QueryFilter) -> Result<ControlSocketView> {
+        let target = self.resolve_target_filter(filter)?;
         if !self.caps.has_table("control_socket_connections") {
             return Ok(ControlSocketView {
                 feature_status: "unavailable".into(),
@@ -235,9 +236,9 @@ impl AnalysisReader {
             filter.node.as_ref().is_none_or(|n| n == &c.scope.node_name)
                 && c.holders.iter().any(|h| {
                     filter.pid.is_none_or(|p| p == h.host_pid)
-                        && filter.target_id.as_ref().is_none_or(|p| {
-                            p == &h.process_key || Some(p) == h.container_id.as_ref()
-                        })
+                        && target
+                            .as_ref()
+                            .is_none_or(|t| t.matches_process(&c.scope, &h.process_key))
                         && filter.pod.as_ref().is_none_or(|p| {
                             Some(p) == h.pod_uid.as_ref()
                                 || Some(p) == h.pod_name.as_ref()
