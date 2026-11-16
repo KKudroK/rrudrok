@@ -172,4 +172,5 @@ With full `v0.3.0` cross-layer chain, secret lineage, session buffer, and drift 
 
 - Multi-node kernel dumps are collected sequentially per node (`KERN_BOOT_NS` capture windows differ across nodes) rather than as an atomic cluster freeze.
 - Network flow correlation and shared string sightings report observed communication or memory co-occurrence; they do not by themselves prove compromise propagation, and `NO_CROSS_LINK` denotes no observed link within the captured scope rather than proven benignity.
+- Automatic Go `crypto/tls` (Go `1.26`/`1.27`, `AES-128/256-GCM` & `ChaCha20-Poly1305`) decryption operates best-effort on unread ciphertext remaining in kernel socket queues (`go_tls_decrypted_skb` / `go_tls_decrypted_peer_skb`) or `tls.Conn.rawInput` (`go_tls_decrypted_raw_input`) at capture time, emitting plaintext only when the 128-bit AEAD authentication tag verifies. Already-drained/overwritten packets are not recoverable from RAM alone.
 - For complete scenario walkthroughs and CLI examples, see [docs/SCENARIO_ANALYSIS.md](docs/SCENARIO_ANALYSIS.md).

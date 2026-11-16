@@ -69,7 +69,7 @@
 | `show drift [SELECTOR]` | 파일리스 실행(`memfd_fileless`), 프로세스 정체성 불일치(`identity_mismatch`), 호스트 런타임 소켓 마운트(`host_socket_mount`), 실행 메모리 이상(`modified_exec_vma`) 조회 및 파일 추출 | `--kind <KIND>`, `--file-id <ID>`, `--save-to <DIR>`, `--max-bytes <N>`, `--kernel-dump <DIR>` |
 | `show secrets [QUERY]` | 복구된 Kubernetes ServiceAccount JWT와 환경변수·힙 비밀정보 계보, 소유 파드와 실제 보유 파드 비교(별칭 `lineage`) | `--kind <k8s_sa_jwt\|env_secret\|runtime_credential>`, `--mismatch-only` |
 | `show chains [QUERY]` | CRI 실행(`cri_exec_chain`), 사이드카 루프백·유닉스 소켓(`intra_pod_loopback`, `intra_pod_unix`), 호스트 SNAT 외부 통신(`conntrack_snat_egress`), TLS SNI(`tls_egress_chain`), 토큰 불일치(`credential_pod_mismatch`) 등 교차 계층 연쇄 근거(별칭 `chain`) | `--kind <KIND>`, `--scope <single_node\|intra_node\|cross_node\|cluster>` |
-| `show sessions [QUERY]` | 메모리·소켓 버퍼에서 복구한 평문 HTTP, TLS ClientHello, CRI gRPC/HTTP2 세션 조각 | `--protocol <http\|tls\|cri_grpc\|http2>`, `--source <SOURCE>` |
+| `show sessions [QUERY]` | 메모리·소켓 버퍼에서 복구한 평문 HTTP, 복호화 검증된 Go TLS 세션, CRI gRPC/HTTP2 세션 조각 | `--protocol <http\|tls\|cri_grpc\|http2>`, `--source <SOURCE>` |
 | `show requests [QUERY]` | 타입이 확인된 Go HTTP/1 서버 요청 객체와 활성 고루틴 스택, 커널 소켓 FD, 상대 파드 연결 | - |
 | `show timeline [QUERY]` | 노드 부팅 기준 시각(`KERN_BOOT_NS`), 수집 시각, 시각 미상 잔존물(`UNKNOWN_TIME`)을 분리한 시간순 이벤트 표 | `--kind <sandbox\|process\|shim_exec\|exited\|printk\|capture\|residual>` |
 
@@ -96,7 +96,7 @@
 
 | 런타임 | 현재 지원 수준 | `show requests` 수준 연결 가능 여부와 이유 |
 |---|---|---|
-| **Go (`1.26` / `1.27`)** | `requests`, `objects`, `goroutines`, `sessions`, `code` 전용 지원 (`1.22` 등 미지원 버전은 명시적으로 `unsupported` 처리) | **지원됨**. Go 실행 파일은 심볼을 제거(`strip`)해도 가비지 컬렉션과 리플렉션을 위해 구조체 필드 이름·오프셋(`abi.Type`)과 고루틴 스택 경계(`[sp, hi)`)를 읽기 전용 영역에 남긴다. 따라서 현재 처리 중인 `http.response.req == conn.curReq` 관계, 고루틴 스택 참조, `netFD`의 소켓 번호를 정확히 검증할 수 있다. |
+| **Go (`1.26` / `1.27`)** | `requests`, `objects`, `goroutines`, `sessions`(자동 TLS 복호화 포함), `code` 전용 지원 (`1.22` 등 미지원 버전은 명시적으로 `unsupported` 처리) | **지원됨**. Go 실행 파일은 심볼을 제거(`strip`)해도 가비지 컬렉션과 리플렉션을 위해 구조체 필드 이름·오프셋(`abi.Type`)과 고루틴 스택 경계(`[sp, hi)`)를 읽기 전용 영역에 남긴다. 따라서 현재 처리 중인 `http.response.req == conn.curReq` 관계, 고루틴 스택 참조, `netFD`의 소켓 번호를 정확히 검증할 수 있다. 또한 `crypto/tls.Conn`(`in`/`out` `halfConn`의 AES-128/256-GCM·ChaCha20-Poly1305 키·논스·`seq`와 `rawInput`/`input`)을 복구해 커널 소켓 큐(`sk_receive_queue`/`sk_write_queue`) 또는 `rawInput`에 남아 있는 미처리 암호문을 best-effort로 복호화하고, 128비트 AEAD 인증 태그가 검증된 평문만 `show sessions --protocol tls`에 표시한다(수집 시점 전에 이미 읽어 덮어써진 패킷은 복구할 수 없다). |
 | **Rust / Tokio, C / C++** | `objects`(`String`, `Vec`, `HashMap`, `Tokio` 태스크 상태, C++ vtable 객체), `code`, `sessions`(커널 소켓 큐 바이트 대조 포함) 지원 | **배포용 스트립 바이너리에서는 타입 기반 `requests` 불가**. C/C++와 `#[repr(Rust)]` 구조체는 컴파일러가 필드 순서를 재배치하고 제네릭·비동기 상태 기계를 단형화(monomorphization)하며, 디버그 심볼(`DWARF`)이 없으면 메모리에 필드 오프셋 표가 남지 않는다. 대신 평문/프로토콜 버퍼와 소유 소켓 큐 일치는 `show sessions`에서 확인한다. |
 | **CPython, Node.js(V8), JVM** | 런타임 식별 후 전용 힙 해석은 `unsupported`로 구분 (프로세스·커널·`sessions`·`secrets` 원문 검사는 동작) | **전용 VM 디코더 추가 시 확장 가능**. 가상머신 기반 런타임은 디버그 심볼이 없어도 힙 안에 타입·클래스 기술자(`PyTypeObject`, V8 `Map`, JVM `Klass`)와 프레임 스택을 유지하므로, 버전별 VM 구조체 해석기를 구현하면 Go처럼 요청 객체→실행 프레임→FD 연결을 확장할 수 있다. |
 
