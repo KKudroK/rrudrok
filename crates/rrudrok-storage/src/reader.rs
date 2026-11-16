@@ -427,9 +427,11 @@ pub struct SlabDeadTaskView {
     pub node_name: String,
     pub task_address: String,
     pub host_pid: Option<i64>,
+    pub host_tgid: Option<i64>,
     pub comm: Option<String>,
     pub state: Option<String>,
     pub exit_code: Option<i64>,
+    pub start_boottime_ns: Option<i64>,
     pub pod_uid: Option<String>,
     pub pod_name: Option<String>,
     pub cgroup_path: Option<String>,
@@ -1782,25 +1784,7 @@ impl AnalysisReader {
         Ok(slice_vec(out, filter))
     }
 
-    pub fn process_detail(&self, selector: &str) -> Result<ProcessDetailView> {
-        let all_procs = self.processes(&QueryFilter {
-            all: true,
-            ..Default::default()
-        })?;
-        let sel_pid = selector.parse::<i64>().ok();
-        let sel_lower = selector.to_ascii_lowercase();
-        let process = all_procs
-            .into_iter()
-            .find(|p| {
-                p.process_key == selector
-                    || p.target_id.as_deref() == Some(selector)
-                    || sel_pid == Some(p.host_pid)
-                    || p.comm.to_ascii_lowercase() == sel_lower
-            })
-            .with_context(|| format!("No process found matching '{selector}'"))?;
-
-        // Look up identity record payload in `record_refs`
-        let mut identity_record = None;
+    fn lookup_process_identity(&self, process: &ProcessView) -> Option<Value> {
         let find_identity = |conn: &Connection,
                              caps: &DbCapabilities,
                              dir: &Path,
@@ -1811,12 +1795,12 @@ impl AnalysisReader {
             }
             let rid = format!("kernel:proc:{key_pat}:identity");
             if let Ok((path, off, len)) = conn.query_row(
-                "SELECT path, byte_offset, byte_length FROM record_refs WHERE record_id = ?1 LIMIT 1",
-                params![rid],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
-            ) {
-                return read_record_at(dir, &path, Some(off), Some(len));
-            }
+                    "SELECT path, byte_offset, byte_length FROM record_refs WHERE record_id = ?1 LIMIT 1",
+                    params![rid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+                ) {
+                    return read_record_at(dir, &path, Some(off), Some(len));
+                }
             None
         };
 
@@ -1837,12 +1821,31 @@ impl AnalysisReader {
             .iter()
             .find(|s| s.node_name == process.node_name)
         {
-            identity_record = find_identity(&sub.conn, &sub.caps, &sub.dir, bare_pkey);
+            if let Some(rec) = find_identity(&sub.conn, &sub.caps, &sub.dir, bare_pkey) {
+                return Some(rec);
+            }
         }
-        if identity_record.is_none() {
-            identity_record =
-                find_identity(&self.conn, &self.caps, &self.out_dir, &process.process_key);
-        }
+        find_identity(&self.conn, &self.caps, &self.out_dir, &process.process_key)
+    }
+
+    pub fn process_detail(&self, selector: &str) -> Result<ProcessDetailView> {
+        let all_procs = self.processes(&QueryFilter {
+            all: true,
+            ..Default::default()
+        })?;
+        let sel_pid = selector.parse::<i64>().ok();
+        let sel_lower = selector.to_ascii_lowercase();
+        let process = all_procs
+            .into_iter()
+            .find(|p| {
+                p.process_key == selector
+                    || p.target_id.as_deref() == Some(selector)
+                    || sel_pid == Some(p.host_pid)
+                    || p.comm.to_ascii_lowercase() == sel_lower
+            })
+            .with_context(|| format!("No process found matching '{selector}'"))?;
+
+        let identity_record = self.lookup_process_identity(&process);
 
         let mut sections = Vec::new();
         if self.caps.has_table("process_sections") {
@@ -2460,22 +2463,35 @@ impl AnalysisReader {
                 }
             }
             if caps.has_table("slab_dead_tasks") {
-                let mut s = conn.prepare(
-                    "SELECT task_address, host_pid, comm, state, exit_code, pod_uid, pod_name, cgroup_path, COALESCE(spoofed_kthread, 0) FROM slab_dead_tasks",
-                )?;
+                let tgid_expr = if caps.has_col("slab_dead_tasks", "host_tgid") {
+                    "host_tgid"
+                } else {
+                    "NULL"
+                };
+                let start_expr = if caps.has_col("slab_dead_tasks", "start_boottime_ns") {
+                    "start_boottime_ns"
+                } else {
+                    "NULL"
+                };
+                let sql = format!(
+                    "SELECT task_address, host_pid, {tgid_expr}, comm, state, exit_code, {start_expr}, pod_uid, pod_name, cgroup_path, COALESCE(spoofed_kthread, 0) FROM slab_dead_tasks"
+                );
+                let mut s = conn.prepare(&sql)?;
                 let mut rows = s.query([])?;
                 while let Some(r) = rows.next()? {
                     dead_tasks.push(SlabDeadTaskView {
                         node_name: node_name.to_string(),
                         task_address: r.get(0)?,
                         host_pid: r.get(1)?,
-                        comm: r.get::<_, Option<String>>(2)?.map(|c| safe_text(&c)),
-                        state: r.get(3)?,
-                        exit_code: r.get(4)?,
-                        pod_uid: r.get(5)?,
-                        pod_name: r.get(6)?,
-                        cgroup_path: r.get::<_, Option<String>>(7)?.map(|c| safe_text(&c)),
-                        spoofed_kthread: r.get(8)?,
+                        host_tgid: r.get(2)?,
+                        comm: r.get::<_, Option<String>>(3)?.map(|c| safe_text(&c)),
+                        state: r.get(4)?,
+                        exit_code: r.get(5)?,
+                        start_boottime_ns: r.get(6)?,
+                        pod_uid: r.get(7)?,
+                        pod_name: r.get(8)?,
+                        cgroup_path: r.get::<_, Option<String>>(9)?.map(|c| safe_text(&c)),
+                        spoofed_kthread: r.get(10)?,
                     });
                 }
             }
@@ -3738,6 +3754,42 @@ impl AnalysisReader {
                 });
             }
         }
+        let all_node_procs = self.processes(&QueryFilter {
+            all: true,
+            node: filter.node.clone(),
+            ..Default::default()
+        })?;
+        let mut sandbox_start_ns: HashMap<(String, String), i64> = HashMap::new();
+        let mut min_core_start_ns: HashMap<String, i64> = HashMap::new();
+        let mut live_comm_by_pid: HashMap<(String, i64), String> = HashMap::new();
+        for p in &all_node_procs {
+            live_comm_by_pid.insert((p.node_name.clone(), p.host_pid), p.comm.clone());
+            if let Some(ticks) = p.starttime_ticks.filter(|t| *t > 0) {
+                if let Some(ns) = ticks.checked_mul(10_000_000) {
+                    if p.target_id.is_some() {
+                        min_core_start_ns
+                            .entry(p.node_name.clone())
+                            .and_modify(|cur| *cur = (*cur).min(ns))
+                            .or_insert(ns);
+                    }
+                    if let Some(ref uid) = p.pod_uid {
+                        let key = (p.node_name.clone(), uid.clone());
+                        if p.comm.eq_ignore_ascii_case("pause") {
+                            sandbox_start_ns
+                                .entry(key)
+                                .and_modify(|cur| *cur = (*cur).min(ns))
+                                .or_insert(ns);
+                        } else {
+                            sandbox_start_ns.entry(key).or_insert(ns);
+                        }
+                    }
+                }
+            }
+        }
+
+        type ThreadGroupKey = (String, Option<String>, Option<String>, i64, String);
+        let mut exited_thread_groups: BTreeMap<ThreadGroupKey, (i64, usize)> = BTreeMap::new();
+
         for dt in self
             .slab(&QueryFilter {
                 all: true,
@@ -3746,10 +3798,10 @@ impl AnalysisReader {
             })?
             .dead_tasks
         {
-            if !filter.all && filter.pid.is_none() && dt.pod_uid.is_none() {
-                continue;
-            }
-            if filter.pid.is_some_and(|pid| dt.host_pid != Some(pid)) {
+            if filter
+                .pid
+                .is_some_and(|pid| dt.host_pid != Some(pid) && dt.host_tgid != Some(pid))
+            {
                 continue;
             }
             if filter.pod.as_ref().is_some_and(|q| {
@@ -3758,26 +3810,117 @@ impl AnalysisReader {
             }) {
                 continue;
             }
+            let is_thread = match (dt.host_pid, dt.host_tgid) {
+                (Some(pid), Some(tgid)) => pid != tgid,
+                _ => false,
+            };
+            if let Some(ns) = dt.start_boottime_ns.filter(|v| *v > 0) {
+                if is_thread {
+                    let tgid = dt.host_tgid.unwrap_or(-1);
+                    let comm = dt.comm.clone().unwrap_or_else(|| "-".into());
+                    let key = (
+                        dt.node_name.clone(),
+                        dt.pod_uid.clone(),
+                        dt.pod_name.clone(),
+                        tgid,
+                        comm,
+                    );
+                    let entry = exited_thread_groups.entry(key).or_insert((ns, 0));
+                    entry.0 = entry.0.min(ns);
+                    entry.1 += 1;
+                } else {
+                    let in_active_window = min_core_start_ns
+                        .get(&dt.node_name)
+                        .is_some_and(|min_ns| ns >= *min_ns);
+                    if !filter.all
+                        && filter.pid.is_none()
+                        && filter.pod.is_none()
+                        && dt.pod_uid.is_none()
+                        && !in_active_window
+                    {
+                        continue;
+                    }
+                    entries.push(TimelineEntry {
+                        clock_domain: "KERN_BOOT_NS".to_string(),
+                        timestamp_raw: ns.to_string(),
+                        timestamp_display: format!("+{:.3}s", ns as f64 / 1e9),
+                        node_name: dt.node_name,
+                        kind: "exited_proc_start".to_string(),
+                        summary: format!(
+                            "pid={} comm={} exit={} pod={} (exited before capture)",
+                            dt.host_pid.unwrap_or(-1),
+                            dt.comm.as_deref().unwrap_or("-"),
+                            dt.exit_code.unwrap_or(-1),
+                            dt.pod_name
+                                .as_deref()
+                                .or(dt.pod_uid.as_deref())
+                                .unwrap_or("host"),
+                        ),
+                        time_basis:
+                            "task_struct.start_boottime from SLAB residual; exit time unknown"
+                                .into(),
+                    });
+                }
+            } else {
+                if is_thread && !filter.all && filter.pid.is_none() {
+                    continue;
+                }
+                if !filter.all && filter.pid.is_none() && dt.pod_uid.is_none() {
+                    continue;
+                }
+                entries.push(TimelineEntry {
+                    clock_domain: "UNKNOWN_TIME".to_string(),
+                    timestamp_raw: String::new(),
+                    timestamp_display: "exit time unknown".to_string(),
+                    node_name: dt.node_name,
+                    kind: "slab_dead_task".to_string(),
+                    summary: format!(
+                        "pid={} comm={} exit={} pod={} task={}",
+                        dt.host_pid.unwrap_or(-1),
+                        dt.comm.as_deref().unwrap_or("-"),
+                        dt.exit_code.unwrap_or(-1),
+                        dt.pod_name
+                            .as_deref()
+                            .or(dt.pod_uid.as_deref())
+                            .unwrap_or("unresolved"),
+                        dt.task_address,
+                    ),
+                    time_basis: "SLAB residual observed in capture; not an exit timestamp".into(),
+                });
+            }
+        }
+
+        for ((node_name, pod_uid, pod_name, tgid, comm), (min_ns, count)) in exited_thread_groups {
+            let leader_comm = live_comm_by_pid.get(&(node_name.clone(), tgid));
+            let comm_diverges_or_leader_exited = leader_comm.is_none_or(|lc| lc != &comm);
+            let show_by_default = pod_uid.is_some() && comm_diverges_or_leader_exited;
+            if !filter.all && filter.pid.is_none() && !show_by_default {
+                continue;
+            }
+            let leader_note = match leader_comm {
+                Some(lc) if lc != &comm => format!(" [live leader comm={lc}]"),
+                None => " [leader exited]".to_string(),
+                _ => String::new(),
+            };
             entries.push(TimelineEntry {
-                clock_domain: "UNKNOWN_TIME".to_string(),
-                timestamp_raw: String::new(),
-                timestamp_display: "exit time unknown".to_string(),
-                node_name: dt.node_name,
-                kind: "slab_dead_task".to_string(),
+                clock_domain: "KERN_BOOT_NS".to_string(),
+                timestamp_raw: min_ns.to_string(),
+                timestamp_display: format!("+{:.3}s", min_ns as f64 / 1e9),
+                node_name,
+                kind: "exited_threads_start".to_string(),
                 summary: format!(
-                    "pid={} comm={} exit={} pod={} task={}",
-                    dt.host_pid.unwrap_or(-1),
-                    dt.comm.as_deref().unwrap_or("-"),
-                    dt.exit_code.unwrap_or(-1),
-                    dt.pod_name
-                        .as_deref()
-                        .or(dt.pod_uid.as_deref())
-                        .unwrap_or("unresolved"),
-                    dt.task_address,
+                    "pod={} tgid={} comm={} ({} threads, exited before capture){}",
+                    pod_name.as_deref().or(pod_uid.as_deref()).unwrap_or("host"),
+                    tgid,
+                    comm,
+                    count,
+                    leader_note,
                 ),
-                time_basis: "SLAB residual observed in capture; not an exit timestamp".into(),
+                time_basis: "earliest thread start_boottime from SLAB residual; exit time unknown"
+                    .into(),
             });
         }
+
         for pk in self.printk(&QueryFilter {
             all: true,
             node: filter.node.clone(),
@@ -3787,17 +3930,18 @@ impl AnalysisReader {
             if filter.pod.is_some() || filter.pid.is_some() {
                 continue;
             }
-            if low.contains("killed")
+            let is_alert = low.contains("killed")
                 || low.contains("oom")
                 || low.contains("taint")
-                || low.contains("segfault")
-            {
+                || low.contains("segfault");
+            let is_cni_fwd = low.contains("entered forwarding state");
+            if is_alert || is_cni_fwd {
                 entries.push(TimelineEntry {
                     clock_domain: "KERN_BOOT_NS".to_string(),
                     timestamp_raw: pk.ts_nsec,
                     timestamp_display: pk.ts_seconds,
                     node_name: pk.node_name,
-                    kind: "printk".to_string(),
+                    kind: if is_cni_fwd { "printk_net" } else { "printk" }.to_string(),
                     summary: pk.message,
                     time_basis: "kernel printk timestamp; compare within this node".into(),
                 });
@@ -3810,30 +3954,79 @@ impl AnalysisReader {
             pid: filter.pid,
             ..Default::default()
         })? {
-            if p.target_id.is_none() && filter.pid.is_none() && filter.pod.is_none() {
+            let id_rec = if p.pod_uid.is_some() || p.target_id.is_some() {
+                self.lookup_process_identity(&p)
+            } else {
+                None
+            };
+            let is_shim_exec = id_rec
+                .as_ref()
+                .and_then(|v| v.get("is_shim_exec_child"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let exe_unlinked = id_rec
+                .as_ref()
+                .and_then(|v| v.get("exe_unlinked"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let spoofed_comm = id_rec
+                .as_ref()
+                .and_then(|v| v.get("spoofed_comm"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let exe_path = id_rec
+                .as_ref()
+                .and_then(|v| v.get("exe_path"))
+                .and_then(Value::as_str);
+
+            let notable_pod_proc =
+                p.pod_uid.is_some() && (is_shim_exec || exe_unlinked || spoofed_comm);
+            if p.target_id.is_none()
+                && !notable_pod_proc
+                && filter.pid.is_none()
+                && filter.pod.is_none()
+            {
                 continue;
             }
             if let Some(ticks) = p.starttime_ticks.filter(|t| *t > 0) {
                 if let Some(ns) = ticks.checked_mul(10_000_000) {
+                    let is_sandbox = p.pod_uid.is_some() && p.comm.eq_ignore_ascii_case("pause");
+                    let kind = if is_sandbox {
+                        "sandbox_start"
+                    } else if is_shim_exec {
+                        "shim_exec_start"
+                    } else {
+                        "process_start"
+                    };
+                    let delta_note = p
+                        .pod_uid
+                        .as_ref()
+                        .and_then(|uid| sandbox_start_ns.get(&(p.node_name.clone(), uid.clone())))
+                        .filter(|&&sb_ns| !is_sandbox && ns > sb_ns)
+                        .map(|&sb_ns| {
+                            format!(" (+{:.2}s after sandbox)", (ns - sb_ns) as f64 / 1e9)
+                        })
+                        .unwrap_or_default();
+                    let exe_note = match exe_path {
+                        Some(ep) if is_shim_exec || exe_unlinked => format!(" exe={ep}"),
+                        _ => String::new(),
+                    };
                     entries.push(TimelineEntry {
                         clock_domain: "KERN_BOOT_NS".into(),
                         timestamp_raw: ns.to_string(),
                         timestamp_display: format!("+{:.3}s", ns as f64 / 1e9),
                         node_name: p.node_name,
-                        kind: "process_start".into(),
+                        kind: kind.into(),
                         summary: format!(
-                            "pid={} {} pod={} source={}",
-                            p.host_pid,
-                            p.comm,
+                            "pod={} pid={} {}{}{}",
                             p.pod_name
                                 .as_deref()
                                 .or(p.pod_uid.as_deref())
                                 .unwrap_or("unresolved"),
-                            if p.target_id.is_some() {
-                                "Core target"
-                            } else {
-                                "kernel only"
-                            }
+                            p.host_pid,
+                            p.comm,
+                            delta_note,
+                            exe_note,
                         ),
                         time_basis:
                             "start_boottime converted from stored 100 Hz ticks; 10 ms precision"
@@ -3857,6 +4050,10 @@ impl AnalysisReader {
                     summary:format!("{} uid={} state={} dead_tasks={} confidence={}",pod.pod_name.as_deref().unwrap_or("unnamed Pod"),pod.pod_uid,pod.state,pod.dead_slab_count,pod.confidence),
                     time_basis:"Pod identity reconstructed from residual evidence; not an observed deletion event".into() });
             }
+        }
+        if let Some(ref kind_f) = filter.kind {
+            let kl = kind_f.to_ascii_lowercase();
+            entries.retain(|e| e.kind.to_ascii_lowercase().contains(&kl));
         }
         if let Some(query) = &filter.query {
             let q = query.to_lowercase();

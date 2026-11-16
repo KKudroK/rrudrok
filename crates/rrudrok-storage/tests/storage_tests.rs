@@ -148,6 +148,32 @@ fn timeline_preserves_numeric_times_and_keeps_dead_task_addresses_undated() {
         })
         .unwrap()
         .is_empty());
+
+    // SLAB dead process & diverged thread start_boottime_ns appear in KERN_BOOT_NS
+    conn.execute_batch(
+        "INSERT INTO processes(process_key,target_id,host_pid,comm,starttime_ticks,pod_uid,pod_name,match_status,detail_file,json_pointer,node_name)
+         VALUES ('p3174','core3174',3174,'kworker/u4:2',1050,'pod-t','tampered','matched','details.json','/3','node-a');
+         INSERT INTO slab_dead_tasks(node_name,task_address,host_pid,host_tgid,comm,state,exit_code,start_boottime_ns,pod_uid,pod_name)
+         VALUES ('node-a','0xffff888000200000',3203,3203,'crictl','dead',0,10800000000,NULL,NULL),
+                ('node-a','0xffff888000201000',3185,3174,'memfd:stage2','dead',0,10600000000,'pod-t','tampered'),
+                ('node-a','0xffff888000202000',3186,3174,'memfd:stage2','dead',0,10610000000,'pod-t','tampered');",
+    )
+    .unwrap();
+    let exited_rows = reader
+        .timeline(&QueryFilter {
+            kind: Some("exited".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(exited_rows.len(), 2, "{exited_rows:?}");
+    assert_eq!(exited_rows[0].kind, "exited_threads_start");
+    assert_eq!(exited_rows[0].timestamp_raw, "10600000000");
+    assert!(exited_rows[0].summary.contains("2 threads"));
+    assert!(exited_rows[0]
+        .summary
+        .contains("live leader comm=kworker/u4:2"));
+    assert_eq!(exited_rows[1].kind, "exited_proc_start");
+    assert_eq!(exited_rows[1].timestamp_raw, "10800000000");
 }
 
 #[test]

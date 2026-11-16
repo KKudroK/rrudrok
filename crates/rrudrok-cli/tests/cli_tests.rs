@@ -80,7 +80,6 @@ fn cli_help_commands_work_and_read_memory_exposes_length_alias() {
         &["--help"][..],
         &["analyze", "--help"][..],
         &["show", "--help"][..],
-        &["inspect", "--help"][..],
         &["read-memory", "--help"][..],
     ] {
         let out = Command::new(bin()).args(args).output().unwrap();
@@ -91,6 +90,10 @@ fn cli_help_commands_work_and_read_memory_exposes_length_alias() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    let top_help = Command::new(bin()).arg("--help").output().unwrap();
+    let top_text = String::from_utf8_lossy(&top_help.stdout);
+    assert!(!top_text.contains("\n  inspect "));
 
     let rm_help = Command::new(bin())
         .args(["read-memory", "--help"])
@@ -108,7 +111,18 @@ fn cli_help_commands_work_and_read_memory_exposes_length_alias() {
     assert!(show_text.contains("between"));
     assert!(show_text.contains("goroutines"));
     assert!(show_text.contains("timeline"));
-    assert!(show_text.contains("cases"));
+    for removed in [
+        "raw-pointer",
+        "memory-reads",
+        "\n  artifacts ",
+        "\n  diagnostics ",
+        "\n  cases ",
+    ] {
+        assert!(
+            !show_text.contains(removed),
+            "internal/removed command `{removed}` still present in `show --help`:\n{show_text}"
+        );
+    }
 
     let analyze_help = Command::new(bin())
         .args(["analyze", "--help"])
@@ -117,15 +131,13 @@ fn cli_help_commands_work_and_read_memory_exposes_length_alias() {
     let analyze_text = String::from_utf8_lossy(&analyze_help.stdout);
     assert!(analyze_text.contains("--daemon-core"));
 
-    for args in [
-        &["show", "cases", "--help"][..],
-        &["show", "pod", "--help"][..],
-    ] {
-        let out = Command::new(bin()).args(args).output().unwrap();
-        assert!(out.status.success(), "{:?} failed", args);
-        let txt = String::from_utf8_lossy(&out.stdout);
-        assert!(txt.contains("--section"));
-    }
+    let out = Command::new(bin())
+        .args(["show", "pod", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let txt = String::from_utf8_lossy(&out.stdout);
+    assert!(txt.contains("--section"));
 }
 
 #[test]
@@ -218,7 +230,13 @@ fn show_help_lists_v070_diff_and_grouped_views() {
         .expect("run rrudrok show --help");
     assert!(show_help.status.success());
     let help_text = String::from_utf8_lossy(&show_help.stdout);
-    for needle in ["diff", "View Groups:", "requests", "objects", "net"] {
+    for needle in [
+        "diff",
+        "Investigation Stages:",
+        "requests",
+        "objects",
+        "net",
+    ] {
         assert!(
             help_text.contains(needle),
             "expected `{needle}` in `rrudrok show --help`, got:\n{help_text}"
@@ -239,6 +257,7 @@ fn show_help_lists_v070_diff_and_grouped_views() {
             &["--protocol", "--external-only"],
         ),
         (&["show", "objects", "--help"], &["--category"]),
+        (&["show", "timeline", "--help"], &["--kind"]),
     ];
     for (args, expected_flags) in checks {
         let out = Command::new(bin()).args(*args).output().unwrap();

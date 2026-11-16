@@ -1,4 +1,4 @@
-//! Command-line entrypoint for `rrudrok` (`analyze`, `show`, `inspect`, `read-memory`).
+//! Command-line entrypoint for `rrudrok` (`init`, `analyze`, `use`, `show`, `read-memory`).
 
 mod analysis_progress;
 mod progress_view;
@@ -11,13 +11,12 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use read_mem::{execute_read_memory, ReadMemoryArgs};
 use render::{
-    render_artifacts, render_between, render_cases, render_chains, render_cluster_analyze,
-    render_code, render_diagnostics, render_diff, render_drift, render_fds, render_files,
-    render_find, render_goroutines, render_memory_reads, render_net, render_nodes, render_objects,
-    render_pod_case, render_pods, render_printk, render_process_detail, render_processes,
-    render_read_memory, render_requests, render_save_file, render_secrets, render_sessions,
-    render_single_analyze, render_slab, render_summary, render_threads, render_timeline,
-    render_vfs, Colorizer,
+    render_between, render_cases, render_chains, render_cluster_analyze, render_code, render_diff,
+    render_drift, render_fds, render_files, render_find, render_goroutines, render_net,
+    render_nodes, render_objects, render_pod_case, render_pods, render_printk,
+    render_process_detail, render_processes, render_read_memory, render_requests, render_save_file,
+    render_secrets, render_sessions, render_single_analyze, render_slab, render_summary,
+    render_threads, render_timeline, render_vfs, Colorizer,
 };
 use rrudrok_core::capture::DumpCase;
 use rrudrok_core::elf_core::load_pod_manifest_detailed;
@@ -71,10 +70,8 @@ enum Commands {
     Use { path: PathBuf },
     /// Analyze one node or multiple nodes (>=2 --kernel-dump triggers cluster mode)
     Analyze(AnalyzeCmd),
-    /// Inspect stored SQLite analysis outputs (supports Schema v4 and Schema v2)
+    /// Inspect stored analysis findings across 3 investigation stages
     Show(ShowCmd),
-    /// Inspect a specific record_id, blob_id, file_id, pod, process, or code unit
-    Inspect(InspectCmd),
     /// Read physical or virtual memory bytes from LiME kernel dumps or ELF cores
     #[command(name = "read-memory")]
     ReadMemory(ReadMemoryCmd),
@@ -143,7 +140,7 @@ struct AnalyzeCmd {
 
 #[derive(Args)]
 #[command(
-    after_help = "View Groups:\n  Overview & Dossiers : summary, nodes, pods, pod <POD>, cases, between, diff [LEFT] [RIGHT]\n  Cross-Layer Semantic: chains [--kind|--scope], secrets [--kind|--mismatch-only], requests, sessions [--protocol|--source], drift [--kind]\n  Runtime & Processes : processes [--tree], process <SEL>, objects [--category], goroutines, code\n  Kernel & Artifacts  : net [--protocol|--external-only], fds, threads, files, vfs, slab, printk, timeline, diagnostics, artifacts, memory-reads, find"
+    after_help = "Investigation Stages:\n  1. Overview & Diff  : summary, nodes, pods, diff [BASE] [TARGET], pod <POD|--all> [--section]\n  2. Key Findings     : drift [--kind], secrets [--kind|--mismatch-only], chains [--kind|--scope],\n                        sessions [--protocol|--source], requests, timeline [--kind]\n  3. Drill-Down       : processes [--tree], process <SEL>, between, net [--protocol|--external-only],\n                        files [--save-to], objects [--category], goroutines, code, find <QUERY>\n     Low-Level Kernel : fds, threads, vfs, slab, printk"
 )]
 struct ShowCmd {
     #[arg(
@@ -212,32 +209,10 @@ struct ShowCmd {
 enum ShowView {
     /// Run, node, capture window, and evidence count overview
     Summary,
-    /// Per-node capture metadata, pod counts, and cross-node isolation status
+    /// Per-node capture metadata, pod counts, and cross-node link status
     Nodes,
     /// Reconstructed Kubernetes pod inventory
     Pods,
-    /// Full Section 01-12 forensic case dossier for a single pod (UID, name, or namespace/name)
-    Pod {
-        selector: String,
-        #[arg(
-            long = "section",
-            value_delimiter = ',',
-            help = "Comma-separated case sections to show (01..12 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift)"
-        )]
-        sections: Vec<String>,
-    },
-    /// Section 01-12 forensic case dossiers across pods
-    Cases {
-        #[arg(
-            long = "section",
-            value_delimiter = ',',
-            help = "Comma-separated case sections to show (01..12 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift)"
-        )]
-        sections: Vec<String>,
-    },
-    /// Cross-node and intra-node pod communication relations + NO_CROSS_LINK summary
-    #[command(visible_alias = "relations")]
-    Between,
     /// Compare Pod replicas against cleanest peer baseline or compare two explicit Pods
     Diff {
         /// Optional baseline Pod selector (UID, name, or namespace/name)
@@ -247,53 +222,18 @@ enum ShowView {
         #[arg(long, help = "Restrict auto-replica comparison to a namespace")]
         namespace: Option<String>,
     },
-    /// Cross-layer semantic evidence chains (runtime -> FD -> socket/conntrack -> peer / dead-pod RAM)
-    #[command(visible_alias = "chain")]
-    Chains {
-        query: Option<String>,
+    /// Section 01-12 forensic case dossier for a single pod (or pass --all for all pods)
+    Pod {
+        /// Pod UID, name, or namespace/name (omit when using --all)
+        selector: Option<String>,
         #[arg(
-            long,
-            help = "Filter by chain kind (e.g. cri_exec_chain, conntrack_snat_egress, tls_egress_chain, credential_pod_mismatch, intra_pod_loopback, intra_pod_unix)"
+            long = "section",
+            value_delimiter = ',',
+            help = "Comma-separated case sections to show (01..12 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift)"
         )]
-        kind: Option<String>,
-        #[arg(
-            long,
-            help = "Filter by chain scope (single_node, intra_node, cross_node, cluster)"
-        )]
-        scope: Option<String>,
+        sections: Vec<String>,
     },
-    /// Recovered ServiceAccount JWTs and environment/KV secret lineage across pods and nodes
-    #[command(visible_alias = "lineage")]
-    Secrets {
-        query: Option<String>,
-        #[arg(
-            long,
-            help = "Filter by secret kind (k8s_sa_jwt, env_secret, runtime_credential)"
-        )]
-        kind: Option<String>,
-        #[arg(
-            long = "mismatch-only",
-            help = "Show only secrets with holder Pod UID mismatch or cross-Pod spread"
-        )]
-        mismatch_only: bool,
-    },
-    /// Plaintext HTTP and wire request/response session buffers with correlation IDs
-    Sessions {
-        query: Option<String>,
-        #[arg(
-            long,
-            help = "Filter by session protocol (http, https, cri_grpc, http2)"
-        )]
-        protocol: Option<String>,
-        #[arg(
-            long,
-            help = "Filter by buffer source (e.g. go_http_client, kernel_cri_skb, core_rw_buffer)"
-        )]
-        source: Option<String>,
-    },
-    /// Typed Go HTTP/1 server requests, goroutine references, kernel sockets and peer Pods
-    Requests { query: Option<String> },
-    /// Post-start container filesystem drift, memfd/unlinked executables, and kernel ELF64 reconstructions
+    /// File/executable memory findings, runtime socket mounts, and identity mismatches
     Drift {
         #[arg(
             long,
@@ -323,13 +263,68 @@ enum ShowView {
         )]
         kind: Option<String>,
     },
-    /// Live and core_only processes (optionally rendered as --tree)
+    /// Recovered ServiceAccount JWTs and environment/KV secret lineage across pods and nodes
+    #[command(visible_alias = "lineage")]
+    Secrets {
+        query: Option<String>,
+        #[arg(
+            long,
+            help = "Filter by secret kind (k8s_sa_jwt, env_secret, runtime_credential)"
+        )]
+        kind: Option<String>,
+        #[arg(
+            long = "mismatch-only",
+            help = "Show only secrets with holder Pod UID mismatch or cross-Pod spread"
+        )]
+        mismatch_only: bool,
+    },
+    /// Cross-layer semantic evidence chains (runtime -> FD -> socket/conntrack -> peer / dead-pod RAM)
+    #[command(visible_alias = "chain")]
+    Chains {
+        query: Option<String>,
+        #[arg(
+            long,
+            help = "Filter by chain kind (e.g. cri_exec_chain, conntrack_snat_egress, tls_egress_chain, credential_pod_mismatch, intra_pod_loopback, intra_pod_unix)"
+        )]
+        kind: Option<String>,
+        #[arg(
+            long,
+            help = "Filter by chain scope (single_node, intra_node, cross_node, cluster)"
+        )]
+        scope: Option<String>,
+    },
+    /// Plaintext HTTP, TLS ClientHello, and CRI wire session buffers
+    Sessions {
+        query: Option<String>,
+        #[arg(long, help = "Filter by session protocol (http, tls, cri_grpc, http2)")]
+        protocol: Option<String>,
+        #[arg(
+            long,
+            help = "Filter by buffer source (e.g. go_http_client, kernel_cri_skb, core_rw_buffer)"
+        )]
+        source: Option<String>,
+    },
+    /// Typed Go HTTP/1 server requests, goroutine references, kernel sockets and peer Pods
+    Requests { query: Option<String> },
+    /// Chronological kernel/process/SLAB/capture timeline separated by clock domain
+    Timeline {
+        query: Option<String>,
+        #[arg(
+            long,
+            help = "Filter by event kind (sandbox, process, shim_exec, exited, printk, capture, residual)"
+        )]
+        kind: Option<String>,
+    },
+    /// Live and kernel-only processes (optionally rendered as --tree)
     Processes {
         #[arg(long, help = "Render PPID -> PID hierarchy tree")]
         tree: bool,
     },
     /// Detailed view for one process (PID, process_key, target_id, or comm)
     Process { selector: String },
+    /// Cross-node and intra-node pod communication relations
+    #[command(visible_alias = "relations")]
+    Between,
     /// Kernel sockets, socket queue payloads, TIME_WAIT, conntrack, and ARP neighbors
     Net {
         #[arg(long, help = "Filter sockets/conntrack by protocol (tcp, udp, unix)")]
@@ -340,10 +335,6 @@ enum ShowView {
         )]
         external_only: bool,
     },
-    /// Open file descriptors reconstructed from task fdtable
-    Fds { query: Option<String> },
-    /// Kernel threads, syscall activities, and captured syscall buffers
-    Threads,
     /// Cached dcache files, plus --save-to page-cache extent extraction
     Files {
         #[arg(
@@ -369,16 +360,6 @@ enum ShowView {
         )]
         kernel_dump: Option<PathBuf>,
     },
-    /// Kernel dmesg / printk ringbuffer events
-    Printk { query: Option<String> },
-    /// SLAB dead task residuals and unreferenced namespaces
-    Slab,
-    /// VFS / tmpfs / proc residual files
-    Vfs,
-    /// Go goroutines and unsupported target diagnostics
-    Goroutines,
-    /// Native / Rust / runtime recovered code units and address ranges
-    Code { query: Option<String> },
     /// Runtime heap/async objects recovered from PodDump cores
     Objects {
         query: Option<String>,
@@ -388,29 +369,27 @@ enum ShowView {
         )]
         category: Option<String>,
     },
-    /// Kernel & capture timeline separated by clock domain (CAPTURE_UTC vs KERN_BOOT_NS)
-    Timeline { query: Option<String> },
-    /// Engine warnings, unsupported runtime reasons, and pipeline diagnostics
-    Diagnostics,
-    /// Registered input files and output artifacts
-    Artifacts,
-    /// Saved `read-memory` JSON artifacts under details/memory_reads
-    #[command(name = "memory-reads", visible_alias = "memory_reads")]
-    MemoryReads,
-    /// Search across pods, processes, files, code units, and diagnostics
+    /// Go goroutines and unsupported target boundaries
+    Goroutines,
+    /// Native / Rust / Go recovered code units and address ranges
+    Code { query: Option<String> },
+    /// Search across pods, processes, files, and code units
     Find { query: String },
-    /// Inspect raw JSONL pack or binary blob record by record_id or blob_id
-    #[command(name = "raw-pointer", visible_alias = "raw_pointer")]
-    RawPointer { target: String },
-}
-
-#[derive(Args)]
-struct InspectCmd {
-    #[arg(long = "out", short = 'o', help = "Result directory")]
-    out: Option<PathBuf>,
-
-    #[arg(help = "Target record_id, blob_id, file_id, pod, PID, unit_id, or object_id")]
-    target: String,
+    /// Open file descriptors reconstructed from task fdtable
+    #[command(hide = true)]
+    Fds { query: Option<String> },
+    /// Kernel threads, syscall activities, and captured syscall buffers
+    #[command(hide = true)]
+    Threads,
+    /// Kernel dmesg / printk ringbuffer events
+    #[command(hide = true)]
+    Printk { query: Option<String> },
+    /// SLAB dead task residuals and unreferenced namespaces
+    #[command(hide = true)]
+    Slab,
+    /// VFS / tmpfs / proc residual files
+    #[command(hide = true)]
+    Vfs,
 }
 
 #[derive(Args)]
@@ -770,7 +749,13 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
-                render_summary(&data, col);
+                let diags = reader
+                    .diagnostics(&QueryFilter {
+                        all: true,
+                        ..Default::default()
+                    })
+                    .unwrap_or_default();
+                render_summary(&data, &diags, col);
             }
         }
         ShowView::Nodes => {
@@ -790,19 +775,24 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
             }
         }
         ShowView::Pod { selector, sections } => {
-            let data = reader.pod_case(selector)?;
-            if json_out {
-                println!("{}", serde_json::to_string_pretty(&data)?);
+            if let Some(sel) = selector {
+                let data = reader.pod_case(sel)?;
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&data)?);
+                } else {
+                    render_pod_case(&data, sections, col);
+                }
+            } else if cmd.all || cmd.pod.is_some() {
+                let data = reader.cases(&base_filter)?;
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&data)?);
+                } else {
+                    render_cases(&data, sections, col);
+                }
             } else {
-                render_pod_case(&data, sections, col);
-            }
-        }
-        ShowView::Cases { sections } => {
-            let data = reader.cases(&base_filter)?;
-            if json_out {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else {
-                render_cases(&data, sections, col);
+                anyhow::bail!(
+                    "Specify a pod selector (`rrudrok show pod <POD>`) or pass `--all` to inspect all pod dossiers"
+                );
             }
         }
         ShowView::Between => {
@@ -1045,39 +1035,16 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 render_objects(&data, hidden, col);
             }
         }
-        ShowView::Timeline { query } => {
+        ShowView::Timeline { query, kind } => {
             let data = reader.timeline(&QueryFilter {
                 query: query.clone(),
+                kind: kind.clone(),
                 ..base_filter
             })?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
                 render_timeline(&data, col);
-            }
-        }
-        ShowView::Diagnostics => {
-            let data = reader.diagnostics(&base_filter)?;
-            if json_out {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else {
-                render_diagnostics(&data, col);
-            }
-        }
-        ShowView::Artifacts => {
-            let data = reader.artifacts()?;
-            if json_out {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else {
-                render_artifacts(&data, col);
-            }
-        }
-        ShowView::MemoryReads => {
-            let data = reader.memory_reads()?;
-            if json_out {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else {
-                render_memory_reads(&data, col);
             }
         }
         ShowView::Find { query } => {
@@ -1087,10 +1054,6 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
             } else {
                 render_find(&data, col);
             }
-        }
-        ShowView::RawPointer { target } => {
-            let data = reader.raw_pointer(target)?;
-            println!("{}", serde_json::to_string_pretty(&data)?);
         }
     }
     Ok(())
@@ -1121,13 +1084,6 @@ fn main() -> Result<()> {
         }
         Commands::Analyze(cmd) => handle_analyze(cmd, cli.json, cli.quiet, &col),
         Commands::Show(cmd) => handle_show(cmd, cli.json, &col),
-        Commands::Inspect(cmd) => {
-            let out = workspace::resolve_output(cmd.out.as_deref())?;
-            let reader = AnalysisReader::open(&out)?;
-            let data = reader.inspect(&cmd.target)?;
-            println!("{}", serde_json::to_string_pretty(&data)?);
-            Ok(())
-        }
         Commands::ReadMemory(cmd) => {
             let res = execute_read_memory(&ReadMemoryArgs {
                 out_dir: if cmd.core_file.is_some() || cmd.kernel_dump.is_some() {

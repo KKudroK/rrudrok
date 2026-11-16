@@ -1,4 +1,4 @@
-//! Neutral Unicode-aware terminal rendering for `show`, `inspect`, `analyze`, and `read-memory`.
+//! Neutral Unicode-aware terminal rendering for `show`, `analyze`, and `read-memory`.
 
 macro_rules! println {
     () => { crate::terminal::line(format_args!("")) };
@@ -8,11 +8,10 @@ macro_rules! println {
 use rrudrok_core::elf_image::safe_text;
 use rrudrok_storage::diff::DiffView;
 use rrudrok_storage::reader::{
-    ArtifactsView, BetweenView, CaseProcessEntry, ChainView, CodeUnitView, DcacheFileView,
-    DiagnosticView, DriftFileView, FdView, FindView, GoroutinesView, MemoryReadArtifactView,
-    NetView, NodeView, PodCaseView, PodDetailView, PodView, PrintkView, ProcessDetailView,
-    ProcessView, RuntimeObjectView, SecretLineageView, SessionBufferView, SlabDecayEntry, SlabView,
-    SummaryView, ThreadsView, TimelineEntry, VfsView,
+    BetweenView, CaseProcessEntry, ChainView, CodeUnitView, DcacheFileView, DiagnosticView,
+    DriftFileView, FdView, FindView, GoroutinesView, NetView, NodeView, PodCaseView, PodDetailView,
+    PodView, PrintkView, ProcessDetailView, ProcessView, RuntimeObjectView, SecretLineageView,
+    SessionBufferView, SlabDecayEntry, SlabView, SummaryView, ThreadsView, TimelineEntry, VfsView,
 };
 use rrudrok_storage::{ClusterWriteSummary, SaveFileResult, SingleNodeWriteSummary};
 use serde_json::Value;
@@ -355,7 +354,7 @@ pub fn render_cluster_analyze(res: &ClusterWriteSummary, elapsed_ms: u128, col: 
     println!("  elapsed_ms  : {elapsed_ms}");
 }
 
-pub fn render_summary(v: &SummaryView, col: &Colorizer) {
+pub fn render_summary(v: &SummaryView, diags: &[DiagnosticView], col: &Colorizer) {
     if !col.detail {
         let c = &v.counts;
         println!(
@@ -378,14 +377,26 @@ pub fn render_summary(v: &SummaryView, col: &Colorizer) {
             ("File / executable memory findings", c.drift_files),
             ("Code units", c.code_units),
             ("Runtime objects", c.runtime_objects),
-            ("Diagnostics", c.diagnostics),
-            ("Input files", c.inputs),
         ]
         .into_iter()
         .map(|(name, count)| vec![name.into(), count.to_string()])
         .collect();
         print_table(&["EVIDENCE", "COUNT"], &rows, col);
-        println!("{}", col.dim("Core = collected process memory. Kernel only = found in kernel memory, no Core input."));
+        println!(
+            "{}",
+            col.dim(
+                "Core = collected process memory. Kernel only = found in kernel memory, no Core input."
+            )
+        );
+        if v.overall_status.eq_ignore_ascii_case("partial") && !diags.is_empty() {
+            println!(
+                "{}",
+                col.dim(&format!(
+                    "partial: {} boundary notes recorded (pass --detail to view)",
+                    diags.len()
+                ))
+            );
+        }
         return;
     }
     println!("{}", col.bold("Analysis Summary"));
@@ -469,6 +480,10 @@ pub fn render_summary(v: &SummaryView, col: &Colorizer) {
             })
             .collect();
         print_table(&["ENGINE", "STATUS", "ERRORS", "WARNINGS"], &erows, col);
+    }
+    if !diags.is_empty() {
+        println!("\n[Boundary & Partial Notes]");
+        render_diagnostics(diags, col);
     }
 }
 
@@ -2704,7 +2719,7 @@ pub fn render_timeline(entries: &[TimelineEntry], col: &Colorizer) {
     }
 }
 
-pub fn render_diagnostics(diags: &[DiagnosticView], col: &Colorizer) {
+fn render_diagnostics(diags: &[DiagnosticView], col: &Colorizer) {
     let rows: Vec<Vec<String>> = diags
         .iter()
         .map(|d| {
@@ -2723,77 +2738,6 @@ pub fn render_diagnostics(diags: &[DiagnosticView], col: &Colorizer) {
         &rows,
         col,
     );
-}
-
-fn clean_display_path(p: &str) -> String {
-    if let Some(unc) = p.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(local) = p.strip_prefix(r"\\?\") {
-        local.to_string()
-    } else {
-        p.to_string()
-    }
-}
-
-pub fn render_artifacts(v: &ArtifactsView, col: &Colorizer) {
-    println!("{}", col.bold("Inputs"));
-    let irows: Vec<Vec<String>> = v
-        .inputs
-        .iter()
-        .map(|i| {
-            vec![
-                i.input_id.clone(),
-                i.input_kind.clone(),
-                i.size_bytes.to_string(),
-                i.capture_status.clone(),
-                truncate_display(&clean_display_path(&i.file_path), 72),
-            ]
-        })
-        .collect();
-    print_table(
-        &["INPUT_ID", "KIND", "BYTES", "STATUS", "PATH"],
-        &irows,
-        col,
-    );
-    if !v.artifacts.is_empty() && col.detail {
-        println!();
-        println!("{}", col.bold("Output Artifacts"));
-        let arows: Vec<Vec<String>> = v
-            .artifacts
-            .iter()
-            .map(|a| {
-                vec![
-                    a.kind.clone(),
-                    a.size_bytes.to_string(),
-                    a.path.clone(),
-                    a.sha256.chars().take(16).collect::<String>(),
-                ]
-            })
-            .collect();
-        print_table(&["KIND", "BYTES", "PATH", "SHA256_PREFIX"], &arows, col);
-    } else if !v.artifacts.is_empty() {
-        println!(
-            "{}",
-            col.dim(&format!(
-                "  ({} internal output artifacts hidden; pass --detail to show)",
-                v.artifacts.len()
-            ))
-        );
-    }
-}
-
-pub fn render_memory_reads(list: &[MemoryReadArtifactView], col: &Colorizer) {
-    let rows: Vec<Vec<String>> = list
-        .iter()
-        .map(|m| {
-            vec![
-                m.node_name.clone(),
-                m.size_bytes.to_string(),
-                m.path.clone(),
-            ]
-        })
-        .collect();
-    print_table(&["NODE", "BYTES", "ARTIFACT_PATH"], &rows, col);
 }
 
 pub fn render_find(v: &FindView, col: &Colorizer) {

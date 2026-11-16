@@ -4,11 +4,12 @@ Pure-Rust Kubernetes kernel (`LiME` + `ISF`) and container runtime (`PodDump` EL
 
 `rrudrok` correlates kernel network/process/VFS state with user-space ELF core memory across single-node and multi-node captures, reconstructs evidence chains, tracks credential/JWT sightings, extracts plaintext HTTP/wire buffers, and surfaces file and executable-memory findings (`memfd` binaries, anonymous executable VMAs, writable container files).
 
+- CLI design principles, full option specification, runtime matrix, and timeline mechanics (Korean): [docs/cli_design_and_reference.md](docs/cli_design_and_reference.md)
 - Detailed Korean scenario comparison (`kubectl` / logs vs. `rrudrok v0.3.0`): [docs/SCENARIO_ANALYSIS.md](docs/SCENARIO_ANALYSIS.md)
 
-## v0.7.0 빠른 시작
+## v0.8.0 빠른 시작
 
-Windows x64, Linux x64, macOS Apple Silicon·Intel 실행 파일을 [Releases](https://github.com/KKudroK/rrudrok/releases)에서 받습니다. macOS 파일은 별도 서명·공증을 제공하지 않습니다. 각 압축 파일의 SHA-256은 함께 제공하는 `.sha256` 파일로 확인할 수 있습니다.
+Windows x64와 Linux x64 실행 파일을 [Releases](https://github.com/KKudroK/rrudrok/releases)에서 받습니다. 각 압축 파일의 SHA-256은 함께 제공하는 `.sha256` 파일과 `sha256sums.txt`로 확인할 수 있습니다.
 
 ```bash
 rrudrok init case.json
@@ -40,7 +41,7 @@ rrudrok show chains --detail
 
 요약은 세로 목록으로 표시하며 Core가 있는 프로세스와 커널에서만 발견한 프로세스를 구분합니다. 세션·연결·비밀정보·파일 흔적은 구분선으로 나누고 복구한 원문은 청록색으로 표시합니다. `--color never`로 색상을 끌 수 있습니다. 진행 화면은 0.5초마다 바뀐 줄만 갱신하며, 작은 화면의 페이지는 8초마다 전환합니다. 분석 작업 자체에 지연을 넣지는 않습니다.
 
-`show drift`는 파일과 실행 가능 메모리의 관측 결과입니다. 수집 이전의 기준 자료가 없다면 컨테이너 시작 후 변조됐다고 단정하지 않습니다. `show timeline [검색어]`는 수집 시각, 노드별 부팅 이후 시각, 시각을 알 수 없는 종료 흔적을 나눠 표시합니다. 자세한 의미와 파일 복구 범위는 [파일 복구와 결과 읽기](docs/recovery_and_views.md)를 참고하세요.
+`show drift`는 파일과 실행 가능 메모리의 관측 결과입니다. 수집 이전의 기준 자료가 없다면 컨테이너 시작 후 변조됐다고 단정하지 않습니다. `show timeline [검색어] [--kind <종류>]`는 노드 부팅 기준 시각(`KERN_BOOT_NS`: 파드 샌드박스 대비 경과 시간, `containerd-shim` 하위 실행, SLAB에 남은 종료 프로세스·이름 불일치 스레드의 시작 시각, 커널 `printk`), 수집 시각, 시각을 알 수 없는 잔존물(`UNKNOWN_TIME`)을 나눠 표시합니다. 명령어 설계 기준과 런타임별 지원 범위는 [CLI 설계 기준과 명령어 명세](docs/cli_design_and_reference.md), 파일 복구 범위는 [파일 복구와 결과 읽기](docs/recovery_and_views.md)를 참고하세요.
 
 프로세스 메모리의 HTTP 문자열은 그 자체로 특정 소켓을 증명하지 않습니다. 소유한 소켓의 큐에서 같은 바이트가 하나로 확인될 때만 연결합니다. 같은 식별자가 연결된 여러 파드에서 발견된 결과는 `multi_hop_correlation / MEDIUM`으로 표시하며, `AT`·`AND`는 전송 방향을 뜻하지 않습니다. 전체 원문과 연결 근거는 `--json`으로 확인할 수 있습니다.
 
@@ -63,7 +64,7 @@ Go의 실제 요청 연결은 `show requests`로 봅니다. 현재 HTTP/1 서버
 - `crates/rrudrok-kernel`: Linux kernel `ISF` parsing, socket/`conntrack`/TCP sequence, `dcache`/page cache, `PTY/TTY`, `SLAB` dead-task & `VFS` residual extraction
 - `crates/rrudrok-runtime`: `Go` (`1.26`/`1.27`), `Native` (`C`/`C++`/`Rust`/`Tokio`) object & unwind recovery, boundary pseudocode lifting, and RW core credential/session scanning
 - `crates/rrudrok-storage`: `Schema v4` SQLite writer/reader (`Schema v2` read-only compatible), cluster merger, `cross_layer` chains, secret `lineage`, `drift` builder, and page-cache extraction (`--save-to`)
-- `crates/rrudrok-cli`: CLI (`analyze`, `show`, `inspect`, `read-memory`) and terminal/JSON renderers
+- `crates/rrudrok-cli`: CLI (`init`, `analyze`, `use`, `show`, `read-memory`) and terminal/JSON renderers
 
 ## Build & Test
 
@@ -108,53 +109,44 @@ Optional flags:
 
 ### 2. Inspect analysis findings (`show`)
 
-`rrudrok show --help` organizes subcommands into four groups (`Overview & Dossiers`, `Cross-Layer Semantic`, `Runtime & Processes`, `Kernel & Artifacts`):
+`rrudrok show --help` organizes subcommands into three investigation stages (`1. Overview & Diff`, `2. Key Findings`, `3. Drill-Down`, plus optional `Low-Level Kernel` views) without exposing internal storage plumbing:
 
 ```bash
-# Run summary, nodes, pods, pod relations, and replica diffs
+# Stage 1: Overview, replica comparison, and pod dossiers ([01]..[12])
 rrudrok show --out <OUT_DIR>
 rrudrok show --out <OUT_DIR> nodes
 rrudrok show --out <OUT_DIR> pods
-rrudrok show --out <OUT_DIR> between
-rrudrok show --out <OUT_DIR> diff [<BASELINE_POD> <TARGET_POD>]
+rrudrok show --out <OUT_DIR> diff [<BASELINE_POD> <TARGET_POD>] [--namespace <NS>]
+rrudrok show --out <OUT_DIR> pod <UID|NAME|NS/NAME> [--section 3,4,9,10,12]
+rrudrok show --out <OUT_DIR> pod --all [--section chains,secrets]
 
-# Cross-layer semantic views & orthogonal filters
-rrudrok show --out <OUT_DIR> chains [QUERY] [--kind <KIND>] [--scope <SCOPE>]
-rrudrok show --out <OUT_DIR> secrets [QUERY] [--kind <KIND>] [--mismatch-only]
-rrudrok show --out <OUT_DIR> requests [QUERY]
-rrudrok show --out <OUT_DIR> sessions [QUERY] [--protocol <PROTO>] [--source <SOURCE>]
+# Stage 2: Key findings, cross-layer chains, and timeline
 rrudrok show --out <OUT_DIR> drift [SELECTOR] [--kind <KIND>]
 rrudrok show --out <OUT_DIR> drift --file-id <FILE_ID> --save-to <EXTRACT_DIR>
+rrudrok show --out <OUT_DIR> secrets [QUERY] [--kind <KIND>] [--mismatch-only]
+rrudrok show --out <OUT_DIR> chains [QUERY] [--kind <KIND>] [--scope <SCOPE>]
+rrudrok show --out <OUT_DIR> sessions [QUERY] [--protocol <PROTO>] [--source <SOURCE>]
+rrudrok show --out <OUT_DIR> requests [QUERY]
+rrudrok show --out <OUT_DIR> timeline [QUERY] [--kind <KIND>]
 
-# Pod case dossier ([01]..[12])
-rrudrok show --out <OUT_DIR> pod <UID|NAME|NS/NAME>
-rrudrok show --out <OUT_DIR> pod <POD> --section 3,4,9,10,12
-rrudrok show --out <OUT_DIR> cases --section chains,secrets
-
-# Runtime objects & low-level views
-rrudrok show --out <OUT_DIR> objects [QUERY] [--category <CATEGORY>] [--all]
-rrudrok show --out <OUT_DIR> goroutines [QUERY]
+# Stage 3: Drill-down & low-level kernel views
 rrudrok show --out <OUT_DIR> processes [--tree]
 rrudrok show --out <OUT_DIR> process <PID|TARGET_ID|COMM>
+rrudrok show --out <OUT_DIR> between
 rrudrok show --out <OUT_DIR> net [--protocol <PROTO>] [--external-only]
-rrudrok show --out <OUT_DIR> fds [QUERY]
-rrudrok show --out <OUT_DIR> threads
-rrudrok show --out <OUT_DIR> slab
-rrudrok show --out <OUT_DIR> vfs
 rrudrok show --out <OUT_DIR> files [SELECTOR] [--file-id <ID> --save-to <DIR>]
-rrudrok show --out <OUT_DIR> printk
-rrudrok show --out <OUT_DIR> timeline
-rrudrok show --out <OUT_DIR> diagnostics
+rrudrok show --out <OUT_DIR> objects [QUERY] [--category <CATEGORY>] [--all]
+rrudrok show --out <OUT_DIR> goroutines
+rrudrok show --out <OUT_DIR> code [QUERY]
 rrudrok show --out <OUT_DIR> find <QUERY>
+# Low-level kernel tables: fds, threads, vfs, slab, printk
 ```
 
 Global `show` filters include `--node`, `--pod`, `--pid`, `--target-id`, `--limit`, `--offset`, `--all`, and `--detail`; top-level output controls are `--json`, `--quiet`, `--width`, and `--color <auto|always|never>`.
 
-### 3. Direct record & raw memory inspection (`inspect`, `read-memory`)
+### 3. Direct raw memory inspection (`read-memory`)
 
 ```bash
-rrudrok inspect --out <OUT_DIR> <RECORD_OR_ENTITY_ID>
-
 rrudrok read-memory \
   --out <OUT_DIR> \
   --input-id <lime:primary|core:TARGET_ID> \
