@@ -1085,7 +1085,7 @@ impl AnalysisReader {
             .unwrap_or(0)
     }
 
-    fn default_node_name(&self) -> String {
+    pub(crate) fn default_node_name(&self) -> String {
         if self.caps.has_table("capture_nodes") {
             if let Ok(n) =
                 self.conn
@@ -1770,8 +1770,8 @@ impl AnalysisReader {
         if let Some(pid) = filter.pid {
             out.retain(|p| p.host_pid == pid);
         }
-        if let Some(ref tid) = filter.target_id {
-            out.retain(|p| p.target_id.as_deref() == Some(tid.as_str()));
+        if let Some(target) = self.resolve_target_filter(filter)? {
+            out.retain(|p| target.matches_target(&p.node_name, p.target_id.as_deref()));
         }
         if let Some(ref nf) = filter.node {
             let nl = nf.to_ascii_lowercase();
@@ -1780,7 +1780,15 @@ impl AnalysisReader {
         if let Some(ref pf) = filter.pod {
             let pl = pf.to_ascii_lowercase();
             out.retain(|p| {
-                matches_q(p.pod_uid.as_deref(), &pl) || matches_q(p.pod_name.as_deref(), &pl)
+                matches_q(p.pod_uid.as_deref(), &pl)
+                    || matches_q(p.pod_name.as_deref(), &pl)
+                    || (filter.target_id.is_some()
+                        && p.pod_namespace
+                            .as_deref()
+                            .zip(p.pod_name.as_deref())
+                            .is_some_and(|(ns, name)| {
+                                format!("{ns}/{name}").eq_ignore_ascii_case(pf)
+                            }))
             });
         }
         out.sort_by_key(|p| (p.target_id.is_none(), p.node_name.clone(), p.host_pid));
@@ -2573,6 +2581,7 @@ impl AnalysisReader {
             node: filter.node.clone(),
             pod: filter.pod.clone(),
             pid: filter.pid,
+            target_id: filter.target_id.clone(),
             ..Default::default()
         })?;
         let pairs = procs
@@ -2583,6 +2592,7 @@ impl AnalysisReader {
     }
 
     fn matches_target_pair(
+        &self,
         allowed: Option<&[(String, String)]>,
         node_name: &str,
         tid: &str,
@@ -2590,15 +2600,11 @@ impl AnalysisReader {
         let Some(pairs) = allowed else {
             return true;
         };
-        pairs.iter().any(|(pn, pt)| {
-            (pn == node_name || pn.is_empty() || node_name.is_empty())
-                && (pt == tid
-                    || pt.ends_with(&format!(":{tid}"))
-                    || tid.ends_with(&format!(":{pt}")))
-        })
+        pairs.iter().any(|(pn, pt)| pn == node_name && pt == tid)
     }
 
     pub fn goroutines(&self, filter: &QueryFilter) -> Result<GoroutinesView> {
+        let target = self.resolve_target_filter(filter)?;
         let target_pairs = self.target_filter_pairs(filter)?;
         let mut goroutines = Vec::new();
         let def_node = self.default_node_name();
@@ -2609,11 +2615,6 @@ impl AnalysisReader {
             let mut rows = s.query([])?;
             while let Some(r) = rows.next()? {
                 let tid: String = r.get(0)?;
-                if let Some(ref ft) = filter.target_id {
-                    if &tid != ft && !tid.ends_with(&format!(":{ft}")) {
-                        continue;
-                    }
-                }
                 let node_name = tid
                     .split_once(':')
                     .and_then(|(s, _)| {
@@ -2631,7 +2632,13 @@ impl AnalysisReader {
                         continue;
                     }
                 }
-                if !Self::matches_target_pair(target_pairs.as_deref(), &node_name, &tid) {
+                if target
+                    .as_ref()
+                    .is_some_and(|t| !t.matches_target(&node_name, Some(&tid)))
+                {
+                    continue;
+                }
+                if !self.matches_target_pair(target_pairs.as_deref(), &node_name, &tid) {
                     continue;
                 }
                 let goid: String = r.get(1)?;
@@ -2716,6 +2723,7 @@ impl AnalysisReader {
     }
 
     pub fn code(&self, filter: &QueryFilter) -> Result<Vec<CodeUnitView>> {
+        let target = self.resolve_target_filter(filter)?;
         let target_pairs = self.target_filter_pairs(filter)?;
         let mut out = Vec::new();
         let def_node = self.default_node_name();
@@ -2751,14 +2759,15 @@ impl AnalysisReader {
             while let Some(r) = rows.next()? {
                 let uid: String = r.get(0)?;
                 let tid: String = r.get(1)?;
-                if !Self::matches_target_pair(target_pairs.as_deref(), node_name, &tid) {
+                let qualified_tid = self.source_target_id(base_dir, &tid);
+                if !self.matches_target_pair(target_pairs.as_deref(), node_name, &qualified_tid) {
                     continue;
                 }
-                if let Some(ref ft) = filter.target_id {
-                    let bare_ft = ft.rsplit_once(':').map(|(_, b)| b).unwrap_or(ft);
-                    if tid != *ft && tid != bare_ft {
-                        continue;
-                    }
+                if target
+                    .as_ref()
+                    .is_some_and(|t| !t.matches_target(node_name, Some(&qualified_tid)))
+                {
+                    continue;
                 }
                 let name = safe_text(&r.get::<_, String>(3)?);
                 if let Some(ref q) = filter.query {
@@ -2822,6 +2831,7 @@ impl AnalysisReader {
     }
 
     pub fn objects(&self, filter: &QueryFilter) -> Result<Vec<RuntimeObjectView>> {
+        let target = self.resolve_target_filter(filter)?;
         let target_pairs = self.target_filter_pairs(filter)?;
         let mut out = Vec::new();
         let def_node = self.default_node_name();
@@ -2856,14 +2866,15 @@ impl AnalysisReader {
             let mut rows = s.query([])?;
             while let Some(r) = rows.next()? {
                 let tid: String = r.get(1)?;
-                if !Self::matches_target_pair(target_pairs.as_deref(), node_name, &tid) {
+                let qualified_tid = self.source_target_id(base_dir, &tid);
+                if !self.matches_target_pair(target_pairs.as_deref(), node_name, &qualified_tid) {
                     continue;
                 }
-                if let Some(ref ft) = filter.target_id {
-                    let bare_ft = ft.rsplit_once(':').map(|(_, b)| b).unwrap_or(ft);
-                    if tid != *ft && tid != bare_ft {
-                        continue;
-                    }
+                if target
+                    .as_ref()
+                    .is_some_and(|t| !t.matches_target(node_name, Some(&qualified_tid)))
+                {
+                    continue;
                 }
                 let tname = r.get::<_, Option<String>>(3)?.map(|t| safe_text(&t));
                 let okind: String = r.get(4)?;
@@ -3000,20 +3011,27 @@ impl AnalysisReader {
     }
 
     pub fn count_filtered_boilerplate_objects(&self, filter: &QueryFilter) -> Result<usize> {
+        let target = self.resolve_target_filter(filter)?;
         if filter.all || filter.query.is_some() || filter.category.is_some() {
             return Ok(0);
         }
         let mut hidden = 0usize;
         let def_node = self.default_node_name();
-        let scopes: Vec<(&str, &Connection, &DbCapabilities)> = if self.sub_nodes.is_empty() {
-            vec![(def_node.as_str(), &self.conn, &self.caps)]
+        let scopes: Vec<(&str, &Path, &Connection, &DbCapabilities)> = if self.sub_nodes.is_empty()
+        {
+            vec![(
+                def_node.as_str(),
+                self.out_dir.as_path(),
+                &self.conn,
+                &self.caps,
+            )]
         } else {
             self.sub_nodes
                 .iter()
-                .map(|s| (s.node_name.as_str(), &s.conn, &s.caps))
+                .map(|s| (s.node_name.as_str(), s.dir.as_path(), &s.conn, &s.caps))
                 .collect()
         };
-        for (node_name, conn, caps) in scopes {
+        for (node_name, base_dir, conn, caps) in scopes {
             if !caps.has_table("runtime_objects") {
                 continue;
             }
@@ -3030,11 +3048,12 @@ impl AnalysisReader {
             let mut rows = s.query([])?;
             while let Some(r) = rows.next()? {
                 let tid: String = r.get(0)?;
-                if let Some(ref ft) = filter.target_id {
-                    let bare_ft = ft.rsplit_once(':').map(|(_, b)| b).unwrap_or(ft);
-                    if tid != *ft && tid != bare_ft {
-                        continue;
-                    }
+                let qualified_tid = self.source_target_id(base_dir, &tid);
+                if target
+                    .as_ref()
+                    .is_some_and(|t| !t.matches_target(node_name, Some(&qualified_tid)))
+                {
+                    continue;
                 }
                 let tname: Option<String> = r.get(1)?;
                 let okind: String = r.get(2)?;
@@ -3195,6 +3214,10 @@ impl AnalysisReader {
     }
 
     pub fn secrets(&self, filter: &QueryFilter) -> Result<Vec<SecretLineageView>> {
+        // Legacy sightings do not retain a generation-qualified target identity.
+        if self.resolve_target_filter(filter)?.is_some() {
+            return Ok(Vec::new());
+        }
         if !self.caps.has_table("secret_lineage") {
             return Ok(Vec::new());
         }
@@ -3372,6 +3395,7 @@ impl AnalysisReader {
         filter: &QueryFilter,
         typed_only: bool,
     ) -> Result<Vec<SessionBufferView>> {
+        let target = self.resolve_target_filter(filter)?;
         if !self.caps.has_table("session_buffers") {
             return Ok(Vec::new());
         }
@@ -3409,11 +3433,19 @@ impl AnalysisReader {
             if let Some(ref pf) = filter.pod {
                 let pl = pf.to_ascii_lowercase();
                 let pnorm = normalize_pod_uid(Some(pf)).unwrap_or_else(|| pl.clone());
-                if !matches_q(pod_uid.as_deref(), &pnorm)
-                    && !matches_q(pod_name.as_deref(), &pl)
-                    && !matches_q(peer_pod_uid.as_deref(), &pnorm)
-                    && !matches_q(peer_pod_name.as_deref(), &pl)
-                {
+                let local_match = matches_q(pod_uid.as_deref(), &pnorm)
+                    || matches_q(pod_name.as_deref(), &pl)
+                    || (target.is_some()
+                        && pod_namespace
+                            .as_deref()
+                            .zip(pod_name.as_deref())
+                            .is_some_and(|(ns, name)| {
+                                format!("{ns}/{name}").eq_ignore_ascii_case(pf)
+                            }));
+                let peer_match = target.is_none()
+                    && (matches_q(peer_pod_uid.as_deref(), &pnorm)
+                        || matches_q(peer_pod_name.as_deref(), &pl));
+                if !local_match && !peer_match {
                     continue;
                 }
             }
@@ -3422,18 +3454,11 @@ impl AnalysisReader {
                     continue;
                 }
             }
-            if let Some(ref ft) = filter.target_id {
-                let bare_ft = ft.rsplit_once(':').map(|(_, b)| b).unwrap_or(ft);
-                let hit = target_id
-                    .as_deref()
-                    .map(|t| {
-                        let bt = t.rsplit_once(':').map(|(_, b)| b).unwrap_or(t);
-                        t == ft || bt == bare_ft
-                    })
-                    .unwrap_or(false);
-                if !hit {
-                    continue;
-                }
+            if target
+                .as_ref()
+                .is_some_and(|t| !t.matches_target(&node_name, target_id.as_deref()))
+            {
+                continue;
             }
             let comm = r.get::<_, Option<String>>(8)?.map(|s| safe_text(&s));
             let protocol: String = r.get(9)?;
@@ -4087,6 +4112,7 @@ impl AnalysisReader {
     }
 
     pub fn diagnostics(&self, filter: &QueryFilter) -> Result<Vec<DiagnosticView>> {
+        let target = self.resolve_target_filter(filter)?;
         if !self.caps.has_table("diagnostics") {
             return Ok(Vec::new());
         }
@@ -4098,10 +4124,17 @@ impl AnalysisReader {
         let mut rows = s.query([])?;
         while let Some(r) = rows.next()? {
             let tid: Option<String> = r.get(3)?;
-            if let Some(ref ft) = filter.target_id {
-                if tid.as_deref() != Some(ft.as_str()) {
-                    continue;
-                }
+            let identity_node = tid
+                .as_deref()
+                .and_then(|t| t.split_once(':'))
+                .and_then(|(prefix, _)| self.sub_nodes.iter().find(|n| n.node_id == prefix))
+                .map(|n| n.node_name.clone())
+                .unwrap_or_else(|| def_node.clone());
+            if target
+                .as_ref()
+                .is_some_and(|t| !t.matches_target(&identity_node, tid.as_deref()))
+            {
+                continue;
             }
             let node_name = tid
                 .as_deref()

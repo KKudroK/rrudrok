@@ -199,7 +199,7 @@ struct ShowCmd {
     #[arg(
         long = "target-id",
         global = true,
-        help = "Filter by PodDump target_id"
+        help = "Filter by exact PodDump target_id (use --node or a node-qualified ID if ambiguous)"
     )]
     target_id: Option<String>,
 

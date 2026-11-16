@@ -50,7 +50,7 @@
 
 ### 3.1 `show` 공통 옵션
 
-- **대상 범위 필터**: `-o/--out <DIR>`, `--node <NODE>`, `--pod <POD>`, `--pid <PID>`, `--target-id <ID>`
+- **대상 범위 필터**: `-o/--out <DIR>`, `--node <NODE>`, `--pod <POD>`, `--pid <PID>`, `--target-id <ID>` (저장된 PodDump `target_id` 정확 일치; 여러 노드에서 ID가 겹치면 `--node` 또는 `<node>:<target_id>` 형식으로 구분하며, PodDump가 없는 커널 전용 프로세스는 `--pid` 사용)
 - **행 개수·상세 제어**: `--limit <N>`(기본 `50`), `--offset <N>`(기본 `0`), `--all`(개수 제한·기본 축약 해제), `--detail`(숨긴 근거·표준 라이브러리·경계 메모 펼치기)
 
 ### 3.2 1단계 — 현황 파악 · 레플리카 비교 (`Overview & Diff`)

@@ -12,6 +12,7 @@ pub mod net;
 pub mod pod_inventory;
 pub mod reader;
 pub mod recovery;
+pub(crate) mod target_filter;
 pub mod writer;
 
 pub use cluster::{
