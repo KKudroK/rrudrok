@@ -149,7 +149,7 @@ struct AnalyzeCmd {
 
 #[derive(Args)]
 #[command(
-    after_help = "Investigation Stages:\n  1. Overview & Diff  : summary, nodes, pods, diff [BASE] [TARGET], pod <POD|--all> [--section]\n  2. Key Findings     : drift [--kind], secrets [--kind|--mismatch-only], chains [--kind|--scope],\n                        sessions [--protocol|--source], requests, timeline [--kind]\n  3. Drill-Down       : processes [--tree], process <SEL>, between, net [--protocol|--external-only],\n                        files [--save-to], objects [--category], goroutines, code, find <QUERY>\n     Low-Level Kernel : fds, threads, vfs, slab, printk"
+    after_help = "Investigation Stages:\n  1. Overview & Diff  : summary, nodes, pods, diff [BASE] [TARGET], pod <POD|--all> [--section]\n  2. Key Findings     : drift [--kind], secrets [--kind|--mismatch-only], chains [--kind|--scope],\n                        sessions [--protocol|--source], requests, control-sockets, timeline [--kind]\n  3. Drill-Down       : processes [--tree], process <SEL>, between, net [--protocol|--external-only],\n                        share-host [--kind], files [--save-to], objects [--category], goroutines, code, find <QUERY>\n     Low-Level Kernel : fds, threads, vfs, slab, printk"
 )]
 struct ShowCmd {
     #[arg(
@@ -329,14 +329,14 @@ enum ShowView {
         )]
         scope: Option<String>,
     },
-    /// Plaintext HTTP, TLS ClientHello, and CRI wire session buffers
+    /// Plaintext, decrypted Go TLS, and CRI wire session buffers
     Sessions {
         query: Option<String>,
         #[arg(long, help = "Filter by session protocol (http, tls, cri_grpc, http2)")]
         protocol: Option<String>,
         #[arg(
             long,
-            help = "Filter by buffer source (e.g. go_http_client, kernel_cri_skb, core_rw_buffer)"
+            help = "Filter by buffer source (e.g. go_tls_decrypted_skb, runtime_tls_decrypted_skb, go_tls_decrypted_rtx_skb, runtime_tls_decrypted_freed_skb, ktls_decrypted_skb, go_http_client, kernel_cri_skb, core_rw_buffer)"
         )]
         source: Option<String>,
     },

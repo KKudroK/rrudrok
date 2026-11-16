@@ -1,5 +1,8 @@
-//! HTTP/1 server relationships read from typed Go memory, never string proximity.
+//! HTTP/1 and crypto/tls state relationships read from typed Go memory, never string proximity.
 use super::*;
+use rrudrok_core::tls_crypto::{
+    cipher_suite_name, tls_version_label, TlsAeadMode, TlsHalfConnState,
+};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy)]
@@ -20,9 +23,16 @@ fn resolve(core: &ElfCore, cat: &TypeCatalog, mut c: Cursor) -> Option<Cursor> {
             }
             KIND_INTERFACE => {
                 let tab = core.read_u64(c.addr)?;
-                let (_, concrete) = cat.itabs.get(&tab)?;
-                let t = cat.types.get(concrete)?;
-                // Non-pointer direct interfaces are not network connection objects.
+                let concrete = if let Some(&(_, concrete)) = cat.itabs.get(&tab) {
+                    concrete
+                } else if cat.types.contains_key(&tab) {
+                    // Empty interface (`any` / eface) stores *abi.Type directly in word 0.
+                    tab
+                } else {
+                    return None;
+                };
+                let t = cat.types.get(&concrete)?;
+                // Non-pointer direct interfaces are not network/crypto pointer objects.
                 if t.kind != KIND_PTR {
                     return None;
                 }
@@ -119,6 +129,270 @@ pub(super) struct HttpAndCriRecovery {
     pub requests: Vec<Value>,
     pub clients: Vec<Value>,
     pub cri_objects: Vec<Value>,
+    pub tls_sessions: Vec<Value>,
+}
+
+fn is_tls_conn_type_name(name: &str) -> bool {
+    name == "tls.Conn" || name == "crypto/tls.Conn" || name.ends_with("/tls.Conn")
+}
+
+fn read_byte_array(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    c: Cursor,
+    exact_len: usize,
+) -> Option<Vec<u8>> {
+    let ty = cat.types.get(&c.typ)?;
+    if ty.kind != KIND_ARRAY || ty.size < exact_len as u64 {
+        return None;
+    }
+    core.read_virt(c.addr, exact_len)
+}
+
+fn read_byte_slice(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    c: Cursor,
+    max_len: usize,
+) -> Option<Vec<u8>> {
+    let ty = cat.types.get(&c.typ)?;
+    if ty.kind != KIND_SLICE {
+        return None;
+    }
+    let ptr = core.read_u64(c.addr)?;
+    let len = core.read_u64(c.addr + 8)?;
+    if len == 0 || ptr == 0 || len > 262_144 {
+        return None;
+    }
+    core.read_virt(ptr, (len as usize).min(max_len))
+}
+
+fn read_u32_array_or_slice(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    c: Cursor,
+    min_bytes: usize,
+) -> Option<Vec<u8>> {
+    let ty = cat.types.get(&c.typ)?;
+    match ty.kind {
+        KIND_ARRAY => {
+            if ty.size < min_bytes as u64 {
+                return None;
+            }
+            core.read_virt(c.addr, min_bytes)
+        }
+        KIND_SLICE => {
+            let ptr = core.read_u64(c.addr)?;
+            let len = core.read_u64(c.addr + 8)?;
+            if ptr == 0 || len > 4096 || len.saturating_mul(4) < min_bytes as u64 {
+                return None;
+            }
+            core.read_virt(ptr, min_bytes)
+        }
+        _ => None,
+    }
+}
+
+fn extract_aes_keys(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    c: Cursor,
+    depth: usize,
+) -> Option<Vec<Vec<u8>>> {
+    if depth > 6 {
+        return None;
+    }
+    let resolved = resolve(core, cat, c)?;
+    let ty = cat.types.get(&resolved.typ)?;
+    if ty.kind != KIND_STRUCT {
+        return None;
+    }
+
+    if let (Some(rf), Some(ef)) = (
+        field(core, cat, resolved, "rounds"),
+        field(core, cat, resolved, "enc"),
+    ) {
+        let rounds = match cat.types.get(&rf.typ).map(|t| t.size) {
+            Some(4) => core.read_u32(rf.addr).map(u64::from)?,
+            _ => core.read_u64(rf.addr)?,
+        };
+        let key_len = match rounds {
+            10 => 16usize,
+            12 => 24usize,
+            14 => 32usize,
+            _ => return None,
+        };
+        let raw = read_u32_array_or_slice(core, cat, ef, key_len)?;
+        if raw.len() != key_len || raw.iter().all(|&b| b == 0) {
+            return None;
+        }
+        let mut swapped = Vec::with_capacity(key_len);
+        for chunk in raw.chunks_exact(4) {
+            swapped.extend_from_slice(&[chunk[3], chunk[2], chunk[1], chunk[0]]);
+        }
+        let mut candidates = vec![raw];
+        if swapped != candidates[0] {
+            candidates.push(swapped);
+        }
+        return Some(candidates);
+    }
+
+    for f in &ty.fields {
+        let Some(fty) = cat.types.get(&f.typ) else {
+            continue;
+        };
+        if !matches!(fty.kind, KIND_STRUCT | KIND_PTR | KIND_INTERFACE) {
+            continue;
+        }
+        let sub = Cursor {
+            addr: resolved.addr.checked_add(f.offset)?,
+            typ: f.typ,
+        };
+        if let Some(found) = extract_aes_keys(core, cat, sub, depth + 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn extract_chacha_key(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    c: Cursor,
+    depth: usize,
+) -> Option<Vec<u8>> {
+    if depth > 4 {
+        return None;
+    }
+    let resolved = resolve(core, cat, c)?;
+    let ty = cat.types.get(&resolved.typ)?;
+    if ty.kind != KIND_STRUCT {
+        return None;
+    }
+    if ty.name.contains("chacha20poly1305") && !ty.name.contains("xchacha") {
+        if let Some(kf) = field(core, cat, resolved, "key") {
+            let key = read_byte_array(core, cat, kf, 32)?;
+            if key.iter().any(|&b| b != 0) {
+                return Some(key);
+            }
+        }
+    }
+    for f in &ty.fields {
+        let Some(fty) = cat.types.get(&f.typ) else {
+            continue;
+        };
+        if !matches!(fty.kind, KIND_STRUCT | KIND_PTR | KIND_INTERFACE) {
+            continue;
+        }
+        let sub = Cursor {
+            addr: resolved.addr.checked_add(f.offset)?,
+            typ: f.typ,
+        };
+        if let Some(found) = extract_chacha_key(core, cat, sub, depth + 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn extract_half_conn_state(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    hc_cur: Cursor,
+    fallback_vers: Option<u16>,
+    cipher_suite: Option<u16>,
+) -> Option<(TlsHalfConnState, Option<String>)> {
+    let hc = resolve(core, cat, hc_cur)?;
+    let version = field(core, cat, hc, "version")
+        .and_then(|f| read_u16(core, f.addr))
+        .filter(|&v| v != 0)
+        .or(fallback_vers)?;
+    let seq_bytes = field(core, cat, hc, "seq").and_then(|f| read_byte_array(core, cat, f, 8))?;
+    let seq = u64::from_be_bytes(<[u8; 8]>::try_from(seq_bytes.as_slice()).ok()?);
+    let traffic_secret_hex = field(core, cat, hc, "trafficSecret")
+        .and_then(|f| read_byte_slice(core, cat, f, 128))
+        .filter(|b| !b.is_empty())
+        .map(hex::encode);
+
+    let wrapper = field(core, cat, hc, "cipher").and_then(|c| resolve(core, cat, c))?;
+    let wrapper_name = cat.types.get(&wrapper.typ)?.name.as_str();
+    let short_name = wrapper_name.rsplit('.').next().unwrap_or(wrapper_name);
+
+    let (mode, nonce_material, key_candidates) = match short_name {
+        "prefixNonceAEAD" => {
+            let nonce12 = field(core, cat, wrapper, "nonce")
+                .and_then(|f| read_byte_array(core, cat, f, 12))?;
+            let aead = field(core, cat, wrapper, "aead")?;
+            let keys = extract_aes_keys(core, cat, aead, 0)?;
+            (TlsAeadMode::PrefixNonceAesGcm, nonce12[..4].to_vec(), keys)
+        }
+        "xorNonceAEAD" => {
+            let mask = field(core, cat, wrapper, "nonceMask")
+                .and_then(|f| read_byte_array(core, cat, f, 12))?;
+            let aead = field(core, cat, wrapper, "aead")?;
+            if let Some(chacha_key) = extract_chacha_key(core, cat, aead, 0) {
+                (
+                    TlsAeadMode::XorNonceChaCha20Poly1305,
+                    mask,
+                    vec![chacha_key],
+                )
+            } else {
+                let keys = extract_aes_keys(core, cat, aead, 0)?;
+                (TlsAeadMode::XorNonceAesGcm, mask, keys)
+            }
+        }
+        _ => return None,
+    };
+
+    Some((
+        TlsHalfConnState {
+            tls_version: version,
+            cipher_suite,
+            mode,
+            key_candidates,
+            nonce_material,
+            seq,
+        },
+        traffic_secret_hex,
+    ))
+}
+
+fn read_bytes_buffer_unread(core: &ElfCore, cat: &TypeCatalog, buf_cur: Cursor) -> Option<Vec<u8>> {
+    let resolved = resolve(core, cat, buf_cur)?;
+    let slice_f = field(core, cat, resolved, "buf")?;
+    if cat.types.get(&slice_f.typ)?.kind != KIND_SLICE {
+        return None;
+    }
+    let ptr = core.read_u64(slice_f.addr)?;
+    let len = core.read_u64(slice_f.addr + 8)?;
+    let off = field(core, cat, resolved, "off")
+        .and_then(|f| core.read_u64(f.addr))
+        .unwrap_or(0);
+    if ptr == 0 || (off as i64) < 0 || off >= len || len > 262_144 {
+        return None;
+    }
+    let avail = ((len - off) as usize).min(65_536);
+    let slice_va = ptr.checked_add(off)?;
+    core.read_virt(slice_va, avail)
+}
+
+fn read_bytes_reader_unread(core: &ElfCore, cat: &TypeCatalog, rdr_cur: Cursor) -> Option<Vec<u8>> {
+    let resolved = resolve(core, cat, rdr_cur)?;
+    let slice_f = field(core, cat, resolved, "s")?;
+    if cat.types.get(&slice_f.typ)?.kind != KIND_SLICE {
+        return None;
+    }
+    let ptr = core.read_u64(slice_f.addr)?;
+    let len = core.read_u64(slice_f.addr + 8)?;
+    let idx = field(core, cat, resolved, "i")
+        .and_then(|f| core.read_u64(f.addr))
+        .unwrap_or(0);
+    if ptr == 0 || (idx as i64) < 0 || idx >= len || len > 262_144 {
+        return None;
+    }
+    let avail = ((len - idx) as usize).min(65_536);
+    let slice_va = ptr.checked_add(idx)?;
+    core.read_virt(slice_va, avail)
 }
 
 struct ConnDetails {
@@ -308,23 +582,34 @@ pub(super) fn recover_all(
     cat: &TypeCatalog,
     objects: &[GoDecodedObject],
     stacks: &[(u64, u64, u64, u64)],
+    extra_tls_addrs: &[u64],
 ) -> HttpAndCriRecovery {
-    let (requests, server_req_addrs, server_conn_fds, tls_addrs_seen) =
+    let (requests, server_req_addrs, server_conn_fds, mut all_tls_addrs) =
         recover_server_requests(core, cat, objects, stacks);
-    let clients = recover_http_clients(
+    let (clients, client_tls_addrs) = recover_http_clients(
         core,
         cat,
         objects,
         stacks,
         &server_req_addrs,
         &server_conn_fds,
-        &tls_addrs_seen,
+        &all_tls_addrs,
+        extra_tls_addrs,
     );
+    all_tls_addrs.extend(client_tls_addrs);
+    for o in objects {
+        if is_tls_conn_type_name(&o.type_name) {
+            all_tls_addrs.insert(o.address);
+        }
+    }
+    all_tls_addrs.extend(extra_tls_addrs.iter().copied());
+    let tls_sessions = recover_tls_sessions(core, cat, stacks, &all_tls_addrs);
     let cri_objects = recover_cri_objects(core, cat, objects, stacks);
     HttpAndCriRecovery {
         requests,
         clients,
         cri_objects,
+        tls_sessions,
     }
 }
 
@@ -335,7 +620,7 @@ pub(super) fn recover(
     objects: &[GoDecodedObject],
     stacks: &[(u64, u64, u64, u64)],
 ) -> Vec<Value> {
-    recover_all(core, cat, objects, stacks).requests
+    recover_all(core, cat, objects, stacks, &[]).requests
 }
 
 fn recover_server_requests(
@@ -464,6 +749,7 @@ fn recover_server_requests(
     (out, server_req_addrs, server_conn_fds, tls_addrs_seen)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recover_http_clients(
     core: &ElfCore,
     cat: &TypeCatalog,
@@ -472,7 +758,8 @@ fn recover_http_clients(
     server_req_addrs: &HashSet<u64>,
     server_conn_fds: &HashSet<u64>,
     server_tls_addrs: &HashSet<u64>,
-) -> Vec<Value> {
+    extra_tls_addrs: &[u64],
+) -> (Vec<Value>, HashSet<u64>) {
     let mut out = Vec::new();
     let mut seen_persist = HashSet::new();
     let mut seen_req = HashSet::new();
@@ -645,15 +932,18 @@ fn recover_http_clients(
 
     // Standalone active `tls.Conn` client/custom TLS sessions not already covered above
     if let Some(tty) = tls_ty {
-        for obj in objects
+        let candidate_tls_addrs: BTreeSet<u64> = objects
             .iter()
-            .filter(|o| o.type_name == "tls.Conn" || o.type_name == "crypto/tls.Conn")
-        {
-            if !seen_tls.insert(obj.address) {
+            .filter(|o| is_tls_conn_type_name(&o.type_name))
+            .map(|o| o.address)
+            .chain(extra_tls_addrs.iter().copied())
+            .collect();
+        for addr in candidate_tls_addrs {
+            if !seen_tls.insert(addr) {
                 continue;
             }
             let cur = Cursor {
-                addr: obj.address,
+                addr,
                 typ: tty.addr,
             };
             let Some(details) = extract_conn_details(core, cat, cur) else {
@@ -665,11 +955,11 @@ fn recover_http_clients(
             if server_conn_fds.contains(&fd) || client_fds_emitted.contains(&fd) {
                 continue;
             }
-            let tls_stacks = find_stack_refs(core, stacks, &[obj.address]);
+            let tls_stacks = find_stack_refs(core, stacks, &[addr]);
             let goid = (tls_stacks.len() == 1).then(|| tls_stacks[0].0);
             out.push(json!({
                 "record_kind": "tls_conn",
-                "connection_address": format!("{:#x}", obj.address),
+                "connection_address": format!("{addr:#x}"),
                 "request_state": if goid.is_some() { "current" } else { "retained" },
                 "conn_kind": details.conn_kind,
                 "fd": Some(fd),
@@ -684,6 +974,111 @@ fn recover_http_clients(
         }
     }
 
+    (out, seen_tls)
+}
+
+fn recover_tls_sessions(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    stacks: &[(u64, u64, u64, u64)],
+    tls_addrs: &HashSet<u64>,
+) -> Vec<Value> {
+    let Some(tty) = cat
+        .types
+        .values()
+        .find(|t| is_tls_conn_type_name(&t.name) && t.kind == KIND_STRUCT)
+    else {
+        return Vec::new();
+    };
+    let mut sorted: Vec<u64> = tls_addrs.iter().copied().collect();
+    sorted.sort_unstable();
+    let mut out = Vec::new();
+    for addr in sorted {
+        let cur = Cursor {
+            addr,
+            typ: tty.addr,
+        };
+        let Some(resolved) = resolve(core, cat, cur) else {
+            continue;
+        };
+        let details = extract_conn_details(core, cat, resolved);
+        let is_client = field(core, cat, resolved, "isClient")
+            .and_then(|f| read_u8(core, f.addr))
+            .map(|b| b != 0);
+        let vers = field(core, cat, resolved, "vers")
+            .and_then(|f| read_u16(core, f.addr))
+            .filter(|&v| (0x0301..=0x0304).contains(&v));
+        let cipher_suite = field(core, cat, resolved, "cipherSuite")
+            .and_then(|f| read_u16(core, f.addr))
+            .filter(|&c| c != 0);
+        let server_name = string(core, cat, resolved, "serverName")
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                field(core, cat, resolved, "config")
+                    .and_then(|cfg| string(core, cat, cfg, "ServerName"))
+                    .filter(|s| !s.is_empty())
+            });
+        let alpn = string(core, cat, resolved, "clientProtocol").filter(|s| !s.is_empty());
+        let handshakes = field(core, cat, resolved, "handshakes")
+            .and_then(|f| core.read_u64(f.addr))
+            .map(|v| v as i64);
+
+        let in_state = field(core, cat, resolved, "in")
+            .and_then(|hc| extract_half_conn_state(core, cat, hc, vers, cipher_suite));
+        let out_state = field(core, cat, resolved, "out")
+            .and_then(|hc| extract_half_conn_state(core, cat, hc, vers, cipher_suite));
+        let raw_input = field(core, cat, resolved, "rawInput")
+            .and_then(|b| read_bytes_buffer_unread(core, cat, b));
+        let unread_input = field(core, cat, resolved, "input")
+            .and_then(|r| read_bytes_reader_unread(core, cat, r));
+
+        if in_state.is_none()
+            && out_state.is_none()
+            && raw_input.is_none()
+            && unread_input.is_none()
+        {
+            continue;
+        }
+
+        let tls_stacks = find_stack_refs(core, stacks, &[addr]);
+        let goid = (tls_stacks.len() == 1).then(|| tls_stacks[0].0);
+
+        let mut rec = json!({
+            "tls_conn_address": format!("{addr:#x}"),
+            "is_client": is_client,
+            "vers": vers,
+            "tls_version_label": vers.map(tls_version_label),
+            "cipher_suite": cipher_suite,
+            "cipher_suite_name": cipher_suite.and_then(cipher_suite_name),
+            "server_name": server_name,
+            "alpn": alpn,
+            "handshakes": handshakes,
+            "goid": goid,
+            "conn_kind": details.as_ref().map(|d| d.conn_kind.clone()),
+            "fd": details.as_ref().and_then(|d| d.fd),
+            "local_endpoint": details.as_ref().and_then(|d| d.local_endpoint.clone()),
+            "remote_endpoint": details.as_ref().and_then(|d| d.remote_endpoint.clone()),
+        });
+        if let Some((st, ts_hex)) = in_state {
+            rec["in_cipher"] = serde_json::to_value(st).unwrap_or(Value::Null);
+            if let Some(hex_s) = ts_hex {
+                rec["in_traffic_secret_hex"] = Value::String(hex_s);
+            }
+        }
+        if let Some((st, ts_hex)) = out_state {
+            rec["out_cipher"] = serde_json::to_value(st).unwrap_or(Value::Null);
+            if let Some(hex_s) = ts_hex {
+                rec["out_traffic_secret_hex"] = Value::String(hex_s);
+            }
+        }
+        if let Some(raw) = raw_input {
+            rec["raw_input_hex"] = Value::String(hex::encode(raw));
+        }
+        if let Some(inp) = unread_input {
+            rec["unread_input_hex"] = Value::String(hex::encode(inp));
+        }
+        out.push(rec);
+    }
     out
 }
 
@@ -1288,7 +1683,13 @@ mod tests {
             },
         ];
 
-        let res = recover_all(&core, &cat, &objects, &[(11, 0x17000, 0x17100, 0x17000)]);
+        let res = recover_all(
+            &core,
+            &cat,
+            &objects,
+            &[(11, 0x17000, 0x17100, 0x17000)],
+            &[],
+        );
         assert_eq!(res.clients.len(), 1);
         let cl = &res.clients[0];
         assert_eq!(cl["record_kind"], "http_persist_conn");
@@ -1306,5 +1707,250 @@ mod tests {
         assert_eq!(res.cri_objects[0]["cri_method_kind"], "ExecSyncRequest");
         assert_eq!(res.cri_objects[0]["container_id"], "abcdef0123456789");
         assert_eq!(res.cri_objects[0]["cmd"], json!(["/bin/sh", "-c", "id"]));
+    }
+
+    #[test]
+    fn extracts_tls13_half_conn_and_decrypts_raw_input() {
+        let mut mem = vec![0u8; 0x8000];
+        let base = 0x10000usize;
+        let put_u64 = |m: &mut [u8], a: usize, v: u64| {
+            m[a - base..a - base + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let put_u16 = |m: &mut [u8], a: usize, v: u16| {
+            m[a - base..a - base + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        let put_str = |m: &mut [u8], a: usize, p: usize, s: &str| {
+            put_u64(m, a, p as u64);
+            put_u64(m, a + 8, s.len() as u64);
+            m[p - base..p - base + s.len()].copy_from_slice(s.as_bytes());
+        };
+
+        // Wire TLS 1.3 AES-128-GCM record encrypted by Node/OpenSSL for seq=1, key=feffe992..., mask=cafebabefacedbaddecaf888
+        let wire_tls13 = hex::decode(
+            "1703030043c255a08f7e8f1ff4438eaa4ca1f7dbf7442903e9b34e2cef117b2da4d3bbebf372fd51bdac606b3e76e34aed8ee076f30cf50c9549240c556eb6327bdf3659b7afecd6",
+        )
+        .unwrap();
+
+        // tls.Conn @ 0x11000:
+        // conn(+0: net.Conn iface), isClient(+16: bool), serverName(+24: string),
+        // clientProtocol(+40: string), vers(+56: u16), cipherSuite(+58: u16),
+        // in(+64: halfConn), rawInput(+128: bytes.Buffer)
+        put_u64(&mut mem, 0x11000, 0x15110); // iface *net.TCPConn
+        put_u64(&mut mem, 0x11008, 0x11200);
+        mem[0x11010 - base] = 1;
+        put_str(&mut mem, 0x11018, 0x16000, "vault.internal");
+        put_str(&mut mem, 0x11028, 0x16020, "http/1.1");
+        put_u16(&mut mem, 0x11038, 0x0304);
+        put_u16(&mut mem, 0x1103a, 0x1301);
+
+        // in halfConn @ 0x11040: version(+0: u16), cipher(+8: eface `any`), seq(+24: [8]byte)
+        put_u16(&mut mem, 0x11040, 0x0304);
+        put_u64(&mut mem, 0x11048, 30); // eface word0 = *xorNonceAEAD type VA directly! (no itab!)
+        put_u64(&mut mem, 0x11050, 0x11300);
+        put_u64(&mut mem, 0x11058, 1u64.to_be()); // seq = [0,0,0,0,0,0,0,1] big-endian
+
+        // rawInput bytes.Buffer @ 0x11080: buf(+0: []byte), off(+24: int)
+        let buf_ptr = 0x16100usize;
+        let off_skip = 5usize;
+        mem[buf_ptr - base + off_skip..buf_ptr - base + off_skip + wire_tls13.len()]
+            .copy_from_slice(&wire_tls13);
+        put_u64(&mut mem, 0x11080, buf_ptr as u64);
+        put_u64(&mut mem, 0x11088, (off_skip + wire_tls13.len()) as u64);
+        put_u64(&mut mem, 0x11090, 256);
+        put_u64(&mut mem, 0x11098, off_skip as u64);
+
+        // net.TCPConn @ 0x11200 -> net.netFD @ 0x11220 -> Sysfd=14
+        put_u64(&mut mem, 0x11200, 0x11220);
+        put_u64(&mut mem, 0x11220, 14);
+
+        // xorNonceAEAD @ 0x11300: nonceMask(+0: [12]byte), aead(+16: cipher.AEAD iface)
+        let mask = hex::decode("cafebabefacedbaddecaf888").unwrap();
+        mem[0x11300 - base..0x1130c - base].copy_from_slice(&mask);
+        put_u64(&mut mem, 0x11310, 0x15120); // itab for *gcm.GCMWithXORCounterNonce
+        put_u64(&mut mem, 0x11318, 0x11400);
+
+        // gcm.GCMWithXORCounterNonce @ 0x11400: g.cipher.block.blockExpanded -> rounds(+0: int)=10, enc(+8: [60]uint32)
+        put_u64(&mut mem, 0x11400, 10);
+        let aes_key = hex::decode("feffe9928665731c6d6a8f9467308308").unwrap();
+        mem[0x11408 - base..0x11418 - base].copy_from_slice(&aes_key);
+
+        let mut elf = vec![0u8; 0x1000];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&4u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        elf[68..72].copy_from_slice(&6u32.to_le_bytes());
+        for (off, value) in [
+            (72, 0x1000u64),
+            (80, 0x10000),
+            (96, mem.len() as u64),
+            (104, mem.len() as u64),
+            (112, 0x1000),
+        ] {
+            elf[off..off + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        elf.extend(mem);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), elf).unwrap();
+        let core = ElfCore::open(file.path()).unwrap();
+
+        let mut types = HashMap::new();
+        let mut add = |id, name: &str, kind, size: u64, elem, fields: Vec<(&str, u64, u64)>| {
+            types.insert(
+                id,
+                AbiTypeInfo {
+                    addr: id,
+                    size,
+                    ptr_bytes: 8,
+                    tflag: 0,
+                    _align: 8,
+                    kind_raw: kind,
+                    kind,
+                    name: name.into(),
+                    elem,
+                    array_len: 0,
+                    map_layout: None,
+                    fields: fields
+                        .into_iter()
+                        .map(|(n, t, o)| AbiStructField {
+                            name: n.into(),
+                            typ: t,
+                            offset: o,
+                        })
+                        .collect(),
+                },
+            );
+        };
+        add(1, "string", KIND_STRING, 16, 0, vec![]);
+        add(2, "bool", KIND_BOOL, 1, 0, vec![]);
+        add(3, "uint16", KIND_UINT16, 2, 0, vec![]);
+        add(4, "int", KIND_INT, 8, 0, vec![]);
+        add(5, "net.Conn", KIND_INTERFACE, 16, 0, vec![]);
+        add(6, "any", KIND_INTERFACE, 16, 0, vec![]);
+        add(7, "cipher.AEAD", KIND_INTERFACE, 16, 0, vec![]);
+        add(8, "poll.FD", KIND_STRUCT, 8, 0, vec![("Sysfd", 4, 0)]);
+        add(9, "net.netFD", KIND_STRUCT, 8, 0, vec![("pfd", 8, 0)]);
+        add(10, "*net.netFD", KIND_PTR, 8, 9, vec![]);
+        add(11, "net.conn", KIND_STRUCT, 8, 0, vec![("fd", 10, 0)]);
+        add(12, "net.TCPConn", KIND_STRUCT, 8, 0, vec![("conn", 11, 0)]);
+        add(13, "*net.TCPConn", KIND_PTR, 8, 12, vec![]);
+        add(14, "[8]uint8", KIND_ARRAY, 8, 0, vec![]);
+        add(15, "[12]uint8", KIND_ARRAY, 12, 0, vec![]);
+        add(16, "[60]uint32", KIND_ARRAY, 240, 0, vec![]);
+        add(17, "[]uint8", KIND_SLICE, 24, 0, vec![]);
+        add(
+            18,
+            "bytes.Buffer",
+            KIND_STRUCT,
+            32,
+            0,
+            vec![("buf", 17, 0), ("off", 4, 24)],
+        );
+        add(
+            19,
+            "crypto/internal/fips140/aes.blockExpanded",
+            KIND_STRUCT,
+            256,
+            0,
+            vec![("rounds", 4, 0), ("enc", 16, 8)],
+        );
+        add(
+            20,
+            "crypto/internal/fips140/aes/gcm.GCMWithXORCounterNonce",
+            KIND_STRUCT,
+            256,
+            0,
+            vec![("g", 19, 0)],
+        );
+        add(
+            21,
+            "*crypto/internal/fips140/aes/gcm.GCMWithXORCounterNonce",
+            KIND_PTR,
+            8,
+            20,
+            vec![],
+        );
+        add(
+            22,
+            "crypto/tls.xorNonceAEAD",
+            KIND_STRUCT,
+            32,
+            0,
+            vec![("nonceMask", 15, 0), ("aead", 7, 16)],
+        );
+        add(30, "*crypto/tls.xorNonceAEAD", KIND_PTR, 8, 22, vec![]);
+        add(
+            23,
+            "crypto/tls.halfConn",
+            KIND_STRUCT,
+            40,
+            0,
+            vec![("version", 3, 0), ("cipher", 6, 8), ("seq", 14, 24)],
+        );
+        add(
+            24,
+            "crypto/tls.Conn",
+            KIND_STRUCT,
+            160,
+            0,
+            vec![
+                ("conn", 5, 0),
+                ("isClient", 2, 16),
+                ("serverName", 1, 24),
+                ("clientProtocol", 1, 40),
+                ("vers", 3, 56),
+                ("cipherSuite", 3, 58),
+                ("in", 23, 64),
+                ("rawInput", 18, 128),
+            ],
+        );
+
+        let cat = TypeCatalog {
+            types,
+            itabs: HashMap::from([(0x15110, (5, 13)), (0x15120, (7, 21))]),
+            secs: ModuleSections {
+                data_start: 0,
+                data_end: 0,
+                bss_start: 0,
+                bss_end: 0,
+                noptrdata_start: 0,
+                noptrdata_end: 0,
+                noptrbss_start: 0,
+                noptrbss_end: 0,
+                types: 0,
+                etypes: 0,
+                rodata: 0,
+                gofunc: 0,
+                typedesclen: 0,
+                itaboffset: 0,
+                itabsize: 0,
+                typelinks_ptr: 0,
+                typelinks_len: 0,
+                itablinks_ptr: 0,
+                itablinks_len: 0,
+            },
+        };
+
+        let res = recover_all(&core, &cat, &[], &[], &[0x11000]);
+        assert_eq!(res.tls_sessions.len(), 1);
+        let ts = &res.tls_sessions[0];
+        assert_eq!(ts["fd"], 14);
+        assert_eq!(ts["server_name"], "vault.internal");
+        assert_eq!(ts["alpn"], "http/1.1");
+
+        let hc: TlsHalfConnState = serde_json::from_value(ts["in_cipher"].clone()).unwrap();
+        let raw_in = hex::decode(ts["raw_input_hex"].as_str().unwrap()).unwrap();
+        let recs = rrudrok_core::tls_crypto::decrypt_tls_stream(&hc, &raw_in, hc.seq, hc.seq + 4);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].inner_type, 23);
+        assert_eq!(
+            recs[0].plaintext,
+            b"GET /secret-tls HTTP/1.1\r\nHost: vault.internal\r\n\r\n"
+        );
     }
 }
