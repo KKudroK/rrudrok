@@ -65,3 +65,5 @@
 필터 기반 통합 검증은 `outputs/api-usage-lab/secrets-cli/`에 저장했다. 분석 저장 구조는 바꾸지 않아 기존 `analysis-shared-final` 덤프 분석 결과를 그대로 조회한다.
 
 독립 명령 제거 후 검증은 `outputs/api-usage-lab/remove-api-command/`와 `outputs/api-usage-lab/query-verification-secrets.json`에 저장했다. 기존 덤프의 토큰·요청·응답 결과가 제거 전과 동일하며 Pod API 섹션과 `inspect`도 유지한다.
+
+`--target-id`는 저장된 PodDump 대상 ID를 정확히 해석하고 해당 노드·수집·부팅 범위의 토큰 발견 위치와 요청만 선택한다. 같은 시작 시각만 가진 다른 PID나 다른 노드의 대상을 합치지 않는다. 여러 노드에서 ID가 중복되면 `--node` 또는 노드 접두사를 포함한 ID가 필요하다. 대상 ID와 세대 정보를 보존하지 않은 일반 자격 증명 위치는 `--target-id` 결과에서 제외하며, 필터를 생략하면 기존대로 조회된다.

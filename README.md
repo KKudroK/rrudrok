@@ -83,6 +83,10 @@ SA 토큰의 식별·발견 위치·소유 UID 불일치는 기존 자격 증명
 
 토큰의 발견 위치와 완전한 Authorization 헤더를 연결하고, Go 응답의 요청 참조에서 HTTP 상태를 복원합니다. 토큰 보유와 요청·응답 관찰을 구분합니다. [분석 로직과 실제 K8s 실험](docs/API_USAGE.md)을 참고하세요.
 
+## 분석 대상 필터
+
+`--target-id`에는 분석 결과에 저장된 PodDump 대상 ID(일반적으로 `PID:시작시각 ticks`)를 사용합니다. 여러 노드의 ID가 같으면 `--node` 또는 노드 접두사가 포함된 ID로 구분합니다. 커널 FD·호스트 자원은 같은 노드와 수집·부팅 범위에 연결된 프로세스만 선택하며, 컨테이너 ID나 ID 마지막 숫자로 대체 매칭하지 않습니다. PodDump 수집 여부와 관계없이 호스트 PID로 조회하려면 `--pid`를 사용합니다.
+
 ## Analysis capabilities
 
 - **Typed Go HTTP/1 server requests (`show requests`)**: Shows current and retained request objects, unique active-stack goroutine references, endpoint-checked kernel FDs and uniquely owned reverse-socket peer Pods. TLS, HTTP/2 and client request ownership remain unresolved.

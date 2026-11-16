@@ -245,12 +245,14 @@ pub(crate) fn recover_requests(
     }
     Ok((b.requests.into_values().collect(), reasons))
 }
-fn matches_holder(l: &ApiLocation, f: &QueryFilter) -> bool {
+fn matches_holder(
+    l: &ApiLocation,
+    f: &QueryFilter,
+    target: Option<&crate::target_filter::TargetFilter>,
+) -> bool {
     f.node.as_ref().is_none_or(|n| *n == l.scope.node_name)
         && f.pid.is_none_or(|p| p == l.host_pid)
-        && f.target_id
-            .as_ref()
-            .is_none_or(|t| l.target_id.as_ref() == Some(t))
+        && target.is_none_or(|t| t.matches_scope_target(&l.scope, l.target_id.as_deref()))
         && f.pod.as_ref().is_none_or(|p| {
             l.pod_uid.as_ref() == Some(p)
                 || l.pod_name.as_ref() == Some(p)
@@ -268,6 +270,7 @@ impl AnalysisReader {
         service_account: Option<&str>,
         token: Option<&str>,
     ) -> Result<ApiUsageView> {
+        let target = self.resolve_target_filter(filter)?;
         if !self.caps.has_table("api_usage_records") {
             return Ok(ApiUsageView {
                 feature_status: "unavailable".into(),
@@ -308,7 +311,7 @@ impl AnalysisReader {
                     t.also_observed_in = t
                         .locations
                         .iter()
-                        .filter(|l| !matches_holder(l, filter))
+                        .filter(|l| !matches_holder(l, filter, target.as_ref()))
                         .filter_map(|l| {
                             l.namespace
                                 .as_ref()
@@ -316,7 +319,8 @@ impl AnalysisReader {
                                 .map(|(n, p)| format!("{n}/{p}"))
                         })
                         .collect();
-                    t.locations.retain(|l| matches_holder(l, filter));
+                    t.locations
+                        .retain(|l| matches_holder(l, filter, target.as_ref()));
                     if t.locations.is_empty() {
                         continue;
                     }
@@ -330,7 +334,7 @@ impl AnalysisReader {
                 }
                 "request" => {
                     let r: ApiRequestRecord = serde_json::from_str(&payload)?;
-                    if matches_holder(&r.holder, filter) {
+                    if matches_holder(&r.holder, filter, target.as_ref()) {
                         requests.push(r);
                     }
                 }

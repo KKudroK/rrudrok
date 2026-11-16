@@ -10,6 +10,8 @@ rrudrok inspect isolation:task:<ID>
 rrudrok inspect host-access:<ID>
 ```
 
+`--target-id`는 저장된 PodDump 대상 ID를 의미하며 같은 노드·수집·부팅 범위에서 연결된 process key를 따라 태스크를 선택한다. container ID나 근거 ID를 대신 받지 않는다. 여러 노드의 ID가 중복되면 `--node` 또는 노드 접두사 ID로 구분한다.
+
 `--json`은 필드별 값, 복원 상태, 원본 메모리 주소·길이·입력 식별자와 제한을 제공한다. 기존 `--section boundary`는 수집 범위·시점 설명이다.
 
 ## 핵심 로직

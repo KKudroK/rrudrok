@@ -10,7 +10,7 @@ rrudrok show pod namespace/pod --section control
 rrudrok inspect <control-connection-or-call-id>
 ```
 
-`--node`, `--pod`, `--pid`, `--target-id`, `--limit`, `--offset`, `--all`, `--detail`, `--json`을 사용할 수 있습니다. Pod 필터는 FD 보유자 기준입니다. `--target-id`는 보유자의 process key 또는 container ID를 받습니다. `inspect`는 상세 JSON을 출력합니다. 일반 출력은 기존 청록색 제목·상태색·너비에 맞춘 표를 사용합니다.
+`--node`, `--pod`, `--pid`, `--target-id`, `--limit`, `--offset`, `--all`, `--detail`, `--json`을 사용할 수 있습니다. Pod 필터는 FD 보유자 기준입니다. `--target-id`는 저장된 PodDump 분석 대상 ID를 받습니다. 기존 `processes.target_id` 연결로 같은 노드·수집·부팅 범위의 FD 보유자를 선택하며 process key, container ID, PID만으로 대신 매칭하지 않습니다. 여러 노드에서 같은 대상 ID가 발견되면 `--node` 또는 노드 접두사를 포함한 ID로 구분합니다. PodDump와 연결되지 않은 커널 프로세스는 `--pid`로 조회합니다. `inspect`는 상세 JSON을 출력합니다. 일반 출력은 기존 청록색 제목·상태색·너비에 맞춘 표를 사용합니다.
 
 ```bash
 rrudrok analyze --case case.json \
