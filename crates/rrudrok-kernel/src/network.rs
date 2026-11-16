@@ -1,12 +1,13 @@
 use crate::processes::{is_kvaddr, KernelFdRecord};
 use anyhow::Result;
 use rrudrok_core::linux::LinuxKernel;
-use serde::Serialize;
+use rrudrok_core::tls_crypto::{TlsAeadMode, TlsHalfConnState};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct KernelSocketRecord {
     pub sock_address: String,
     pub file_address: Option<String>,
@@ -82,7 +83,7 @@ pub struct ConntrackRecord {
     pub translated: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SocketQueuePayloadRecord {
     pub sock_address: String,
     pub direction: String,
@@ -95,6 +96,11 @@ pub struct SocketQueuePayloadRecord {
     pub cri_pod_name: Option<String>,
     pub cri_pod_namespace: Option<String>,
     pub cri_container_id: Option<String>,
+    pub cri_service_hint: Option<String>,
+    pub cri_messages: Vec<crate::cri_wire::CriWireMessage>,
+    /// Preserved raw queue bytes (up to 64 KiB) for cross-layer cryptographic inspection; omitted from JSON summary.
+    #[serde(skip)]
+    pub raw_bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,6 +112,16 @@ pub struct KernelArpRecord {
     pub interface: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KernelTlsSocketState {
+    pub sock_address: String,
+    pub tls_version: u16,
+    pub cipher_type: u16,
+    pub rx_state: Option<TlsHalfConnState>,
+    pub tx_state: Option<TlsHalfConnState>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct NetworkScanResult {
     pub sockets: Vec<KernelSocketRecord>,
     pub socket_states: Vec<KernelSocketStateRecord>,
@@ -113,6 +129,8 @@ pub struct NetworkScanResult {
     pub conntrack: Vec<ConntrackRecord>,
     pub socket_payloads: Vec<SocketQueuePayloadRecord>,
     pub arp_neighbors: Vec<KernelArpRecord>,
+    pub ktls_sessions: Vec<KernelTlsSocketState>,
+    pub residual_tls_skbs: Vec<crate::slab::ResidualTlsSkbRecord>,
 }
 
 fn tcp_state_name(st: u8) -> &'static str {
@@ -206,9 +224,22 @@ pub fn scan_network(kernel: &LinuxKernel, fds: &[KernelFdRecord]) -> Result<Netw
     let sk_protocol_off = kernel.isf.field_offset("sock", "sk_protocol");
     let rx_head_off = kernel.isf.field_offset("sock", "sk_receive_queue");
     let tx_head_off = kernel.isf.field_offset("sock", "sk_write_queue");
+    let ofo_root_off = kernel.isf.field_offset("tcp_sock", "out_of_order_queue");
+    let tsorted_off = kernel.isf.field_offset("tcp_sock", "tsorted_sent_queue");
+    let tsorted_anchor_off = kernel.isf.field_offset("sk_buff", "tcp_tsorted_anchor");
+    let skb_rbnode_off = kernel.isf.field_offset("sk_buff", "rbnode");
+    let rtx_root_off = kernel.isf.field_offset("sock", "tcp_rtx_queue");
+    let backlog_head_off = kernel.isf.nested_offset("sock", "sk_backlog.head");
+    let rb_left_off = kernel.isf.field_offset("rb_node", "rb_left").unwrap_or(16);
+    let rb_right_off = kernel.isf.field_offset("rb_node", "rb_right").unwrap_or(8);
     let unix_peer_off = kernel.isf.field_offset("unix_sock", "peer");
     let unix_addr_off = kernel.isf.field_offset("unix_sock", "addr");
     let uaddr_name_off = kernel.isf.field_offset("unix_address", "name");
+    let icsk_ulp_off = kernel
+        .isf
+        .field_offset("inet_connection_sock", "icsk_ulp_data");
+    let ktls_offsets = KtlsOffsets::from_kernel(kernel);
+    let skb_offsets = SkbLayoutOffsets::from_kernel(kernel);
 
     let copied_seq_off = kernel.isf.field_offset("tcp_sock", "copied_seq");
     let rcv_nxt_off = kernel.isf.field_offset("tcp_sock", "rcv_nxt");
@@ -233,6 +264,7 @@ pub fn scan_network(kernel: &LinuxKernel, fds: &[KernelFdRecord]) -> Result<Netw
     let mut sockets = Vec::new();
     let mut socket_states = Vec::new();
     let mut socket_payloads = Vec::new();
+    let mut ktls_sessions = Vec::new();
 
     for sk_va in all_sk_addrs {
         let (pids, file_addr, ino_num) = sock_owners
@@ -336,18 +368,85 @@ pub fn scan_network(kernel: &LinuxKernel, fds: &[KernelFdRecord]) -> Result<Netw
         let sock_addr_str = format!("{sk_va:#x}");
 
         // Recover sk_buff queues when nonempty (bounded cleanly)
-        if socket_payloads.len() < 1024 && (rx_head_off.is_some() || tx_head_off.is_some()) {
+        if socket_payloads.len() < 1536 && (rx_head_off.is_some() || tx_head_off.is_some()) {
             if let Some(rx_off) = rx_head_off {
                 collect_skb_queue(
                     kernel,
+                    &skb_offsets,
                     sk_va,
                     sk_va + rx_off,
                     "receive",
+                    unix_path.as_deref(),
                     &mut socket_payloads,
                 );
             }
             if let Some(tx_off) = tx_head_off {
-                collect_skb_queue(kernel, sk_va, sk_va + tx_off, "write", &mut socket_payloads);
+                collect_skb_queue(
+                    kernel,
+                    &skb_offsets,
+                    sk_va,
+                    sk_va + tx_off,
+                    "write",
+                    unix_path.as_deref(),
+                    &mut socket_payloads,
+                );
+            }
+            if (family_num == 2 || family_num == 10) && protocol == "TCP" {
+                let before_rtx = socket_payloads.len();
+                if let (Some(ts_off), Some(anch_off)) = (tsorted_off, tsorted_anchor_off) {
+                    collect_tsorted_rtx_queue(
+                        kernel,
+                        &skb_offsets,
+                        sk_va,
+                        sk_va + ts_off,
+                        anch_off,
+                        &mut socket_payloads,
+                    );
+                }
+                if socket_payloads.len() == before_rtx {
+                    if let (Some(rtx_off), Some(rb_off)) = (rtx_root_off, skb_rbnode_off) {
+                        collect_rb_skb_tree(
+                            kernel,
+                            &skb_offsets,
+                            sk_va,
+                            sk_va + rtx_off,
+                            rb_off,
+                            rb_left_off,
+                            rb_right_off,
+                            "retransmit",
+                            &mut socket_payloads,
+                        );
+                    }
+                }
+                if let (Some(ofo_off), Some(rb_off)) = (ofo_root_off, skb_rbnode_off) {
+                    collect_rb_skb_tree(
+                        kernel,
+                        &skb_offsets,
+                        sk_va,
+                        sk_va + ofo_off,
+                        rb_off,
+                        rb_left_off,
+                        rb_right_off,
+                        "ofo_receive",
+                        &mut socket_payloads,
+                    );
+                }
+                if let Some(bl_off) = backlog_head_off {
+                    collect_backlog_queue(
+                        kernel,
+                        &skb_offsets,
+                        sk_va,
+                        sk_va + bl_off,
+                        &mut socket_payloads,
+                    );
+                }
+            }
+        }
+        if (family_num == 2 || family_num == 10) && protocol == "TCP" {
+            if let (Some(ulp_off), Some(ref ko)) = (icsk_ulp_off, &ktls_offsets) {
+                if let Some(ktls) = inspect_ktls_socket(kernel, sk_va, ulp_off, ko) {
+                    ktls_sessions.push(ktls);
+                }
             }
         }
 
@@ -426,6 +525,8 @@ pub fn scan_network(kernel: &LinuxKernel, fds: &[KernelFdRecord]) -> Result<Netw
         conntrack,
         socket_payloads,
         arp_neighbors,
+        ktls_sessions,
+        residual_tls_skbs: Vec::new(),
     })
 }
 
@@ -900,50 +1001,378 @@ pub fn scan_conntrack(kernel: &LinuxKernel) -> Result<Vec<ConntrackRecord>> {
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+struct SkbLayoutOffsets {
+    qlen: u64,
+    len: u64,
+    data_len: u64,
+    head: u64,
+    data: u64,
+    tail: u64,
+    end: u64,
+    nr_frags: u64,
+    frags: Option<u64>,
+    page_size: u64,
+    bv_page: u64,
+    bv_len: u64,
+    bv_offset: u64,
+    frag_size: u64,
+}
+
+impl SkbLayoutOffsets {
+    fn from_kernel(kernel: &LinuxKernel) -> Self {
+        Self {
+            qlen: kernel
+                .isf
+                .field_offset("sk_buff_head", "qlen")
+                .unwrap_or(16),
+            len: kernel.isf.field_offset("sk_buff", "len").unwrap_or(112),
+            data_len: kernel
+                .isf
+                .field_offset("sk_buff", "data_len")
+                .unwrap_or(116),
+            head: kernel.isf.field_offset("sk_buff", "head").unwrap_or(200),
+            data: kernel.isf.field_offset("sk_buff", "data").unwrap_or(208),
+            tail: kernel.isf.field_offset("sk_buff", "tail").unwrap_or(188),
+            end: kernel.isf.field_offset("sk_buff", "end").unwrap_or(192),
+            nr_frags: kernel
+                .isf
+                .field_offset("skb_shared_info", "nr_frags")
+                .unwrap_or(1),
+            frags: kernel.isf.field_offset("skb_shared_info", "frags"),
+            page_size: kernel.isf.type_size("page").unwrap_or(64),
+            bv_page: kernel.isf.field_offset("bio_vec", "bv_page").unwrap_or(0),
+            bv_len: kernel.isf.field_offset("bio_vec", "bv_len").unwrap_or(8),
+            bv_offset: kernel
+                .isf
+                .field_offset("bio_vec", "bv_offset")
+                .unwrap_or(12),
+            frag_size: kernel.isf.type_size("bio_vec").unwrap_or(16),
+        }
+    }
+}
+
+struct KtlsOffsets {
+    ctx_sk: u64,
+    prot_version: u64,
+    prot_cipher_type: u64,
+    tx_rec_seq: u64,
+    rx_rec_seq: u64,
+    crypto_send: u64,
+    crypto_recv: u64,
+}
+
+impl KtlsOffsets {
+    fn from_kernel(kernel: &LinuxKernel) -> Option<Self> {
+        let prot_off = kernel.isf.field_offset("tls_context", "prot_info")?;
+        let ver_sub = kernel.isf.field_offset("tls_prot_info", "version")?;
+        let ciph_sub = kernel.isf.field_offset("tls_prot_info", "cipher_type")?;
+        let tx_off = kernel.isf.field_offset("tls_context", "tx")?;
+        let rx_off = kernel.isf.field_offset("tls_context", "rx")?;
+        let seq_sub = kernel.isf.field_offset("cipher_context", "rec_seq")?;
+        Some(Self {
+            ctx_sk: kernel.isf.field_offset("tls_context", "sk")?,
+            prot_version: prot_off + ver_sub,
+            prot_cipher_type: prot_off + ciph_sub,
+            tx_rec_seq: tx_off + seq_sub,
+            rx_rec_seq: rx_off + seq_sub,
+            crypto_send: kernel.isf.field_offset("tls_context", "crypto_send")?,
+            crypto_recv: kernel.isf.field_offset("tls_context", "crypto_recv")?,
+        })
+    }
+}
+
+fn parse_ktls_half_conn(
+    kernel: &LinuxKernel,
+    crypto_info_va: u64,
+    live_seq_va: u64,
+    tls_version: u16,
+    cipher_type: u16,
+) -> Option<TlsHalfConnState> {
+    let info_ver = kernel.layer.read_u16(crypto_info_va).ok()?;
+    let info_ciph = kernel.layer.read_u16(crypto_info_va + 2).ok()?;
+    if info_ver != tls_version || info_ciph != cipher_type {
+        return None;
+    }
+    let live_seq = kernel
+        .layer
+        .read(live_seq_va, 8)
+        .ok()
+        .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+        .map(u64::from_be_bytes);
+
+    match cipher_type {
+        51 | 52 => {
+            // TLS_CIPHER_AES_GCM_128 (51) / AES_GCM_256 (52)
+            let tname = if cipher_type == 51 {
+                "tls12_crypto_info_aes_gcm_128"
+            } else {
+                "tls12_crypto_info_aes_gcm_256"
+            };
+            let klen = if cipher_type == 51 { 16 } else { 32 };
+            let iv_off = kernel.isf.field_offset(tname, "iv").unwrap_or(4);
+            let key_off = kernel.isf.field_offset(tname, "key").unwrap_or(12);
+            let salt_off = kernel
+                .isf
+                .field_offset(tname, "salt")
+                .unwrap_or(12 + klen as u64);
+            let seq_off = kernel
+                .isf
+                .field_offset(tname, "rec_seq")
+                .unwrap_or(16 + klen as u64);
+            let key = kernel.layer.read(crypto_info_va + key_off, klen).ok()?;
+            let iv8 = kernel.layer.read(crypto_info_va + iv_off, 8).ok()?;
+            let salt4 = kernel.layer.read(crypto_info_va + salt_off, 4).ok()?;
+            let init_seq = kernel
+                .layer
+                .read(crypto_info_va + seq_off, 8)
+                .ok()
+                .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+                .map(u64::from_be_bytes)
+                .unwrap_or(0);
+            let seq = live_seq.unwrap_or(init_seq).max(init_seq);
+            if tls_version == 0x0304 {
+                let mut nonce = Vec::with_capacity(12);
+                nonce.extend_from_slice(&salt4);
+                nonce.extend_from_slice(&iv8);
+                Some(TlsHalfConnState {
+                    tls_version,
+                    cipher_suite: Some(if cipher_type == 51 { 0x1301 } else { 0x1302 }),
+                    mode: TlsAeadMode::XorNonceAesGcm,
+                    key_candidates: vec![key],
+                    nonce_material: nonce,
+                    seq,
+                })
+            } else {
+                Some(TlsHalfConnState {
+                    tls_version,
+                    cipher_suite: Some(if cipher_type == 51 { 0xc02f } else { 0xc030 }),
+                    mode: TlsAeadMode::PrefixNonceAesGcm,
+                    key_candidates: vec![key],
+                    nonce_material: salt4,
+                    seq,
+                })
+            }
+        }
+        54 => {
+            // TLS_CIPHER_CHACHA20_POLY1305 (54)
+            let tname = "tls12_crypto_info_chacha20_poly1305";
+            let iv_off = kernel.isf.field_offset(tname, "iv").unwrap_or(4);
+            let key_off = kernel.isf.field_offset(tname, "key").unwrap_or(16);
+            let seq_off = kernel.isf.field_offset(tname, "rec_seq").unwrap_or(48);
+            let key = kernel.layer.read(crypto_info_va + key_off, 32).ok()?;
+            let iv12 = kernel.layer.read(crypto_info_va + iv_off, 12).ok()?;
+            let init_seq = kernel
+                .layer
+                .read(crypto_info_va + seq_off, 8)
+                .ok()
+                .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+                .map(u64::from_be_bytes)
+                .unwrap_or(0);
+            Some(TlsHalfConnState {
+                tls_version,
+                cipher_suite: Some(if tls_version == 0x0304 {
+                    0x1303
+                } else {
+                    0xcca8
+                }),
+                mode: TlsAeadMode::XorNonceChaCha20Poly1305,
+                key_candidates: vec![key],
+                nonce_material: iv12,
+                seq: live_seq.unwrap_or(init_seq).max(init_seq),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn inspect_ktls_socket(
+    kernel: &LinuxKernel,
+    sk_va: u64,
+    icsk_ulp_off: u64,
+    ko: &KtlsOffsets,
+) -> Option<KernelTlsSocketState> {
+    let ulp_va = kernel.layer.read_u64(sk_va + icsk_ulp_off).ok()?;
+    if !is_kvaddr(ulp_va) {
+        return None;
+    }
+    let back_sk = kernel.layer.read_u64(ulp_va + ko.ctx_sk).ok()?;
+    if back_sk != sk_va {
+        return None;
+    }
+    let tls_version = kernel.layer.read_u16(ulp_va + ko.prot_version).ok()?;
+    if !matches!(tls_version, 0x0303 | 0x0304) {
+        return None;
+    }
+    let cipher_type = kernel.layer.read_u16(ulp_va + ko.prot_cipher_type).ok()?;
+    if !matches!(cipher_type, 51 | 52 | 54) {
+        return None;
+    }
+    let rx_state = parse_ktls_half_conn(
+        kernel,
+        ulp_va + ko.crypto_recv,
+        ulp_va + ko.rx_rec_seq,
+        tls_version,
+        cipher_type,
+    );
+    let tx_state = parse_ktls_half_conn(
+        kernel,
+        ulp_va + ko.crypto_send,
+        ulp_va + ko.tx_rec_seq,
+        tls_version,
+        cipher_type,
+    );
+    if rx_state.is_none() && tx_state.is_none() {
+        return None;
+    }
+    Some(KernelTlsSocketState {
+        sock_address: format!("{sk_va:#x}"),
+        tls_version,
+        cipher_type,
+        rx_state,
+        tx_state,
+    })
+}
+
+fn extract_skb_payload_bytes(
+    kernel: &LinuxKernel,
+    offs: &SkbLayoutOffsets,
+    skb_va: u64,
+) -> Option<Vec<u8>> {
+    let total_len = kernel.layer.read_u32(skb_va + offs.len).unwrap_or(0);
+    let data_len = kernel.layer.read_u32(skb_va + offs.data_len).unwrap_or(0);
+    if total_len == 0 || total_len > 16 * 1024 * 1024 || data_len > total_len {
+        return None;
+    }
+    let linear_len = (total_len - data_len).min(65_536) as usize;
+    let skb_head = kernel.layer.read_u64(skb_va + offs.head).unwrap_or(0);
+    let skb_data = kernel.layer.read_u64(skb_va + offs.data).unwrap_or(0);
+    let skb_tail = kernel.layer.read_u32(skb_va + offs.tail).unwrap_or(0) as u64;
+    let skb_end = kernel.layer.read_u32(skb_va + offs.end).unwrap_or(0) as u64;
+
+    if !is_kvaddr(skb_head)
+        || !is_kvaddr(skb_data)
+        || skb_data < skb_head
+        || skb_data > skb_head + skb_tail
+        || skb_tail > skb_end
+    {
+        return None;
+    }
+
+    let mut payload = Vec::new();
+    if linear_len > 0 {
+        if let Ok(lin) = kernel.layer.read(skb_data, linear_len) {
+            payload.extend_from_slice(&lin);
+        }
+    }
+    if data_len > 0 {
+        if let Some(f_off) = offs.frags {
+            let shinfo = skb_head + skb_end;
+            let nr_frags = kernel.layer.read_u8(shinfo + offs.nr_frags).unwrap_or(0) as usize;
+            for fi in 0..nr_frags.min(17) {
+                let f_va = shinfo + f_off + (fi as u64) * offs.frag_size;
+                let bv_page = kernel.layer.read_u64(f_va + offs.bv_page).unwrap_or(0);
+                let bv_len = kernel.layer.read_u32(f_va + offs.bv_len).unwrap_or(0) as usize;
+                let bv_off = kernel.layer.read_u32(f_va + offs.bv_offset).unwrap_or(0) as u64;
+                if is_kvaddr(bv_page)
+                    && bv_page >= kernel.vmemmap_base
+                    && bv_len > 0
+                    && bv_len <= 65_536
+                {
+                    let pfn = (bv_page - kernel.vmemmap_base) / offs.page_size;
+                    let phys = (pfn << 12) + bv_off;
+                    if let Ok(fb) = kernel.case.read_physical(phys, bv_len.min(32_768)) {
+                        payload.extend_from_slice(&fb);
+                    }
+                }
+            }
+        }
+    }
+    (!payload.is_empty()).then_some(payload)
+}
+
+fn push_skb_payload_record(
+    sk_va: u64,
+    skb_va: u64,
+    direction: &str,
+    unix_path: Option<&str>,
+    payload: Vec<u8>,
+    out: &mut Vec<SocketQueuePayloadRecord>,
+) {
+    let sha256 = hex::encode(Sha256::digest(&payload));
+    let printable: String = payload
+        .iter()
+        .take(512)
+        .map(|&b| {
+            if (0x20..0x7f).contains(&b) || b == b'\n' || b == b'\r' || b == b'\t' {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect();
+    let text_preview = Some(printable);
+    let http_start_line = extract_http_start_line(&payload);
+    let (mut cri_uid, mut cri_name, mut cri_ns, mut cri_cid) = extract_cri_hints(&payload);
+    let cri_messages = crate::cri_wire::decode_cri_wire_messages(&payload, unix_path);
+    let mut cri_service_hint = None;
+    for msg in &cri_messages {
+        if cri_service_hint.is_none() {
+            cri_service_hint = match (&msg.service, &msg.method) {
+                (Some(s), Some(m)) => Some(format!("{s}/{m}")),
+                (None, Some(m)) => Some(m.clone()),
+                (Some(s), None) => Some(s.clone()),
+                (None, None) => None,
+            };
+        }
+        if cri_uid.is_none() {
+            cri_uid = msg.pod_uid.clone();
+        }
+        if cri_name.is_none() {
+            cri_name = msg.pod_name.clone();
+        }
+        if cri_ns.is_none() {
+            cri_ns = msg.pod_namespace.clone();
+        }
+        if cri_cid.is_none() {
+            cri_cid = msg
+                .container_id
+                .clone()
+                .or_else(|| msg.pod_sandbox_id.clone());
+        }
+    }
+
+    out.push(SocketQueuePayloadRecord {
+        sock_address: format!("{sk_va:#x}"),
+        direction: direction.to_string(),
+        skb_address: format!("{skb_va:#x}"),
+        bytes_len: payload.len() as i64,
+        text_preview,
+        sha256,
+        http_start_line,
+        cri_pod_uid: cri_uid,
+        cri_pod_name: cri_name,
+        cri_pod_namespace: cri_ns,
+        cri_container_id: cri_cid,
+        cri_service_hint,
+        cri_messages,
+        raw_bytes: payload[..payload.len().min(65_536)].to_vec(),
+    });
+}
+
 fn collect_skb_queue(
     kernel: &LinuxKernel,
+    offs: &SkbLayoutOffsets,
     sk_va: u64,
     head_va: u64,
     direction: &str,
+    unix_path: Option<&str>,
     out: &mut Vec<SocketQueuePayloadRecord>,
 ) {
-    let qlen_off = kernel
-        .isf
-        .field_offset("sk_buff_head", "qlen")
-        .unwrap_or(16);
-    let qlen = kernel.layer.read_u32(head_va + qlen_off).unwrap_or(0);
+    let qlen = kernel.layer.read_u32(head_va + offs.qlen).unwrap_or(0);
     if qlen == 0 || qlen > 4096 {
         return;
     }
-
-    let len_off = kernel.isf.field_offset("sk_buff", "len").unwrap_or(112);
-    let data_len_off = kernel
-        .isf
-        .field_offset("sk_buff", "data_len")
-        .unwrap_or(116);
-    let head_off = kernel.isf.field_offset("sk_buff", "head");
-    let data_off = kernel.isf.field_offset("sk_buff", "data");
-    let tail_off = kernel.isf.field_offset("sk_buff", "tail");
-    let end_off = kernel.isf.field_offset("sk_buff", "end");
-    let (Some(h_off), Some(d_off), Some(t_off), Some(e_off)) =
-        (head_off, data_off, tail_off, end_off)
-    else {
-        return;
-    };
-
-    let nr_frags_off = kernel
-        .isf
-        .field_offset("skb_shared_info", "nr_frags")
-        .unwrap_or(1);
-    let frags_off = kernel.isf.field_offset("skb_shared_info", "frags");
-    let page_size = kernel.isf.type_size("page").unwrap_or(64);
-    let bv_page_off = kernel.isf.field_offset("bio_vec", "bv_page").unwrap_or(0);
-    let bv_len_off = kernel.isf.field_offset("bio_vec", "bv_len").unwrap_or(8);
-    let bv_offset_off = kernel
-        .isf
-        .field_offset("bio_vec", "bv_offset")
-        .unwrap_or(12);
-    let frag_size = kernel.isf.type_size("bio_vec").unwrap_or(16);
 
     let mut cur = kernel.layer.read_u64(head_va).unwrap_or(0);
     let mut seen = HashSet::new();
@@ -952,85 +1381,95 @@ fn collect_skb_queue(
             break;
         }
         let next = kernel.layer.read_u64(cur).unwrap_or(head_va);
-        let total_len = kernel.layer.read_u32(cur + len_off).unwrap_or(0);
-        let data_len = kernel.layer.read_u32(cur + data_len_off).unwrap_or(0);
-        if total_len > 0 && total_len <= 16 * 1024 * 1024 && data_len <= total_len {
-            let linear_len = (total_len - data_len).min(65536) as usize;
-            let skb_head = kernel.layer.read_u64(cur + h_off).unwrap_or(0);
-            let skb_data = kernel.layer.read_u64(cur + d_off).unwrap_or(0);
-            let skb_tail = kernel.layer.read_u32(cur + t_off).unwrap_or(0) as u64;
-            let skb_end = kernel.layer.read_u32(cur + e_off).unwrap_or(0) as u64;
+        if let Some(payload) = extract_skb_payload_bytes(kernel, offs, cur) {
+            push_skb_payload_record(sk_va, cur, direction, unix_path, payload, out);
+        }
+        cur = next;
+    }
+}
 
-            if is_kvaddr(skb_head)
-                && is_kvaddr(skb_data)
-                && skb_data >= skb_head
-                && skb_data <= skb_head + skb_tail
-                && skb_tail <= skb_end
-            {
-                let mut payload = Vec::new();
-                if linear_len > 0 {
-                    if let Ok(lin) = kernel.layer.read(skb_data, linear_len) {
-                        payload.extend_from_slice(&lin);
-                    }
-                }
-                if data_len > 0 {
-                    if let Some(f_off) = frags_off {
-                        let shinfo = skb_head + skb_end;
-                        let nr_frags =
-                            kernel.layer.read_u8(shinfo + nr_frags_off).unwrap_or(0) as usize;
-                        for fi in 0..nr_frags.min(17) {
-                            let f_va = shinfo + f_off + (fi as u64) * frag_size;
-                            let bv_page = kernel.layer.read_u64(f_va + bv_page_off).unwrap_or(0);
-                            let bv_len =
-                                kernel.layer.read_u32(f_va + bv_len_off).unwrap_or(0) as usize;
-                            let bv_off =
-                                kernel.layer.read_u32(f_va + bv_offset_off).unwrap_or(0) as u64;
-                            if is_kvaddr(bv_page)
-                                && bv_page >= kernel.vmemmap_base
-                                && bv_len > 0
-                                && bv_len <= 65536
-                            {
-                                let pfn = (bv_page - kernel.vmemmap_base) / page_size;
-                                let phys = (pfn << 12) + bv_off;
-                                if let Ok(fb) = kernel.case.read_physical(phys, bv_len.min(32768)) {
-                                    payload.extend_from_slice(&fb);
-                                }
-                            }
-                        }
-                    }
-                }
-                if !payload.is_empty() {
-                    let sha256 = hex::encode(Sha256::digest(&payload));
-                    let printable: String = payload
-                        .iter()
-                        .take(512)
-                        .map(|&b| {
-                            if (0x20..0x7f).contains(&b) || b == b'\n' || b == b'\r' || b == b'\t' {
-                                b as char
-                            } else {
-                                '.'
-                            }
-                        })
-                        .collect();
-                    let text_preview = Some(printable.clone());
-                    let http_start_line = extract_http_start_line(&payload);
-                    let (cri_uid, cri_name, cri_ns, cri_cid) = extract_cri_hints(&payload);
-
-                    out.push(SocketQueuePayloadRecord {
-                        sock_address: format!("{sk_va:#x}"),
-                        direction: direction.to_string(),
-                        skb_address: format!("{cur:#x}"),
-                        bytes_len: payload.len() as i64,
-                        text_preview,
-                        sha256,
-                        http_start_line,
-                        cri_pod_uid: cri_uid,
-                        cri_pod_name: cri_name,
-                        cri_pod_namespace: cri_ns,
-                        cri_container_id: cri_cid,
-                    });
-                }
+fn collect_tsorted_rtx_queue(
+    kernel: &LinuxKernel,
+    offs: &SkbLayoutOffsets,
+    sk_va: u64,
+    list_head_va: u64,
+    anchor_off: u64,
+    out: &mut Vec<SocketQueuePayloadRecord>,
+) {
+    let mut cur = kernel.layer.read_u64(list_head_va).unwrap_or(0);
+    let mut seen = HashSet::new();
+    for _ in 0..64 {
+        if cur == list_head_va || !is_kvaddr(cur) || !seen.insert(cur) {
+            break;
+        }
+        let next = kernel.layer.read_u64(cur).unwrap_or(list_head_va);
+        let skb_va = cur.saturating_sub(anchor_off);
+        if is_kvaddr(skb_va) {
+            if let Some(payload) = extract_skb_payload_bytes(kernel, offs, skb_va) {
+                push_skb_payload_record(sk_va, skb_va, "retransmit", None, payload, out);
             }
+        }
+        cur = next;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_rb_skb_tree(
+    kernel: &LinuxKernel,
+    offs: &SkbLayoutOffsets,
+    sk_va: u64,
+    rb_root_va: u64,
+    skb_rbnode_off: u64,
+    rb_left_off: u64,
+    rb_right_off: u64,
+    direction: &str,
+    out: &mut Vec<SocketQueuePayloadRecord>,
+) {
+    let root = kernel.layer.read_u64(rb_root_va).unwrap_or(0);
+    if !is_kvaddr(root) {
+        return;
+    }
+    let mut stack = vec![root];
+    let mut seen = HashSet::new();
+    while let Some(node_va) = stack.pop() {
+        if seen.len() >= 64 || !is_kvaddr(node_va) || !seen.insert(node_va) {
+            continue;
+        }
+        if let Ok(right) = kernel.layer.read_u64(node_va + rb_right_off) {
+            if is_kvaddr(right) {
+                stack.push(right);
+            }
+        }
+        if let Ok(left) = kernel.layer.read_u64(node_va + rb_left_off) {
+            if is_kvaddr(left) {
+                stack.push(left);
+            }
+        }
+        let skb_va = node_va.saturating_sub(skb_rbnode_off);
+        if is_kvaddr(skb_va) {
+            if let Some(payload) = extract_skb_payload_bytes(kernel, offs, skb_va) {
+                push_skb_payload_record(sk_va, skb_va, direction, None, payload, out);
+            }
+        }
+    }
+}
+
+fn collect_backlog_queue(
+    kernel: &LinuxKernel,
+    offs: &SkbLayoutOffsets,
+    sk_va: u64,
+    backlog_head_ptr_va: u64,
+    out: &mut Vec<SocketQueuePayloadRecord>,
+) {
+    let mut cur = kernel.layer.read_u64(backlog_head_ptr_va).unwrap_or(0);
+    let mut seen = HashSet::new();
+    for _ in 0..32 {
+        if !is_kvaddr(cur) || !seen.insert(cur) {
+            break;
+        }
+        let next = kernel.layer.read_u64(cur).unwrap_or(0);
+        if let Some(payload) = extract_skb_payload_bytes(kernel, offs, cur) {
+            push_skb_payload_record(sk_va, cur, "backlog_receive", None, payload, out);
         }
         cur = next;
     }

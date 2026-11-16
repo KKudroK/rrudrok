@@ -127,6 +127,7 @@ fn fake_isf() -> rrudrok_core::isf::Isf {
                                     IsfField {
                                         offset: o,
                                         type_info: serde_json::Value::Null,
+                                        anonymous: false,
                                     },
                                 )
                             })
@@ -247,6 +248,7 @@ fn queue_fixture() -> (rrudrok_core::isf::Isf, std::collections::BTreeMap<u64, u
                             IsfField {
                                 offset: o,
                                 type_info: serde_json::Value::Null,
+                                anonymous: false,
                             },
                         )
                     })
@@ -259,6 +261,7 @@ fn queue_fixture() -> (rrudrok_core::isf::Isf, std::collections::BTreeMap<u64, u
         IsfField {
             offset: 64,
             type_info: serde_json::Value::Null,
+            anonymous: false,
         },
     );
     let mut m = std::collections::BTreeMap::new();

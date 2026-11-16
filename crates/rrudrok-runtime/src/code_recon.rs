@@ -264,6 +264,16 @@ pub fn reconstruct_code(
     rust_abi: bool,
     extra_seed_pcs: &[u64],
 ) -> CodeReport {
+    reconstruct_code_scoped(core, ctx, rust_abi, extra_seed_pcs, None)
+}
+
+pub fn reconstruct_code_scoped(
+    core: &ElfCore,
+    ctx: &ElfAnalysisContext,
+    rust_abi: bool,
+    extra_seed_pcs: &[u64],
+    selected_starts: Option<&HashSet<u64>>,
+) -> CodeReport {
     let main_path = core.main_image_path().unwrap_or("");
     let main_base = main_path.strip_suffix(" (deleted)").unwrap_or(main_path);
 
@@ -384,6 +394,9 @@ pub fn reconstruct_code(
         }
     }
 
+    if let Some(selected) = selected_starts {
+        worklist.retain(|f| selected.contains(&f.0));
+    }
     worklist.truncate(MAX_DECODED_FUNCTIONS);
 
     let mut functions: Vec<ReconstructedFunction> = worklist

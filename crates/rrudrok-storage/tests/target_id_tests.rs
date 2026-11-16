@@ -152,7 +152,8 @@ fn target_id_does_not_match_other_processes_with_the_same_starttime_suffix() {
     fixture(dir.path(), "node-a");
     let r = AnalysisReader::open(dir.path()).unwrap();
     let f = filter("100:7");
-    assert_eq!(r.sessions(&f).unwrap().len(), 2);
+    assert_eq!(r.sessions(&f).unwrap().len(), 1);
+    assert_eq!(r.requests(&f).unwrap().len(), 1);
     assert_eq!(r.processes(&f).unwrap().len(), 1);
     assert_eq!(r.code(&f).unwrap().len(), 1);
     assert_eq!(r.objects(&f).unwrap().len(), 1);
@@ -280,11 +281,13 @@ fn target_and_pod_filters_intersect_on_the_local_process() {
         ..filter("100:7")
     };
     assert!(r.sessions(&peer).unwrap().is_empty());
+    assert!(r.requests(&peer).unwrap().is_empty());
     let local = QueryFilter {
         pod: Some("ns/app".into()),
         ..filter("100:7")
     };
-    assert_eq!(r.sessions(&local).unwrap().len(), 2);
+    assert_eq!(r.sessions(&local).unwrap().len(), 1);
+    assert_eq!(r.requests(&local).unwrap().len(), 1);
     assert_eq!(r.processes(&local).unwrap().len(), 1);
     assert_eq!(r.code(&local).unwrap().len(), 1);
     assert_eq!(r.objects(&local).unwrap().len(), 1);
@@ -293,7 +296,8 @@ fn target_and_pod_filters_intersect_on_the_local_process() {
         target_id: None,
         ..peer
     };
-    assert_eq!(r.sessions(&unfiltered_peer).unwrap().len(), 2);
+    assert_eq!(r.sessions(&unfiltered_peer).unwrap().len(), 1);
+    assert_eq!(r.requests(&unfiltered_peer).unwrap().len(), 1);
 }
 
 #[test]

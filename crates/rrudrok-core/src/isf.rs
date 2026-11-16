@@ -16,6 +16,7 @@ pub struct IsfSymbol {
 pub struct IsfField {
     pub offset: u64,
     pub type_info: Value,
+    pub anonymous: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +82,8 @@ struct RawField {
     offset: u64,
     #[serde(rename = "type", default)]
     type_info: Value,
+    #[serde(default)]
+    anonymous: bool,
 }
 
 #[derive(Deserialize)]
@@ -158,6 +161,7 @@ impl Isf {
                             IsfField {
                                 offset: fv.offset,
                                 type_info: fv.type_info,
+                                anonymous: fv.anonymous,
                             },
                         )
                     })
@@ -173,7 +177,7 @@ impl Isf {
             })
             .collect();
 
-        // Flatten anonymous `unnamed_field_*` struct/union members into their parent types
+        // DWARF and BTF generators use different anonymous-member spellings.
         let type_names: Vec<String> = user_types.keys().cloned().collect();
         for tname in type_names {
             let extra = collect_unnamed_fields(&user_types, &tname, 0, 0);
@@ -439,7 +443,7 @@ fn collect_unnamed_fields(
     base_offset: u64,
     depth: usize,
 ) -> Vec<(String, IsfField)> {
-    if depth > 4 {
+    if depth > 16 {
         return Vec::new();
     }
     let Some(ut) = user_types.get(type_name) else {
@@ -447,16 +451,23 @@ fn collect_unnamed_fields(
     };
     let mut out = Vec::new();
     for (fname, f) in &ut.fields {
-        if fname.starts_with("unnamed_field_") {
+        if f.anonymous
+            || fname.starts_with("unnamed_field_")
+            || fname.starts_with("unnamed_member_")
+        {
             if let Some(sub_name) = f.type_info.get("name").and_then(|v| v.as_str()) {
                 if let Some(sub_ut) = user_types.get(sub_name) {
                     for (sfname, sf) in &sub_ut.fields {
-                        if !sfname.starts_with("unnamed_field_") {
+                        if !sf.anonymous
+                            && !sfname.starts_with("unnamed_field_")
+                            && !sfname.starts_with("unnamed_member_")
+                        {
                             out.push((
                                 sfname.clone(),
                                 IsfField {
                                     offset: base_offset + f.offset + sf.offset,
                                     type_info: sf.type_info.clone(),
+                                    anonymous: false,
                                 },
                             ));
                         }

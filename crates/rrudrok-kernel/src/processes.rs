@@ -7,8 +7,16 @@ use rrudrok_core::linux::LinuxKernel;
 use rrudrok_core::paging::PageTable;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct HostMountExposure {
+    pub mountpoint: String,
+    pub source_path: String,
+    pub devname: Option<String>,
+    pub exposure_kind: String,
+}
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ProcessRecord {
@@ -33,6 +41,10 @@ pub struct ProcessRecord {
     pub uts_nodename: Option<String>,
     pub netns_inum: Option<i64>,
     pub mntns_inum: Option<i64>,
+    pub parent_comm: Option<String>,
+    pub is_shim_exec_child: bool,
+    pub delta_ticks_after_sandbox: Option<i64>,
+    pub host_mounts: Vec<HostMountExposure>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -157,6 +169,7 @@ pub fn scan_processes(
     let mut code_anomalies = Vec::new();
     let mut live_task_addrs = HashSet::new();
     let mut live_nsproxy_addrs = HashSet::new();
+    let mut pod_mount_cache: HashMap<i64, Vec<HostMountExposure>> = HashMap::new();
 
     let mut seen = HashSet::new();
     let mut cur = init_va;
@@ -220,9 +233,10 @@ pub fn scan_processes(
                 .filter(|&v| is_kvaddr(v))
                 .and_then(|v| net_inum_off.and_then(|o| kernel.layer.read_u32(v + o).ok()))
                 .map(|v| v as i64);
-            let mntns_inum = ns_va
+            let mnt_ns_va = ns_va
                 .and_then(|nv| ns_mnt_off.and_then(|o| kernel.layer.read_u64(nv + o).ok()))
-                .filter(|&v| is_kvaddr(v))
+                .filter(|&v| is_kvaddr(v));
+            let mntns_inum = mnt_ns_va
                 .and_then(|v| mnt_inum_off.and_then(|o| kernel.layer.read_u32(v + o).ok()))
                 .map(|v| v as i64);
 
@@ -303,6 +317,18 @@ pub fn scan_processes(
             let process_key = format!("{pid}:{starttime_ticks}");
             let is_target = target_pids.is_empty() || target_pids.contains(&pid);
             let spoofed_comm = is_comm_spoofed(&comm, exe_path.as_deref(), &argv, mm_address);
+            let mut host_mounts = if pod_uid.is_some() && comm != "pause" {
+                if let (Some(inum), Some(mns_va)) = (mntns_inum, mnt_ns_va) {
+                    pod_mount_cache
+                        .entry(inum)
+                        .or_insert_with(|| inspect_pod_mount_namespace(kernel, mns_va))
+                        .clone()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
 
             if is_target {
                 let mut proc_fds = Vec::new();
@@ -376,6 +402,20 @@ pub fn scan_processes(
                     );
                 }
 
+                if pod_uid.is_some() {
+                    for fd_rec in &proc_fds {
+                        if crate::cri_wire::is_cri_socket_path(Some(&fd_rec.path))
+                            && !host_mounts.iter().any(|hm| hm.mountpoint == fd_rec.path)
+                        {
+                            host_mounts.push(HostMountExposure {
+                                mountpoint: fd_rec.path.clone(),
+                                source_path: fd_rec.path.clone(),
+                                devname: None,
+                                exposure_kind: "runtime_socket".to_string(),
+                            });
+                        }
+                    }
+                }
                 fds.extend(proc_fds);
                 all_vmas.extend(proc_vmas);
             }
@@ -402,6 +442,10 @@ pub fn scan_processes(
                 uts_nodename,
                 netns_inum,
                 mntns_inum,
+                parent_comm: None,
+                is_shim_exec_child: false,
+                delta_ticks_after_sandbox: None,
+                host_mounts,
             });
         }
 
@@ -415,6 +459,8 @@ pub fn scan_processes(
         }
         cur = next_task;
     }
+
+    finalize_process_lineage(&mut processes);
 
     Ok(ProcessScanResult {
         processes,
@@ -676,6 +722,9 @@ pub fn resolve_dentry_path(
     mut dentry_va: u64,
     mnt_va: Option<u64>,
 ) -> String {
+    if let Some(special) = crate::file_path::special_dentry(kernel, dentry_va, mnt_va) {
+        return special.unwrap_or_else(|e| format!("[special_path_unrendered: {e}]"));
+    }
     let d_parent_off = match kernel.isf.field_offset("dentry", "d_parent") {
         Some(o) => o,
         None => return String::new(),
@@ -1258,4 +1307,402 @@ pub fn extract_container_id_from_cgroup(cg: &str) -> Option<String> {
 #[inline]
 pub fn is_kvaddr(addr: u64) -> bool {
     addr >= 0xFFFF_0000_0000_0000 && addr != u64::MAX
+}
+
+fn is_shim_comm(comm: &str) -> bool {
+    let lower = comm.to_ascii_lowercase();
+    lower.contains("containerd-shim")
+        || lower.contains("conmon")
+        || lower.contains("docker-containerd")
+}
+
+pub fn finalize_process_lineage(processes: &mut [ProcessRecord]) {
+    let pid_to_comm: HashMap<i64, String> = processes
+        .iter()
+        .map(|p| (p.host_pid, p.comm.clone()))
+        .collect();
+    for p in processes.iter_mut() {
+        p.parent_comm = pid_to_comm.get(&p.ppid).cloned();
+    }
+
+    let mut pod_pause_start: HashMap<String, i64> = HashMap::new();
+    let mut pod_any_start: HashMap<String, i64> = HashMap::new();
+    let mut container_shim_earliest: HashMap<(String, String), (i64, i64)> = HashMap::new();
+
+    for p in processes.iter() {
+        let Some(ref uid) = p.pod_uid else {
+            continue;
+        };
+        if p.starttime_ticks > 0 {
+            if p.comm == "pause" {
+                pod_pause_start
+                    .entry(uid.clone())
+                    .and_modify(|s| *s = (*s).min(p.starttime_ticks))
+                    .or_insert(p.starttime_ticks);
+            }
+            pod_any_start
+                .entry(uid.clone())
+                .and_modify(|s| *s = (*s).min(p.starttime_ticks))
+                .or_insert(p.starttime_ticks);
+        }
+        if p.comm != "pause" && p.parent_comm.as_deref().is_some_and(is_shim_comm) {
+            if let Some(ref cid) = p.container_id {
+                let cand = (p.starttime_ticks, p.host_pid);
+                container_shim_earliest
+                    .entry((uid.clone(), cid.clone()))
+                    .and_modify(|cur| {
+                        if cand < *cur {
+                            *cur = cand;
+                        }
+                    })
+                    .or_insert(cand);
+            }
+        }
+    }
+
+    for p in processes.iter_mut() {
+        let Some(ref uid) = p.pod_uid else {
+            continue;
+        };
+        let base_tick = pod_pause_start
+            .get(uid)
+            .or_else(|| pod_any_start.get(uid))
+            .copied();
+        if let Some(base) = base_tick {
+            if p.starttime_ticks >= base {
+                p.delta_ticks_after_sandbox = Some(p.starttime_ticks - base);
+            }
+        }
+        if p.comm != "pause" && p.parent_comm.as_deref().is_some_and(is_shim_comm) {
+            p.is_shim_exec_child = if let Some(ref cid) = p.container_id {
+                container_shim_earliest
+                    .get(&(uid.clone(), cid.clone()))
+                    .is_some_and(|&(first_tick, first_pid)| {
+                        (p.starttime_ticks, p.host_pid) != (first_tick, first_pid)
+                    })
+            } else {
+                p.delta_ticks_after_sandbox.is_some_and(|d| d >= 100)
+            };
+        }
+    }
+}
+
+fn inspect_pod_mount_namespace(kernel: &LinuxKernel, mnt_ns_va: u64) -> Vec<HostMountExposure> {
+    let Some(ns_root_off) = kernel.isf.field_offset("mnt_namespace", "root") else {
+        return Vec::new();
+    };
+    let Some(mnt_mountpoint_off) = kernel.isf.field_offset("mount", "mnt_mountpoint") else {
+        return Vec::new();
+    };
+    let Some(mnt_off) = kernel.isf.field_offset("mount", "mnt") else {
+        return Vec::new();
+    };
+    let Some(mnt_mounts_off) = kernel.isf.field_offset("mount", "mnt_mounts") else {
+        return Vec::new();
+    };
+    let Some(mnt_child_off) = kernel.isf.field_offset("mount", "mnt_child") else {
+        return Vec::new();
+    };
+    let Some(vfsmount_root_off) = kernel.isf.field_offset("vfsmount", "mnt_root") else {
+        return Vec::new();
+    };
+    let mnt_devname_off = kernel.isf.field_offset("mount", "mnt_devname");
+
+    let Ok(root_mnt_va) = kernel.layer.read_u64(mnt_ns_va + ns_root_off) else {
+        return Vec::new();
+    };
+    if !is_kvaddr(root_mnt_va) {
+        return Vec::new();
+    }
+
+    let mut exposures = Vec::new();
+    let mut seen_mounts = HashSet::new();
+    let mut seen_exposures = HashSet::new();
+    let mut queue = VecDeque::new();
+    seen_mounts.insert(root_mnt_va);
+    queue.push_back((root_mnt_va, "/".to_string()));
+
+    while let Some((mnt_va, mnt_path)) = queue.pop_front() {
+        if seen_mounts.len() >= 256 {
+            break;
+        }
+        let parent_root_dentry = kernel
+            .layer
+            .read_u64(mnt_va + mnt_off + vfsmount_root_off)
+            .ok()
+            .filter(|&d| is_kvaddr(d));
+
+        let head = mnt_va + mnt_mounts_off;
+        let Ok(mut cur_list) = kernel.layer.read_u64(head) else {
+            continue;
+        };
+        let mut seen_list = HashSet::new();
+        for _ in 0..256 {
+            if !is_kvaddr(cur_list) || cur_list == head || !seen_list.insert(cur_list) {
+                break;
+            }
+            let child_mnt = cur_list.wrapping_sub(mnt_child_off);
+            let next_list = kernel.layer.read_u64(cur_list).unwrap_or(head);
+            cur_list = next_list;
+
+            if !is_kvaddr(child_mnt) || !seen_mounts.insert(child_mnt) {
+                continue;
+            }
+
+            let mp_dentry = kernel
+                .layer
+                .read_u64(child_mnt + mnt_mountpoint_off)
+                .ok()
+                .filter(|&d| is_kvaddr(d));
+            let rel_mp = mp_dentry
+                .map(|d| resolve_mount_dentry_relative(kernel, d, parent_root_dentry))
+                .unwrap_or_default();
+            let child_mountpoint = join_mount_paths(&mnt_path, &rel_mp);
+
+            let child_root_dentry = kernel
+                .layer
+                .read_u64(child_mnt + mnt_off + vfsmount_root_off)
+                .ok()
+                .filter(|&d| is_kvaddr(d));
+            let source_path = child_root_dentry
+                .map(|d| resolve_dentry_path(kernel, d, None))
+                .unwrap_or_default();
+            let devname = mnt_devname_off
+                .and_then(|o| kernel.layer.read_u64(child_mnt + o).ok())
+                .filter(|&p| is_kvaddr(p))
+                .and_then(|p| kernel.layer.read_cstring(p, 128).ok());
+
+            if let Some(exposure_kind) =
+                classify_host_mount_exposure(&child_mountpoint, &source_path, devname.as_deref())
+            {
+                let key = (
+                    child_mountpoint.clone(),
+                    source_path.clone(),
+                    exposure_kind.clone(),
+                );
+                if seen_exposures.insert(key) {
+                    exposures.push(HostMountExposure {
+                        mountpoint: child_mountpoint.clone(),
+                        source_path,
+                        devname,
+                        exposure_kind,
+                    });
+                }
+            }
+
+            queue.push_back((child_mnt, child_mountpoint));
+        }
+    }
+
+    exposures
+}
+
+fn resolve_mount_dentry_relative(
+    kernel: &LinuxKernel,
+    mut dentry_va: u64,
+    stop_dentry: Option<u64>,
+) -> String {
+    let Some(d_parent_off) = kernel.isf.field_offset("dentry", "d_parent") else {
+        return String::new();
+    };
+    let Some(d_name_name_off) = kernel.isf.nested_offset("dentry", "d_name.name") else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    let mut seen = HashSet::new();
+    for _ in 0..64 {
+        if !is_kvaddr(dentry_va) || !seen.insert(dentry_va) || Some(dentry_va) == stop_dentry {
+            break;
+        }
+        let parent = kernel.layer.read_u64(dentry_va + d_parent_off).unwrap_or(0);
+        let name_ptr = kernel
+            .layer
+            .read_u64(dentry_va + d_name_name_off)
+            .unwrap_or(0);
+        let name = if is_kvaddr(name_ptr) {
+            kernel.layer.read_cstring(name_ptr, 256).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if parent == dentry_va || !is_kvaddr(parent) {
+            if !name.is_empty() && name != "/" && stop_dentry.is_none() {
+                parts.push(name);
+            }
+            break;
+        }
+        if !name.is_empty() && name != "/" {
+            parts.push(name);
+        }
+        dentry_va = parent;
+    }
+    if parts.is_empty() {
+        return "/".to_string();
+    }
+    parts.reverse();
+    format!("/{}", parts.join("/"))
+}
+
+fn join_mount_paths(parent: &str, rel: &str) -> String {
+    let p = parent.trim_end_matches('/');
+    let r = rel.trim_start_matches('/');
+    if r.is_empty() {
+        if p.is_empty() {
+            "/".to_string()
+        } else {
+            p.to_string()
+        }
+    } else if p.is_empty() {
+        format!("/{r}")
+    } else {
+        format!("{p}/{r}")
+    }
+}
+
+pub fn classify_host_mount_exposure(
+    mountpoint: &str,
+    source_path: &str,
+    devname: Option<&str>,
+) -> Option<String> {
+    let mp = mountpoint.to_ascii_lowercase();
+    let sp = source_path.to_ascii_lowercase();
+    if crate::cri_wire::is_cri_socket_path(Some(&mp))
+        || crate::cri_wire::is_cri_socket_path(Some(&sp))
+        || mp.contains("/run/containerd")
+        || sp.contains("/run/containerd")
+        || mp.contains("/run/k3s/containerd")
+        || sp.contains("/run/k3s/containerd")
+        || mp == "/containerd"
+        || mp.ends_with("/containerd")
+        || mp.ends_with("/crio")
+        || sp == "/containerd"
+        || sp == "/containerd/containerd.sock"
+        || sp == "/k3s/containerd"
+        || sp == "/k3s/containerd/containerd.sock"
+        || sp == "/crio"
+        || sp == "/crio/crio.sock"
+    {
+        return Some("runtime_socket".to_string());
+    }
+    if mp.contains("/var/lib/kubelet")
+        || sp.contains("/var/lib/kubelet")
+        || mp.contains("/etc/kubernetes")
+        || sp.contains("/etc/kubernetes")
+        || mp.contains("/etc/rancher/k3s")
+        || sp.contains("/etc/rancher/k3s")
+    {
+        return Some("kubelet_dir".to_string());
+    }
+    if mp != "/" && sp == "/" {
+        if let Some(dev) = devname {
+            let dl = dev.to_ascii_lowercase();
+            let is_block_dev = dl.starts_with("/dev/")
+                && !dl.starts_with("/dev/pts")
+                && !dl.starts_with("/dev/shm")
+                && !dl.starts_with("/dev/mqueue");
+            let is_pod_injected_single = mp.starts_with("/var/run/secrets/")
+                || mp.starts_with("/proc")
+                || mp.starts_with("/sys")
+                || mp.starts_with("/dev");
+            if is_block_dev && !is_pod_injected_single {
+                return Some("host_root".to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finalize_lineage_flags_only_subsequent_shim_children_in_container() {
+        let uid = "11111111-1111-1111-1111-111111111111".to_string();
+        let cid = "abcdef0123456789".to_string();
+        let mut procs = vec![
+            ProcessRecord {
+                process_key: "100:10".to_string(),
+                host_pid: 100,
+                host_tgid: 100,
+                ppid: 1,
+                comm: "containerd-shim".to_string(),
+                starttime_ticks: 10,
+                ..Default::default()
+            },
+            ProcessRecord {
+                process_key: "101:20".to_string(),
+                host_pid: 101,
+                host_tgid: 101,
+                ppid: 100,
+                comm: "pause".to_string(),
+                starttime_ticks: 20,
+                pod_uid: Some(uid.clone()),
+                ..Default::default()
+            },
+            ProcessRecord {
+                process_key: "102:30".to_string(),
+                host_pid: 102,
+                host_tgid: 102,
+                ppid: 100,
+                comm: "report-api".to_string(),
+                starttime_ticks: 30,
+                pod_uid: Some(uid.clone()),
+                container_id: Some(cid.clone()),
+                ..Default::default()
+            },
+            ProcessRecord {
+                process_key: "150:450".to_string(),
+                host_pid: 150,
+                host_tgid: 150,
+                ppid: 100,
+                comm: "sh".to_string(),
+                starttime_ticks: 450,
+                pod_uid: Some(uid.clone()),
+                container_id: Some(cid.clone()),
+                ..Default::default()
+            },
+        ];
+        finalize_process_lineage(&mut procs);
+        assert_eq!(procs[2].parent_comm.as_deref(), Some("containerd-shim"));
+        assert!(!procs[2].is_shim_exec_child);
+        assert_eq!(procs[2].delta_ticks_after_sandbox, Some(10));
+
+        assert_eq!(procs[3].parent_comm.as_deref(), Some("containerd-shim"));
+        assert!(procs[3].is_shim_exec_child);
+        assert_eq!(procs[3].delta_ticks_after_sandbox, Some(430));
+    }
+
+    #[test]
+    fn classifies_host_mounts_without_flagging_normal_pod_paths() {
+        assert_eq!(
+            classify_host_mount_exposure(
+                "/host/run/containerd/containerd.sock",
+                "/containerd/containerd.sock",
+                Some("tmpfs")
+            )
+            .as_deref(),
+            Some("runtime_socket")
+        );
+        assert_eq!(
+            classify_host_mount_exposure("/host-run/containerd", "/k3s/containerd", Some("tmpfs"))
+                .as_deref(),
+            Some("runtime_socket")
+        );
+        assert_eq!(
+            classify_host_mount_exposure("/hostfs", "/", Some("/dev/vda1")).as_deref(),
+            Some("host_root")
+        );
+        assert_eq!(
+            classify_host_mount_exposure("/", "/", Some("overlay")),
+            None
+        );
+        assert_eq!(
+            classify_host_mount_exposure(
+                "/var/run/secrets/kubernetes.io/serviceaccount",
+                "/",
+                Some("tmpfs")
+            ),
+            None
+        );
+    }
 }

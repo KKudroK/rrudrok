@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -38,6 +38,17 @@ pub struct SaveFileResult {
     pub size_bytes: u64,
     pub sha256: Option<String>,
     pub report_path: String,
+    pub output_limit_reached: bool,
+    pub available_but_not_exported: Vec<MissingGapRange>,
+    pub read_failures: Vec<RecoveryReadFailure>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecoveryReadFailure {
+    pub file_offset: u64,
+    pub physical_address: u64,
+    pub length: u64,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone)]
@@ -63,7 +74,11 @@ fn sanitize_filename(raw_path: &str, file_id: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim_matches('_');
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.eq_ignore_ascii_case("report.json")
+    {
         let safe_id: String = file_id
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -233,6 +248,22 @@ pub fn save_file(
     save_to: &Path,
     kernel_dump_override: Option<&Path>,
 ) -> Result<SaveFileResult> {
+    save_file_with_limit(
+        out_dir,
+        file_id_or_path,
+        save_to,
+        kernel_dump_override,
+        u64::MAX,
+    )
+}
+
+pub fn save_file_with_limit(
+    out_dir: &Path,
+    file_id_or_path: &str,
+    save_to: &Path,
+    kernel_dump_override: Option<&Path>,
+    max_bytes: u64,
+) -> Result<SaveFileResult> {
     let db_path = out_dir.join("analysis.db");
     anyhow::ensure!(
         db_path.exists(),
@@ -282,10 +313,7 @@ pub fn save_file(
     );
     if matches.len() > 1 {
         // Prefer exact match if present
-        if let Some(pos) = matches
-            .iter()
-            .position(|m| m.0 == file_id_or_path || m.1 == file_id_or_path)
-        {
+        if let Some(pos) = matches.iter().position(|m| m.0 == file_id_or_path) {
             let chosen = matches.swap_remove(pos);
             matches = vec![chosen];
         } else {
@@ -312,15 +340,18 @@ pub fn save_file(
             let foff = item
                 .get("file_offset")
                 .and_then(parse_u64_json)
-                .unwrap_or(0);
+                .context("Extent is missing file_offset")?;
             let phys = item
                 .get("phys_u64")
                 .and_then(parse_u64_json)
                 .or_else(|| item.get("phys_addr").and_then(parse_u64_json))
                 .or_else(|| item.get("physical_address").and_then(parse_u64_json))
-                .unwrap_or(0);
-            let len = item.get("length").and_then(parse_u64_json).unwrap_or(0);
-            if len > 0 && phys > 0 {
+                .context("Extent is missing physical address")?;
+            let len = item
+                .get("length")
+                .and_then(parse_u64_json)
+                .context("Extent is missing length")?;
+            if len > 0 {
                 extents.push(ExtentRaw {
                     file_offset: foff,
                     phys_addr: phys,
@@ -334,87 +365,64 @@ pub fn save_file(
     let kdump_dir = resolve_kernel_dump_dir(&conn, out_dir, &file_id, kernel_dump_override)?;
     let case = DumpCase::open(&kdump_dir, false)?;
 
-    // Group contiguous file_offset extents into contiguous runs without zero-padding missing ranges.
-    let mut grouped_runs: Vec<Vec<ExtentRaw>> = Vec::new();
-    for ext in extents {
-        let is_contiguous = grouped_runs
-            .last()
-            .and_then(|run| run.last())
-            .map(|prev| prev.file_offset + prev.length == ext.file_offset)
-            .unwrap_or(false);
-        if is_contiguous {
-            grouped_runs.last_mut().unwrap().push(ext);
-        } else {
-            grouped_runs.push(vec![ext]);
+    let selected = select_file_chunks(
+        &extents,
+        size_bytes.max(0) as u64,
+        max_bytes,
+        |phys, len| {
+            case.read_physical(phys, len).map_err(|e| {
+                let status = case
+                    .find_range(phys)
+                    .map(|r| r.status.as_str())
+                    .unwrap_or("outside_recorded_ram");
+                format!("payload_not_available ({status}): {e}")
+            })
+        },
+    )?;
+    let missing_gaps = selected.missing;
+    let mut grouped_runs: Vec<(u64, Vec<u8>)> = Vec::new();
+    for (offset, data) in selected.chunks {
+        if let Some((start, bytes)) = grouped_runs.last_mut() {
+            if *start + bytes.len() as u64 == offset {
+                bytes.extend(data);
+                continue;
+            }
         }
+        grouped_runs.push((offset, data));
     }
-
-    anyhow::ensure!(
-        !grouped_runs.is_empty(),
-        "File '{}' (id={}) has no captured physical pages in LiME dump (status={})",
-        vfs_path,
-        file_id,
-        status
-    );
-
     fs::create_dir_all(save_to)?;
+    anyhow::ensure!(
+        !save_to.join("report.json").exists(),
+        "Export report already exists; select a new directory"
+    );
     let base_name = sanitize_filename(&vfs_path, &file_id);
-
-    let mut missing_gaps: Vec<MissingGapRange> = Vec::new();
-    let mut cursor = 0u64;
-    for run in &grouped_runs {
-        let run_start = run.first().map(|e| e.file_offset).unwrap_or(0);
-        if run_start > cursor {
-            missing_gaps.push(MissingGapRange {
-                file_offset: cursor,
-                length: run_start - cursor,
-            });
-        }
-        let run_end = run
-            .last()
-            .map(|e| e.file_offset + e.length)
-            .unwrap_or(run_start);
-        cursor = cursor.max(run_end);
-    }
-    if (size_bytes as u64) > cursor {
-        missing_gaps.push(MissingGapRange {
-            file_offset: cursor,
-            length: (size_bytes as u64) - cursor,
-        });
-    }
 
     let mut runs_out: Vec<ExportedExtentRun> = Vec::new();
     let mut written_files: Vec<String> = Vec::new();
     let mut recovered_bytes = 0u64;
 
-    let single_clean =
-        grouped_runs.len() == 1 && grouped_runs[0].first().map(|e| e.file_offset).unwrap_or(1) == 0;
+    let single_clean = grouped_runs.len() == 1 && grouped_runs[0].0 == 0 && missing_gaps.is_empty();
 
-    for run in &grouped_runs {
-        let run_start = run[0].file_offset;
+    for (run_start, buf) in &grouped_runs {
         let fname = if single_clean {
             base_name.clone()
         } else {
             format!("{base_name}.off_{run_start:#x}.bin")
         };
-        let mut buf: Vec<u8> = Vec::new();
-        for ext in run {
-            let bytes = case.read_physical(ext.phys_addr, ext.length as usize)?;
-            if !bytes.is_empty() {
-                buf.extend_from_slice(&bytes);
-            }
-        }
         let out_file = save_to.join(&fname);
-        let mut f = File::create(&out_file)?;
-        f.write_all(&buf)?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out_file)?;
+        f.write_all(buf)?;
         f.flush()?;
-        let sha = hex::encode(Sha256::digest(&buf));
+        let sha = hex::encode(Sha256::digest(buf));
         let run_len = buf.len() as u64;
         recovered_bytes += run_len;
         let out_str = out_file.to_string_lossy().to_string();
         written_files.push(out_str.clone());
         runs_out.push(ExportedExtentRun {
-            file_offset: run_start,
+            file_offset: *run_start,
             length: run_len,
             output_path: out_str,
             sha256: sha,
@@ -427,11 +435,26 @@ pub fn save_file(
         None
     };
 
+    let source_status = status;
+    let output_limit_reached = !selected.omitted.is_empty();
+    let status = if output_limit_reached {
+        "output_limit"
+    } else if single_clean {
+        "complete_content"
+    } else if recovered_bytes > 0 {
+        "partial_content"
+    } else if size_bytes == 0 {
+        "empty_observed_inode"
+    } else {
+        "no_content_recovered"
+    }
+    .to_string();
     let report_path = save_to.join("report.json");
     let report_val = json!({
         "file_id": file_id,
         "path": vfs_path,
         "status": status,
+        "source_status": source_status,
         "size_bytes": size_bytes.max(0) as u64,
         "recovered_bytes": recovered_bytes,
         "kernel_dump_dir": kdump_dir.to_string_lossy(),
@@ -440,7 +463,10 @@ pub fn save_file(
         "written_files": written_files,
         "runs": runs_out,
         "missing_gaps": missing_gaps,
-        "zero_filled_gaps": missing_gaps,
+        "zero_filled_gaps": [],
+        "output_limit_reached": output_limit_reached,
+        "available_but_not_exported": selected.omitted,
+        "read_failures": selected.failures,
     });
     fs::write(&report_path, serde_json::to_vec_pretty(&report_val)?)?;
 
@@ -457,5 +483,172 @@ pub fn save_file(
         size_bytes: size_bytes.max(0) as u64,
         sha256: overall_sha,
         report_path: report_path.to_string_lossy().to_string(),
+        output_limit_reached,
+        available_but_not_exported: selected.omitted,
+        read_failures: selected.failures,
     })
+}
+
+struct ChunkSelection {
+    chunks: Vec<(u64, Vec<u8>)>,
+    missing: Vec<MissingGapRange>,
+    omitted: Vec<MissingGapRange>,
+    failures: Vec<RecoveryReadFailure>,
+}
+
+fn select_file_chunks(
+    extents: &[ExtentRaw],
+    size: u64,
+    mut budget: u64,
+    read: impl Fn(u64, usize) -> std::result::Result<Vec<u8>, String>,
+) -> Result<ChunkSelection> {
+    let mut result = ChunkSelection {
+        chunks: Vec::new(),
+        missing: Vec::new(),
+        omitted: Vec::new(),
+        failures: Vec::new(),
+    };
+    let mut end = 0;
+    for ext in extents {
+        anyhow::ensure!(
+            ext.file_offset >= end,
+            "Overlapping file extents are ambiguous"
+        );
+        end = ext
+            .file_offset
+            .checked_add(ext.length)
+            .context("Extent offset overflow")?;
+        ext.phys_addr
+            .checked_add(ext.length)
+            .context("Physical extent overflow")?;
+        let length = ext.length.min(size.saturating_sub(ext.file_offset));
+        let mut consumed = 0;
+        while consumed < length {
+            let offset = ext.file_offset + consumed;
+            let phys = ext.phys_addr + consumed;
+            let len = (length - consumed).min(4096 - (phys % 4096));
+            match read(phys, len as usize) {
+                Ok(data) if data.len() == len as usize => {
+                    if len <= budget {
+                        budget -= len;
+                        result.chunks.push((offset, data));
+                    } else {
+                        result.omitted.push(MissingGapRange {
+                            file_offset: offset,
+                            length: len,
+                        });
+                    }
+                }
+                value => result.failures.push(RecoveryReadFailure {
+                    file_offset: offset,
+                    physical_address: phys,
+                    length: len,
+                    reason: value.err().unwrap_or_else(|| "short_payload_read".into()),
+                }),
+            }
+            consumed += len;
+        }
+    }
+    let mut cursor = 0;
+    for (offset, bytes) in &result.chunks {
+        if *offset > cursor {
+            result.missing.push(MissingGapRange {
+                file_offset: cursor,
+                length: *offset - cursor,
+            });
+        }
+        cursor = *offset + bytes.len() as u64;
+    }
+    if cursor < size {
+        result.missing.push(MissingGapRange {
+            file_offset: cursor,
+            length: size - cursor,
+        });
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn repeated_paths_require_file_id_and_report_name_is_reserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(dir.path().join("analysis.db")).unwrap();
+        db.execute_batch(crate::writer::SCHEMA_V1).unwrap();
+        for id in ["node_a:1", "node_b:2"] {
+            db.execute("INSERT INTO kernel_files_dcache(file_id,path,size_bytes,status,detail_file,line_number,byte_offset,byte_length) VALUES (?1,'/report.json',1,'cached','unused.jsonl',1,0,1)", [id]).unwrap();
+        }
+        let error =
+            save_file(dir.path(), "/report.json", &dir.path().join("export"), None).unwrap_err();
+        assert!(error.to_string().contains("Multiple files match"));
+        assert_ne!(sanitize_filename("/report.json", "node_a:1"), "report.json");
+    }
+    #[test]
+    fn budget_keeps_earlier_chunks_and_later_short_eof_without_padding() {
+        let extents = [ExtentRaw {
+            file_offset: 0,
+            phys_addr: 0,
+            length: 12288,
+        }];
+        let r = select_file_chunks(&extents, 8292, 4196, |_, n| Ok(vec![b'A'; n])).unwrap();
+        assert_eq!(
+            r.chunks
+                .iter()
+                .map(|(o, b)| (*o, b.len()))
+                .collect::<Vec<_>>(),
+            vec![(0, 4096), (8192, 100)]
+        );
+        assert_eq!(r.omitted[0].file_offset, 4096);
+        assert_eq!(
+            (r.missing[0].file_offset, r.missing[0].length),
+            (4096, 4096)
+        );
+    }
+    #[test]
+    fn missing_payload_is_reported_and_other_chunks_survive() {
+        let extents = [ExtentRaw {
+            file_offset: 0,
+            phys_addr: 0,
+            length: 12288,
+        }];
+        let r = select_file_chunks(&extents, 9000, u64::MAX, |p, n| {
+            if p == 4096 {
+                Err("policy_excluded".into())
+            } else {
+                Ok(vec![0; n])
+            }
+        })
+        .unwrap();
+        assert_eq!(r.failures[0].reason, "policy_excluded");
+        assert_eq!(r.chunks.iter().map(|(_, b)| b.len()).sum::<usize>(), 4904);
+        assert_eq!(r.missing[0].length, 4096);
+    }
+    #[test]
+    fn overlapping_or_overflowing_extents_are_rejected() {
+        let extents = [
+            ExtentRaw {
+                file_offset: 0,
+                phys_addr: 0,
+                length: 4096,
+            },
+            ExtentRaw {
+                file_offset: 1,
+                phys_addr: 4096,
+                length: 4096,
+            },
+        ];
+        assert!(select_file_chunks(&extents, 8192, u64::MAX, |_, n| Ok(vec![0; n])).is_err());
+        assert!(select_file_chunks(
+            &[ExtentRaw {
+                file_offset: u64::MAX,
+                phys_addr: 0,
+                length: 2
+            }],
+            8192,
+            0,
+            |_, _| unreachable!()
+        )
+        .is_err());
+    }
 }

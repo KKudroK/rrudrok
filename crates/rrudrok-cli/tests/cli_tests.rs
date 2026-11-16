@@ -80,8 +80,9 @@ fn cli_help_commands_work_and_read_memory_exposes_length_alias() {
         &["--help"][..],
         &["analyze", "--help"][..],
         &["show", "--help"][..],
-        &["inspect", "--help"][..],
         &["read-memory", "--help"][..],
+        &["inspect", "--help"][..],
+        &["show", "cases", "--help"][..],
     ] {
         let out = Command::new(bin()).args(args).output().unwrap();
         assert!(
@@ -91,6 +92,10 @@ fn cli_help_commands_work_and_read_memory_exposes_length_alias() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    let top_help = Command::new(bin()).arg("--help").output().unwrap();
+    let top_text = String::from_utf8_lossy(&top_help.stdout);
+    assert!(!top_text.contains("\n  inspect "));
 
     let rm_help = Command::new(bin())
         .args(["read-memory", "--help"])
@@ -108,7 +113,18 @@ fn cli_help_commands_work_and_read_memory_exposes_length_alias() {
     assert!(show_text.contains("between"));
     assert!(show_text.contains("goroutines"));
     assert!(show_text.contains("timeline"));
-    assert!(show_text.contains("cases"));
+    for removed in [
+        "raw-pointer",
+        "memory-reads",
+        "\n  artifacts ",
+        "\n  diagnostics ",
+        "\n  cases ",
+    ] {
+        assert!(
+            !show_text.contains(removed),
+            "internal/removed command `{removed}` still present in `show --help`:\n{show_text}"
+        );
+    }
 
     let analyze_help = Command::new(bin())
         .args(["analyze", "--help"])
@@ -117,14 +133,35 @@ fn cli_help_commands_work_and_read_memory_exposes_length_alias() {
     let analyze_text = String::from_utf8_lossy(&analyze_help.stdout);
     assert!(analyze_text.contains("--daemon-core"));
 
-    for args in [
-        &["show", "cases", "--help"][..],
-        &["show", "pod", "--help"][..],
-    ] {
-        let out = Command::new(bin()).args(args).output().unwrap();
-        assert!(out.status.success(), "{:?} failed", args);
-        let txt = String::from_utf8_lossy(&out.stdout);
-        assert!(txt.contains("--section"));
+    let out = Command::new(bin())
+        .args(["show", "pod", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let txt = String::from_utf8_lossy(&out.stdout);
+    assert!(txt.contains("--section"));
+}
+
+#[test]
+fn progress_reports_aborted_input_but_respects_json_and_quiet() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("invalid_case.json");
+    fs::write(&path, r#"{"version":1,"cluster":"lab","nodes":[]}"#).unwrap();
+    for flag in [None, Some("--json"), Some("--quiet")] {
+        let mut command = Command::new(bin());
+        command.args(["analyze", "--case"]).arg(&path);
+        if let Some(flag) = flag {
+            command.arg(flag);
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.contains("Step 1/4: Validating inputs"),
+            flag.is_none()
+        );
+        assert_eq!(stderr.contains("FAILED"), flag.is_none());
+        assert!(output.stdout.is_empty());
     }
 }
 
@@ -248,4 +285,327 @@ fn control_socket_table_escapes_untrusted_terminal_sequences() {
         .unwrap();
     assert!(output.status.success());
     assert!(!output.stdout.contains(&27));
+}
+
+#[test]
+fn host_sharing_commands_expose_old_bundle_limitations() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("analysis.db")).unwrap();
+    db.execute_batch("PRAGMA user_version=5;").unwrap();
+    drop(db);
+    for view in ["share-host", "host-access"] {
+        let output = Command::new(bin())
+            .args([
+                "show",
+                view,
+                "--out",
+                dir.path().to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(data["feature_status"], "unavailable");
+        assert!(data["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("not_preserved")));
+    }
+}
+
+#[test]
+fn host_access_inspect_explains_chain_and_keeps_json_machine_readable() {
+    use rrudrok_core::isolation::{HostAccessRecord, Observed, PathIdentity};
+    let d = tempfile::tempdir().unwrap();
+    fs::create_dir(d.path().join("records")).unwrap();
+    let a = HostAccessRecord {
+        id: "host-access:test".into(),
+        task_id: "isolation:task:subject".into(),
+        fd: Some(7),
+        file: Some(0x1000),
+        path: Observed::observed(PathIdentity {
+            mnt: 0x2000,
+            dentry: 0x3000,
+        }),
+        container_path: Observed::observed("/lab/config".into()),
+        host_paths: vec!["/var/lib/lab/config".into()],
+        facts: vec!["fd_held".into()],
+        reasons: vec!["completed_io_not_observed".into()],
+        ..Default::default()
+    };
+    let data = serde_json::to_vec(&a).unwrap();
+    fs::write(d.path().join("records/details.jsonl"), &data).unwrap();
+    let db = rusqlite::Connection::open(d.path().join("analysis.db")).unwrap();
+    db.execute_batch(include_str!("../../rrudrok-storage/sql/schema_v6.sql"))
+        .unwrap();
+    db.execute("INSERT INTO host_accesses(id,scope_id,node_name,capture_id,boot_id,detail_file,byte_offset,byte_length) VALUES('host-access:test','s','n','c','b','records/details.jsonl',0,?1)",[data.len() as i64]).unwrap();
+    drop(db);
+    let args = [
+        "inspect",
+        "host-access:test",
+        "--out",
+        d.path().to_str().unwrap(),
+    ];
+    let out = Command::new(bin()).args(args).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("Object chain"), "{text}");
+    assert!(text.contains("/var/lib/lab/config"));
+    assert!(text.contains("completed_io_not_observed"));
+    let out = Command::new(bin())
+        .args(args)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["file"], 0x1000);
+}
+
+#[test]
+fn show_help_lists_v070_diff_and_grouped_views() {
+    let show_help = Command::new(bin())
+        .args(["show", "--help"])
+        .output()
+        .expect("run rrudrok show --help");
+    assert!(show_help.status.success());
+    let help_text = String::from_utf8_lossy(&show_help.stdout);
+    for needle in [
+        "diff",
+        "Investigation Stages:",
+        "share-host",
+        "host-access",
+        "control-sockets",
+        "requests",
+        "objects",
+        "net",
+    ] {
+        assert!(
+            help_text.contains(needle),
+            "expected `{needle}` in `rrudrok show --help`, got:\n{help_text}"
+        );
+    }
+
+    let checks: &[(&[&str], &[&str])] = &[
+        (&["show", "diff", "--help"], &["--namespace"]),
+        (&["show", "chains", "--help"], &["--kind", "--scope"]),
+        (
+            &["show", "secrets", "--help"],
+            &["--kind", "--mismatch-only"],
+        ),
+        (&["show", "sessions", "--help"], &["--protocol", "--source"]),
+        (&["show", "drift", "--help"], &["--kind"]),
+        (
+            &["show", "net", "--help"],
+            &["--protocol", "--external-only"],
+        ),
+        (&["show", "objects", "--help"], &["--category"]),
+        (&["show", "timeline", "--help"], &["--kind"]),
+    ];
+    for (args, expected_flags) in checks {
+        let out = Command::new(bin()).args(*args).output().unwrap();
+        assert!(out.status.success(), "{args:?} failed");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for flag in *expected_flags {
+            assert!(
+                stdout.contains(flag),
+                "expected `{flag}` in `{args:?}`, got:\n{stdout}"
+            );
+        }
+    }
+}
+
+#[test]
+fn show_diff_and_orthogonal_filters_work_end_to_end() {
+    use rrudrok_storage::writer::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V4};
+    use rusqlite::params;
+    use serde_json::json;
+
+    let td = tempfile::tempdir().unwrap();
+    let out_dir = td.path().join("res");
+    fs::create_dir_all(out_dir.join("records")).unwrap();
+
+    let rec_path = out_dir.join("records/details.jsonl");
+    let mut rec_bytes = Vec::new();
+    let mut push_rec = |conn: &rusqlite::Connection,
+                        rec_id: &str,
+                        kind: &str,
+                        target_id: &str,
+                        val: &serde_json::Value| {
+        let off = rec_bytes.len() as i64;
+        let line = serde_json::to_vec(val).unwrap();
+        let len = line.len() as i64;
+        rec_bytes.extend_from_slice(&line);
+        rec_bytes.push(b'\n');
+        conn.execute(
+            "INSERT INTO record_refs(record_id, kind, engine, target_id, input_id, path, byte_offset, byte_length, sha256, source_file, source_pointer, schema_version)
+             VALUES (?1, ?2, 'runtime', ?3, 'core:a', 'records/details.jsonl', ?4, ?5, 'deadbeef', 'records/details.jsonl', '/0', 4)",
+            params![rec_id, kind, target_id, off, len],
+        )
+        .unwrap();
+    };
+
+    let conn = rusqlite::Connection::open(out_dir.join("analysis.db")).unwrap();
+    for s in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4] {
+        conn.execute_batch(s).unwrap();
+    }
+    conn.execute_batch("PRAGMA user_version = 4;").unwrap();
+    conn.execute(
+        "INSERT INTO analysis_runs(run_id, started_at, ended_at, overall_status, boot_id, node_name, kernel_release, translation_json, post_analysis_hash_verified, summary_json_path)
+         VALUES ('run-cli', '2026-11-16T00:00:00Z', '2026-11-16T00:00:05Z', 'complete', 'boot-1', 'n1', '6.8.0', '{}', 0, 'details/result.json')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO capture_nodes(node_id, node_name, boot_id, kernel_release, capture_started_utc, capture_finished_utc, capture_policy, atomic, poddump_count, sub_output_dir)
+         VALUES ('n1', 'n1', 'boot-1', '6.8.0', '2026-11-16T00:00:00Z', '2026-11-16T00:00:01Z', 'standard', 0, 2, NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, capture_status)
+         VALUES ('core:a', 'run-cli', 'poddump_core', '/tmp/a.core', '', 100, 'complete')",
+        [],
+    )
+    .unwrap();
+
+    let uid_a = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1";
+    let uid_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb2";
+    conn.execute(
+        "INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, pod_ip, state, netns_inum, confidence, basis_json)
+         VALUES ('n1', ?1, 'report-api-7d4b9-aaa11', 'prod', '10.42.0.10', 'active', 4026532001, 'HIGH', '{}'),
+                ('n1', ?2, 'report-api-7d4b9-bbb22', 'prod', '10.42.0.11', 'active', 4026532002, 'HIGH', '{}')",
+        params![uid_a, uid_b],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO processes(process_key, target_id, host_pid, ppid, comm, pod_name, pod_namespace, pod_uid, match_status, runtime_family, runtime_version, detail_file, json_pointer, node_name, runtime_kind)
+         VALUES ('k:100', 't:a', 100, 1, 'report-api', 'report-api-7d4b9-aaa11', 'prod', ?1, 'matched', 'go', 'go1.26.8', 'details/summary.json', '/p/0', 'n1', 'go'),
+                ('k:200', 't:b', 200, 1, 'report-api', 'report-api-7d4b9-bbb22', 'prod', ?2, 'matched', 'go', 'go1.26.8', 'details/summary.json', '/p/1', 'n1', 'go')",
+        params![uid_a, uid_b],
+    )
+    .unwrap();
+
+    push_rec(
+        &conn,
+        "rec:cfg:a",
+        "go_object",
+        "t:a",
+        &json!({
+            "address": "0xc000100000",
+            "type_name": "*main.AppConfig",
+            "category": "config",
+            "fields": {"AuthBypass": false}
+        }),
+    );
+    push_rec(
+        &conn,
+        "rec:cfg:b",
+        "go_object",
+        "t:b",
+        &json!({
+            "address": "0xc000900000",
+            "type_name": "*main.AppConfig",
+            "category": "config",
+            "fields": {"AuthBypass": true}
+        }),
+    );
+    for (oid, tid, addr, rid) in [
+        ("obj:cfg:a", "t:a", 0xc000100000u64, "rec:cfg:a"),
+        ("obj:cfg:b", "t:b", 0xc000900000u64, "rec:cfg:b"),
+    ] {
+        conn.execute(
+            "INSERT INTO runtime_objects(object_id, engine, target_id, input_id, address, type_name, object_kind, status, record_id)
+             VALUES (?1, 'go', ?2, 'core:a', ?3, '*main.AppConfig', 'go_object', 'recovered', ?4)",
+            params![oid, tid, addr.to_be_bytes().as_slice(), rid],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO cross_layer_chains(chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pid, src_comm, dst_node, dst_pod_uid, dst_pod_name, dst_endpoint, data_artifacts_json, correlation_ids_json, payload_summary, confidence, basis_json)
+         VALUES ('chain:cri:1', 'single_node', 'cri_exec_chain', 'n1', ?1, 'report-api-7d4b9-bbb22', 200, 'report-api', 'n1', ?1, 'report-api-7d4b9-bbb22', '/run/k3s/containerd/containerd.sock', '[]', '[]', 'CRI ExecSync', 'HIGH', '{\"caller_scope\":\"in_pod_container_mount\",\"exit_code_wire_present\":false}')",
+        params![uid_b],
+    )
+    .unwrap();
+    let raw_jwt = "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJrdWJlcm5ldGVzIn0.RAW_UNMASKED_SIG";
+    conn.execute(
+        "INSERT INTO secret_lineage(secret_id, secret_kind, key_or_label, sha256_prefix, raw_value, jwt_pod_name, jwt_pod_uid, origin_node, origin_pod_uid, origin_pod_name, sighting_count, cross_pod_spread, cross_node_spread, basis_json)
+         VALUES ('sec:1', 'k8s_sa_jwt', 'victim-sa', '2222bbbb', ?1, 'victim-auth', 'uid-victim', 'n1', 'uid-victim', 'victim-auth', 1, 1, 0, '{\"holder_mismatch\":true,\"anomaly_code\":\"TOKEN_POD_UID_MISMATCH\"}')",
+        params![raw_jwt],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO container_drift_files(drift_id, node_name, pod_uid, pod_name, pod_namespace, host_pid, comm, drift_kind, backing_source, path, unlinked, is_executable)
+         VALUES ('drift:sock:1', 'n1', ?1, 'report-api-7d4b9-bbb22', 'prod', 200, 'report-api', 'host_socket_mount', 'kernel_fd', '/host-run/containerd/containerd.sock', 0, 0)",
+        params![uid_b],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO kernel_sockets(sock_address, netns_inum, family, protocol, state, src_ip, src_port, dst_ip, dst_port, detail_file, json_pointer)
+         VALUES ('0xsk1', 4026532002, 'AF_INET', 'tcp', 'ESTABLISHED', '10.42.0.11', 44123, '127.0.0.1', 8080, 'details/net.json', '/0'),
+                ('0xsk2', 4026532002, 'AF_INET', 'tcp', 'ESTABLISHED', '10.42.0.11', 44124, '1.1.1.1', 443, 'details/net.json', '/1')",
+        [],
+    )
+    .unwrap();
+    fs::write(&rec_path, &rec_bytes).unwrap();
+    drop(conn);
+
+    let run = |args: &[&str]| {
+        let o = Command::new(bin())
+            .arg("--color")
+            .arg("never")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "cmd {args:?} failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+
+    let out_s = out_dir.to_str().unwrap();
+    let diff_text = run(&["show", "-o", out_s, "diff"]);
+    assert!(diff_text.contains("Pod Comparison"), "{diff_text}");
+    assert!(diff_text.contains("AuthBypass"), "{diff_text}");
+
+    let diff_json: serde_json::Value =
+        serde_json::from_str(&run(&["--json", "show", "-o", out_s, "diff"])).unwrap();
+    assert_eq!(diff_json["mode"], "auto_replicas");
+    assert_eq!(diff_json["pairs"].as_array().unwrap().len(), 1);
+
+    let chains_text = run(&["show", "-o", out_s, "chains", "--kind", "cri_exec"]);
+    assert!(chains_text.contains("cri_exec_chain"), "{chains_text}");
+
+    let sec_text = run(&["show", "-o", out_s, "secrets", "--mismatch-only"]);
+    assert!(sec_text.contains("TOKEN_POD_UID_MISMATCH"), "{sec_text}");
+    assert!(
+        sec_text.contains(raw_jwt),
+        "raw secret must stay unmasked: {sec_text}"
+    );
+
+    let drift_text = run(&["show", "-o", out_s, "drift", "--kind", "host_socket_mount"]);
+    assert!(drift_text.contains("host_socket_mount"), "{drift_text}");
+
+    let obj_text = run(&["show", "-o", out_s, "objects", "--category", "config"]);
+    assert!(obj_text.contains("AppConfig"), "{obj_text}");
+
+    let net_json: serde_json::Value = serde_json::from_str(&run(&[
+        "--json",
+        "show",
+        "-o",
+        out_s,
+        "net",
+        "--external-only",
+    ]))
+    .unwrap();
+    let socks = net_json["sockets"].as_array().unwrap();
+    assert_eq!(socks.len(), 1);
+    assert_eq!(socks[0]["dst_ip"], "1.1.1.1");
 }

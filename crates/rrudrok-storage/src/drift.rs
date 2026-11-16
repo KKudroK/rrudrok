@@ -4,8 +4,9 @@ use anyhow::Result;
 use rrudrok_core::elf_core::{inspect_elf_bytes, ElfByteClassification};
 use rrudrok_kernel::dcache::DcacheFileRecord;
 use rrudrok_kernel::page_cache::recover_file_bytes;
+use rrudrok_kernel::processes::ProcessRecord;
 use rrudrok_kernel::KernelAnalysisReport;
-use rrudrok_runtime::reconstruct_elf_image_bytes;
+use rrudrok_runtime::{reconstruct_elf_image_bytes, TargetAnalysisResult};
 use rusqlite::{params, Transaction};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -216,10 +217,12 @@ fn printable_preview_from_bytes(bytes: &[u8], max_chars: usize) -> Option<String
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn populate_container_drift(
     tx: &Transaction,
     node_name: &str,
     kernel_report: &KernelAnalysisReport,
+    runtime_results: &[TargetAnalysisResult],
     details_pack: &mut JsonlPackWriter,
     blob_pack: &mut BinPackWriter,
     record_count: &mut usize,
@@ -304,6 +307,7 @@ pub(crate) fn populate_container_drift(
 
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
     let mut drift_idx = 0usize;
+    let mut recovered_go_mod_by_pid_path: HashMap<(Option<i64>, String), String> = HashMap::new();
 
     let mut stmt_drift = tx.prepare(
         "INSERT OR REPLACE INTO container_drift_files(
@@ -447,6 +451,20 @@ pub(crate) fn populate_container_drift(
                             reconstruct_elf_image_bytes("lime:primary", &recon_tid, path, bytes)
                         {
                             for rec in &rt.records {
+                                if rec.kind == "elf_buildinfo" {
+                                    elf_detail["go_buildinfo"] = rec.payload.clone();
+                                    if let Some(mpath) = rec
+                                        .payload
+                                        .get("go_module_path")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        recovered_go_mod_by_pid_path.insert(
+                                            (host_pid, path.to_string()),
+                                            mpath.to_string(),
+                                        );
+                                    }
+                                }
                                 let (off, len, rsha) = details_pack.append_value(&rec.payload)?;
                                 *record_count += 1;
                                 stmt_rref.execute(params![
@@ -549,6 +567,9 @@ pub(crate) fn populate_container_drift(
             "elf_classification": elf_classification,
             "elf_detail": elf_detail,
             "reconstructed_unit_count": reconstructed_unit_count,
+            "page_cache_issues": dcache_rec.map(|d| &d.issues),
+            "contiguous_bytes_available": raw_bytes.is_some(),
+            "zero_padded": false,
             "extra": extra_basis,
         });
 
@@ -746,5 +767,453 @@ pub(crate) fn populate_container_drift(
         )?;
     }
 
+    // 6. Host mount exposures and process identity mismatches
+    let mut pmeta_by_uid: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    {
+        let mut s = tx.prepare("SELECT pod_uid, pod_name, pod_namespace FROM pod_inventory")?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            if let Some(uid) = normalize_pod_uid(Some(&r.get::<_, String>(0)?)) {
+                pmeta_by_uid.insert(uid, (r.get(1)?, r.get(2)?));
+            }
+        }
+    }
+    populate_process_drift_findings(
+        tx,
+        node_name,
+        &kernel_report.processes,
+        runtime_results,
+        &recovered_go_mod_by_pid_path,
+        &pmeta_by_uid,
+        &mut drift_idx,
+    )?;
+
     Ok(())
+}
+
+fn path_basename(s: &str) -> String {
+    let trimmed = s.trim();
+    let no_del = trimmed.strip_suffix(" (deleted)").unwrap_or(trimmed);
+    no_del
+        .rsplit('/')
+        .next()
+        .unwrap_or(no_del)
+        .to_ascii_lowercase()
+}
+
+fn is_system_binary_masquerade_name(name: &str) -> bool {
+    let base = path_basename(name);
+    matches!(
+        base.as_str(),
+        "pause"
+            | "kube-proxy"
+            | "coredns"
+            | "sh"
+            | "bash"
+            | "sleep"
+            | "systemd"
+            | "runc"
+            | "containerd-shim"
+            | "containerd-shim-runc-v2"
+    ) || base.starts_with("kworker")
+}
+
+pub(crate) fn populate_process_drift_findings(
+    tx: &Transaction,
+    node_name: &str,
+    processes: &[ProcessRecord],
+    runtime_results: &[TargetAnalysisResult],
+    recovered_go_mod_by_pid_path: &HashMap<(Option<i64>, String), String>,
+    pod_meta_by_uid: &HashMap<String, (Option<String>, Option<String>)>,
+    drift_idx: &mut usize,
+) -> Result<()> {
+    let mut pid_by_target: HashMap<String, i64> = HashMap::new();
+    {
+        let mut s =
+            tx.prepare("SELECT target_id, host_pid FROM processes WHERE target_id IS NOT NULL")?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            pid_by_target.insert(r.get(0)?, r.get(1)?);
+        }
+    }
+
+    let mut go_mod_by_pid: HashMap<i64, String> = HashMap::new();
+    let mut stack_argv_by_pid: HashMap<i64, Vec<String>> = HashMap::new();
+    for rt in runtime_results {
+        let pid_opt = pid_by_target.get(&rt.target_id).copied().or_else(|| {
+            rt.target_id
+                .split(':')
+                .next()
+                .and_then(|p| p.parse::<i64>().ok())
+        });
+        let Some(pid) = pid_opt else {
+            continue;
+        };
+        for rec in &rt.records {
+            if rec.kind == "identity" || rec.kind == "go_identification" {
+                if let Some(mp) = rec
+                    .payload
+                    .get("go_module_path")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    go_mod_by_pid.insert(pid, mp.to_string());
+                }
+            } else if rec.kind == "native_process_vector" {
+                if let Some(arr) = rec.payload.get("argv").and_then(|v| v.as_array()) {
+                    let vec_s: Vec<String> = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect();
+                    if !vec_s.is_empty() {
+                        stack_argv_by_pid.insert(pid, vec_s);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut stmt_drift = tx.prepare(
+        "INSERT OR REPLACE INTO container_drift_files(
+            drift_id, node_name, pod_uid, pod_name, pod_namespace, container_id, host_pid, comm,
+            drift_kind, backing_source, path, file_id, inode_address, unlinked, is_executable,
+            elf_classification, size_bytes, recovered_bytes, sha256, reconstructed_unit_count,
+            preview_text, basis_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, ?12, ?13, ?14, NULL, NULL, NULL, 0, ?15, ?16)",
+    )?;
+    let mut seen_proc_drift: HashSet<(String, i64, String)> = HashSet::new();
+
+    for kp in processes {
+        let norm_puid = normalize_pod_uid(kp.pod_uid.as_deref());
+        let norm_cid = normalize_container_id(kp.container_id.as_deref());
+        let (pod_name, pod_ns) = norm_puid
+            .as_deref()
+            .and_then(|u| pod_meta_by_uid.get(u))
+            .cloned()
+            .unwrap_or((None, None));
+
+        if let Some(ref puid) = norm_puid {
+            let own_pod_prefix = format!("/var/lib/kubelet/pods/{puid}/");
+            let own_pod_prefix_lower = own_pod_prefix.to_ascii_lowercase();
+            for hm in &kp.host_mounts {
+                if hm.exposure_kind == "kubelet_dir"
+                    && hm
+                        .source_path
+                        .to_ascii_lowercase()
+                        .starts_with(&own_pod_prefix_lower)
+                    && !hm.mountpoint.to_ascii_lowercase().contains("kubelet")
+                {
+                    continue;
+                }
+                let path = format!("{} <- {}", hm.mountpoint, hm.source_path);
+                if !seen_proc_drift.insert((
+                    "host_socket_mount".to_string(),
+                    kp.host_pid,
+                    path.clone(),
+                )) {
+                    continue;
+                }
+                *drift_idx += 1;
+                let drift_id = format!("drift:{}", *drift_idx);
+                let prev = format!(
+                    "kind={} mountpoint={} source={} dev={}",
+                    hm.exposure_kind,
+                    hm.mountpoint,
+                    hm.source_path,
+                    hm.devname.as_deref().unwrap_or("-")
+                );
+                let basis = json!({
+                    "backing_source": "mount_namespace",
+                    "elf_classification": "mount_exposure",
+                    "exposure_kind": hm.exposure_kind,
+                    "mountpoint": hm.mountpoint,
+                    "source_path": hm.source_path,
+                    "devname": hm.devname,
+                    "mntns_inum": kp.mntns_inum,
+                });
+                stmt_drift.execute(params![
+                    drift_id,
+                    node_name,
+                    norm_puid,
+                    pod_name,
+                    pod_ns,
+                    norm_cid,
+                    kp.host_pid,
+                    kp.comm,
+                    "host_socket_mount",
+                    "mount_namespace",
+                    path,
+                    0i64,
+                    0i64,
+                    "mount_exposure",
+                    prev,
+                    basis.to_string(),
+                ])?;
+            }
+        }
+
+        let exe_s = kp.exe_path.as_deref().unwrap_or("");
+        let mm_arg0 = kp.argv.first().map(String::as_str).unwrap_or("");
+        let stack_argv = stack_argv_by_pid.get(&kp.host_pid).cloned();
+        let stack_arg0 = stack_argv
+            .as_ref()
+            .and_then(|v| v.first())
+            .map(String::as_str)
+            .unwrap_or("");
+        let go_mod = go_mod_by_pid
+            .get(&kp.host_pid)
+            .cloned()
+            .or_else(|| {
+                recovered_go_mod_by_pid_path
+                    .get(&(Some(kp.host_pid), exe_s.to_string()))
+                    .cloned()
+            })
+            .or_else(|| {
+                recovered_go_mod_by_pid_path
+                    .iter()
+                    .find(|((pid_opt, _), _)| *pid_opt == Some(kp.host_pid))
+                    .map(|(_, m)| m.clone())
+            });
+
+        let is_k3s_multicall = exe_s.ends_with("/k3s")
+            && matches!(
+                kp.comm.as_str(),
+                "containerd"
+                    | "crictl"
+                    | "ctr"
+                    | "kubectl"
+                    | "kubelet"
+                    | "runc"
+                    | "k3s-server"
+                    | "k3s-agent"
+            );
+        let mut reasons: Vec<&'static str> = Vec::new();
+        if kp.spoofed_comm && !is_k3s_multicall {
+            reasons.push("kernel_spoofed_comm");
+        }
+        if !mm_arg0.is_empty()
+            && !stack_arg0.is_empty()
+            && path_basename(mm_arg0) != path_basename(stack_arg0)
+        {
+            reasons.push("mm_argv_vs_stack_argv_mismatch");
+        }
+        let is_memfd_or_unlinked =
+            kp.exe_unlinked || exe_s.contains("memfd:") || exe_s.contains("(deleted)");
+        if is_memfd_or_unlinked {
+            if is_system_binary_masquerade_name(&kp.comm)
+                || (!mm_arg0.is_empty() && is_system_binary_masquerade_name(mm_arg0))
+            {
+                reasons.push("memfd_or_unlinked_system_name_imitation");
+            }
+            if let Some(ref mp) = go_mod {
+                let mod_base = path_basename(mp);
+                if !mod_base.is_empty()
+                    && !kp.comm.is_empty()
+                    && mod_base != path_basename(&kp.comm)
+                    && !kp
+                        .comm
+                        .to_ascii_lowercase()
+                        .starts_with(&mod_base.chars().take(6).collect::<String>())
+                {
+                    reasons.push("go_buildinfo_module_mismatch");
+                }
+            }
+        }
+
+        if !reasons.is_empty() {
+            let path = if !exe_s.is_empty() {
+                exe_s.to_string()
+            } else {
+                format!("pid:{}:{}", kp.host_pid, kp.comm)
+            };
+            if seen_proc_drift.insert(("identity_mismatch".to_string(), kp.host_pid, path.clone()))
+            {
+                *drift_idx += 1;
+                let drift_id = format!("drift:{}", *drift_idx);
+                let prev = format!(
+                    "comm={} mm_argv[0]={} stack_argv[0]={} go_mod={} reasons={}",
+                    kp.comm,
+                    if mm_arg0.is_empty() { "-" } else { mm_arg0 },
+                    if stack_arg0.is_empty() {
+                        "-"
+                    } else {
+                        stack_arg0
+                    },
+                    go_mod.as_deref().unwrap_or("-"),
+                    reasons.join(",")
+                );
+                let basis = json!({
+                    "backing_source": "process_identity",
+                    "elf_classification": "process_masquerade_indicator",
+                    "comm": kp.comm,
+                    "mm_argv": kp.argv,
+                    "stack_argv": stack_argv,
+                    "exe_path": kp.exe_path,
+                    "exe_unlinked": kp.exe_unlinked,
+                    "spoofed_comm": kp.spoofed_comm,
+                    "go_module_path": go_mod,
+                    "reasons": reasons,
+                });
+                stmt_drift.execute(params![
+                    drift_id,
+                    node_name,
+                    norm_puid,
+                    pod_name,
+                    pod_ns,
+                    norm_cid,
+                    kp.host_pid,
+                    kp.comm,
+                    "identity_mismatch",
+                    "process_identity",
+                    path,
+                    if kp.exe_unlinked { 1i64 } else { 0i64 },
+                    1i64,
+                    "process_masquerade_indicator",
+                    prev,
+                    basis.to_string(),
+                ])?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::writer::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V4};
+    use rrudrok_kernel::processes::HostMountExposure;
+    use rrudrok_runtime::EvidenceRecordItem;
+    use rusqlite::Connection;
+
+    #[test]
+    fn emits_host_socket_mount_and_identity_mismatch_drift_findings() {
+        let mut db = Connection::open_in_memory().unwrap();
+        for schema in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4] {
+            db.execute_batch(schema).unwrap();
+        }
+        db.execute(
+            "INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, state, confidence, basis_json)
+             VALUES ('n1', 'aaaaaaaa-1111-2222-3333-444444444444', 'web-pod', 'default', 'active', 'HIGH', '{}')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO processes(process_key, target_id, host_pid, comm, pod_uid, pod_name, pod_namespace, match_status, detail_file, json_pointer)
+             VALUES ('p:200', '200:5000', 200, 'kworker/u4:2', 'aaaaaaaa-1111-2222-3333-444444444444', 'web-pod', 'default', 'matched', '', '')",
+            [],
+        )
+        .unwrap();
+
+        let kp = ProcessRecord {
+            process_key: "p:200".into(),
+            host_pid: 200,
+            comm: "kworker/u4:2".into(),
+            pod_uid: Some("aaaaaaaa-1111-2222-3333-444444444444".into()),
+            exe_path: Some("/memfd:stage2 (deleted)".into()),
+            exe_unlinked: true,
+            spoofed_comm: true,
+            argv: vec!["/usr/bin/kube-proxy".into()],
+            host_mounts: vec![
+                HostMountExposure {
+                    mountpoint: "/etc/hosts".into(),
+                    source_path:
+                        "/var/lib/kubelet/pods/aaaaaaaa-1111-2222-3333-444444444444/etc-hosts"
+                            .into(),
+                    devname: Some("/dev/vda1".into()),
+                    exposure_kind: "kubelet_dir".into(),
+                },
+                HostMountExposure {
+                    mountpoint: "/var/run/containerd/containerd.sock".into(),
+                    source_path: "/run/k3s/containerd/containerd.sock".into(),
+                    devname: Some("tmpfs".into()),
+                    exposure_kind: "runtime_socket".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let rt = TargetAnalysisResult {
+            target_id: "200:5000".into(),
+            engine: "runtime".into(),
+            runtime: "go".into(),
+            version: Some("go1.26.8".into()),
+            status: "complete".into(),
+            records: vec![
+                EvidenceRecordItem {
+                    record_id: "r:id".into(),
+                    target_id: "200:5000".into(),
+                    input_id: "core:200".into(),
+                    kind: "identity".into(),
+                    detail_file: None,
+                    json_pointer: None,
+                    payload: json!({ "go_module_path": "github.com/acme/c2-agent" }),
+                },
+                EvidenceRecordItem {
+                    record_id: "r:pv".into(),
+                    target_id: "200:5000".into(),
+                    input_id: "core:200".into(),
+                    kind: "native_process_vector".into(),
+                    detail_file: None,
+                    json_pointer: None,
+                    payload: json!({ "argc": 1, "argv": ["/memfd:stage2"] }),
+                },
+            ],
+            observations: vec![],
+            code_units: vec![],
+            code_reps: vec![],
+            blobs: vec![],
+            runtime_objects: vec![],
+            goroutines: vec![],
+            capabilities: vec![],
+            runtime_issues: vec![],
+            core_scan: None,
+        };
+
+        let tx = db.transaction().unwrap();
+        let mut idx = 0usize;
+        let pod_meta = HashMap::from([(
+            "aaaaaaaa-1111-2222-3333-444444444444".to_string(),
+            (Some("web-pod".to_string()), Some("default".to_string())),
+        )]);
+        populate_process_drift_findings(
+            &tx,
+            "n1",
+            &[kp],
+            &[rt],
+            &HashMap::new(),
+            &pod_meta,
+            &mut idx,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let kinds: Vec<String> = db
+            .prepare("SELECT drift_kind FROM container_drift_files ORDER BY drift_kind")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(kinds, vec!["host_socket_mount", "identity_mismatch"]);
+
+        let basis: String = db
+            .query_row(
+                "SELECT basis_json FROM container_drift_files WHERE drift_kind = 'identity_mismatch'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let v: Value = serde_json::from_str(&basis).unwrap();
+        let reasons: Vec<&str> = v["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+        assert!(reasons.contains(&"kernel_spoofed_comm"));
+        assert!(reasons.contains(&"mm_argv_vs_stack_argv_mismatch"));
+        assert!(reasons.contains(&"memfd_or_unlinked_system_name_imitation"));
+        assert!(reasons.contains(&"go_buildinfo_module_mismatch"));
+    }
 }

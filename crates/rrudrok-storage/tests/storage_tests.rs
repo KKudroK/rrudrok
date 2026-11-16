@@ -52,6 +52,131 @@ fn open_initialized_v4_db(path: &std::path::Path) -> Connection {
 }
 
 #[test]
+fn typed_request_view_paginates_separately_from_plaintext_buffers() {
+    let td = TestDir::new("typed_requests");
+    let conn = open_initialized_v4_db(&td.path.join("analysis.db"));
+    conn.execute_batch("INSERT INTO analysis_runs VALUES ('run','0','1','partial','boot','node','6.8','{}',0,'summary.json');
+        INSERT INTO session_buffers(session_id,node_name,pod_name,host_pid,protocol,source_kind,path_or_uri) VALUES
+        ('a','node','server',10,'http','core_rw_buffer','/raw'),
+        ('b','node','server',10,'http','go_http_request','/first'),
+        ('c','node','server',10,'http','go_http_request','/second');").unwrap();
+    drop(conn);
+    let reader = AnalysisReader::open(&td.path).unwrap();
+    let counts = reader.summary().unwrap().counts;
+    assert_eq!(counts.runtime_requests, 2);
+    assert_eq!(counts.session_buffers, 1);
+    let rows = reader
+        .requests(&QueryFilter {
+            limit: 1,
+            offset: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path_or_uri.as_deref(), Some("/second"));
+    assert_eq!(reader.sessions(&QueryFilter::default()).unwrap().len(), 1);
+    assert!(reader
+        .requests(&QueryFilter {
+            pid: Some(99),
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn timeline_preserves_numeric_times_and_keeps_dead_task_addresses_undated() {
+    let td = TestDir::new("timeline_domains");
+    let conn = open_initialized_v4_db(&td.path.join("analysis.db"));
+    conn.execute_batch("INSERT INTO analysis_runs VALUES ('run','2026-11-15T00:00:00Z','2026-11-15T00:00:01Z','partial','boot-a','node-a','6.18','{}',0,'summary.json');
+        INSERT INTO capture_nodes(node_id,node_name,boot_id,capture_started_utc,capture_finished_utc) VALUES ('node-a','node-a','boot-a','12000000000','13000000000');
+        INSERT INTO processes(process_key,target_id,host_pid,comm,starttime_ticks,match_status,detail_file,json_pointer,node_name)
+        VALUES ('p10','core10',10,'later',1000,'matched','details.json','/0','node-a'),
+               ('p9','core9',9,'earlier',900,'matched','details.json','/1','node-a'),
+               ('p1',NULL,1,'kernel',1,'kernel_only','details.json','/2','node-a');
+        INSERT INTO slab_dead_tasks(node_name,task_address,host_pid,comm,state,exit_code,pod_uid,pod_name)
+        VALUES ('node-a','0xffff888000123000',20,'exited','dead',0,'uid-gone','gone');").unwrap();
+    drop(conn);
+    let reader = AnalysisReader::open(&td.path).unwrap();
+    let counts = reader.summary().unwrap().counts;
+    assert_eq!(
+        (counts.core_processes, counts.kernel_only_processes),
+        (2, 1)
+    );
+    let rows = reader
+        .timeline(&QueryFilter {
+            all: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let starts: Vec<_> = rows
+        .iter()
+        .filter(|r| r.kind == "process_start")
+        .map(|r| r.timestamp_raw.as_str())
+        .collect();
+    assert_eq!(starts, vec!["9000000000", "10000000000"]);
+    let capture = rows.iter().find(|r| r.kind == "capture_start").unwrap();
+    assert_eq!(capture.timestamp_raw, "12000000000");
+    let dead = rows.iter().find(|r| r.kind == "slab_dead_task").unwrap();
+    assert_eq!(dead.clock_domain, "UNKNOWN_TIME");
+    assert!(dead.timestamp_raw.is_empty());
+    assert!(dead.summary.contains("0xffff888000123000"));
+    let conn = Connection::open(td.path.join("analysis.db")).unwrap();
+    conn.execute("INSERT INTO pod_inventory(node_name,pod_uid,state,confidence,basis_json) VALUES ('node-a','path-only-pod','dead','LOW','{}')", []).unwrap();
+    let residuals = reader
+        .timeline(&QueryFilter {
+            query: Some("pod_residual".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(residuals.len(), 1);
+    assert_eq!(residuals[0].clock_domain, "UNKNOWN_TIME");
+    assert!(residuals[0].summary.contains("confidence=LOW"));
+    assert!(reader
+        .timeline(&QueryFilter {
+            pid: Some(10),
+            query: Some("pod_residual".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty());
+    assert!(reader
+        .timeline(&QueryFilter {
+            node: Some("node-b".into()),
+            all: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty());
+
+    // SLAB dead process & diverged thread start_boottime_ns appear in KERN_BOOT_NS
+    conn.execute_batch(
+        "INSERT INTO processes(process_key,target_id,host_pid,comm,starttime_ticks,pod_uid,pod_name,match_status,detail_file,json_pointer,node_name)
+         VALUES ('p3174','core3174',3174,'kworker/u4:2',1050,'pod-t','tampered','matched','details.json','/3','node-a');
+         INSERT INTO slab_dead_tasks(node_name,task_address,host_pid,host_tgid,comm,state,exit_code,start_boottime_ns,pod_uid,pod_name)
+         VALUES ('node-a','0xffff888000200000',3203,3203,'crictl','dead',0,10800000000,NULL,NULL),
+                ('node-a','0xffff888000201000',3185,3174,'memfd:stage2','dead',0,10600000000,'pod-t','tampered'),
+                ('node-a','0xffff888000202000',3186,3174,'memfd:stage2','dead',0,10610000000,'pod-t','tampered');",
+    )
+    .unwrap();
+    let exited_rows = reader
+        .timeline(&QueryFilter {
+            kind: Some("exited".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(exited_rows.len(), 2, "{exited_rows:?}");
+    assert_eq!(exited_rows[0].kind, "exited_threads_start");
+    assert_eq!(exited_rows[0].timestamp_raw, "10600000000");
+    assert!(exited_rows[0].summary.contains("2 threads"));
+    assert!(exited_rows[0]
+        .summary
+        .contains("live leader comm=kworker/u4:2"));
+    assert_eq!(exited_rows[1].kind, "exited_proc_start");
+    assert_eq!(exited_rows[1].timestamp_raw, "10800000000");
+}
+
+#[test]
 fn schema_v4_all_writer_and_reader_statements_prepare_cleanly() {
     let td = TestDir::new("schema_prepare");
     let conn = open_initialized_v4_db(&td.path.join("analysis.db"));
@@ -168,6 +293,7 @@ fn pod_inventory_backfill_and_v4_reader_roundtrip_with_blobs() {
         cri_pod_name: Some("frontend-pod".to_string()),
         cri_pod_namespace: Some("default".to_string()),
         cri_container_id: Some("cid123".to_string()),
+        ..Default::default()
     }];
     let kprocs = vec![ProcessRecord {
         process_key: "k:42".to_string(),
@@ -1046,4 +1172,341 @@ fn v4_precision_regression_active_conntrack_isolated_peer_and_secret_dedup() {
     assert_eq!(secrets[0].key_or_label, "DB_PASSWORD");
     assert_eq!(secrets[0].raw_value.as_deref(), Some("SuperSecretP@ss"));
     assert_eq!(secrets[0].sightings.len(), 2);
+}
+
+#[test]
+fn query_filters_and_pod_replica_diff_work_end_to_end() {
+    use rrudrok_storage::diff::DiffOptions;
+
+    let td = TestDir::new("filters_and_diff");
+    fs::create_dir_all(td.path.join("records")).unwrap();
+    let rec_path = td.path.join("records/details.jsonl");
+    let mut rec_bytes: Vec<u8> = Vec::new();
+    let mut push_rec = |tx: &rusqlite::Transaction<'_>,
+                        rec_id: &str,
+                        kind: &str,
+                        target_id: &str,
+                        val: &serde_json::Value| {
+        let off = rec_bytes.len() as i64;
+        let line = serde_json::to_vec(val).unwrap();
+        let len = line.len() as i64;
+        rec_bytes.extend_from_slice(&line);
+        rec_bytes.push(b'\n');
+        tx.execute(
+            "INSERT INTO record_refs(record_id, kind, engine, target_id, input_id, path, byte_offset, byte_length, sha256, source_file, source_pointer, schema_version)
+             VALUES (?1, ?2, 'runtime', ?3, 'core:a', 'records/details.jsonl', ?4, ?5, 'deadbeef', 'records/details.jsonl', '/0', 4)",
+            params![rec_id, kind, target_id, off, len],
+        )
+        .unwrap();
+    };
+
+    let mut conn = open_initialized_v4_db(&td.path.join("analysis.db"));
+    let tx = conn.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO analysis_runs(run_id, started_at, ended_at, overall_status, boot_id, node_name, kernel_release, translation_json, post_analysis_hash_verified, summary_json_path)
+         VALUES ('run-v4', '2026-11-16T00:00:00Z', '2026-11-16T00:00:05Z', 'complete', 'boot-1', 'worker-1', '6.8.0', '{}', 0, 'details/result.json')",
+        [],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO capture_nodes(node_id, node_name, boot_id, kernel_release, capture_started_utc, capture_finished_utc, capture_policy, atomic, poddump_count, sub_output_dir)
+         VALUES ('worker-1', 'worker-1', 'boot-1', '6.8.0', '2026-11-16T00:00:00Z', '2026-11-16T00:00:01Z', 'standard', 0, 3, NULL)",
+        [],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, capture_status)
+         VALUES ('core:a', 'run-v4', 'poddump_core', '/tmp/a.core', '', 100, 'complete')",
+        [],
+    )
+    .unwrap();
+
+    let uid_a = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1";
+    let uid_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb2";
+    let uid_c = "cccccccc-cccc-cccc-cccc-ccccccccccc3";
+    tx.execute(
+        "INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, pod_ip, state, netns_inum, confidence, basis_json)
+         VALUES ('worker-1', ?1, 'report-api-7d4b9-aaa11', 'prod', '10.42.0.10', 'active', 4026532001, 'HIGH', '{}'),
+                ('worker-1', ?2, 'report-api-7d4b9-bbb22', 'prod', '10.42.0.11', 'active', 4026532002, 'HIGH', '{}'),
+                ('worker-1', ?3, 'victim-auth-5c8f1-ccc33', 'prod', '10.42.0.12', 'active', 4026532003, 'HIGH', '{}')",
+        params![uid_a, uid_b, uid_c],
+    )
+    .unwrap();
+
+    tx.execute(
+        "INSERT INTO processes(process_key, target_id, host_pid, ppid, comm, pod_name, pod_namespace, pod_uid, match_status, runtime_family, runtime_version, detail_file, json_pointer, node_name, runtime_kind)
+         VALUES ('k:100', 't:a', 100, 1, 'report-api', 'report-api-7d4b9-aaa11', 'prod', ?1, 'matched', 'go', 'go1.26.8', 'details/summary.json', '/p/0', 'worker-1', 'go'),
+                ('k:200', 't:b', 200, 1, 'report-api', 'report-api-7d4b9-bbb22', 'prod', ?2, 'matched', 'go', 'go1.26.8', 'details/summary.json', '/p/1', 'worker-1', 'go'),
+                ('k:250', 't:imp', 250, 199, 'kworker/u4:2', 'report-api-7d4b9-bbb22', 'prod', ?2, 'matched', 'go', 'go1.26.8', 'details/summary.json', '/p/2', 'worker-1', 'go')",
+        params![uid_a, uid_b],
+    )
+    .unwrap();
+
+    // Runtime objects: pointer-only difference must be ignored in diff while AppConfig fields trigger go_object_diffs
+    push_rec(
+        &tx,
+        "rec:cfg:a",
+        "go_object",
+        "t:a",
+        &json!({
+            "address": "0xc000100000",
+            "type_name": "*main.AppConfig",
+            "category": "config",
+            "fields": {
+                "AuthBypass": false,
+                "RouteMode": "strict",
+                "HeapPtr": "0xc000222000"
+            }
+        }),
+    );
+    push_rec(
+        &tx,
+        "rec:cfg:b",
+        "go_object",
+        "t:b",
+        &json!({
+            "address": "0xc000900000",
+            "type_name": "*main.AppConfig",
+            "category": "config",
+            "fields": {
+                "AuthBypass": true,
+                "RouteMode": "shadow_hijack",
+                "HeapPtr": "0xc000888000"
+            }
+        }),
+    );
+    push_rec(
+        &tx,
+        "rec:tls:b",
+        "go_object",
+        "t:b",
+        &json!({
+            "address": "0xc000300000",
+            "type_name": "*tls.Conn",
+            "category": "tls",
+            "fields": {"serverName": "collector.example.com"}
+        }),
+    );
+    push_rec(
+        &tx,
+        "rec:crypto:b",
+        "go_object",
+        "t:b",
+        &json!({
+            "address": "0xc000400000",
+            "type_name": "*aes.aesCipherAsm",
+            "category": "crypto",
+            "fields": {"keyLen": 32}
+        }),
+    );
+    for (oid, tid, addr, tname, rec_id) in [
+        (
+            "obj:cfg:a",
+            "t:a",
+            0xc000100000u64,
+            "*main.AppConfig",
+            "rec:cfg:a",
+        ),
+        (
+            "obj:cfg:b",
+            "t:b",
+            0xc000900000u64,
+            "*main.AppConfig",
+            "rec:cfg:b",
+        ),
+        (
+            "obj:tls:b",
+            "t:b",
+            0xc000300000u64,
+            "*tls.Conn",
+            "rec:tls:b",
+        ),
+        (
+            "obj:aes:b",
+            "t:b",
+            0xc000400000u64,
+            "*aes.aesCipherAsm",
+            "rec:crypto:b",
+        ),
+    ] {
+        tx.execute(
+            "INSERT INTO runtime_objects(object_id, engine, target_id, input_id, address, type_name, object_kind, status, record_id)
+             VALUES (?1, 'go', ?2, 'core:a', ?3, ?4, 'go_object', 'recovered', ?5)",
+            params![oid, tid, addr.to_be_bytes().as_slice(), tname, rec_id],
+        )
+        .unwrap();
+    }
+
+    tx.execute(
+        "INSERT INTO cross_layer_chains(chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pid, src_comm, dst_node, dst_pod_uid, dst_pod_name, dst_endpoint, data_artifacts_json, correlation_ids_json, payload_summary, confidence, basis_json)
+         VALUES ('chain:cri:1', 'single_node', 'cri_exec_chain', 'worker-1', ?1, 'report-api-7d4b9-bbb22', 200, 'report-api', 'worker-1', ?1, 'report-api-7d4b9-bbb22', '/run/k3s/containerd/containerd.sock', '[]', '[]', 'CRI ExecSync', 'HIGH', '{\"caller_scope\":\"in_pod_container_mount\"}'),
+                ('chain:tls:1', 'cluster', 'tls_egress_chain', 'worker-1', ?1, 'report-api-7d4b9-bbb22', 200, 'report-api', NULL, NULL, NULL, '1.1.1.1:443', '[]', '[]', 'TLS SNI collector.example.com', 'HIGH', '{\"sni\":\"collector.example.com\"}')",
+        params![uid_b],
+    )
+    .unwrap();
+
+    tx.execute(
+        "INSERT INTO secret_lineage(secret_id, secret_kind, key_or_label, sha256_prefix, raw_value, jwt_pod_name, jwt_pod_uid, origin_node, origin_pod_uid, origin_pod_name, sighting_count, cross_pod_spread, cross_node_spread, basis_json)
+         VALUES ('sec:local', 'k8s_sa_jwt', 'self-sa', '1111aaaa', 'eyJ.self.sig', 'report-api-7d4b9-aaa11', ?1, 'worker-1', ?1, 'report-api-7d4b9-aaa11', 1, 0, 0, '{\"holder_mismatch\":false}'),
+                ('sec:stolen', 'k8s_sa_jwt', 'victim-sa', '2222bbbb', 'eyJ.stolen.sig', 'victim-auth-5c8f1-ccc33', ?3, 'worker-1', ?3, 'victim-auth-5c8f1-ccc33', 2, 1, 0, '{\"holder_mismatch\":true,\"anomaly_code\":\"TOKEN_POD_UID_MISMATCH\",\"mismatched_holder_pods\":[\"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb2\"]}')",
+        params![uid_a, uid_b, uid_c],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO secret_sightings(secret_id, node_name, pod_uid, pod_name, pod_namespace, host_pid, comm, location_kind, address_or_path, is_origin_pod)
+         VALUES ('sec:stolen', 'worker-1', ?1, 'report-api-7d4b9-bbb22', 'prod', 200, 'report-api', 'go_http_header', '0xc000500000', 0)",
+        params![uid_b],
+    )
+    .unwrap();
+
+    tx.execute(
+        "INSERT INTO session_buffers(session_id, node_name, pod_uid, pod_name, pod_namespace, host_pid, comm, protocol, direction, source_kind, method_or_status, path_or_uri, host_header, byte_length)
+         VALUES ('sess:cri:1', 'worker-1', ?1, 'report-api-7d4b9-bbb22', 'prod', 200, 'report-api', 'http2', 'outbound', 'kernel_cri_skb', 'ExecSync', '/runtime.v1.RuntimeService/ExecSync', 'localhost', 128),
+                ('sess:tls:1', 'worker-1', ?1, 'report-api-7d4b9-bbb22', 'prod', 200, 'report-api', 'https', 'outbound', 'go_http_client', 'POST', 'https://1.1.1.1/collect', 'collector.example.com', 256)",
+        params![uid_b],
+    )
+    .unwrap();
+
+    tx.execute(
+        "INSERT INTO container_drift_files(drift_id, node_name, pod_uid, pod_name, pod_namespace, host_pid, comm, drift_kind, backing_source, path, unlinked, is_executable)
+         VALUES ('drift:sock:1', 'worker-1', ?1, 'report-api-7d4b9-bbb22', 'prod', 200, 'report-api', 'host_socket_mount', 'kernel_fd', '/host-run/containerd/containerd.sock', 0, 0),
+                ('drift:id:1', 'worker-1', ?1, 'report-api-7d4b9-bbb22', 'prod', 250, 'kworker/u4:2', 'identity_mismatch', 'proc_identity', '/memfd:stage2', 1, 1)",
+        params![uid_b],
+    )
+    .unwrap();
+
+    tx.execute(
+        "INSERT INTO kernel_sockets(sock_address, netns_inum, family, protocol, state, src_ip, src_port, dst_ip, dst_port, detail_file, json_pointer)
+         VALUES ('0xsk1', 4026532001, 'AF_INET', 'tcp', 'ESTABLISHED', '127.0.0.1', 19090, '127.0.0.1', 50001, 'details/net.json', '/0'),
+                ('0xsk2', 4026532002, 'AF_INET', 'tcp', 'ESTABLISHED', '10.42.0.11', 44123, '10.42.0.12', 8080, 'details/net.json', '/1'),
+                ('0xsk3', 4026532002, 'AF_INET', 'tcp', 'ESTABLISHED', '10.42.0.11', 44124, '1.1.1.1', 443, 'details/net.json', '/2')",
+        [],
+    )
+    .unwrap();
+
+    fs::write(&rec_path, &rec_bytes).unwrap();
+    tx.commit().unwrap();
+
+    let reader = AnalysisReader::open(&td.path).unwrap();
+
+    let tls_objs = reader
+        .objects(&QueryFilter {
+            category: Some("tls".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(tls_objs.len(), 1);
+    assert_eq!(tls_objs[0].object_id, "obj:tls:b");
+
+    let crypto_objs = reader
+        .objects(&QueryFilter {
+            category: Some("crypto".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(crypto_objs.len(), 1);
+    assert_eq!(crypto_objs[0].object_id, "obj:aes:b");
+
+    let cfg_objs = reader
+        .objects(&QueryFilter {
+            category: Some("config".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(cfg_objs.len(), 2);
+
+    let cri_chains = reader
+        .chains(&QueryFilter {
+            kind: Some("cri_exec".into()),
+            scope: Some("single_node".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(cri_chains.len(), 1);
+    assert_eq!(cri_chains[0].chain_id, "chain:cri:1");
+
+    let mismatched_secrets = reader
+        .secrets(&QueryFilter {
+            kind: Some("k8s_sa_jwt".into()),
+            mismatch_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(mismatched_secrets.len(), 1);
+    assert_eq!(mismatched_secrets[0].secret_id, "sec:stolen");
+
+    let cri_sessions = reader
+        .sessions(&QueryFilter {
+            protocol: Some("http2".into()),
+            source: Some("cri".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(cri_sessions.len(), 1);
+    assert_eq!(cri_sessions[0].session_id, "sess:cri:1");
+
+    let sock_drift = reader
+        .drift(&QueryFilter {
+            kind: Some("host_socket_mount".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(sock_drift.len(), 1);
+    assert_eq!(sock_drift[0].drift_id, "drift:sock:1");
+
+    let ext_net = reader
+        .net(&QueryFilter {
+            protocol: Some("tcp".into()),
+            external_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ext_net.sockets.len(), 1);
+    assert_eq!(ext_net.sockets[0].dst_ip.as_deref(), Some("1.1.1.1"));
+
+    let auto_diff = reader.diff(&DiffOptions::default()).unwrap();
+    assert_eq!(auto_diff.mode, "auto_replicas");
+    assert_eq!(auto_diff.pairs.len(), 1);
+    let pair = &auto_diff.pairs[0];
+    assert_eq!(
+        pair.baseline.pod_name.as_deref(),
+        Some("report-api-7d4b9-aaa11")
+    );
+    assert_eq!(
+        pair.target.pod_name.as_deref(),
+        Some("report-api-7d4b9-bbb22")
+    );
+    assert!(pair
+        .go_object_diffs
+        .iter()
+        .any(|d| d.field_path.contains("AuthBypass") && d.left_value.as_deref() == Some("false")));
+    assert!(!pair
+        .go_object_diffs
+        .iter()
+        .any(|d| d.field_path.contains("HeapPtr")));
+    assert!(!pair.process_diffs.is_empty());
+    assert!(!pair.drift_diffs.is_empty());
+
+    let explicit_diff = reader
+        .diff(&DiffOptions {
+            left: Some("report-api-7d4b9-aaa11".into()),
+            right: Some("report-api-7d4b9-bbb22".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(explicit_diff.mode, "explicit");
+    assert_eq!(explicit_diff.pairs.len(), 1);
+
+    assert_eq!(
+        rrudrok_storage::diff::derive_workload_stem("report-api-7f9c8-clean").as_deref(),
+        Some("report-api")
+    );
+    assert_eq!(
+        rrudrok_storage::diff::derive_workload_stem("report-api-7f9c8-tampered").as_deref(),
+        Some("report-api")
+    );
+    assert_eq!(
+        rrudrok_storage::diff::derive_workload_stem("victim-auth"),
+        None
+    );
 }
