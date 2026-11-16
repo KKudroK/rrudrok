@@ -6,8 +6,10 @@ use anyhow::Result;
 use rrudrok_core::capture::RangeStatus;
 use rrudrok_core::elf_core::extract_pod_uid_from_cgroup;
 use rrudrok_core::linux::LinuxKernel;
+use rrudrok_core::tls_crypto::carve_tls_ciphertext_records;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SlabDeadTaskRecord {
@@ -62,11 +64,24 @@ pub struct PodPathHint {
     pub path: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ResidualTlsSkbRecord {
+    pub skb_address: String,
+    pub src_ip: Option<String>,
+    pub src_port: Option<i64>,
+    pub dst_ip: Option<String>,
+    pub dst_port: Option<i64>,
+    #[serde(skip)]
+    pub raw_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct SlabScanResult {
     pub dead_tasks: Vec<SlabDeadTaskRecord>,
     pub namespaces: Vec<SlabNamespaceRecord>,
     pub vfs_residuals: Vec<VfsResidualRecord>,
     pub pod_hints: Vec<PodPathHint>,
+    pub residual_tls_skbs: Vec<ResidualTlsSkbRecord>,
 }
 
 pub fn parse_var_log_pods_path(path: &str) -> Option<(String, String, String, Option<String>)> {
@@ -95,23 +110,30 @@ pub fn scan_slab(
     live_tasks: &HashSet<u64>,
     live_nsproxies: &HashSet<u64>,
 ) -> Result<SlabScanResult> {
+    scan_slab_with_live_skbs(kernel, live_tasks, live_nsproxies, &HashSet::new())
+}
+
+pub fn scan_slab_with_live_skbs(
+    kernel: &LinuxKernel,
+    live_tasks: &HashSet<u64>,
+    live_nsproxies: &HashSet<u64>,
+    live_skbs: &HashSet<u64>,
+) -> Result<SlabScanResult> {
     let mut dead_tasks = Vec::new();
     let mut namespaces = Vec::new();
     let mut vfs_residuals = Vec::new();
     let mut pod_hints = Vec::new();
+    let mut residual_tls_skbs = Vec::new();
     let mut seen_hint_keys: HashSet<(String, Option<String>)> = HashSet::new();
 
     let slab_caches_va = match kernel.symbol_va("slab_caches") {
         Some(va) => va,
         None => {
-            return Ok(SlabScanResult {
-                dead_tasks,
-                namespaces,
-                vfs_residuals,
-                pod_hints,
-            })
+            return Ok(SlabScanResult::default());
         }
     };
+
+    let skb_offs = SlabSkbOffsets::from_kernel(kernel);
 
     let list_off = kernel.isf.field_offset("kmem_cache", "list").unwrap_or(0);
     let name_off = kernel.isf.field_offset("kmem_cache", "name").unwrap_or(0);
@@ -136,12 +158,7 @@ pub fn scan_slab(
     let mut cur = match kernel.layer.read_u64(slab_caches_va) {
         Ok(v) if is_kvaddr(v) => v,
         _ => {
-            return Ok(SlabScanResult {
-                dead_tasks,
-                namespaces,
-                vfs_residuals,
-                pod_hints,
-            })
+            return Ok(SlabScanResult::default());
         }
     };
 
@@ -166,7 +183,12 @@ pub fn scan_slab(
 
         if matches!(
             cache_name.as_str(),
-            "task_struct" | "nsproxy" | "dentry" | "kernfs_node_cache"
+            "task_struct"
+                | "nsproxy"
+                | "dentry"
+                | "kernfs_node_cache"
+                | "skbuff_head_cache"
+                | "skbuff_fclone_cache"
         ) {
             let obj_size = kernel.layer.read_u32(cache_va + size_off).unwrap_or(0) as u64;
             let oo_x = slab_oo_off
@@ -192,12 +214,7 @@ pub fn scan_slab(
     }
 
     if target_caches.is_empty() {
-        return Ok(SlabScanResult {
-            dead_tasks,
-            namespaces,
-            vfs_residuals,
-            pod_hints,
-        });
+        return Ok(SlabScanResult::default());
     }
 
     let mut seen_objs = HashSet::new();
@@ -327,6 +344,16 @@ pub fn scan_slab(
                                         }
                                     }
                                 }
+                                "skbuff_head_cache" | "skbuff_fclone_cache"
+                                    if residual_tls_skbs.len() < 512
+                                        && !live_skbs.contains(&obj_va) =>
+                                {
+                                    if let Some(rec) =
+                                        inspect_residual_tls_skb(kernel, obj_va, &skb_offs)
+                                    {
+                                        residual_tls_skbs.push(rec);
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -342,6 +369,185 @@ pub fn scan_slab(
         namespaces,
         vfs_residuals,
         pod_hints,
+        residual_tls_skbs,
+    })
+}
+
+struct SlabSkbOffsets {
+    head: u64,
+    tail: u64,
+    end: u64,
+    data_len: u64,
+    network_header: Option<u64>,
+    nr_frags: u64,
+    frags: Option<u64>,
+    page_size: u64,
+    bv_page: u64,
+    bv_len: u64,
+    bv_offset: u64,
+    frag_size: u64,
+}
+
+impl SlabSkbOffsets {
+    fn from_kernel(kernel: &LinuxKernel) -> Self {
+        Self {
+            head: kernel.isf.field_offset("sk_buff", "head").unwrap_or(200),
+            tail: kernel.isf.field_offset("sk_buff", "tail").unwrap_or(188),
+            end: kernel.isf.field_offset("sk_buff", "end").unwrap_or(192),
+            data_len: kernel
+                .isf
+                .field_offset("sk_buff", "data_len")
+                .unwrap_or(116),
+            network_header: kernel
+                .isf
+                .field_offset("sk_buff", "network_header")
+                .or_else(|| {
+                    kernel
+                        .isf
+                        .nested_offset("sk_buff", "headers.network_header")
+                }),
+            nr_frags: kernel
+                .isf
+                .field_offset("skb_shared_info", "nr_frags")
+                .unwrap_or(1),
+            frags: kernel.isf.field_offset("skb_shared_info", "frags"),
+            page_size: kernel.isf.type_size("page").unwrap_or(64),
+            bv_page: kernel.isf.field_offset("bio_vec", "bv_page").unwrap_or(0),
+            bv_len: kernel.isf.field_offset("bio_vec", "bv_len").unwrap_or(8),
+            bv_offset: kernel
+                .isf
+                .field_offset("bio_vec", "bv_offset")
+                .unwrap_or(12),
+            frag_size: kernel.isf.type_size("bio_vec").unwrap_or(16),
+        }
+    }
+}
+
+type ParsedIpTcpTuple = (Option<String>, Option<i64>, Option<String>, Option<i64>);
+
+fn parse_ip_tcp_4tuple_at(buf: &[u8], off: usize) -> Option<ParsedIpTcpTuple> {
+    let b0 = *buf.get(off)?;
+    let ver = b0 >> 4;
+    if ver == 4 {
+        let ihl = ((b0 & 0x0f) as usize) * 4;
+        if ihl < 20 || off + ihl + 4 > buf.len() {
+            return None;
+        }
+        let tot_len = u16::from_be_bytes([buf[off + 2], buf[off + 3]]) as usize;
+        if tot_len < ihl + 20 || tot_len > 16_800 || buf[off + 9] != 6 {
+            return None;
+        }
+        let src = Ipv4Addr::new(buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15]);
+        let dst = Ipv4Addr::new(buf[off + 16], buf[off + 17], buf[off + 18], buf[off + 19]);
+        let sp = u16::from_be_bytes([buf[off + ihl], buf[off + ihl + 1]]) as i64;
+        let dp = u16::from_be_bytes([buf[off + ihl + 2], buf[off + ihl + 3]]) as i64;
+        if sp == 0 || dp == 0 {
+            return None;
+        }
+        return Some((
+            Some(src.to_string()),
+            Some(sp),
+            Some(dst.to_string()),
+            Some(dp),
+        ));
+    }
+    if ver == 6 && off + 44 <= buf.len() && buf[off + 6] == 6 {
+        let src = Ipv6Addr::from(<[u8; 16]>::try_from(&buf[off + 8..off + 24]).ok()?);
+        let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&buf[off + 24..off + 40]).ok()?);
+        let src_s = src
+            .to_ipv4_mapped()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| src.to_string());
+        let dst_s = dst
+            .to_ipv4_mapped()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| dst.to_string());
+        let sp = u16::from_be_bytes([buf[off + 40], buf[off + 41]]) as i64;
+        let dp = u16::from_be_bytes([buf[off + 42], buf[off + 43]]) as i64;
+        if sp == 0 || dp == 0 {
+            return None;
+        }
+        return Some((Some(src_s), Some(sp), Some(dst_s), Some(dp)));
+    }
+    None
+}
+
+fn inspect_residual_tls_skb(
+    kernel: &LinuxKernel,
+    obj_va: u64,
+    offs: &SlabSkbOffsets,
+) -> Option<ResidualTlsSkbRecord> {
+    let skb_head = kernel.layer.read_u64(obj_va + offs.head).ok()?;
+    if !is_kvaddr(skb_head) {
+        return None;
+    }
+    let skb_tail = kernel.layer.read_u32(obj_va + offs.tail).ok()? as u64;
+    let skb_end = kernel.layer.read_u32(obj_va + offs.end).ok()? as u64;
+    if skb_tail < 40 || skb_tail > skb_end || skb_end > 65_536 {
+        return None;
+    }
+    let read_lin = (skb_tail as usize).min(20_480);
+    let mut buf = kernel.layer.read(skb_head, read_lin).ok()?;
+    let data_len = kernel.layer.read_u32(obj_va + offs.data_len).unwrap_or(0);
+    if data_len > 0 && data_len <= 65_536 && buf.len() < 20_480 {
+        if let Some(f_off) = offs.frags {
+            let shinfo = skb_head + skb_end;
+            let nr_frags = kernel.layer.read_u8(shinfo + offs.nr_frags).unwrap_or(0) as usize;
+            for fi in 0..nr_frags.min(8) {
+                if buf.len() >= 20_480 {
+                    break;
+                }
+                let f_va = shinfo + f_off + (fi as u64) * offs.frag_size;
+                let bv_page = kernel.layer.read_u64(f_va + offs.bv_page).unwrap_or(0);
+                let bv_len = kernel.layer.read_u32(f_va + offs.bv_len).unwrap_or(0) as usize;
+                let bv_off = kernel.layer.read_u32(f_va + offs.bv_offset).unwrap_or(0) as u64;
+                if is_kvaddr(bv_page)
+                    && bv_page >= kernel.vmemmap_base
+                    && bv_len > 0
+                    && bv_len <= 32_768
+                {
+                    let pfn = (bv_page - kernel.vmemmap_base) / offs.page_size;
+                    let phys = (pfn << 12) + bv_off;
+                    let take = bv_len.min(20_480 - buf.len());
+                    if let Ok(fb) = kernel.case.read_physical(phys, take) {
+                        buf.extend_from_slice(&fb);
+                    }
+                }
+            }
+        }
+    }
+
+    if carve_tls_ciphertext_records(&buf, 1).is_empty() {
+        return None;
+    }
+
+    let mut tuple = (None, None, None, None);
+    if let Some(nh_off) = offs.network_header {
+        if let Ok(nh) = kernel.layer.read_u16(obj_va + nh_off) {
+            if let Some(t) = parse_ip_tcp_4tuple_at(&buf, nh as usize) {
+                tuple = t;
+            }
+        }
+    }
+    if tuple.0.is_none() {
+        let scan_end = buf.len().min(96);
+        for off in 0..scan_end {
+            if buf[off] == 0x45 {
+                if let Some(t) = parse_ip_tcp_4tuple_at(&buf, off) {
+                    tuple = t;
+                    break;
+                }
+            }
+        }
+    }
+
+    Some(ResidualTlsSkbRecord {
+        skb_address: format!("{obj_va:#x}"),
+        src_ip: tuple.0,
+        src_port: tuple.1,
+        dst_ip: tuple.2,
+        dst_port: tuple.3,
+        raw_bytes: buf,
     })
 }
 

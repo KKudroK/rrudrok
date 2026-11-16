@@ -421,6 +421,18 @@ pub fn analyze_go_with_progress(
         });
     }
 
+    for (idx, tls) in go_recovery.tls_sessions.iter().enumerate() {
+        records.push(EvidenceRecordItem {
+            record_id: format!("{prefix}:tls_session:{idx}"),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.clone(),
+            kind: "go_tls_session".to_string(),
+            detail_file: None,
+            json_pointer: None,
+            payload: tls.clone(),
+        });
+    }
+
     for (idx, cri) in go_recovery.cri_objects.iter().enumerate() {
         records.push(EvidenceRecordItem {
             record_id: format!("{prefix}:cri_object:{idx}"),

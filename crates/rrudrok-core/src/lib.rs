@@ -11,3 +11,4 @@ pub mod linux;
 pub mod memory_router;
 pub mod paging;
 pub mod progress;
+pub mod tls_crypto;

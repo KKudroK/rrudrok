@@ -126,7 +126,72 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Generic decoded plaintext HTTP/2 stream (used e.g. for decrypted ALPN `h2` TLS records).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Http2PlainStream {
+    pub stream_id: u32,
+    pub method: Option<String>,
+    pub path: Option<String>,
+    pub authority: Option<String>,
+    pub status: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub data: Vec<u8>,
+}
+
+/// Decodes plaintext HTTP/2 + HPACK streams from a decrypted buffer or socket slice.
+pub fn decode_http2_plain_streams(raw: &[u8]) -> Vec<Http2PlainStream> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    parse_http2_raw_streams(raw)
+        .or_else(|| {
+            find_subslice(raw, HTTP2_PREFACE).and_then(|pos| parse_http2_raw_streams(&raw[pos..]))
+        })
+        .unwrap_or_default()
+}
+
 fn decode_http2_stream(raw: &[u8]) -> Option<Vec<CriWireMessage>> {
+    let streams = parse_http2_raw_streams(raw)?;
+    let mut out = Vec::new();
+    for st in streams {
+        let mut base = CriWireMessage {
+            stream_id: st.stream_id,
+            ..Default::default()
+        };
+        apply_headers(&mut base, &st.headers);
+
+        let is_cri_header = base.http2_path.as_deref().is_some_and(|p| {
+            p.contains("runtime.v1.") || p.contains("RuntimeService") || p.contains("ImageService")
+        }) || base
+            .content_type
+            .as_deref()
+            .is_some_and(|c| c.starts_with("application/grpc"));
+
+        if !st.headers.is_empty() && !is_cri_header && st.data.is_empty() {
+            continue;
+        }
+
+        if st.data.is_empty() {
+            if is_cri_header {
+                base.decode_status = "headers_only".to_string();
+                out.push(base);
+            }
+            continue;
+        }
+
+        let grpc_msgs = decode_grpc_frames_with_context(&st.data, &base);
+        if grpc_msgs.is_empty() && is_cri_header {
+            base.decode_status = "headers_only".to_string();
+            out.push(base);
+        } else {
+            out.extend(grpc_msgs);
+        }
+    }
+
+    Some(out)
+}
+
+fn parse_http2_raw_streams(raw: &[u8]) -> Option<Vec<Http2PlainStream>> {
     let mut cur = if raw.starts_with(HTTP2_PREFACE) {
         HTTP2_PREFACE.len()
     } else {
@@ -215,46 +280,29 @@ fn decode_http2_stream(raw: &[u8]) -> Option<Vec<CriWireMessage>> {
     }
 
     let mut hpack = HpackDecoder::new();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(stream_order.len());
     for sid in stream_order {
         let headers = headers_by_stream
             .get(&sid)
             .map(|b| hpack.decode_block(b))
             .unwrap_or_default();
-        let data = data_by_stream.get(&sid).map(Vec::as_slice).unwrap_or(&[]);
-
-        let mut base = CriWireMessage {
+        let data = data_by_stream.remove(&sid).unwrap_or_default();
+        let mut s = Http2PlainStream {
             stream_id: sid,
+            data,
             ..Default::default()
         };
-        apply_headers(&mut base, &headers);
-
-        let is_cri_header = base.http2_path.as_deref().is_some_and(|p| {
-            p.contains("runtime.v1.") || p.contains("RuntimeService") || p.contains("ImageService")
-        }) || base
-            .content_type
-            .as_deref()
-            .is_some_and(|c| c.starts_with("application/grpc"));
-
-        if !headers.is_empty() && !is_cri_header && data.is_empty() {
-            continue;
-        }
-
-        if data.is_empty() {
-            if is_cri_header {
-                base.decode_status = "headers_only".to_string();
-                out.push(base);
+        for (k, v) in &headers {
+            match k.as_str() {
+                ":method" => s.method = Some(v.clone()),
+                ":path" => s.path = Some(v.clone()),
+                ":authority" => s.authority = Some(v.clone()),
+                ":status" => s.status = Some(v.clone()),
+                _ => {}
             }
-            continue;
         }
-
-        let grpc_msgs = decode_grpc_frames_with_context(data, &base);
-        if grpc_msgs.is_empty() && is_cri_header {
-            base.decode_status = "headers_only".to_string();
-            out.push(base);
-        } else {
-            out.extend(grpc_msgs);
-        }
+        s.headers = headers;
+        out.push(s);
     }
 
     Some(out)

@@ -61,12 +61,13 @@ KernelDump의 UNIX peer·FD 보유자·원본 수신 큐를 연결하고, 남아
 
 ```bash
 rrudrok show share-host --pod namespace/pod --detail
-rrudrok show host-access --pod namespace/pod --detail
+rrudrok show share-host --pod namespace/pod --kind sharing --detail
+rrudrok show share-host --pod namespace/pod --kind access --detail
 rrudrok show pod namespace/pod --section share-host,host-access
 rrudrok inspect <태스크 또는 호스트 접근 ID>
 ```
 
-태스크별 namespace와 자격 정보를 호스트 기준과 비교하고, mount/dentry 관계와 보유 FD로 호스트 자원 연결을 복원합니다. 자원 노출, FD 보유, 완료된 I/O를 구분합니다. [로직과 검증 범위](docs/ISOLATION_HOST_ACCESS.md)를 참고하세요. `inspect`와 `show cases`는 기존 사용법을 위한 호환 명령으로 유지합니다.
+태스크별 namespace와 자격 정보를 호스트 기준과 비교하고, mount/dentry 관계와 보유 FD로 호스트 자원 연결을 복원합니다. `--kind sharing`은 공유 상태, `--kind access`는 접근 경로를 선택하며 생략하면 두 결과를 함께 보여줍니다. 자원 노출, FD 보유, 완료된 I/O를 구분합니다. [로직과 검증 범위](docs/ISOLATION_HOST_ACCESS.md)를 참고하세요. `inspect`와 `show cases`는 기존 사용법을 위한 호환 명령으로 유지합니다.
 
 ## ServiceAccount 토큰 API 요청 분석
 
@@ -80,19 +81,20 @@ rrudrok inspect <요청 또는 토큰 ID>
 
 SA 토큰의 식별·발견 위치·소유 UID 불일치는 기존 자격 증명 분석과 공통으로 처리한다. `show secrets --detail`은 같은 `api:token:<SHA-256>` ID에 요청·응답 관계를 연결해 보여준다. `--service-account`와 `--token`으로 좁혀 볼 수 있다. 경계가 불명확한 JWT 조각은 별도 후보로 남긴다.
 
-
 토큰의 발견 위치와 완전한 Authorization 헤더를 연결하고, Go 응답의 요청 참조에서 HTTP 상태를 복원합니다. 토큰 보유와 요청·응답 관찰을 구분합니다. [분석 로직과 실제 K8s 실험](docs/API_USAGE.md)을 참고하세요.
 
 ## 분석 대상 필터
 
 `--target-id`에는 분석 결과에 저장된 PodDump 대상 ID(일반적으로 `PID:시작시각 ticks`)를 사용합니다. 여러 노드의 ID가 같으면 `--node` 또는 노드 접두사가 포함된 ID로 구분합니다. 커널 FD·호스트 자원은 같은 노드와 수집·부팅 범위에 연결된 프로세스만 선택하며, 컨테이너 ID나 ID 마지막 숫자로 대체 매칭하지 않습니다. PodDump 수집 여부와 관계없이 호스트 PID로 조회하려면 `--pid`를 사용합니다.
 
+대상 ID와 세대 정보를 보존하지 않은 일반 자격 증명 위치는 `--target-id` 결과에서 제외하며, 필터를 생략하면 기존대로 조회됩니다.
+
 ## Analysis capabilities
 
 - **Typed Go HTTP/1 server requests (`show requests`)**: Shows current and retained request objects, unique active-stack goroutine references, endpoint-checked kernel FDs and uniquely owned reverse-socket peer Pods. TLS, HTTP/2 and client request ownership remain unresolved.
 - **Cross-layer semantic evidence chains (`show chains`)**: Connects runtime state, open FDs, Linux `conntrack` DNAT (`Service VIP -> backend Pod IP`) and SNAT egress (masquerade NAT paired with TLS ClientHello SNI), 32-bit TCP sequence verification (`tcp_seq_check`), intra-Pod loopback/Unix links, CRI control/exec wire activity, `containerd-shim` child lineage, dead/terminated peer RAM hints, and shared correlation IDs across single-node and multi-node clusters.
 - **Credential & ServiceAccount JWT lineage (`show secrets`)**: Recovers Kubernetes ServiceAccount JWT claims (`sa`, `pod`, `pod_uid`, `iss`, `exp`), flags `TOKEN_POD_UID_MISMATCH` when a JWT's `pod_uid` differs from its host Pod UID (`--mismatch-only`), and extracts environment variables (`core_environ`) plus heap/stack key-value copies (`core_rw_kv`, `core_rw_buffer`), deduplicating local sightings while tracking `CROSS_POD_SPREAD` / `CROSS_NODE_SPREAD` in full raw form (terminal control bytes escaped safely).
-- **Plaintext HTTP, TLS ClientHello & CRI wire session recovery (`show sessions`)**: Extracts HTTP/1 request/response lines, TLS ClientHello SNI/ALPN metadata, CRI `RuntimeService`/`ImageService` gRPC-HTTP/2 wire frames (`ExecSync`, `Exec`, `Attach`), hosts, socket FD peer metadata, and correlation tokens directly from heap/RW buffers and socket queues.
+- **Plaintext HTTP, TLS ClientHello, Multi-Runtime TLS decryption & CRI wire session recovery (`show sessions`)**: Extracts HTTP/1 request/response lines, TLS ClientHello SNI/ALPN metadata, best-effort 128-bit AEAD tag-verified TLS 1.2/1.3 decryption across Go `crypto/tls`, OpenSSL 3 (`C`/`C++`), `rustls`, and Linux `kTLS` (`--protocol tls`, `AES-128/256-GCM`, `ChaCha20-Poly1305`) over RX/TX, TCP retransmit (`tsorted_sent_queue`), freed SLAB `sk_buff`s, and `rawInput`/heap buffers, plus CRI `RuntimeService`/`ImageService` gRPC-HTTP/2 wire frames (`ExecSync`, `Exec`, `Attach`), hosts, socket FD peer metadata, and correlation tokens.
 - **File/memory findings, runtime sockets & identity checks (`show drift`)**: Surfaces `/memfd:...` fileless executables (`memfd_fileless`), `containerd-shim` child identity mismatches (`identity_mismatch` where `comm`/`cmdline` diverge from `exe`), exposed host runtime/kubelet socket mounts (`host_socket_mount`, recognizing containerd/CRI and k3s tmpfs paths while suppressing own-Pod kubelet mounts), anonymous executable VMAs (`modified_exec_vma`), `unlinked_artifact`, and `writable_container_artifact` entries. Export captured page-cache bytes with `--file-id <ID> --save-to <DIR>`; missing ranges remain explicit and are never zero-filled. Change since startup requires separate baseline evidence.
 - **Pod replica baseline comparison (`show diff`)**: Automatically compares Pod replicas sharing a derived workload stem against the cleanest baseline peer (`show diff`), or compares two explicit Pods (`show diff <BASELINE_POD> <TARGET_POD>`), across processes, drift findings, network endpoints, secrets, and Go runtime object fields.
 - **16-section Pod Case Dossier (`show pod <POD>`)**: Unifies sections `[01]`–`[16]` (`boundary`, `slab`, `tree`, `tty`, `runtime`, `net`, `vfs`, `gaps`, `chains`, `secrets`, `sessions`, `drift`, `control`, `share-host`, `host-access`, `api`) alongside 4-state pod lifecycle classification (`SANDBOX_ALIVE`, `OOM_KILL_CANDIDATE`, `RESTART_STAGED`, `POLICY_BOUNDARY_ONLY`).
@@ -144,6 +146,7 @@ rrudrok analyze \
 
 Optional flags:
 - `--daemon-core <PATH>`: explicit `containerd`/shim ELF core dump for dead-pod metadata carving (repeatable)
+- `--control-socket-path <PATH>`: additional exact UNIX control socket pathname candidate (repeatable)
 - `--verify-hashes`: compute and verify input SHA-256 hashes
 - `--timeout <SECONDS>`: soft analysis timeout budget
 
@@ -152,13 +155,13 @@ Optional flags:
 `rrudrok show --help` organizes subcommands into three investigation stages (`1. Overview & Diff`, `2. Key Findings`, `3. Drill-Down`, plus optional `Low-Level Kernel` views) without exposing internal storage plumbing:
 
 ```bash
-# Stage 1: Overview, replica comparison, and pod dossiers ([01]..[12])
+# Stage 1: Overview, replica comparison, and pod dossiers ([01]..[15])
 rrudrok show --out <OUT_DIR>
 rrudrok show --out <OUT_DIR> nodes
 rrudrok show --out <OUT_DIR> pods
 rrudrok show --out <OUT_DIR> diff [<BASELINE_POD> <TARGET_POD>] [--namespace <NS>]
-rrudrok show --out <OUT_DIR> pod <UID|NAME|NS/NAME> [--section 3,4,9,10,12]
-rrudrok show --out <OUT_DIR> pod --all [--section chains,secrets]
+rrudrok show --out <OUT_DIR> pod <UID|NAME|NS/NAME> [--section 3,4,9,10,12,13,14,15]
+rrudrok show --out <OUT_DIR> pod --all [--section chains,secrets,control]
 
 # Stage 2: Key findings, cross-layer chains, and timeline
 rrudrok show --out <OUT_DIR> drift [SELECTOR] [--kind <KIND>]
@@ -167,6 +170,7 @@ rrudrok show --out <OUT_DIR> secrets [QUERY] [--kind <KIND>] [--mismatch-only]
 rrudrok show --out <OUT_DIR> chains [QUERY] [--kind <KIND>] [--scope <SCOPE>]
 rrudrok show --out <OUT_DIR> sessions [QUERY] [--protocol <PROTO>] [--source <SOURCE>]
 rrudrok show --out <OUT_DIR> requests [QUERY]
+rrudrok show --out <OUT_DIR> control-sockets
 rrudrok show --out <OUT_DIR> timeline [QUERY] [--kind <KIND>]
 
 # Stage 3: Drill-down & low-level kernel views
@@ -174,6 +178,8 @@ rrudrok show --out <OUT_DIR> processes [--tree]
 rrudrok show --out <OUT_DIR> process <PID|TARGET_ID|COMM>
 rrudrok show --out <OUT_DIR> between
 rrudrok show --out <OUT_DIR> net [--protocol <PROTO>] [--external-only]
+rrudrok show --out <OUT_DIR> share-host
+rrudrok show --out <OUT_DIR> host-access
 rrudrok show --out <OUT_DIR> files [SELECTOR] [--file-id <ID> --save-to <DIR>]
 rrudrok show --out <OUT_DIR> objects [QUERY] [--category <CATEGORY>] [--all]
 rrudrok show --out <OUT_DIR> goroutines
@@ -212,4 +218,5 @@ With full `v0.3.0` cross-layer chain, secret lineage, session buffer, and drift 
 
 - Multi-node kernel dumps are collected sequentially per node (`KERN_BOOT_NS` capture windows differ across nodes) rather than as an atomic cluster freeze.
 - Network flow correlation and shared string sightings report observed communication or memory co-occurrence; they do not by themselves prove compromise propagation, and `NO_CROSS_LINK` denotes no observed link within the captured scope rather than proven benignity.
+- Automatic TLS decryption (Go `crypto/tls`, OpenSSL 3, `rustls`, and Linux `kTLS` across `AES-128/256-GCM` & `ChaCha20-Poly1305`) operates best-effort on TLS ciphertext remaining in kernel socket queues (`sk_receive_queue`, `sk_write_queue`, ACK-pending `tsorted_sent_queue`, `out_of_order_queue`, `sk_backlog`), freed kernel SLAB `sk_buff` remnants (`skbuff_head_cache`), `tls.Conn.rawInput`, or userspace buffers at capture time, emitting plaintext only when the 128-bit AEAD authentication tag verifies. Traffic overwritten after capture or using cipher suites outside the verified set is not recoverable from RAM alone.
 - For complete scenario walkthroughs and CLI examples, see [docs/SCENARIO_ANALYSIS.md](docs/SCENARIO_ANALYSIS.md).

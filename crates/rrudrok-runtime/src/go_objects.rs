@@ -75,6 +75,7 @@ pub struct GoObjectRecovery {
     pub api_requests: Vec<Value>,
     pub api_tokens: Vec<Value>,
     pub cri_objects: Vec<Value>,
+    pub tls_sessions: Vec<Value>,
     pub truncated_values: usize,
 }
 
@@ -2141,7 +2142,39 @@ pub fn recover_go_objects(
         (u8::from(!is_user), u8::from(!is_stack), o.address)
     });
 
-    let http_cri = http::recover_all(core, &cat, &collector.objects, goroutine_stacks);
+    let mut extra_tls_addrs: Vec<u64> = Vec::new();
+    for seed in &mspan_disc.seeds {
+        let Some(ty) = cat.types.get(&seed.type_va) else {
+            continue;
+        };
+        let (target_ty, target_addr) = if let Some(ety) = (ty.kind == KIND_PTR)
+            .then(|| cat.types.get(&ty.elem))
+            .flatten()
+        {
+            if let Some(ptr_val) = core.read_u64(seed.payload_addr) {
+                (ety, ptr_val)
+            } else {
+                continue;
+            }
+        } else {
+            (ty, seed.payload_addr)
+        };
+        if target_addr != 0
+            && (target_ty.name == "tls.Conn"
+                || target_ty.name == "crypto/tls.Conn"
+                || target_ty.name.ends_with("/tls.Conn"))
+        {
+            extra_tls_addrs.push(target_addr);
+        }
+    }
+
+    let http_cri = http::recover_all(
+        core,
+        &cat,
+        &collector.objects,
+        goroutine_stacks,
+        &extra_tls_addrs,
+    );
     let mut api_string_roots: Vec<_> = api_string_roots.into_iter().collect();
     api_string_roots.sort_unstable();
     let api = api::recover_all(core, &cat, &collector.objects, &api_string_roots);
@@ -2152,6 +2185,7 @@ pub fn recover_go_objects(
         api_requests: api.requests,
         api_tokens: api.tokens,
         cri_objects: http_cri.cri_objects,
+        tls_sessions: http_cri.tls_sessions,
         types: types_summary,
         objects: collector.objects,
         total_catalog_types: cat.types.len(),

@@ -3219,6 +3219,10 @@ impl AnalysisReader {
     }
 
     pub fn secrets(&self, filter: &QueryFilter) -> Result<Vec<SecretLineageView>> {
+        // Legacy sightings do not retain a generation-qualified target identity.
+        if self.resolve_target_filter(filter)?.is_some() {
+            return Ok(Vec::new());
+        }
         if !self.caps.has_table("secret_lineage") {
             return Ok(Vec::new());
         }
@@ -3554,7 +3558,12 @@ impl AnalysisReader {
                 continue;
             }
             if let Some(ref want_proto) = filter.protocol {
-                if !protocol.eq_ignore_ascii_case(want_proto) {
+                let proto_ok = if want_proto.eq_ignore_ascii_case("tls") {
+                    protocol.eq_ignore_ascii_case("tls") || protocol.eq_ignore_ascii_case("https")
+                } else {
+                    protocol.eq_ignore_ascii_case(want_proto)
+                };
+                if !proto_ok {
                     continue;
                 }
             }
