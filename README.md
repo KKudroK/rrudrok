@@ -61,12 +61,13 @@ KernelDump의 UNIX peer·FD 보유자·원본 수신 큐를 연결하고, 남아
 
 ```bash
 rrudrok show share-host --pod namespace/pod --detail
-rrudrok show host-access --pod namespace/pod --detail
+rrudrok show share-host --pod namespace/pod --kind sharing --detail
+rrudrok show share-host --pod namespace/pod --kind access --detail
 rrudrok show pod namespace/pod --section share-host,host-access
 rrudrok inspect <태스크 또는 호스트 접근 ID>
 ```
 
-태스크별 namespace와 자격 정보를 호스트 기준과 비교하고, mount/dentry 관계와 보유 FD로 호스트 자원 연결을 복원합니다. 자원 노출, FD 보유, 완료된 I/O를 구분합니다. [로직과 검증 범위](docs/ISOLATION_HOST_ACCESS.md)를 참고하세요. `inspect`와 `show cases`는 기존 사용법을 위한 호환 명령으로 유지합니다.
+태스크별 namespace와 자격 정보를 호스트 기준과 비교하고, mount/dentry 관계와 보유 FD로 호스트 자원 연결을 복원합니다. `--kind sharing`은 공유 상태, `--kind access`는 접근 경로를 선택하며 생략하면 두 결과를 함께 보여줍니다. 자원 노출, FD 보유, 완료된 I/O를 구분합니다. [로직과 검증 범위](docs/ISOLATION_HOST_ACCESS.md)를 참고하세요. `inspect`와 `show cases`는 기존 사용법을 위한 호환 명령으로 유지합니다.
 
 ## Analysis capabilities
 
