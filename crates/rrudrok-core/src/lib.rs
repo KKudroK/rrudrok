@@ -4,6 +4,7 @@ pub mod control_socket;
 pub mod elf_core;
 pub mod elf_image;
 pub mod isf;
+pub mod isolation;
 pub mod linux;
 pub mod memory_router;
 pub mod paging;

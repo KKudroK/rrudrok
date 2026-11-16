@@ -1187,6 +1187,14 @@ pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
         section_header("13", "Runtime Control Sockets", col);
         render_control_sockets(&v.control, col);
     }
+    if section_enabled(sections, "14", &["share-host"]) {
+        section_header("14", "Host Sharing", col);
+        render_share_host(&v.share_host, col);
+    }
+    if section_enabled(sections, "15", &["host-access"]) {
+        section_header("15", "Host Access", col);
+        render_host_access(&v.host_access, col);
+    }
 }
 
 pub fn render_control_sockets(
@@ -2547,6 +2555,412 @@ pub fn render_read_memory(res: &ReadMemoryResult, col: &Colorizer) {
     }
 }
 
+fn observed_value<T: std::fmt::Display>(v: &rrudrok_core::isolation::Observed<T>) -> String {
+    v.value
+        .as_ref()
+        .map(|v| safe_text(&v.to_string()))
+        .unwrap_or_else(|| format!("unknown ({})", safe_text(&v.reasons.join(", "))))
+}
+fn isolation_subject(t: &rrudrok_core::isolation::TaskIsolationRecord) -> String {
+    match (&t.namespace, &t.pod_name) {
+        (Some(ns), Some(name)) => safe_text(&format!("{ns}/{name}")),
+        _ => safe_text(t.pod_uid.as_deref().unwrap_or("unattributed")),
+    }
+}
+pub fn render_share_host(v: &rrudrok_storage::isolation::IsolationView, col: &Colorizer) {
+    println!("{}", col.cyan("RRUDROK  Host sharing"));
+    println!("{}", col.badge(&v.feature_status.to_uppercase()));
+    for r in &v.reasons {
+        println!("  {}", safe_text(r));
+    }
+    let rows = v
+        .tasks
+        .iter()
+        .map(|t| {
+            vec![
+                isolation_subject(t),
+                t.host_tid.to_string(),
+                safe_text(&t.comm),
+                t.comparisons
+                    .iter()
+                    .map(|c| safe_text(&c.namespace))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                t.comparisons
+                    .iter()
+                    .map(|c| safe_text(&c.state))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                t.comparisons
+                    .iter()
+                    .map(|c| {
+                        if c.state == "unknown" {
+                            safe_text(&c.reasons.join(", "))
+                        } else {
+                            "observed".into()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ]
+        })
+        .collect::<Vec<_>>();
+    print_table(
+        &[
+            "POD",
+            "TID",
+            "PROCESS",
+            "NAMESPACE",
+            "HOST RELATION",
+            "RECOVERY",
+        ],
+        &rows,
+        col,
+    );
+    println!(
+        "Tasks {} returned / {} matched",
+        v.tasks.len(),
+        v.total_matched
+    );
+    if col.detail {
+        for scope in &v.scopes {
+            println!(
+                "Capture scan node={} processes={} tasks={} thread_walk={}",
+                safe_text(&scope.scope.node_name),
+                scope.stats.get("selected_processes").copied().unwrap_or(0),
+                scope.stats.get("observed_tasks").copied().unwrap_or(0),
+                if scope.stats.get("thread_walk_complete") == Some(&1) {
+                    "complete"
+                } else {
+                    "partial"
+                }
+            );
+        }
+    }
+    if !v.summary.is_empty() {
+        println!(
+            "Summary {}",
+            v.summary
+                .iter()
+                .map(|(k, x)| format!("{}={}", safe_text(k), safe_text(x)))
+                .collect::<Vec<_>>()
+                .join("  ")
+        );
+    }
+    for t in &v.tasks {
+        if col.detail {
+            println!(
+                "\nProcess pid={} tid={} comm={}",
+                t.host_tgid,
+                t.host_tid,
+                safe_text(&t.comm)
+            );
+            let c = &t.credentials;
+            println!(
+                "  Credentials kernel euid={}  namespace euid={}",
+                observed_value(&c.euid),
+                c.namespace_ids
+                    .get("euid")
+                    .map(observed_value)
+                    .unwrap_or_else(|| "unknown".into())
+            );
+            println!(
+                "  User NS     {}",
+                t.comparisons
+                    .iter()
+                    .find(|x| x.namespace == "user")
+                    .map(|x| safe_text(&x.state))
+                    .unwrap_or_else(|| "unknown".into())
+            );
+            println!(
+                "  Capabilities effective={}",
+                c.capabilities
+                    .effective
+                    .value
+                    .map(|n| format!("{n:#x}"))
+                    .unwrap_or_else(|| "unknown".into())
+            );
+            if let Some(names) = c.capabilities.names.get("effective") {
+                println!("               {}", safe_text(&names.join(", ")));
+            }
+            println!(
+                "  Restrictions seccomp={}  no_new_privs={}",
+                observed_value(&c.seccomp_mode),
+                observed_value(&c.no_new_privs)
+            );
+            if !t.reasons.is_empty() {
+                println!("  Limits       {}", safe_text(&t.reasons.join(", ")));
+            }
+        }
+        println!("Evidence {}", safe_text(&t.id));
+    }
+    println!("Observed sharing and restrictions describe recovered task state.");
+}
+fn access_fd_mode(a: &rrudrok_core::isolation::HostAccessRecord) -> String {
+    if a.fd_flags.value.is_some_and(|f| f & 0x20_0000 != 0) {
+        return "path-only".into();
+    }
+    match a.fd_mode.value.map(|m| m & 3) {
+        Some(1) => "read",
+        Some(2) => "write",
+        Some(3) => "read-write",
+        Some(_) => "other",
+        None => "unknown",
+    }
+    .into()
+}
+fn mount_flag_mode(flags: u64) -> &'static str {
+    if flags & 0x40 != 0 {
+        "ro"
+    } else {
+        "rw"
+    }
+}
+pub fn render_host_access(v: &rrudrok_storage::isolation::HostAccessView, col: &Colorizer) {
+    println!("{}", col.cyan("RRUDROK  Host access"));
+    println!("{}", col.badge(&v.feature_status.to_uppercase()));
+    for r in &v.reasons {
+        println!("  {}", safe_text(r));
+    }
+    let rows = v
+        .accesses
+        .iter()
+        .map(|a| {
+            let task = v.tasks.iter().find(|t| t.id == a.task_id);
+            vec![
+                task.map(isolation_subject)
+                    .unwrap_or_else(|| "unknown".into()),
+                observed_value(&a.container_path),
+                if a.host_paths.is_empty() {
+                    "unresolved".into()
+                } else {
+                    a.host_paths
+                        .iter()
+                        .map(|p| safe_text(p))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                },
+                a.mount_flags
+                    .value
+                    .map(|f| mount_flag_mode(f).into())
+                    .unwrap_or_else(|| "unknown".into()),
+                a.fd.map(|fd| {
+                    format!(
+                        "tid={} fd={} {}",
+                        task.map(|t| t.host_tid).unwrap_or_default(),
+                        fd,
+                        access_fd_mode(a)
+                    )
+                })
+                .unwrap_or_else(|| "no FD in this record".into()),
+                safe_text(&a.facts.join(", ")),
+            ]
+        })
+        .collect::<Vec<_>>();
+    print_table(
+        &[
+            "POD",
+            "CONTAINER PATH",
+            "HOST MAPPING",
+            "MOUNT",
+            "HOLDER",
+            "OBSERVED",
+        ],
+        &rows,
+        col,
+    );
+    println!(
+        "Resources {} returned / {} matched",
+        v.accesses.len(),
+        v.total_matched
+    );
+    for a in &v.accesses {
+        if col.detail {
+            println!("\nResource {}", observed_value(&a.container_path));
+            println!("  Kind   {}", safe_text(&a.resource_kind));
+            println!(
+                "  Host   {}",
+                if a.host_paths.is_empty() {
+                    "unresolved".into()
+                } else {
+                    a.host_paths
+                        .iter()
+                        .map(|x| safe_text(x))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            );
+            println!(
+                "  Mount  {}",
+                a.mount_flags
+                    .value
+                    .map(mount_flag_mode)
+                    .unwrap_or("unknown")
+            );
+            if let Some(fd) = a.fd {
+                println!("  FD     {}  mode={}", fd, access_fd_mode(a));
+            }
+            if !a.control_connection_ids.is_empty() {
+                println!(
+                    "  Control {}",
+                    safe_text(&a.control_connection_ids.join("\n          "))
+                );
+            }
+            if !a.control_call_ids.is_empty() {
+                println!(
+                    "  Calls   {}",
+                    safe_text(&a.control_call_ids.join("\n          "))
+                );
+            }
+            if !a.reasons.is_empty() {
+                println!("  Limits {}", safe_text(&a.reasons.join(", ")));
+            }
+        }
+        println!("Evidence {}", safe_text(&a.id));
+    }
+    println!("FD held does not prove completed I/O or RPC sender. Mount flags alone do not establish permission.");
+}
+pub fn render_isolation_inspect(v: &Value, col: &Colorizer) {
+    use rrudrok_core::isolation::{HostAccessRecord, KernelEvidenceRef, TaskIsolationRecord};
+    println!("{}", col.cyan("RRUDROK  Kernel evidence"));
+    let mut evidence: Vec<KernelEvidenceRef> = Vec::new();
+    if let Some(scope) = v.get("scope") {
+        for key in ["node_name", "capture_id", "boot_id"] {
+            if let Some(s) = scope.get(key).and_then(Value::as_str) {
+                println!("{}  {}", key, safe_text(s));
+            }
+        }
+    }
+    if v.get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.starts_with("host-access:"))
+    {
+        if let Ok(a) = serde_json::from_value::<HostAccessRecord>(v.clone()) {
+            println!("\nSubject {}", safe_text(&a.task_id));
+            println!("Resource {}", safe_text(&a.resource_kind));
+            println!("\nObject chain");
+            println!(
+                "  task -> files -> FD {} -> file {}",
+                a.fd.map(|n| n.to_string())
+                    .unwrap_or_else(|| "not applicable".into()),
+                a.file
+                    .map(|n| format!("{n:#x}"))
+                    .unwrap_or_else(|| "not applicable".into())
+            );
+            if let Some(p) = &a.path.value {
+                println!("  f_path mount={:#x} dentry={:#x}", p.mnt, p.dentry);
+            }
+            if let Some(sk) = a.sk {
+                println!("  socket -> sk {sk:#x}");
+            }
+            println!("\nPath mapping");
+            println!("  Container {}", observed_value(&a.container_path));
+            println!(
+                "  Host      {}",
+                if a.host_paths.is_empty() {
+                    "unresolved".into()
+                } else {
+                    a.host_paths
+                        .iter()
+                        .map(|x| safe_text(x))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            );
+            println!(
+                "  Basis     {}",
+                if a.host_paths.is_empty() {
+                    "host mapping unresolved"
+                } else {
+                    "recovered mount and dentry relationships"
+                }
+            );
+            println!(
+                "  Mount     {}",
+                a.mount_flags
+                    .value
+                    .map(mount_flag_mode)
+                    .unwrap_or("unknown")
+            );
+            println!("  FD mode   {}", access_fd_mode(&a));
+            println!("\nFacts  {}", safe_text(&a.facts.join(", ")));
+            println!("Limits {}", safe_text(&a.reasons.join(", ")));
+            for id in a
+                .control_connection_ids
+                .iter()
+                .chain(a.control_call_ids.iter())
+            {
+                println!("Control {}", safe_text(id));
+            }
+            evidence.extend(a.path.evidence);
+            evidence.extend(a.container_path.evidence);
+            evidence.extend(a.mount_flags.evidence);
+            evidence.extend(a.fd_flags.evidence);
+            evidence.extend(a.fd_mode.evidence);
+            evidence.extend(a.socket_attachment.evidence);
+            evidence.extend(a.filesystem.evidence);
+            evidence.extend(a.namespace_target.evidence);
+            evidence.extend(a.device_major.evidence);
+        }
+    } else if let Ok(t) = serde_json::from_value::<TaskIsolationRecord>(v.clone()) {
+        println!(
+            "\nSubject {} tid={} tgid={} {}",
+            isolation_subject(&t),
+            t.host_tid,
+            t.host_tgid,
+            safe_text(&t.comm)
+        );
+        println!("Task    {:#x}", t.task_address);
+        for c in &t.comparisons {
+            println!("  {:8} {}", safe_text(&c.namespace), safe_text(&c.state));
+            evidence.extend(c.task.evidence.clone());
+            evidence.extend(c.host.evidence.clone());
+        }
+        println!(
+            "\nCredentials kernel euid={} namespace euid={}",
+            observed_value(&t.credentials.euid),
+            t.credentials
+                .namespace_ids
+                .get("euid")
+                .map(observed_value)
+                .unwrap_or_else(|| "unknown".into())
+        );
+        println!(
+            "Capabilities userns={} effective={}",
+            observed_value(&t.credentials.capabilities.user_namespace),
+            observed_value(&t.credentials.capabilities.effective)
+        );
+        println!(
+            "Restrictions seccomp={} no_new_privs={}",
+            observed_value(&t.credentials.seccomp_mode),
+            observed_value(&t.credentials.no_new_privs)
+        );
+        println!("Limits {}", safe_text(&t.reasons.join(", ")));
+        evidence.extend(t.credentials.euid.evidence);
+        evidence.extend(t.credentials.capabilities.effective.evidence);
+        evidence.extend(t.credentials.no_new_privs.evidence);
+    }
+    if !evidence.is_empty() {
+        println!("\nSource fields");
+        let mut seen = std::collections::BTreeSet::new();
+        for e in evidence {
+            if seen.insert((e.address, e.length, e.object_type.clone(), e.field.clone())) {
+                println!(
+                    "  {}.{}  va={:#x}  bytes={}  {}",
+                    safe_text(&e.object_type),
+                    safe_text(&e.field),
+                    e.address,
+                    e.length,
+                    safe_text(&e.state)
+                );
+            }
+        }
+    }
+    if let Some(id) = v.get("id").and_then(Value::as_str) {
+        println!("Evidence {}", safe_text(id));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2564,6 +2978,13 @@ mod tests {
         assert_eq!(visible_width(&padded_plain), 28);
         assert_eq!(visible_width(&padded_colored), 28);
         assert_eq!(strip_ansi(&padded_colored), padded_plain);
+    }
+
+    #[test]
+    fn readonly_mount_bit_is_distinct_from_nosuid() {
+        assert_eq!(mount_flag_mode(0x40), "ro");
+        assert_eq!(mount_flag_mode(0x01), "rw");
+        assert_eq!(mount_flag_mode(0x20), "rw");
     }
 
     #[test]

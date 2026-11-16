@@ -2,6 +2,8 @@
 
 pub mod cluster;
 pub mod control_socket;
+pub mod isolation;
+pub use isolation::{HostAccessView, IsolationView};
 pub(crate) mod cross_layer;
 pub(crate) mod drift;
 pub(crate) mod lineage;

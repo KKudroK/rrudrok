@@ -22,7 +22,7 @@ use crate::net::{
 };
 use crate::writer::{
     new_run_id, resolve_isf_for_kernel, write_analysis_outputs, SingleNodeWriteSummary,
-    WriteParams, SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5,
+    WriteParams, SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
 };
 
 /// Explicit analysis input specification for one cluster node.
@@ -34,6 +34,7 @@ pub struct NodeInputSpec {
     pub pod_core_dirs: Vec<PathBuf>,
     pub daemon_core_paths: Vec<PathBuf>,
     pub verify_hashes: bool,
+    pub isolation_options: rrudrok_core::isolation::IsolationOptions,
     pub control_socket_options: rrudrok_core::control_socket::ControlSocketOptions,
 }
 
@@ -195,7 +196,7 @@ fn analyze_single_node_inner(
     }
     let target_pids: HashSet<i64> = pod_targets.iter().map(|t| t.host_pid).collect();
 
-    let kernel_report = rrudrok_kernel::analyze_kernel_with_control_options(
+    let kernel_report = rrudrok_kernel::analyze_kernel_with_isolation_options(
         Arc::clone(&case),
         isf,
         &target_pids,
@@ -206,6 +207,7 @@ fn analyze_single_node_inner(
             boot_id: case.source_boot_id().into(),
         },
         &spec.control_socket_options,
+        &spec.isolation_options,
     )?;
 
     // Run PodDump ELF Core runtime analyses in parallel using rayon
@@ -1332,6 +1334,7 @@ fn merge_and_correlate_node_dirs(
     conn.execute_batch(SCHEMA_V2)?;
     conn.execute_batch(SCHEMA_V4)?;
     conn.execute_batch(SCHEMA_V5)?;
+    conn.execute_batch(SCHEMA_V6)?;
 
     let finished_at = Utc::now().to_rfc3339();
     let tx = conn.transaction()?;
@@ -1452,6 +1455,8 @@ fn merge_and_correlate_node_dirs(
                 )?;
             }
         }
+
+        crate::isolation::merge_isolation_tables(&tx, &ndb, &sub_rel)?;
 
         // Copy `processes`
         {
@@ -1670,7 +1675,7 @@ fn merge_and_correlate_node_dirs(
                     params![
                         r.get::<_, String>(0)?,
                         feature,
-                        tid.map(|t| if feature=="control_sockets" {t} else {format!("{slug}:{t}")}),
+                        tid.map(|t| if matches!(feature.as_str(),"control_sockets"|"share_host"|"host_access") {t} else {format!("{slug}:{t}")}),
                         r.get::<_, String>(3)?,
                         Option::<String>::None,
                         r.get::<_, Option<String>>(5)?,
@@ -2028,7 +2033,7 @@ fn merge_and_correlate_node_dirs(
     )?;
 
     let manifest_bytes = serde_json::to_vec_pretty(&json!({
-        "storage_version": 4,
+        "storage_version": 6,
         "cluster": true,
         "node_count": node_summaries.len(),
         "packs": [],

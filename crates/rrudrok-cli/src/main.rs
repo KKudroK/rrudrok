@@ -67,7 +67,7 @@ enum Commands {
     Use { path: PathBuf },
     /// Analyze one node or multiple nodes (>=2 --kernel-dump triggers cluster mode)
     Analyze(AnalyzeCmd),
-    /// Inspect stored SQLite analysis outputs (supports Schema v5, v4, and v2)
+    /// Inspect stored SQLite analysis outputs (supports Schema v6, v5, v4, and v2)
     Show(ShowCmd),
     /// Inspect a specific record_id, blob_id, file_id, pod, process, or code unit
     Inspect(InspectCmd),
@@ -209,6 +209,10 @@ struct ShowCmd {
 
 #[derive(Subcommand)]
 enum ShowView {
+    /// Namespace sharing with the host and observed task credentials
+    ShareHost,
+    /// Host path mappings, held resource FDs and runtime control references
+    HostAccess,
     /// Runtime control socket peer links, FD holders and recovered CRI calls
     ControlSockets,
     /// Run, node, capture window, and evidence count overview
@@ -217,22 +221,22 @@ enum ShowView {
     Nodes,
     /// Reconstructed Kubernetes pod inventory
     Pods,
-    /// Full Section 01-13 forensic case dossier for a single pod (UID, name, or namespace/name)
+    /// Full Section 01-15 forensic case dossier for a single pod (UID, name, or namespace/name)
     Pod {
         selector: String,
         #[arg(
             long = "section",
             value_delimiter = ',',
-            help = "Comma-separated case sections to show (01..13 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift,control)"
+            help = "Comma-separated case sections to show (01..15 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift,control,share-host,host-access)"
         )]
         sections: Vec<String>,
     },
-    /// Section 01-13 forensic case dossiers across pods
+    /// Section 01-15 forensic case dossiers across pods
     Cases {
         #[arg(
             long = "section",
             value_delimiter = ',',
-            help = "Comma-separated case sections to show (01..13 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift,control)"
+            help = "Comma-separated case sections to show (01..15 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift,control,share-host,host-access)"
         )]
         sections: Vec<String>,
     },
@@ -640,6 +644,22 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
     let reader = AnalysisReader::open(out_dir)?;
     let view = cmd.view.as_ref().unwrap_or(&ShowView::Summary);
     match view {
+        ShowView::ShareHost => {
+            let data = reader.isolation(&base_filter)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render::render_share_host(&data, col);
+            }
+        }
+        ShowView::HostAccess => {
+            let data = reader.host_access(&base_filter)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render::render_host_access(&data, col);
+            }
+        }
         ShowView::ControlSockets => {
             let data = reader.control_sockets(&base_filter)?;
             if json_out {
@@ -948,7 +968,13 @@ fn main() -> Result<()> {
             let out = workspace::resolve_output(cmd.out.as_deref())?;
             let reader = AnalysisReader::open(&out)?;
             let data = reader.inspect(&cmd.target)?;
-            println!("{}", serde_json::to_string_pretty(&data)?);
+            if !cli.json
+                && (cmd.target.starts_with("isolation:") || cmd.target.starts_with("host-access:"))
+            {
+                render::render_isolation_inspect(&data, &col);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            }
             Ok(())
         }
         Commands::ReadMemory(cmd) => {

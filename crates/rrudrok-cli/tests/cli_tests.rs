@@ -249,3 +249,83 @@ fn control_socket_table_escapes_untrusted_terminal_sequences() {
     assert!(output.status.success());
     assert!(!output.stdout.contains(&27));
 }
+
+#[test]
+fn host_sharing_commands_expose_old_bundle_limitations() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("analysis.db")).unwrap();
+    db.execute_batch("PRAGMA user_version=5;").unwrap();
+    drop(db);
+    for view in ["share-host", "host-access"] {
+        let output = Command::new(bin())
+            .args([
+                "show",
+                view,
+                "--out",
+                dir.path().to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(data["feature_status"], "unavailable");
+        assert!(data["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("not_preserved")));
+    }
+}
+
+#[test]
+fn host_access_inspect_explains_chain_and_keeps_json_machine_readable() {
+    use rrudrok_core::isolation::{HostAccessRecord, Observed, PathIdentity};
+    let d = tempfile::tempdir().unwrap();
+    fs::create_dir(d.path().join("records")).unwrap();
+    let a = HostAccessRecord {
+        id: "host-access:test".into(),
+        task_id: "isolation:task:subject".into(),
+        fd: Some(7),
+        file: Some(0x1000),
+        path: Observed::observed(PathIdentity {
+            mnt: 0x2000,
+            dentry: 0x3000,
+        }),
+        container_path: Observed::observed("/lab/config".into()),
+        host_paths: vec!["/var/lib/lab/config".into()],
+        facts: vec!["fd_held".into()],
+        reasons: vec!["completed_io_not_observed".into()],
+        ..Default::default()
+    };
+    let data = serde_json::to_vec(&a).unwrap();
+    fs::write(d.path().join("records/details.jsonl"), &data).unwrap();
+    let db = rusqlite::Connection::open(d.path().join("analysis.db")).unwrap();
+    db.execute_batch(include_str!("../../rrudrok-storage/sql/schema_v6.sql"))
+        .unwrap();
+    db.execute("INSERT INTO host_accesses(id,scope_id,node_name,capture_id,boot_id,detail_file,byte_offset,byte_length) VALUES('host-access:test','s','n','c','b','records/details.jsonl',0,?1)",[data.len() as i64]).unwrap();
+    drop(db);
+    let args = [
+        "inspect",
+        "host-access:test",
+        "--out",
+        d.path().to_str().unwrap(),
+    ];
+    let out = Command::new(bin()).args(args).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("Object chain"), "{text}");
+    assert!(text.contains("/var/lib/lab/config"));
+    assert!(text.contains("completed_io_not_observed"));
+    let out = Command::new(bin())
+        .args(args)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["file"], 0x1000);
+}

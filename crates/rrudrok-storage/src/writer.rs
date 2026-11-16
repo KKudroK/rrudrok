@@ -23,6 +23,7 @@ use crate::pod_inventory::{derive_intra_node_relations, populate_pod_inventory_a
 
 pub const SCHEMA_V1: &str = include_str!("../sql/schema.sql");
 pub const SCHEMA_V2: &str = include_str!("../sql/schema_v2.sql");
+pub const SCHEMA_V6: &str = include_str!("../sql/schema_v6.sql");
 pub const SCHEMA_V5: &str = include_str!("../sql/schema_v5.sql");
 pub const SCHEMA_V4: &str = include_str!("../sql/schema_v4.sql");
 
@@ -232,6 +233,7 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
     conn.execute_batch(SCHEMA_V2)?;
     conn.execute_batch(SCHEMA_V4)?;
     conn.execute_batch(SCHEMA_V5)?;
+    conn.execute_batch(SCHEMA_V6)?;
 
     let case = &p.kernel_report.kernel.case;
     let node_name = if p.kernel_report.node_name.is_empty() {
@@ -2004,6 +2006,12 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
         &mut blob_pack,
     )?;
     record_count += control_summary.records;
+    record_count += crate::isolation::persist_isolation(
+        &tx,
+        &p.kernel_report.isolation,
+        &p.kernel_report.control_trace,
+        &mut details_pack,
+    )?;
 
     // Flush pack writers and register every artifact in `artifacts`
     let (details_rel, details_sz, details_sha) = details_pack.finish()?;
@@ -2043,7 +2051,7 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
         }));
     }
     let manifest_val = json!({
-        "storage_version": 5,
+        "storage_version": 6,
         "packs": packs,
         "record_count": record_count,
     });

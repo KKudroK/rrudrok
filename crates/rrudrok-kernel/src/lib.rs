@@ -1,6 +1,7 @@
 pub mod carve;
 pub mod control_socket;
 pub mod dcache;
+pub mod isolation;
 pub mod network;
 pub mod page_cache;
 pub mod printk;
@@ -36,6 +37,7 @@ pub struct KernelAnalysisReport {
     pub dcache_files: Vec<dcache::DcacheFileRecord>,
     pub network: network::NetworkScanResult,
     pub control_trace: rrudrok_core::control_socket::ControlTrace,
+    pub isolation: rrudrok_core::isolation::IsolationSnapshot,
     pub printk_events: Vec<printk::PrintkEventRecord>,
     pub slab: slab::SlabScanResult,
     pub tty_buffers: Vec<tty::KernelTtyBufferRecord>,
@@ -79,6 +81,27 @@ pub fn analyze_kernel_with_control_options(
     scope: &rrudrok_core::control_socket::CaptureScope,
     options: &rrudrok_core::control_socket::ControlSocketOptions,
 ) -> Result<KernelAnalysisReport> {
+    analyze_kernel_with_isolation_options(
+        case,
+        isf,
+        target_pids,
+        daemon_cores,
+        scope,
+        options,
+        &Default::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_kernel_with_isolation_options(
+    case: Arc<DumpCase>,
+    isf: Arc<Isf>,
+    target_pids: &HashSet<i64>,
+    daemon_cores: &[PathBuf],
+    scope: &rrudrok_core::control_socket::CaptureScope,
+    options: &rrudrok_core::control_socket::ControlSocketOptions,
+    isolation_options: &rrudrok_core::isolation::IsolationOptions,
+) -> Result<KernelAnalysisReport> {
     #[allow(clippy::arc_with_non_send_sync)]
     let kernel = Arc::new(LinuxKernel::initialize(
         Arc::clone(&case),
@@ -98,6 +121,13 @@ pub fn analyze_kernel_with_control_options(
     };
 
     let proc_res = processes::scan_processes(&kernel, target_pids)?;
+    let isolation = isolation::scan_isolation(
+        &kernel,
+        scope,
+        &proc_res.processes,
+        target_pids,
+        isolation_options,
+    );
     let network_res = network::scan_network(&kernel, &proc_res.fds)?;
     let control_fds = control_socket::all_control_fds(&kernel, &proc_res.processes, &proc_res.fds);
     let endpoints = control_socket::scan_control_endpoints(
@@ -216,6 +246,7 @@ pub fn analyze_kernel_with_control_options(
         dcache_files: dcache_res.files,
         network: network_res,
         control_trace,
+        isolation,
         printk_events,
         slab: slab_res,
         tty_buffers,
