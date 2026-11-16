@@ -9,6 +9,7 @@ pub mod heap_glibc;
 pub mod identify;
 pub mod native_rt;
 pub mod rust_rt;
+pub mod tls_carve;
 
 use code_recon::{CodeReport, ReconstructedFunction};
 use rayon::prelude::*;
@@ -179,6 +180,15 @@ pub fn analyze_target_with_progress(
         other => make_unsupported_managed(target, other, &identity),
     };
     stage.finish(&res.status);
+    if matches!(identity.kind.as_str(), "native" | "rust")
+        || (identity.kind == "go" && res.status == "complete")
+    {
+        let tls_stage = progress.start("runtime", "TLS key schedule / cipher state carving");
+        if let Some(tls_item) = tls_carve::scan_core_tls_material(target, &core) {
+            res.records.push(tls_item);
+        }
+        tls_stage.finish("complete");
+    }
     res.core_scan = core_scan;
     res
 }
