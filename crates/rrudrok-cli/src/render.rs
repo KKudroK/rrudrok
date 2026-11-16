@@ -783,6 +783,293 @@ pub fn render_cases(cases: &[PodCaseView], sections: &[String], col: &Colorizer)
     }
 }
 
+fn decode_tty_safe_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 5 < chars.len() && chars[i + 1] == 'u' {
+            let hex_str: String = chars[i + 2..i + 6].iter().collect();
+            if let Ok(code) = u32::from_str_radix(&hex_str, 16) {
+                if let Some(ch) = char::from_u32(code) {
+                    out.push(ch);
+                    i += 6;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn is_allowed_sgr_param(params: &str) -> bool {
+    if params.is_empty() {
+        return true;
+    }
+    let parts: Vec<&str> = params.split(';').collect();
+    let mut idx = 0;
+    while idx < parts.len() {
+        let Ok(n) = parts[idx].parse::<u16>() else {
+            return false;
+        };
+        match n {
+            0..=9 | 21..=29 | 30..=37 | 39 | 40..=47 | 49 | 90..=97 | 100..=107 => idx += 1,
+            38 | 48 => {
+                if idx + 2 < parts.len()
+                    && parts[idx + 1] == "5"
+                    && parts[idx + 2].parse::<u8>().is_ok()
+                {
+                    idx += 3;
+                } else if idx + 4 < parts.len()
+                    && parts[idx + 1] == "2"
+                    && parts[idx + 2].parse::<u8>().is_ok()
+                    && parts[idx + 3].parse::<u8>().is_ok()
+                    && parts[idx + 4].parse::<u8>().is_ok()
+                {
+                    idx += 5;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[derive(Clone)]
+struct TtyCell {
+    ch: char,
+    sgr: String,
+}
+
+impl Default for TtyCell {
+    fn default() -> Self {
+        Self {
+            ch: ' ',
+            sgr: String::new(),
+        }
+    }
+}
+
+fn emulate_virtual_tty_lines(
+    raw_stream: &str,
+    max_cols: usize,
+    color_enabled: bool,
+) -> Vec<String> {
+    let decoded = decode_tty_safe_escapes(raw_stream);
+    let bytes: Vec<char> = decoded.chars().collect();
+    let cols = max_cols.clamp(40, 120);
+    let mut grid: Vec<Vec<TtyCell>> = vec![vec![TtyCell::default(); cols]];
+    let mut row: usize = 0;
+    let mut col: usize = 0;
+    let mut active_sgr = String::new();
+
+    let ensure_row = |g: &mut Vec<Vec<TtyCell>>, r: usize| {
+        while g.len() <= r {
+            g.push(vec![TtyCell::default(); cols]);
+        }
+    };
+
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        match ch {
+            '\x1b' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == '[' {
+                    // CSI sequence
+                    let mut j = i + 2;
+                    while j < bytes.len() && !('@'..='~').contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    if j < bytes.len() {
+                        let cmd = bytes[j];
+                        let params: String = bytes[i + 2..j].iter().collect();
+                        let p1 = params
+                            .split(';')
+                            .next()
+                            .and_then(|s| s.parse::<usize>().ok());
+                        match cmd {
+                            'm' => {
+                                if params.is_empty() || params == "0" {
+                                    active_sgr.clear();
+                                } else if is_allowed_sgr_param(&params) {
+                                    active_sgr = params;
+                                }
+                            }
+                            'A' => row = row.saturating_sub(p1.unwrap_or(1).max(1)),
+                            'B' => {
+                                row = (row + p1.unwrap_or(1).max(1)).min(64);
+                                ensure_row(&mut grid, row);
+                            }
+                            'C' => col = (col + p1.unwrap_or(1).max(1)).min(cols - 1),
+                            'D' => col = col.saturating_sub(p1.unwrap_or(1).max(1)),
+                            'G' => col = p1.unwrap_or(1).saturating_sub(1).min(cols - 1),
+                            'H' | 'f' => {
+                                let mut it =
+                                    params.split(';').filter_map(|s| s.parse::<usize>().ok());
+                                let r = it.next().unwrap_or(1).saturating_sub(1).min(64);
+                                let c = it.next().unwrap_or(1).saturating_sub(1).min(cols - 1);
+                                row = r;
+                                col = c;
+                                ensure_row(&mut grid, row);
+                            }
+                            'J' => {
+                                if p1.unwrap_or(0) == 2 {
+                                    grid = vec![vec![TtyCell::default(); cols]];
+                                    row = 0;
+                                    col = 0;
+                                } else {
+                                    ensure_row(&mut grid, row);
+                                    for cell in &mut grid[row][col..cols] {
+                                        *cell = TtyCell::default();
+                                    }
+                                    grid.truncate(row + 1);
+                                }
+                            }
+                            'K' => {
+                                ensure_row(&mut grid, row);
+                                match p1.unwrap_or(0) {
+                                    2 => {
+                                        for cell in &mut grid[row][0..cols] {
+                                            *cell = TtyCell::default();
+                                        }
+                                    }
+                                    1 => {
+                                        for cell in &mut grid[row][0..=col.min(cols - 1)] {
+                                            *cell = TtyCell::default();
+                                        }
+                                    }
+                                    _ => {
+                                        for cell in &mut grid[row][col..cols] {
+                                            *cell = TtyCell::default();
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                } else if i + 1 < bytes.len() && matches!(bytes[i + 1], ']' | 'P' | '^' | '_') {
+                    // OSC / DCS / PM / APC: consume until BEL or ST (ESC \)
+                    let mut j = i + 2;
+                    while j < bytes.len() {
+                        if bytes[j] == '\x07' {
+                            j += 1;
+                            break;
+                        }
+                        if bytes[j] == '\x1b' && j + 1 < bytes.len() && bytes[j + 1] == '\\' {
+                            j += 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+                i += 1;
+            }
+            '\r' => {
+                col = 0;
+                i += 1;
+            }
+            '\n' => {
+                row += 1;
+                col = 0;
+                ensure_row(&mut grid, row);
+                i += 1;
+            }
+            '\t' => {
+                col = ((col / 8) + 1) * 8;
+                if col >= cols {
+                    row += 1;
+                    col = 0;
+                    ensure_row(&mut grid, row);
+                }
+                i += 1;
+            }
+            '\x08' | '\x7f' => {
+                if col > 0 {
+                    col -= 1;
+                    ensure_row(&mut grid, row);
+                    grid[row][col] = TtyCell::default();
+                }
+                i += 1;
+            }
+            c if (c as u32) < 0x20 || ((0x80..=0x9f).contains(&(c as u32))) => {
+                i += 1;
+            }
+            c => {
+                if col >= cols {
+                    row += 1;
+                    col = 0;
+                }
+                ensure_row(&mut grid, row);
+                grid[row][col] = TtyCell {
+                    ch: c,
+                    sgr: active_sgr.clone(),
+                };
+                col += 1;
+                i += 1;
+            }
+        }
+    }
+
+    // Trim trailing empty rows while keeping at least 1 row
+    while grid.len() > 1
+        && grid
+            .last()
+            .is_some_and(|r| r.iter().all(|cell| cell.ch == ' ' && cell.sgr.is_empty()))
+    {
+        grid.pop();
+    }
+
+    grid.into_iter()
+        .map(|cells| {
+            let last_non_blank = cells
+                .iter()
+                .rposition(|c| c.ch != ' ' || !c.sgr.is_empty())
+                .map(|p| p + 1)
+                .unwrap_or(0);
+            let mut line = String::new();
+            let mut cur_sgr = String::new();
+            for cell in cells.into_iter().take(last_non_blank) {
+                if color_enabled && cell.sgr != cur_sgr {
+                    if cell.sgr.is_empty() {
+                        line.push_str("\x1b[0m");
+                    } else {
+                        line.push_str(&format!("\x1b[{}m", cell.sgr));
+                    }
+                    cur_sgr = cell.sgr;
+                }
+                line.push(cell.ch);
+            }
+            if color_enabled && !cur_sgr.is_empty() {
+                line.push_str("\x1b[0m");
+            }
+            line
+        })
+        .collect()
+}
+
+fn render_virtual_tty_screen(title: &str, stream: &str, col: &Colorizer) {
+    let term_w = crate::terminal::width().clamp(52, 100);
+    let inner_w = term_w.saturating_sub(4);
+    let lines = emulate_virtual_tty_lines(stream, inner_w, col.enabled());
+    let header_label = format!("─ {title} ");
+    let fill_len = inner_w.saturating_sub(UnicodeWidthStr::width(header_label.as_str()));
+    println!("  ┌{header_label}{}──┐", "─".repeat(fill_len));
+    for line in &lines {
+        let padded = pad_display(line, inner_w);
+        println!("  │ {padded} │");
+    }
+    println!("  └{}┘", "─".repeat(inner_w + 2));
+}
+
 pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
     let ns = v.pod.pod_namespace.as_deref().unwrap_or("-");
     let name = v.pod.pod_name.as_deref().unwrap_or("-");
@@ -939,33 +1226,74 @@ pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
         } else {
             for tty in &v.tty_buffers {
                 println!(
-                    "  TTY {} ({}) driver={} pgrp={:?} sid={:?} bytes={} src={}",
+                    "  TTY {} ({}) driver={} pgrp={} sid={} bytes={} src={}",
                     col.bold(&tty.tty_name),
                     tty.tty_address,
                     tty.driver_name.as_deref().unwrap_or("-"),
-                    tty.pgrp_pid,
-                    tty.session_pid,
+                    tty.pgrp_pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    tty.session_pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "-".into()),
                     tty.recovered_bytes,
                     tty.source
                 );
-                if let Some(ref s) = tty.read_buf_utf8 {
-                    if !s.is_empty() {
-                        println!("    read_buf    : {}", col.green(s));
-                    }
-                }
+                let mut combined = String::new();
                 if let Some(ref s) = tty.echo_buf_utf8 {
                     if !s.is_empty() {
-                        println!("    echo_buf    : {s}");
+                        combined.push_str(s);
                     }
                 }
                 if let Some(ref s) = tty.flip_active_utf8 {
                     if !s.is_empty() {
-                        println!("    flip_active : {}", col.yellow(s));
+                        if !combined.is_empty() && !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        combined.push_str(s);
                     }
                 }
-                if let Some(ref s) = tty.flip_free_residual_utf8 {
-                    if !s.is_empty() {
-                        println!("    flip_free   : {}", col.magenta(s));
+                if combined.is_empty() {
+                    if let Some(ref s) = tty.read_buf_utf8 {
+                        if !s.is_empty() {
+                            combined.push_str(s);
+                        }
+                    }
+                }
+                if combined.is_empty() {
+                    if let Some(ref s) = tty.flip_free_residual_utf8 {
+                        if !s.is_empty() {
+                            combined.push_str(s);
+                        }
+                    }
+                }
+                if !combined.is_empty() {
+                    render_virtual_tty_screen(
+                        &format!("TTY {} (reconstructed)", tty.tty_name),
+                        &combined,
+                        col,
+                    );
+                }
+                if col.detail {
+                    if let Some(ref s) = tty.read_buf_utf8 {
+                        if !s.is_empty() {
+                            println!("    read_buf    : {}", col.green(s));
+                        }
+                    }
+                    if let Some(ref s) = tty.echo_buf_utf8 {
+                        if !s.is_empty() {
+                            println!("    echo_buf    : {s}");
+                        }
+                    }
+                    if let Some(ref s) = tty.flip_active_utf8 {
+                        if !s.is_empty() {
+                            println!("    flip_active : {}", col.yellow(s));
+                        }
+                    }
+                    if let Some(ref s) = tty.flip_free_residual_utf8 {
+                        if !s.is_empty() {
+                            println!("    flip_free   : {}", col.magenta(s));
+                        }
                     }
                 }
             }
@@ -3000,5 +3328,18 @@ mod tests {
         assert!(section_enabled(&f, "04", &["tty", "pty"]));
         assert!(!section_enabled(&f, "02", &["slab"]));
         assert!(section_enabled(&[], "08", &["gaps"]));
+    }
+
+    #[test]
+    fn virtual_tty_screen_applies_sgr_backspace_and_blocks_osc_injection() {
+        let stream =
+            "\\u001b]0;EVIL_TITLE\\u0007\\u001b[32mroot@pod\\u001b[0m:# idd\\u0008\r\nuid=0(root)";
+        let plain_lines = emulate_virtual_tty_lines(stream, 60, false);
+        assert_eq!(plain_lines, vec!["root@pod:# id", "uid=0(root)"]);
+
+        let colored_lines = emulate_virtual_tty_lines(stream, 60, true);
+        assert!(colored_lines[0].contains("\x1b[32mroot@pod\x1b[0m"));
+        assert!(!colored_lines[0].contains("EVIL_TITLE"));
+        assert!(!colored_lines[0].contains('\x07'));
     }
 }
