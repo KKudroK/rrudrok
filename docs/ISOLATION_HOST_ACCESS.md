@@ -13,7 +13,7 @@ rrudrok inspect host-access:<ID>
 
 `--kind`를 생략하면 기존 Host sharing과 Host access 출력 영역을 함께 보여준다. 독립된 `show host-access` 명령은 제거했다. Pod 보고서의 `share-host`, `host-access` 섹션 이름과 근거 ID 및 `inspect`는 유지한다.
 
-`--pod`, `--node`, `--pid`, `--target-id`는 두 결과에 동일하게 적용한다. `--limit`과 `--offset`은 공유 태스크 목록과 접근 관찰 목록에 각각 적용하며 `--all`은 각 목록의 개수 제한을 해제한다. `--all`은 분석 종류 선택과 별개이므로 `--kind access --all`은 접근 관찰 전체를 뜻한다.
+`--pod`, `--node`, `--pid`, `--target-id`는 두 결과에 동일하게 적용한다. `--target-id`는 저장된 PodDump 대상 ID를 의미하며 같은 노드·수집·부팅 범위에서 연결된 process key를 따라 태스크를 선택한다. container ID나 근거 ID를 대신 받지 않는다. 여러 노드의 ID가 중복되면 `--node` 또는 노드 접두사 ID로 구분한다. `--limit`과 `--offset`은 공유 태스크 목록과 접근 관찰 목록에 각각 적용하며 `--all`은 각 목록의 개수 제한을 해제한다. `--all`은 분석 종류 선택과 별개이므로 `--kind access --all`은 접근 관찰 전체를 뜻한다.
 
 `--json`은 필드별 값, 복원 상태, 원본 메모리 주소·길이·입력 식별자와 제한을 제공한다. 종류를 지정하면 해당 기존 JSON 구조를 그대로 반환하며 생략하면 `{"sharing": {...}, "access": {...}}`로 반환한다. 각 영역의 복원 상태를 따로 유지하므로 구버전 자료의 unavailable이나 일부 자료의 partial이 숨겨지지 않는다. 기존 `--section boundary`는 수집 범위·시점 설명이다.
 
