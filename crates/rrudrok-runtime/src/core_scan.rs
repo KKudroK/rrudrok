@@ -703,6 +703,18 @@ pub fn scan_elf_core_generic(core: &ElfCore) -> CoreGenericScan {
                 }
             }
             let corr = extract_correlation_ids(&s);
+            let is_mountinfo_line = s.contains(" - ")
+                && s.split_whitespace()
+                    .take(3)
+                    .enumerate()
+                    .all(|(idx, tok)| match idx {
+                        0 | 1 => tok.chars().all(|c| c.is_ascii_digit()),
+                        2 => tok.contains(':'),
+                        _ => false,
+                    });
+            if is_mountinfo_line {
+                continue;
+            }
             let has_kv_marker =
                 !corr.is_empty() && (s.contains('=') || s.contains('|') || s.contains(':'));
             if !has_kv_marker && !raw.starts_with(b"{") {

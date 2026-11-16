@@ -688,7 +688,21 @@ pub fn render_between(v: &BetweenView, col: &Colorizer) {
         println!("NO_CROSS_LINK nodes: {}", v.no_cross_link_nodes.join(", "));
     }
     if !v.no_cross_link_pods.is_empty() {
-        println!("NO_CROSS_LINK pods : {}", v.no_cross_link_pods.join(", "));
+        if col.detail {
+            println!(
+                "Unlinked pods ({}): {}",
+                v.no_cross_link_pods.len(),
+                v.no_cross_link_pods.join(", ")
+            );
+        } else {
+            println!(
+                "{}",
+                col.dim(&format!(
+                    "Unlinked pods: {} (--detail to list)",
+                    v.no_cross_link_pods.len()
+                ))
+            );
+        }
     }
 }
 
@@ -1491,30 +1505,47 @@ pub fn render_process_detail(v: &ProcessDetailView, col: &Colorizer) {
             );
         }
         if let Some(mounts) = id.get("host_mounts").and_then(|x| x.as_array()) {
-            if !mounts.is_empty() {
-                println!("  host_mounts ({}):", mounts.len());
-                for m in mounts {
-                    let dst = m
-                        .get("mountpoint")
-                        .or_else(|| m.get("mount_point"))
-                        .or_else(|| m.get("destination"))
-                        .or_else(|| m.get("container_path"))
-                        .or_else(|| m.get("path"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("-");
-                    let src = m
-                        .get("source_path")
-                        .or_else(|| m.get("source"))
-                        .or_else(|| m.get("root"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("-");
-                    let kind = m
-                        .get("exposure_kind")
-                        .or_else(|| m.get("kind"))
-                        .or_else(|| m.get("fs_type"))
-                        .or_else(|| m.get("reason"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("-");
+            let mut notable = Vec::new();
+            let mut hidden_kubelet = 0usize;
+            for m in mounts {
+                let dst = m
+                    .get("mountpoint")
+                    .or_else(|| m.get("mount_point"))
+                    .or_else(|| m.get("destination"))
+                    .or_else(|| m.get("container_path"))
+                    .or_else(|| m.get("path"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("-");
+                let src = m
+                    .get("source_path")
+                    .or_else(|| m.get("source"))
+                    .or_else(|| m.get("root"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("-");
+                let kind = m
+                    .get("exposure_kind")
+                    .or_else(|| m.get("kind"))
+                    .or_else(|| m.get("fs_type"))
+                    .or_else(|| m.get("reason"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("-");
+                if !col.detail && kind == "kubelet_dir" {
+                    hidden_kubelet += 1;
+                    continue;
+                }
+                notable.push((dst, src, kind));
+            }
+            if !notable.is_empty() || hidden_kubelet > 0 {
+                println!(
+                    "  host_mounts ({}{}):",
+                    notable.len(),
+                    if hidden_kubelet > 0 {
+                        format!(" shown, {hidden_kubelet} kubelet_dir hidden; --detail")
+                    } else {
+                        String::new()
+                    }
+                );
+                for (dst, src, kind) in notable {
                     println!(
                         "    {} <- {} ({})",
                         safe_text(dst),
@@ -2614,6 +2645,16 @@ pub fn render_diagnostics(diags: &[DiagnosticView], col: &Colorizer) {
     );
 }
 
+fn clean_display_path(p: &str) -> String {
+    if let Some(unc) = p.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = p.strip_prefix(r"\\?\") {
+        local.to_string()
+    } else {
+        p.to_string()
+    }
+}
+
 pub fn render_artifacts(v: &ArtifactsView, col: &Colorizer) {
     println!("{}", col.bold("Inputs"));
     let irows: Vec<Vec<String>> = v
@@ -2625,7 +2666,7 @@ pub fn render_artifacts(v: &ArtifactsView, col: &Colorizer) {
                 i.input_kind.clone(),
                 i.size_bytes.to_string(),
                 i.capture_status.clone(),
-                truncate_display(&i.file_path, 60),
+                truncate_display(&clean_display_path(&i.file_path), 72),
             ]
         })
         .collect();
@@ -2634,21 +2675,31 @@ pub fn render_artifacts(v: &ArtifactsView, col: &Colorizer) {
         &irows,
         col,
     );
-    println!();
-    println!("{}", col.bold("Output Artifacts"));
-    let arows: Vec<Vec<String>> = v
-        .artifacts
-        .iter()
-        .map(|a| {
-            vec![
-                a.kind.clone(),
-                a.size_bytes.to_string(),
-                a.path.clone(),
-                a.sha256.chars().take(16).collect::<String>(),
-            ]
-        })
-        .collect();
-    print_table(&["KIND", "BYTES", "PATH", "SHA256_PREFIX"], &arows, col);
+    if !v.artifacts.is_empty() && col.detail {
+        println!();
+        println!("{}", col.bold("Output Artifacts"));
+        let arows: Vec<Vec<String>> = v
+            .artifacts
+            .iter()
+            .map(|a| {
+                vec![
+                    a.kind.clone(),
+                    a.size_bytes.to_string(),
+                    a.path.clone(),
+                    a.sha256.chars().take(16).collect::<String>(),
+                ]
+            })
+            .collect();
+        print_table(&["KIND", "BYTES", "PATH", "SHA256_PREFIX"], &arows, col);
+    } else if !v.artifacts.is_empty() {
+        println!(
+            "{}",
+            col.dim(&format!(
+                "  ({} internal output artifacts hidden; pass --detail to show)",
+                v.artifacts.len()
+            ))
+        );
+    }
 }
 
 pub fn render_memory_reads(list: &[MemoryReadArtifactView], col: &Colorizer) {
@@ -2689,6 +2740,15 @@ pub fn render_find(v: &FindView, col: &Colorizer) {
     }
 }
 
+fn diff_side_label(side: &str) -> &str {
+    match side {
+        "left_only" => "BASELINE_ONLY",
+        "right_only" => "TARGET_ONLY",
+        "changed" => "CHANGED",
+        other => other,
+    }
+}
+
 pub fn render_diff(v: &DiffView, col: &Colorizer) {
     if v.pairs.is_empty() {
         println!("0 pod diff pairs (mode={})", v.mode);
@@ -2726,7 +2786,7 @@ pub fn render_diff(v: &DiffView, col: &Colorizer) {
                 .iter()
                 .map(|p| {
                     vec![
-                        p.side.clone(),
+                        diff_side_label(&p.side).to_string(),
                         p.kind.clone(),
                         p.host_pid
                             .map(|x| x.to_string())
@@ -2750,7 +2810,7 @@ pub fn render_diff(v: &DiffView, col: &Colorizer) {
                 .iter()
                 .map(|d| {
                     vec![
-                        d.side.clone(),
+                        diff_side_label(&d.side).to_string(),
                         d.drift_kind.clone(),
                         safe_text(&d.path),
                         d.elf_classification.clone().unwrap_or_else(|| "-".into()),
@@ -2766,7 +2826,7 @@ pub fn render_diff(v: &DiffView, col: &Colorizer) {
                 .iter()
                 .map(|g| {
                     vec![
-                        g.side.clone(),
+                        diff_side_label(&g.side).to_string(),
                         g.category.clone().unwrap_or_else(|| "-".into()),
                         safe_text(&g.type_name),
                         safe_text(&g.field_path),
@@ -2807,7 +2867,13 @@ pub fn render_diff(v: &DiffView, col: &Colorizer) {
             let rows: Vec<Vec<String>> = pair
                 .network_diffs
                 .iter()
-                .map(|n| vec![n.side.clone(), n.kind.clone(), safe_text(&n.summary)])
+                .map(|n| {
+                    vec![
+                        diff_side_label(&n.side).to_string(),
+                        n.kind.clone(),
+                        safe_text(&n.summary),
+                    ]
+                })
                 .collect();
             println!("\n  [Network Differences]");
             print_table(&["SIDE", "KIND", "SUMMARY"], &rows, col);
@@ -2818,7 +2884,7 @@ pub fn render_diff(v: &DiffView, col: &Colorizer) {
                 .iter()
                 .map(|c| {
                     vec![
-                        c.side.clone(),
+                        diff_side_label(&c.side).to_string(),
                         c.secret_kind.clone(),
                         safe_text(&c.key_or_label),
                         c.anomaly_code.clone().unwrap_or_else(|| "-".into()),

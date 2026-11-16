@@ -528,11 +528,33 @@ fn diff_drift(
             d.sha256.clone(),
         )
     };
-    let lset: BTreeSet<_> = ldrifts.iter().map(key).collect();
-    let rset: BTreeSet<_> = rdrifts.iter().map(key).collect();
+    let is_aslr_anon = |d: &DriftFileView| {
+        d.drift_kind == "modified_exec_vma" && d.path.starts_with("anon_exec:0x")
+    };
+    let lset: BTreeSet<_> = ldrifts
+        .iter()
+        .filter(|d| !is_aslr_anon(d))
+        .map(key)
+        .collect();
+    let rset: BTreeSet<_> = rdrifts
+        .iter()
+        .filter(|d| !is_aslr_anon(d))
+        .map(key)
+        .collect();
+    let mut seen_emit: BTreeSet<(String, String, String, Option<String>)> = BTreeSet::new();
     let mut diffs = Vec::new();
     for d in &ldrifts {
-        if !rset.contains(&key(d)) {
+        if is_aslr_anon(d) {
+            continue;
+        }
+        if !rset.contains(&key(d))
+            && seen_emit.insert((
+                "left_only".into(),
+                d.drift_kind.clone(),
+                d.path.clone(),
+                d.elf_classification.clone(),
+            ))
+        {
             diffs.push(DriftDiffItem {
                 side: "left_only".into(),
                 drift_kind: d.drift_kind.clone(),
@@ -544,7 +566,17 @@ fn diff_drift(
         }
     }
     for d in &rdrifts {
-        if !lset.contains(&key(d)) {
+        if is_aslr_anon(d) {
+            continue;
+        }
+        if !lset.contains(&key(d))
+            && seen_emit.insert((
+                "right_only".into(),
+                d.drift_kind.clone(),
+                d.path.clone(),
+                d.elf_classification.clone(),
+            ))
+        {
             diffs.push(DriftDiffItem {
                 side: "right_only".into(),
                 drift_kind: d.drift_kind.clone(),
@@ -566,8 +598,19 @@ fn is_ephemeral_field_or_ptr(field_path: &str, val_str: &str) -> bool {
         .to_ascii_lowercase();
     if matches!(
         tail.as_str(),
-        "address" | "pointer" | "ptr" | "sysfd" | "fd" | "goid" | "conn" | "pfd" | "mu" | "mutex"
-    ) {
+        "address"
+            | "pointer"
+            | "ptr"
+            | "sysfd"
+            | "fd"
+            | "goid"
+            | "conn"
+            | "pfd"
+            | "mu"
+            | "mutex"
+            | "seed"
+    ) || field_path.contains("canonMap.root")
+    {
         return true;
     }
     if val_str.starts_with("<depth-limit:") {
@@ -611,7 +654,15 @@ fn collect_leaf_fields(prefix: &str, v: &Value, out: &mut BTreeMap<String, Strin
             }
         }
         Value::Array(arr) => {
-            let s = serde_json::to_string(arr).unwrap_or_default();
+            let mut items = arr.clone();
+            if items.iter().all(|x| x.get("key").is_some()) {
+                items.sort_by(|a, b| {
+                    let ka = a.get("key").map(Value::to_string).unwrap_or_default();
+                    let kb = b.get("key").map(Value::to_string).unwrap_or_default();
+                    ka.cmp(&kb)
+                });
+            }
+            let s = serde_json::to_string(&items).unwrap_or_default();
             if !is_ephemeral_field_or_ptr(prefix, &s) {
                 out.insert(prefix.to_string(), s);
             }
@@ -650,9 +701,66 @@ fn extract_obj_fields(obj: &RuntimeObjectView) -> (Option<String>, BTreeMap<Stri
 
 fn clean_type_name(raw: Option<&str>) -> String {
     raw.unwrap_or("-")
-        .trim_start_matches(['*', '[', ']'])
+        .trim_start_matches('*')
         .trim()
         .to_string()
+}
+
+fn is_diff_noise_type(tname: &str) -> bool {
+    tname.starts_with("unique.uniqueMap[")
+        || tname.starts_with("asn1.")
+        || tname.starts_with("bisect.")
+        || tname.starts_with("flate.")
+        || tname.starts_with("chan ")
+        || tname.starts_with("map.group[")
+        || matches!(
+            tname,
+            "[32768]uint8"
+                | "map[string]int"
+                | "os.unixDirent"
+                | "context.cancelCtx"
+                | "context.timerCtx"
+                | "http.bodyEOFSignal"
+                | "http.contextKey"
+                | "http.headerSorter"
+                | "tls.atLeastReader"
+                | "tls.finishedMsg"
+        )
+}
+
+fn summarize_struct_fields(fields: &BTreeMap<String, String>) -> String {
+    let preferred = [
+        "serverName",
+        "sni",
+        "cipherSuite",
+        "raddr",
+        "laddr",
+        "name",
+        "path",
+        "pattern",
+        "addr",
+    ];
+    let mut picked = Vec::new();
+    for key_tail in preferred {
+        if let Some((k, v)) = fields.iter().find(|(k, v)| {
+            k.rsplit('.').next() == Some(key_tail)
+                && !v.is_empty()
+                && *v != "0"
+                && *v != "false"
+                && v.len() <= 64
+        }) {
+            let short_k = k.rsplit('.').next().unwrap_or(k);
+            picked.push(format!("{short_k}={v}"));
+            if picked.len() >= 2 {
+                break;
+            }
+        }
+    }
+    if picked.is_empty() {
+        format!("{} fields", fields.len())
+    } else {
+        format!("{} ({} fields)", picked.join(", "), fields.len())
+    }
 }
 
 fn diff_go_objects(
@@ -702,6 +810,9 @@ fn diff_go_objects(
 
     let mut diffs = Vec::new();
     for tname in all_types {
+        if is_diff_noise_type(&tname) {
+            continue;
+        }
         let lvec = l_by_type.get(&tname).map(Vec::as_slice).unwrap_or(&[]);
         let rvec = r_by_type.get(&tname).map(Vec::as_slice).unwrap_or(&[]);
         if lvec.len() == 1 && rvec.len() == 1 {
@@ -737,7 +848,7 @@ fn diff_go_objects(
                 category: cat.clone(),
                 field_path: "<struct>".into(),
                 left_value: None,
-                right_value: Some(format!("{} fields", rf.len())),
+                right_value: Some(summarize_struct_fields(rf)),
                 side: "right_only".into(),
             });
         } else if !lvec.is_empty() && rvec.is_empty() {
@@ -746,7 +857,7 @@ fn diff_go_objects(
                 type_name: tname,
                 category: cat.clone(),
                 field_path: "<struct>".into(),
-                left_value: Some(format!("{} fields", lf.len())),
+                left_value: Some(summarize_struct_fields(lf)),
                 right_value: None,
                 side: "left_only".into(),
             });

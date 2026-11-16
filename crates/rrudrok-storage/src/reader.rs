@@ -910,7 +910,18 @@ pub fn is_runtime_boilerplate_object(object_kind: &str, type_name: Option<&str>)
                 || clean.starts_with("fmt.")
                 || clean.starts_with("errors.")
                 || clean.starts_with("io.")
-                || matches!(clean, "time.Location" | "time.zone" | "time.zoneTrans")
+                || matches!(
+                    clean,
+                    "time.Location"
+                        | "time.zone"
+                        | "time.zoneTrans"
+                        | "http.htmlSig"
+                        | "http.exactSig"
+                        | "http.maskedSig"
+                        | "http.http2httpError"
+                        | "hpke.hkdfKDF"
+                        | "ecdh.nistCurve"
+                )
         }
         "cpp_object_candidate" | "cpp_vtable_instance" => {
             clean.starts_with("std::")
@@ -1629,18 +1640,18 @@ impl AnalysisReader {
         let mut linked_nodes: HashSet<String> = HashSet::new();
         let mut linked_pods: HashSet<String> = HashSet::new();
         for r in &relations {
+            if let Some(ref su) = r.src_pod_uid {
+                linked_pods.insert(su.clone());
+            }
+            if let Some(ref du) = r.dst_pod_uid {
+                linked_pods.insert(du.clone());
+            }
             if r.src_node != r.dst_node {
                 if let Some(ref sn) = r.src_node {
                     linked_nodes.insert(sn.clone());
                 }
                 if let Some(ref dn) = r.dst_node {
                     linked_nodes.insert(dn.clone());
-                }
-                if let Some(ref su) = r.src_pod_uid {
-                    linked_pods.insert(su.clone());
-                }
-                if let Some(ref du) = r.dst_pod_uid {
-                    linked_pods.insert(du.clone());
                 }
             }
         }
@@ -1663,12 +1674,13 @@ impl AnalysisReader {
             let mut s = self.conn.prepare(
                 "SELECT pod_uid, pod_name FROM pod_inventory ORDER BY node_name, pod_name",
             )?;
+            let mut seen_uids = HashSet::new();
             let list: Vec<String> = s
                 .query_map([], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
                 })?
                 .filter_map(|res| res.ok())
-                .filter(|(uid, _)| !linked_pods.contains(uid))
+                .filter(|(uid, _)| !linked_pods.contains(uid) && seen_uids.insert(uid.clone()))
                 .map(|(uid, pname)| pname.map(|n| format!("{n} ({uid})")).unwrap_or(uid))
                 .collect();
             list
@@ -3886,11 +3898,14 @@ impl AnalysisReader {
                     continue;
                 }
             }
+            let node_name = tid
+                .as_deref()
+                .and_then(|t| t.split_once(':').map(|(s, _)| s))
+                .filter(|s| !s.is_empty() && !s.chars().all(|c| c.is_ascii_digit()))
+                .map(str::to_string)
+                .unwrap_or_else(|| def_node.clone());
             out.push(DiagnosticView {
-                node_name: tid
-                    .as_deref()
-                    .and_then(|t| t.split_once(':').map(|(s, _)| s.to_string()))
-                    .unwrap_or_else(|| def_node.clone()),
+                node_name,
                 engine_name: r.get(0)?,
                 severity: r.get(1)?,
                 code: r.get(2)?,
@@ -4078,6 +4093,37 @@ impl AnalysisReader {
         if let Ok(proc_det) = self.process_detail(target) {
             return Ok(serde_json::to_value(proc_det)?);
         }
+        if let Ok(nodes) = self.nodes() {
+            if let Some(node) = nodes
+                .into_iter()
+                .find(|n| n.node_name.eq_ignore_ascii_case(target))
+            {
+                let pods = self
+                    .pods(&QueryFilter {
+                        all: true,
+                        node: Some(node.node_name.clone()),
+                        ..Default::default()
+                    })
+                    .unwrap_or_default();
+                let inputs: Vec<InputEntry> = self
+                    .artifacts()
+                    .map(|a| {
+                        a.inputs
+                            .into_iter()
+                            .filter(|i| {
+                                i.input_id.starts_with(&format!("{}:", node.node_name))
+                                    || !i.input_id.contains(':')
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return Ok(json!({
+                    "node": node,
+                    "pods": pods,
+                    "inputs": inputs,
+                }));
+            }
+        }
         // Check unit_id or object_id across code/objects
         let mut units = self.code(&QueryFilter {
             all: true,
@@ -4121,7 +4167,7 @@ impl AnalysisReader {
             }
         }
         anyhow::bail!(
-            "Inspect target '{target}' not found in {}",
+            "Inspect target '{target}' not found in {} (supports node, pod, PID/target_id, file_id, unit_id, object_id, record_id, blob_id)",
             self.out_dir.display()
         )
     }
