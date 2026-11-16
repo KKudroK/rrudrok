@@ -5,6 +5,9 @@ use rrudrok_core::elf_core::ElfCore;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+#[path = "go_http.rs"]
+mod http;
+
 const KIND_MASK: u8 = 31;
 const KIND_DIRECT_IFACE: u8 = 1 << 5;
 const TFLAG_UNCOMMON: u8 = 1 << 0;
@@ -64,6 +67,34 @@ pub struct GoObjectRecovery {
     pub types: Vec<GoTypeSummary>,
     pub objects: Vec<GoDecodedObject>,
     pub total_catalog_types: usize,
+    pub http_requests: Vec<Value>,
+    pub http_clients: Vec<Value>,
+    pub cri_objects: Vec<Value>,
+    pub truncated_values: usize,
+}
+
+// Depth alone does not bound a branching object graph. Keep a per-root and
+// per-target node budget; report omitted values instead of allocating gigabytes.
+struct DecodeGuard {
+    path: HashSet<(u64, u64)>,
+    root_left: usize,
+    total_left: usize,
+    truncated: usize,
+}
+
+impl DecodeGuard {
+    fn new() -> Self {
+        Self {
+            path: HashSet::new(),
+            root_left: 512,
+            total_left: 50_000,
+            truncated: 0,
+        }
+    }
+    fn clear(&mut self) {
+        self.path.clear();
+        self.root_left = 512;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -726,7 +757,7 @@ fn decode_go_value(
     addr: u64,
     from_direct_iface: bool,
     depth: usize,
-    visited: &mut HashSet<(u64, u64)>,
+    visited: &mut DecodeGuard,
 ) -> Value {
     let Some(ty) = cat.types.get(&type_va) else {
         return json!(format!("ptr({addr:#x})"));
@@ -737,7 +768,13 @@ fn decode_go_value(
     if depth > 6 {
         return json!(format!("<depth-limit:{}:{addr:#x}>", ty.name));
     }
-    if !visited.insert((type_va, addr)) {
+    if visited.root_left == 0 || visited.total_left == 0 {
+        visited.truncated += 1;
+        return json!({"status":"truncated", "reason":"decode_node_budget", "address":format!("{addr:#x}")});
+    }
+    visited.root_left -= 1;
+    visited.total_left -= 1;
+    if !visited.path.insert((type_va, addr)) {
         return json!(format!("<cycle:{}:{addr:#x}>", ty.name));
     }
 
@@ -822,7 +859,7 @@ fn decode_go_value(
                             .chars()
                             .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
                         {
-                            visited.remove(&(type_va, addr));
+                            visited.path.remove(&(type_va, addr));
                             return json!(s);
                         }
                     }
@@ -908,7 +945,7 @@ fn decode_go_value(
         _ => json!(format!("{}:{addr:#x}", ty.name)),
     };
 
-    visited.remove(&(type_va, addr));
+    visited.path.remove(&(type_va, addr));
     out
 }
 
@@ -918,7 +955,7 @@ fn decode_swiss_map(
     map_ty: &AbiTypeInfo,
     map_va: u64,
     depth: usize,
-    visited: &mut HashSet<(u64, u64)>,
+    visited: &mut DecodeGuard,
 ) -> Vec<Value> {
     let Some(ref layout) = map_ty.map_layout else {
         return Vec::new();
@@ -1038,7 +1075,7 @@ fn decode_hchan(
     cat: &TypeCatalog,
     ch_va: u64,
     depth: usize,
-    visited: &mut HashSet<(u64, u64)>,
+    visited: &mut DecodeGuard,
 ) -> Option<Value> {
     let bytes = core.read_virt(ch_va, 112)?;
     let qcount = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
@@ -1157,6 +1194,62 @@ fn build_semantic_summary(type_name: &str, kind: &str, val: &Value) -> Option<St
                             "tls.Conn serverName=\"{serv}\" isClient={}",
                             hs.map(|b| b.to_string()).unwrap_or_else(|| "?".to_string())
                         ));
+                    }
+                }
+                if type_name.ends_with("net.TCPConn")
+                    || type_name.ends_with("net.UnixConn")
+                    || type_name.ends_with("net.UDPConn")
+                {
+                    if let Some(fd_obj) = obj.get("conn").and_then(|c| c.get("fd")) {
+                        let sysfd = fd_obj
+                            .get("pfd")
+                            .and_then(|p| p.get("Sysfd"))
+                            .and_then(|v| v.as_i64());
+                        let net = fd_obj.get("net").and_then(|v| v.as_str()).unwrap_or("");
+                        if let Some(fd) = sysfd {
+                            return Some(format!("{type_name} Sysfd={fd} net={net}"));
+                        }
+                    }
+                }
+                if type_name.ends_with("net.netFD") {
+                    let sysfd = obj
+                        .get("pfd")
+                        .and_then(|p| p.get("Sysfd"))
+                        .and_then(|v| v.as_i64());
+                    let net = obj.get("net").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(fd) = sysfd {
+                        return Some(format!("netFD Sysfd={fd} net={net}"));
+                    }
+                }
+                if type_name.contains("aes.Block")
+                    || type_name.contains("aes.aesCipher")
+                    || type_name.ends_with("cipher.gcm")
+                    || type_name.ends_with("tls.halfConn")
+                {
+                    let rounds = obj
+                        .get("rounds")
+                        .and_then(|v| v.as_i64())
+                        .map(|r| format!(" rounds={r}"))
+                        .unwrap_or_default();
+                    return Some(format!("crypto state ({type_name}{rounds})"));
+                }
+                if type_name.ends_with("ExecSyncRequest") {
+                    let cid = obj
+                        .get("ContainerId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let cmd = obj
+                        .get("Cmd")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default();
+                    if !cid.is_empty() || !cmd.is_empty() {
+                        return Some(format!("ExecSync container={cid} cmd={cmd}"));
                     }
                 }
                 let mut pairs = Vec::new();
@@ -1534,7 +1627,7 @@ fn push_chan_object(
     ch_va: u64,
     holder: String,
     explicit_type_name: Option<&str>,
-    visited_guard: &mut HashSet<(u64, u64)>,
+    visited_guard: &mut DecodeGuard,
 ) {
     if ch_va == 0 || collector.is_full() || collector.seen_chans.contains(&ch_va) {
         return;
@@ -1579,7 +1672,7 @@ fn promote_struct_children(
     struct_addr: u64,
     holder: &str,
     collector: &mut DecodeCollector,
-    visited_guard: &mut HashSet<(u64, u64)>,
+    visited_guard: &mut DecodeGuard,
 ) {
     if struct_ty.kind != KIND_STRUCT || collector.is_full() {
         return;
@@ -1657,8 +1750,17 @@ fn record_decoded_root(
     direct_iface: bool,
     holder: String,
     collector: &mut DecodeCollector,
-    visited_guard: &mut HashSet<(u64, u64)>,
+    visited_guard: &mut DecodeGuard,
 ) {
+    // A type-looking word next to a code pointer or an unaligned byte is not
+    // an allocated mutable Go object. Such pairs also occur in static tables.
+    if target_addr % u64::from(target_ty._align.max(1)) != 0
+        || core
+            .find_mapping(target_addr)
+            .is_none_or(|m| !m.is_readable() || !m.is_writable() || m.is_executable())
+    {
+        return;
+    }
     if collector.is_full() || !collector.can_accept(&target_ty.name) {
         return;
     }
@@ -1779,7 +1881,7 @@ pub fn recover_go_objects(
 
     let mspan_disc = discover_mspan_typed_slots(core, &cat);
     let mut collector = DecodeCollector::new();
-    let mut visited_guard: HashSet<(u64, u64)> = HashSet::new();
+    let mut visited_guard = DecodeGuard::new();
 
     for seed in &mspan_disc.seeds {
         if collector.is_full() {
@@ -2028,7 +2130,12 @@ pub fn recover_go_objects(
         (u8::from(!is_user), u8::from(!is_stack), o.address)
     });
 
+    let http_cri = http::recover_all(core, &cat, &collector.objects, goroutine_stacks);
     GoObjectRecovery {
+        truncated_values: visited_guard.truncated,
+        http_requests: http_cri.requests,
+        http_clients: http_cri.clients,
+        cri_objects: http_cri.cri_objects,
         types: types_summary,
         objects: collector.objects,
         total_catalog_types: cat.types.len(),

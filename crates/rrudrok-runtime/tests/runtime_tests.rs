@@ -1108,3 +1108,16 @@ fn core_scan_decodes_k8s_jwt_and_filters_http_printf_templates() {
         "printf format secret template must be filtered out"
     );
 }
+#[test]
+fn correlation_candidates_accept_arbitrary_request_ids_without_fixture_names() {
+    use rrudrok_runtime::core_scan::extract_correlation_ids;
+    let ids = extract_correlation_ids(
+        "X-Request-ID: checkout-781239\n{\"trace_id\":\"a92bc7\"}\nvalue=PAYMENT_VALUE_48291",
+    );
+    assert_eq!(
+        ids,
+        vec!["checkout-781239", "a92bc7", "PAYMENT_VALUE_48291"]
+    );
+    assert!(extract_correlation_ids("runtime.stack-grow linux-vdso std::vector").is_empty());
+    assert!(extract_correlation_ids("BILLING_SERVICE_PORT_18443_TCP_ADDR=10.0.0.1").is_empty());
+}

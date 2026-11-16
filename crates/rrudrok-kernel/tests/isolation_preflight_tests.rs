@@ -40,7 +40,11 @@ fn missing_isf_field_does_not_read_arbitrary_offset() {
 fn anonymous_isf_uidmap_union_preserves_inline_and_external_layout() {
     use rrudrok_core::isf::{Isf, IsfField, IsfUserType};
     use std::collections::HashMap;
-    let field = |offset, type_info| IsfField { offset, type_info };
+    let field = |offset, type_info| IsfField {
+        offset,
+        type_info,
+        anonymous: false,
+    };
     let user_type = |kind: &str, size, fields| IsfUserType {
         kind: kind.into(),
         size,

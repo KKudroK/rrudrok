@@ -249,14 +249,30 @@ pub fn sha256_prefix_8(text: &str) -> String {
 }
 
 pub fn extract_correlation_ids(text: &str) -> Vec<String> {
-    let re = regex::Regex::new(
-        r"(?:EXPLOIT-REQ-[A-Za-z0-9_-]+|probe-[A-Za-z0-9_-]+|test-[A-Za-z0-9_-]+|order-[A-Za-z0-9_-]+|LAB-CUSTOMER-[A-Za-z0-9_-]+|ATTACKER_[A-Za-z0-9_-]+|K8S_ROOT_[A-Za-z0-9_-]+|cpp-token-[A-Za-z0-9_-]+|Bearer [A-Za-z0-9_.-]{16,})",
-    )
-    .unwrap();
+    // These are matching-text candidates, not proof of a request ID or transmission.
+    static FIELD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static TOKEN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let field = FIELD.get_or_init(|| regex::Regex::new(r#"(?i)(?:\b(?:x[-_])?(?:request|correlation|trace|order)[-_]id)["']?\s*[:=]\s*["']?([A-Za-z0-9_.:-]{4,160})"#).unwrap());
+    let token = TOKEN.get_or_init(|| {
+        regex::Regex::new(r"\b[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)+\b").unwrap()
+    });
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for m in re.find_iter(text) {
-        let s = m.as_str().to_string();
+    let explicit = field
+        .captures_iter(text)
+        .filter_map(|m| m.get(1).map(|v| v.as_str()));
+    let candidates = token
+        .find_iter(text)
+        .filter(|m| {
+            let tail = text[m.end()..].trim_start_matches(['"', '\'']).trim_start();
+            !tail.starts_with(['=', ':'])
+        })
+        .map(|m| m.as_str())
+        .filter(|v| {
+            v.len() >= 12 && v.len() <= 160 && v.bytes().filter(|b| b.is_ascii_digit()).count() >= 4
+        });
+    for value in explicit.chain(candidates) {
+        let s = value.to_string();
         if seen.insert(s.clone()) {
             out.push(s);
             if out.len() >= 12 {
@@ -517,10 +533,7 @@ pub fn scan_elf_core_generic(core: &ElfCore) -> CoreGenericScan {
     .unwrap();
     let http_resp_re =
         BytesRegex::new(r"HTTP/1\.[01] [1-5][0-9]{2} [^\r\n\x00]{2,48}\r?\n").unwrap();
-    let wire_marker_re = BytesRegex::new(
-        r"(?-u)(?:\{[ -~]{12,512}\}|[ -~]*(?:EXPLOIT-REQ-|leaked_token=|STOLEN_CLUSTER_CREDENTIALS)[ -~]{4,320})",
-    )
-    .unwrap();
+    let wire_marker_re = BytesRegex::new(r"(?-u)[ -~]{12,512}").unwrap();
 
     for (base_va, map_path, bytes) in &regions {
         for mat in jwt_re.find_iter(bytes) {
@@ -547,10 +560,7 @@ pub fn scan_elf_core_generic(core: &ElfCore) -> CoreGenericScan {
                 .trim_end_matches(['\r', '\n'])
                 .trim()
                 .to_string();
-            let key_lower = key.to_ascii_lowercase();
-            let is_special = key == "STOLEN_CLUSTER_CREDENTIALS"
-                || key_lower == "leaked_token"
-                || is_secret_key_name(&key);
+            let is_special = is_secret_key_name(&key);
             if !is_special
                 || val.len() < 4
                 || val.contains('%')
@@ -693,10 +703,20 @@ pub fn scan_elf_core_generic(core: &ElfCore) -> CoreGenericScan {
                 }
             }
             let corr = extract_correlation_ids(&s);
-            let has_kv_marker = s.contains("EXPLOIT-REQ-")
-                || s.contains("leaked_token=")
-                || s.contains("STOLEN_CLUSTER_CREDENTIALS")
-                || !corr.is_empty();
+            let is_mountinfo_line = s.contains(" - ")
+                && s.split_whitespace()
+                    .take(3)
+                    .enumerate()
+                    .all(|(idx, tok)| match idx {
+                        0 | 1 => tok.chars().all(|c| c.is_ascii_digit()),
+                        2 => tok.contains(':'),
+                        _ => false,
+                    });
+            if is_mountinfo_line {
+                continue;
+            }
+            let has_kv_marker =
+                !corr.is_empty() && (s.contains('=') || s.contains('|') || s.contains(':'));
             if !has_kv_marker && !raw.starts_with(b"{") {
                 continue;
             }

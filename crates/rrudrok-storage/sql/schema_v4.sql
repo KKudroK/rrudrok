@@ -344,7 +344,9 @@ CREATE TABLE kernel_vmas (
  file_path TEXT,
  inode_address TEXT,
  unlinked INTEGER NOT NULL DEFAULT 0,
- is_anon_exec INTEGER NOT NULL DEFAULT 0
+ is_anon_exec INTEGER NOT NULL DEFAULT 0,
+ file_path_basis TEXT,
+ file_path_error TEXT
 );
 CREATE INDEX idx_kernel_vmas_proc ON kernel_vmas(process_key);
 

@@ -19,6 +19,7 @@ pub struct DcacheFileRecord {
     pub unlinked: i64,
     pub status: String,
     pub extents: Vec<FileExtent>,
+    pub issues: Vec<String>,
 }
 
 pub struct DcacheScanResult {
@@ -147,11 +148,18 @@ pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
                 let mut cached_pages = 0i64;
                 let mut cached_bytes = 0i64;
                 let mut extents = Vec::new();
+                let mut issues = Vec::new();
                 if is_kvaddr(mapping_va) && nrpages > 0 && files.len() < 262_144 {
-                    let walk = xa_helper.walk_mapping(kernel, mapping_va, i_size);
-                    cached_pages = walk.cached_pages;
-                    cached_bytes = walk.cached_bytes;
-                    extents = walk.extents;
+                    match &xa_helper {
+                        Ok(helper) => {
+                            let walk = helper.walk_mapping(kernel, mapping_va, i_size);
+                            cached_pages = walk.cached_pages;
+                            cached_bytes = walk.cached_bytes;
+                            extents = walk.extents;
+                            issues = walk.issues;
+                        }
+                        Err(e) => issues.push(format!("unsupported_page_layout: {e}")),
+                    }
                 }
 
                 let interesting_residual = unlinked == 1
@@ -166,7 +174,14 @@ pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
 
                 if !path.is_empty() && path != "/" {
                     let file_id = (files.len() + 1).to_string();
-                    let status = if !extents.is_empty() {
+                    let status = if !issues.is_empty() {
+                        if extents.is_empty() {
+                            "cache_unavailable"
+                        } else {
+                            "partial_cache"
+                        }
+                        .to_string()
+                    } else if !extents.is_empty() {
                         "cached".to_string()
                     } else if nrpages > 0 {
                         "cached_metadata_only".to_string()
@@ -227,6 +242,7 @@ pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
                         unlinked,
                         status,
                         extents,
+                        issues,
                     });
                 }
 

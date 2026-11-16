@@ -24,6 +24,8 @@ pub struct KernelVmaEntry {
     pub perms: String,
     pub vm_pgoff: u64,
     pub file_path: String,
+    pub file_path_basis: Option<String>,
+    pub file_path_error: Option<String>,
     pub inode_address: Option<String>,
     pub s_magic: Option<u64>,
     pub is_anonymous_exec: bool,
@@ -129,8 +131,8 @@ pub fn walk_mm_vmas(
         .field_offset("vm_area_struct", "vm_file")
         .unwrap_or(88);
 
-    let f_path_dentry_off = kernel.isf.nested_offset("file", "f_path.dentry");
-    let f_path_mnt_off = kernel.isf.nested_offset("file", "f_path.mnt");
+    let path_dentry_off = kernel.isf.field_offset("path", "dentry");
+    let path_mnt_off = kernel.isf.field_offset("path", "mnt");
     let f_inode_off = kernel.isf.field_offset("file", "f_inode");
     let i_nlink_off = kernel.isf.field_offset("inode", "i_nlink");
     let i_sb_off = kernel.isf.field_offset("inode", "i_sb");
@@ -158,19 +160,29 @@ pub fn walk_mm_vmas(
         let perms = format_vma_perms(vm_flags);
 
         let mut file_path = String::new();
+        let mut file_path_basis = None;
+        let mut file_path_error = None;
         let mut inode_address = None;
         let mut s_magic = None;
         let mut unlinked = false;
 
         if is_kvaddr(vm_file) {
-            let dentry_va = f_path_dentry_off
-                .and_then(|o| kernel.layer.read_u64(vm_file + o).ok())
-                .filter(|&v| is_kvaddr(v));
-            let mnt_va = f_path_mnt_off
-                .and_then(|o| kernel.layer.read_u64(vm_file + o).ok())
-                .filter(|&v| is_kvaddr(v));
-            if let Some(dv) = dentry_va {
-                file_path = resolve_dentry_path(kernel, dv, mnt_va);
+            match crate::file_path::mapped_path_address(kernel, vm_file) {
+                Ok((path_va, basis)) => {
+                    file_path_basis = Some(basis.to_string());
+                    let dentry_va = path_dentry_off
+                        .and_then(|o| kernel.layer.read_u64(path_va + o).ok())
+                        .filter(|&v| is_kvaddr(v));
+                    let mnt_va = path_mnt_off
+                        .and_then(|o| kernel.layer.read_u64(path_va + o).ok())
+                        .filter(|&v| is_kvaddr(v));
+                    if let Some(dv) = dentry_va {
+                        file_path = resolve_dentry_path(kernel, dv, mnt_va);
+                    } else {
+                        file_path_error = Some("path_dentry_unavailable".into());
+                    }
+                }
+                Err(e) => file_path_error = Some(e.to_string()),
             }
             if let Some(ino_va) = f_inode_off
                 .and_then(|o| kernel.layer.read_u64(vm_file + o).ok())
@@ -209,6 +221,8 @@ pub fn walk_mm_vmas(
             perms,
             vm_pgoff,
             file_path,
+            file_path_basis,
+            file_path_error,
             inode_address,
             s_magic,
             is_anonymous_exec,

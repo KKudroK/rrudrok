@@ -217,6 +217,14 @@ fn ticks_match(a: Option<i64>, b: i64) -> bool {
 
 /// Write a complete Schema v4 analysis bundle (`analysis.db`, JSONL record packs, binary blobs, and manifests).
 pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSummary> {
+    write_analysis_outputs_with_progress(p, &rrudrok_core::progress::Reporter::default())
+}
+
+pub fn write_analysis_outputs_with_progress(
+    p: &WriteParams<'_>,
+    progress: &rrudrok_core::progress::Reporter,
+) -> Result<SingleNodeWriteSummary> {
+    let stage = progress.start("storage", "input fingerprints / evidence records");
     fs::create_dir_all(p.out_dir)?;
     fs::create_dir_all(p.out_dir.join("details/memory_reads"))?;
     fs::create_dir_all(p.out_dir.join("records"))?;
@@ -733,6 +741,46 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
                 params![node_name, rt_family, pkey],
             )?;
 
+            let go_mod_path = rt.and_then(|r| {
+                r.records.iter().find_map(|rec| {
+                    if matches!(rec.kind.as_str(), "identity" | "go_identification") {
+                        rec.payload
+                            .get("go_module_path")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+            });
+            let go_main_mod = rt.and_then(|r| {
+                r.records.iter().find_map(|rec| {
+                    if matches!(rec.kind.as_str(), "identity" | "go_identification") {
+                        rec.payload
+                            .get("go_main_module")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+            });
+            let stack_argv = rt.and_then(|r| {
+                r.records.iter().find_map(|rec| {
+                    if rec.kind == "native_process_vector" {
+                        rec.payload.get("argv").and_then(|v| v.as_array()).map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect::<Vec<_>>()
+                        })
+                    } else {
+                        None
+                    }
+                })
+            });
+
             // Emit kernel identity observation record including argv/environ/uts_nodename/mm_pgd_phys/mntns_inum
             let krec_id = format!("kernel:proc:{}:identity", pkey);
             let krec_val = json!({
@@ -741,6 +789,12 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
                 "host_tgid": kp.host_tgid,
                 "ppid": kp.ppid,
                 "comm": kp.comm,
+                "parent_comm": kp.parent_comm,
+                "is_shim_exec_child": kp.is_shim_exec_child,
+                "delta_ticks_after_sandbox": kp.delta_ticks_after_sandbox,
+                "host_mounts": kp.host_mounts,
+                "spoofed_comm": kp.spoofed_comm,
+                "exe_unlinked": kp.exe_unlinked,
                 "task_address": kp.task_address,
                 "starttime_ticks": kp.starttime_ticks,
                 "pod_uid": pod_uid,
@@ -755,6 +809,9 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
                 "mm_pgd_phys": kp.mm_pgd_phys.map(norm_hex),
                 "exe_path": kp.exe_path,
                 "argv": kp.argv,
+                "stack_argv": stack_argv,
+                "go_module_path": go_mod_path,
+                "go_main_module": go_main_mod,
                 "environ": kp.environ,
             });
             let (off, len, rsha) = details_pack.append_value(&krec_val)?;
@@ -1006,6 +1063,23 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
                 if !line.trim().is_empty() && entry.1.len() < 4 {
                     entry.1.push(line.clone());
                 }
+            }
+            if !sp.cri_messages.is_empty() && entry.1.len() < 4 {
+                let methods: Vec<&str> = sp
+                    .cri_messages
+                    .iter()
+                    .take(3)
+                    .filter_map(|m| m.method.as_deref().or(m.http2_path.as_deref()))
+                    .collect();
+                entry.1.push(format!(
+                    "CRI({} msg: {})",
+                    sp.cri_messages.len(),
+                    if methods.is_empty() {
+                        "-".to_string()
+                    } else {
+                        methods.join(",")
+                    }
+                ));
             }
             if let Some(ref txt) = sp.text_preview {
                 if !txt.trim().is_empty() && entry.1.len() < 4 {
@@ -1316,6 +1390,7 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
                 "available_bytes": f.cached_bytes,
                 "unlinked": f.unlinked,
                 "status": f.status,
+                "issues": f.issues,
                 "extents": f.extents.iter().map(|e| serde_json::json!({
                     "file_offset": e.file_offset,
                     "phys_addr": norm_hex(e.phys_addr),
@@ -1466,8 +1541,8 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
         let mut stmt_vma = tx.prepare(
             "INSERT INTO kernel_vmas(
                 node_name, process_key, host_pid, start_va, end_va, flags, perms,
-                file_path, inode_address, unlinked, is_anon_exec
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                file_path, inode_address, unlinked, is_anon_exec, file_path_basis, file_path_error
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )?;
         for v in &p.kernel_report.vmas {
             let pkey = if inserted_process_keys.contains(&v.process_key) {
@@ -1491,6 +1566,8 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
                 v.inode_address,
                 if v.is_unlinked_exec { 1i64 } else { 0i64 },
                 if v.is_anonymous_exec { 1i64 } else { 0i64 },
+                v.file_path_basis,
+                v.file_path_error,
             ])?;
         }
     }
@@ -1966,6 +2043,8 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
         }
     }
 
+    stage.finish("complete");
+    let stage = progress.start("storage", "Pod inventory / intra-node relations");
     // 13. Derive Pod Inventory, backfill Pod metadata on live/dead tasks, and detect intra-node relations
     populate_pod_inventory_and_backfill(
         &tx,
@@ -1976,28 +2055,42 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
         &p.kernel_report.network.socket_payloads,
     )?;
     derive_intra_node_relations(&tx, &node_name, cap_started_utc.as_deref())?;
+    stage.finish("complete");
 
     // 14. Container drift, runtime handles, session buffers, secret lineage, and cross-layer semantic chains
+    let stage = progress.start("storage", "container drift / recovered ELF analysis");
     crate::drift::populate_container_drift(
         &tx,
         &node_name,
         p.kernel_report,
+        p.runtime_results,
         &mut details_pack,
         &mut blob_pack,
         &mut record_count,
         &mut inserted_records,
     )?;
+    stage.finish("complete");
+    let stage = progress.start("storage", "sessions / secrets / evidence chains");
     crate::cross_layer::populate_handles_and_sessions(
         &tx,
         &node_name,
         p.runtime_results,
         &target_input_ids,
+        Some(&p.kernel_report.network),
         &mut details_pack,
         &mut record_count,
         &mut inserted_records,
     )?;
     crate::lineage::populate_secret_lineage(&tx, &node_name, p.kernel_report, p.runtime_results)?;
-    crate::cross_layer::populate_cross_layer_chains(&tx, &node_name)?;
+    crate::cross_layer::populate_cross_layer_chains(
+        &tx,
+        &node_name,
+        &p.kernel_report.processes,
+        Some(&p.kernel_report.network),
+        &p.kernel_report.fds,
+    )?;
+    stage.finish("complete");
+    let stage = progress.start("storage", "flush records / commit database");
 
     let control_summary = crate::control_socket::persist_control_trace(
         &tx,
@@ -2075,19 +2168,36 @@ pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSumm
         "INSERT OR REPLACE INTO storage_state(key, value) VALUES ('catalog_complete', '1')",
         [],
     )?;
+    let cri_wire_count: usize = p
+        .kernel_report
+        .network
+        .socket_payloads
+        .iter()
+        .map(|sp| sp.cri_messages.len())
+        .sum();
+    let cri_heap_count: usize = p
+        .runtime_results
+        .iter()
+        .flat_map(|r| r.records.iter())
+        .filter(|rec| rec.kind == "go_cri_object")
+        .count();
+    let cri_obs_count = cri_wire_count + cri_heap_count;
     tx.execute(
         "INSERT OR REPLACE INTO storage_state(key, value) VALUES ('cri_index', ?1)",
         [serde_json::to_string(&json!({
             "version": 1,
-            "available": false,
+            "available": cri_obs_count > 0,
             "partial": false,
             "scope": "saved_network_evidence",
-            "observation_count": 0
+            "observation_count": cri_obs_count,
+            "wire_message_count": cri_wire_count,
+            "heap_object_count": cri_heap_count,
         }))?],
     )?;
 
     tx.commit()?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
+    stage.finish("complete");
 
     Ok(SingleNodeWriteSummary {
         out_dir: p.out_dir.to_path_buf(),
@@ -2151,6 +2261,18 @@ fn build_kernel_summary_json(
         "vfs_residual_count": report.slab.vfs_residuals.len(),
         "tty_buffer_count": report.tty_buffers.len(),
         "carved_artifact_count": report.carved_artifacts.len(),
+        "cri_wire_message_count": report
+            .network
+            .socket_payloads
+            .iter()
+            .map(|sp| sp.cri_messages.len())
+            .sum::<usize>(),
+        "shim_exec_child_count": report.processes.iter().filter(|p| p.is_shim_exec_child).count(),
+        "host_mount_exposure_count": report
+            .processes
+            .iter()
+            .map(|p| p.host_mounts.len())
+            .sum::<usize>(),
         "thread_activities": thread_activities,
     })
 }

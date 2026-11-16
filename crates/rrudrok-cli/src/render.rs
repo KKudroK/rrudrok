@@ -1,4 +1,4 @@
-//! Neutral Unicode-aware terminal rendering for `show`, `inspect`, `analyze`, and `read-memory`.
+//! Neutral Unicode-aware terminal rendering for `show`, `analyze`, and `read-memory`.
 
 macro_rules! println {
     () => { crate::terminal::line(format_args!("")) };
@@ -6,12 +6,12 @@ macro_rules! println {
 }
 
 use rrudrok_core::elf_image::safe_text;
+use rrudrok_storage::diff::DiffView;
 use rrudrok_storage::reader::{
-    ArtifactsView, BetweenView, CaseProcessEntry, ChainView, CodeUnitView, DcacheFileView,
-    DiagnosticView, DriftFileView, FdView, FindView, GoroutinesView, MemoryReadArtifactView,
-    NetView, NodeView, PodCaseView, PodDetailView, PodView, PrintkView, ProcessDetailView,
-    ProcessView, RuntimeObjectView, SecretLineageView, SessionBufferView, SlabDecayEntry, SlabView,
-    SummaryView, ThreadsView, TimelineEntry, VfsView,
+    BetweenView, CaseProcessEntry, ChainView, CodeUnitView, DcacheFileView, DiagnosticView,
+    DriftFileView, FdView, FindView, GoroutinesView, NetView, NodeView, PodCaseView, PodDetailView,
+    PodView, PrintkView, ProcessDetailView, ProcessView, RuntimeObjectView, SecretLineageView,
+    SessionBufferView, SlabDecayEntry, SlabView, SummaryView, ThreadsView, TimelineEntry, VfsView,
 };
 use rrudrok_storage::{ClusterWriteSummary, SaveFileResult, SingleNodeWriteSummary};
 use serde_json::Value;
@@ -26,6 +26,9 @@ pub struct Colorizer {
 }
 
 impl Colorizer {
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
     pub fn new(mode: &str) -> Self {
         use std::io::IsTerminal;
         let enabled = match mode {
@@ -200,6 +203,26 @@ pub fn print_table(headers: &[&str], rows: &[Vec<String>], col: &Colorizer) {
         println!("0 rows");
         return;
     }
+    let styled: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(i, value)| {
+                    if headers.get(i).is_some_and(|h| {
+                        ["DATA", "VALUE", "PREVIEW", "MESSAGE", "CONTENT", "TEXT"]
+                            .iter()
+                            .any(|key| h.contains(key))
+                    }) {
+                        col.cyan(&crate::terminal::display_safe(value))
+                    } else {
+                        value.clone()
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let rows = styled.as_slice();
     let available = crate::terminal::width();
     let mut widths: Vec<usize> = headers.iter().map(|h| visible_width(h)).collect();
     for row in rows {
@@ -227,9 +250,7 @@ pub fn print_table(headers: &[&str], rows: &[Vec<String>], col: &Colorizer) {
             .unwrap_or(0)
             .min(20);
         for (index, row) in rows.iter().enumerate() {
-            if index > 0 {
-                println!();
-            }
+            evidence_divider(&format!("Record {} / {}", index + 1, rows.len()), col);
             for (i, value) in row.iter().enumerate().take(headers.len()) {
                 println!(
                     "{}  {}",
@@ -335,7 +356,7 @@ pub fn render_cluster_analyze(res: &ClusterWriteSummary, elapsed_ms: u128, col: 
     println!("  elapsed_ms  : {elapsed_ms}");
 }
 
-pub fn render_summary(v: &SummaryView, col: &Colorizer) {
+pub fn render_summary(v: &SummaryView, diags: &[DiagnosticView], col: &Colorizer) {
     if !col.detail {
         let c = &v.counts;
         println!(
@@ -346,39 +367,38 @@ pub fn render_summary(v: &SummaryView, col: &Colorizer) {
             c.pods
         );
         println!();
-        let rows = vec![
-            vec![
-                "Processes".into(),
-                c.processes.to_string(),
-                "Sockets".into(),
-                c.sockets.to_string(),
-            ],
-            vec![
-                "Chains".into(),
-                c.cross_layer_chains.to_string(),
-                "Sessions".into(),
-                c.session_buffers.to_string(),
-            ],
-            vec![
-                "Secrets".into(),
-                c.secrets.to_string(),
-                "Drift files".into(),
-                c.drift_files.to_string(),
-            ],
-            vec![
-                "Code units".into(),
-                c.code_units.to_string(),
-                "Objects".into(),
-                c.runtime_objects.to_string(),
-            ],
-            vec![
-                "Diagnostics".into(),
-                c.diagnostics.to_string(),
-                "Inputs".into(),
-                c.inputs.to_string(),
-            ],
-        ];
-        print_table(&["EVIDENCE", "COUNT", "EVIDENCE", "COUNT"], &rows, col);
+        let rows: Vec<Vec<String>> = [
+            ("Processes with Core", c.core_processes),
+            ("Processes from kernel only", c.kernel_only_processes),
+            ("Processes total", c.processes),
+            ("Sockets", c.sockets),
+            ("Evidence chains", c.cross_layer_chains),
+            ("Session buffers", c.session_buffers),
+            ("Go HTTP requests", c.runtime_requests),
+            ("Secrets", c.secrets),
+            ("File / executable memory findings", c.drift_files),
+            ("Code units", c.code_units),
+            ("Runtime objects", c.runtime_objects),
+        ]
+        .into_iter()
+        .map(|(name, count)| vec![name.into(), count.to_string()])
+        .collect();
+        print_table(&["EVIDENCE", "COUNT"], &rows, col);
+        println!(
+            "{}",
+            col.dim(
+                "Core = collected process memory. Kernel only = found in kernel memory, no Core input."
+            )
+        );
+        if v.overall_status.eq_ignore_ascii_case("partial") && !diags.is_empty() {
+            println!(
+                "{}",
+                col.dim(&format!(
+                    "partial: {} boundary notes recorded (pass --detail to view)",
+                    diags.len()
+                ))
+            );
+        }
         return;
     }
     println!("{}", col.bold("Analysis Summary"));
@@ -462,6 +482,10 @@ pub fn render_summary(v: &SummaryView, col: &Colorizer) {
             })
             .collect();
         print_table(&["ENGINE", "STATUS", "ERRORS", "WARNINGS"], &erows, col);
+    }
+    if !diags.is_empty() {
+        println!("\n[Boundary & Partial Notes]");
+        render_diagnostics(diags, col);
     }
 }
 
@@ -681,7 +705,21 @@ pub fn render_between(v: &BetweenView, col: &Colorizer) {
         println!("NO_CROSS_LINK nodes: {}", v.no_cross_link_nodes.join(", "));
     }
     if !v.no_cross_link_pods.is_empty() {
-        println!("NO_CROSS_LINK pods : {}", v.no_cross_link_pods.join(", "));
+        if col.detail {
+            println!(
+                "Unlinked pods ({}): {}",
+                v.no_cross_link_pods.len(),
+                v.no_cross_link_pods.join(", ")
+            );
+        } else {
+            println!(
+                "{}",
+                col.dim(&format!(
+                    "Unlinked pods: {} (--detail to list)",
+                    v.no_cross_link_pods.len()
+                ))
+            );
+        }
     }
 }
 
@@ -745,6 +783,296 @@ pub fn render_cases(cases: &[PodCaseView], sections: &[String], col: &Colorizer)
         }
         render_pod_case(c, sections, col);
     }
+}
+
+fn decode_tty_safe_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 5 < chars.len() && chars[i + 1] == 'u' {
+            let hex_str: String = chars[i + 2..i + 6].iter().collect();
+            if let Ok(code) = u32::from_str_radix(&hex_str, 16) {
+                if let Some(ch) = char::from_u32(code) {
+                    out.push(ch);
+                    i += 6;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn is_allowed_sgr_param(params: &str) -> bool {
+    if params.is_empty() {
+        return true;
+    }
+    let parts: Vec<&str> = params.split(';').collect();
+    let mut idx = 0;
+    while idx < parts.len() {
+        let Ok(n) = parts[idx].parse::<u16>() else {
+            return false;
+        };
+        match n {
+            0..=9 | 21..=29 | 30..=37 | 39 | 40..=47 | 49 | 90..=97 | 100..=107 => idx += 1,
+            38 | 48 => {
+                if idx + 2 < parts.len()
+                    && parts[idx + 1] == "5"
+                    && parts[idx + 2].parse::<u8>().is_ok()
+                {
+                    idx += 3;
+                } else if idx + 4 < parts.len()
+                    && parts[idx + 1] == "2"
+                    && parts[idx + 2].parse::<u8>().is_ok()
+                    && parts[idx + 3].parse::<u8>().is_ok()
+                    && parts[idx + 4].parse::<u8>().is_ok()
+                {
+                    idx += 5;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[derive(Clone)]
+struct TtyCell {
+    ch: char,
+    sgr: String,
+}
+
+impl Default for TtyCell {
+    fn default() -> Self {
+        Self {
+            ch: ' ',
+            sgr: String::new(),
+        }
+    }
+}
+
+fn emulate_virtual_tty_lines(
+    raw_stream: &str,
+    max_cols: usize,
+    color_enabled: bool,
+) -> Vec<String> {
+    let decoded = decode_tty_safe_escapes(raw_stream);
+    let bytes: Vec<char> = decoded.chars().collect();
+    let cols = max_cols.clamp(40, 120);
+    let mut grid: Vec<Vec<TtyCell>> = vec![vec![TtyCell::default(); cols]];
+    let mut row: usize = 0;
+    let mut col: usize = 0;
+    let mut active_sgr = String::new();
+
+    let ensure_row = |g: &mut Vec<Vec<TtyCell>>, r: usize| {
+        while g.len() <= r {
+            g.push(vec![TtyCell::default(); cols]);
+        }
+    };
+
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        match ch {
+            '\x1b' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == '[' {
+                    // CSI sequence
+                    let mut j = i + 2;
+                    while j < bytes.len() && !('@'..='~').contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    if j < bytes.len() {
+                        let cmd = bytes[j];
+                        let params: String = bytes[i + 2..j].iter().collect();
+                        let p1 = params
+                            .split(';')
+                            .next()
+                            .and_then(|s| s.parse::<usize>().ok());
+                        match cmd {
+                            'm' => {
+                                if params.is_empty() || params == "0" {
+                                    active_sgr.clear();
+                                } else if is_allowed_sgr_param(&params) {
+                                    active_sgr = params;
+                                }
+                            }
+                            'A' => row = row.saturating_sub(p1.unwrap_or(1).max(1)),
+                            'B' => {
+                                row = (row + p1.unwrap_or(1).max(1)).min(64);
+                                ensure_row(&mut grid, row);
+                            }
+                            'C' => col = (col + p1.unwrap_or(1).max(1)).min(cols - 1),
+                            'D' => col = col.saturating_sub(p1.unwrap_or(1).max(1)),
+                            'G' => col = p1.unwrap_or(1).saturating_sub(1).min(cols - 1),
+                            'H' | 'f' => {
+                                let mut it =
+                                    params.split(';').filter_map(|s| s.parse::<usize>().ok());
+                                let r = it.next().unwrap_or(1).saturating_sub(1).min(64);
+                                let c = it.next().unwrap_or(1).saturating_sub(1).min(cols - 1);
+                                row = r;
+                                col = c;
+                                ensure_row(&mut grid, row);
+                            }
+                            'J' => {
+                                if p1.unwrap_or(0) == 2 {
+                                    grid = vec![vec![TtyCell::default(); cols]];
+                                    row = 0;
+                                    col = 0;
+                                } else {
+                                    ensure_row(&mut grid, row);
+                                    for cell in &mut grid[row][col..cols] {
+                                        *cell = TtyCell::default();
+                                    }
+                                    grid.truncate(row + 1);
+                                }
+                            }
+                            'K' => {
+                                ensure_row(&mut grid, row);
+                                match p1.unwrap_or(0) {
+                                    2 => {
+                                        for cell in &mut grid[row][0..cols] {
+                                            *cell = TtyCell::default();
+                                        }
+                                    }
+                                    1 => {
+                                        for cell in &mut grid[row][0..=col.min(cols - 1)] {
+                                            *cell = TtyCell::default();
+                                        }
+                                    }
+                                    _ => {
+                                        for cell in &mut grid[row][col..cols] {
+                                            *cell = TtyCell::default();
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                } else if i + 1 < bytes.len() && matches!(bytes[i + 1], ']' | 'P' | '^' | '_') {
+                    // OSC / DCS / PM / APC: consume until BEL or ST (ESC \)
+                    let mut j = i + 2;
+                    while j < bytes.len() {
+                        if bytes[j] == '\x07' {
+                            j += 1;
+                            break;
+                        }
+                        if bytes[j] == '\x1b' && j + 1 < bytes.len() && bytes[j + 1] == '\\' {
+                            j += 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+                i += 1;
+            }
+            '\r' => {
+                col = 0;
+                i += 1;
+            }
+            '\n' => {
+                row += 1;
+                col = 0;
+                ensure_row(&mut grid, row);
+                i += 1;
+            }
+            '\t' => {
+                col = ((col / 8) + 1) * 8;
+                if col >= cols {
+                    row += 1;
+                    col = 0;
+                    ensure_row(&mut grid, row);
+                }
+                i += 1;
+            }
+            '\x08' | '\x7f' => {
+                if col > 0 {
+                    col -= 1;
+                    ensure_row(&mut grid, row);
+                    grid[row][col] = TtyCell::default();
+                }
+                i += 1;
+            }
+            c if (c as u32) < 0x20 || ((0x80..=0x9f).contains(&(c as u32))) => {
+                i += 1;
+            }
+            c => {
+                if col >= cols {
+                    row += 1;
+                    col = 0;
+                }
+                ensure_row(&mut grid, row);
+                grid[row][col] = TtyCell {
+                    ch: c,
+                    sgr: active_sgr.clone(),
+                };
+                col += 1;
+                i += 1;
+            }
+        }
+    }
+
+    // Trim trailing empty rows while keeping at least 1 row
+    while grid.len() > 1
+        && grid
+            .last()
+            .is_some_and(|r| r.iter().all(|cell| cell.ch == ' ' && cell.sgr.is_empty()))
+    {
+        grid.pop();
+    }
+
+    grid.into_iter()
+        .map(|cells| {
+            let last_non_blank = cells
+                .iter()
+                .rposition(|c| c.ch != ' ' || !c.sgr.is_empty())
+                .map(|p| p + 1)
+                .unwrap_or(0);
+            let mut line = String::new();
+            let mut cur_sgr = String::new();
+            for cell in cells.into_iter().take(last_non_blank) {
+                if color_enabled && cell.sgr != cur_sgr {
+                    if cell.sgr.is_empty() {
+                        line.push_str("\x1b[0m");
+                    } else {
+                        line.push_str(&format!("\x1b[{}m", cell.sgr));
+                    }
+                    cur_sgr = cell.sgr;
+                }
+                line.push(cell.ch);
+            }
+            if color_enabled && !cur_sgr.is_empty() {
+                line.push_str("\x1b[0m");
+            }
+            line
+        })
+        .collect()
+}
+
+fn render_virtual_tty_screen(title: &str, stream: &str, col: &Colorizer) {
+    let term_w = crate::terminal::width().clamp(52, 100);
+    let inner_w = term_w.saturating_sub(6);
+    let lines = emulate_virtual_tty_lines(stream, inner_w, col.enabled());
+    if lines.iter().all(|l| l.trim().is_empty()) {
+        return;
+    }
+    let header_label = format!("─ {title} ");
+    let fill_len = inner_w.saturating_sub(UnicodeWidthStr::width(header_label.as_str()));
+    println!("  ┌{header_label}{}──┐", "─".repeat(fill_len));
+    for line in &lines {
+        let padded = pad_display(line, inner_w);
+        println!("  │ {padded} │");
+    }
+    println!("  └{}┘", "─".repeat(inner_w + 2));
 }
 
 pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
@@ -903,33 +1231,74 @@ pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
         } else {
             for tty in &v.tty_buffers {
                 println!(
-                    "  TTY {} ({}) driver={} pgrp={:?} sid={:?} bytes={} src={}",
+                    "  TTY {} ({}) driver={} pgrp={} sid={} bytes={} src={}",
                     col.bold(&tty.tty_name),
                     tty.tty_address,
                     tty.driver_name.as_deref().unwrap_or("-"),
-                    tty.pgrp_pid,
-                    tty.session_pid,
+                    tty.pgrp_pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    tty.session_pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "-".into()),
                     tty.recovered_bytes,
                     tty.source
                 );
-                if let Some(ref s) = tty.read_buf_utf8 {
-                    if !s.is_empty() {
-                        println!("    read_buf    : {}", col.green(s));
-                    }
-                }
+                let mut combined = String::new();
                 if let Some(ref s) = tty.echo_buf_utf8 {
                     if !s.is_empty() {
-                        println!("    echo_buf    : {s}");
+                        combined.push_str(s);
                     }
                 }
                 if let Some(ref s) = tty.flip_active_utf8 {
                     if !s.is_empty() {
-                        println!("    flip_active : {}", col.yellow(s));
+                        if !combined.is_empty() && !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        combined.push_str(s);
                     }
                 }
-                if let Some(ref s) = tty.flip_free_residual_utf8 {
-                    if !s.is_empty() {
-                        println!("    flip_free   : {}", col.magenta(s));
+                if combined.is_empty() {
+                    if let Some(ref s) = tty.read_buf_utf8 {
+                        if !s.is_empty() {
+                            combined.push_str(s);
+                        }
+                    }
+                }
+                if combined.is_empty() {
+                    if let Some(ref s) = tty.flip_free_residual_utf8 {
+                        if !s.is_empty() {
+                            combined.push_str(s);
+                        }
+                    }
+                }
+                if !combined.is_empty() {
+                    render_virtual_tty_screen(
+                        &format!("TTY {} (reconstructed)", tty.tty_name),
+                        &combined,
+                        col,
+                    );
+                }
+                if col.detail {
+                    if let Some(ref s) = tty.read_buf_utf8 {
+                        if !s.is_empty() {
+                            println!("    read_buf    : {}", col.green(s));
+                        }
+                    }
+                    if let Some(ref s) = tty.echo_buf_utf8 {
+                        if !s.is_empty() {
+                            println!("    echo_buf    : {s}");
+                        }
+                    }
+                    if let Some(ref s) = tty.flip_active_utf8 {
+                        if !s.is_empty() {
+                            println!("    flip_active : {}", col.yellow(s));
+                        }
+                    }
+                    if let Some(ref s) = tty.flip_free_residual_utf8 {
+                        if !s.is_empty() {
+                            println!("    flip_free   : {}", col.magenta(s));
+                        }
                     }
                 }
             }
@@ -1475,7 +1844,12 @@ pub fn render_processes(procs: &[ProcessView], tree: bool, col: &Colorizer) {
                     .or(p.pod_uid.as_deref())
                     .map(|n| format!(" pod={n}"))
                     .unwrap_or_default();
-                println!("{indent}{} {}{}{}", p.host_pid, p.comm, rt, pod);
+                let source = if p.target_id.is_some() {
+                    "CORE"
+                } else {
+                    "KERNEL ONLY"
+                };
+                println!("{indent}{} {}{}{} [{source}]", p.host_pid, p.comm, rt, pod);
                 if let Some(ch) = children.get(&p.host_pid) {
                     for c in ch {
                         walk(c, depth + 1, children);
@@ -1489,42 +1863,54 @@ pub fn render_processes(procs: &[ProcessView], tree: bool, col: &Colorizer) {
         return;
     }
 
-    let rows: Vec<Vec<String>> = procs
-        .iter()
-        .map(|p| {
-            vec![
-                p.node_name.clone(),
-                p.host_pid.to_string(),
-                p.ppid
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "-".to_string()),
-                truncate_display(&p.comm, 24),
-                p.pod_name
-                    .clone()
-                    .or_else(|| p.pod_uid.clone())
-                    .unwrap_or_else(|| "-".to_string()),
-                p.match_status.clone(),
-                p.runtime_family.clone().unwrap_or_else(|| "-".to_string()),
-                p.runtime_version.clone().unwrap_or_else(|| "-".to_string()),
-                p.target_id.clone().unwrap_or_else(|| "-".to_string()),
-            ]
-        })
-        .collect();
-    print_table(
-        &[
-            "NODE",
-            "PID",
-            "PPID",
-            "COMM",
-            "POD",
-            "MATCH",
-            "RUNTIME",
-            "VERSION",
-            "TARGET_ID",
-        ],
-        &rows,
-        col,
-    );
+    for has_core in [true, false] {
+        let selected: Vec<_> = procs
+            .iter()
+            .filter(|p| p.target_id.is_some() == has_core)
+            .collect();
+        if selected.is_empty() {
+            continue;
+        }
+        evidence_divider(
+            &format!(
+                "{} ({} shown)",
+                if has_core {
+                    "Core analysis targets"
+                } else {
+                    "Kernel observations without Core"
+                },
+                selected.len()
+            ),
+            col,
+        );
+        let rows: Vec<Vec<String>> = selected
+            .iter()
+            .map(|p| {
+                vec![
+                    p.node_name.clone(),
+                    p.host_pid.to_string(),
+                    p.ppid
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    truncate_display(&p.comm, 24),
+                    p.pod_name
+                        .clone()
+                        .or_else(|| p.pod_uid.clone())
+                        .unwrap_or_else(|| "-".to_string()),
+                    p.match_status.clone(),
+                    p.runtime_family.clone().unwrap_or_else(|| "-".to_string()),
+                    p.runtime_version.clone().unwrap_or_else(|| "-".to_string()),
+                ]
+            })
+            .collect();
+        print_table(
+            &[
+                "NODE", "PID", "PPID", "COMM", "POD", "MATCH", "RUNTIME", "VERSION",
+            ],
+            &rows,
+            col,
+        );
+    }
 }
 
 pub fn render_process_detail(v: &ProcessDetailView, col: &Colorizer) {
@@ -1554,8 +1940,36 @@ pub fn render_process_detail(v: &ProcessDetailView, col: &Colorizer) {
         v.process.runtime_version.as_deref().unwrap_or("")
     );
     if let Some(ref id) = v.identity_record {
+        if let Some(pcomm) = id.get("parent_comm").and_then(|x| x.as_str()) {
+            let shim = id
+                .get("is_shim_exec_child")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let delta = id.get("delta_ticks_after_sandbox").and_then(|x| x.as_u64());
+            println!(
+                "  parent_comm : {}  shim_exec_child={}  delta_ticks_after_sandbox={}",
+                safe_text(pcomm),
+                shim,
+                delta
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            );
+        }
         if let Some(exe) = id.get("exe_path").and_then(|x| x.as_str()) {
-            println!("  exe_path    : {}", safe_text(exe));
+            let unlinked = id
+                .get("exe_unlinked")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let spoof = id
+                .get("spoofed_comm")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            println!(
+                "  exe_path    : {}{}{}",
+                safe_text(exe),
+                if unlinked { " (unlinked)" } else { "" },
+                if spoof { " [COMM_EXE_DIVERGENCE]" } else { "" }
+            );
         }
         if let Some(argv) = id.get("argv").and_then(|x| x.as_array()) {
             let joined: Vec<String> = argv
@@ -1565,6 +1979,78 @@ pub fn render_process_detail(v: &ProcessDetailView, col: &Colorizer) {
                 .collect();
             if !joined.is_empty() {
                 println!("  argv        : {}", joined.join(" "));
+            }
+        }
+        if let Some(sargv) = id.get("stack_argv").and_then(|x| x.as_array()) {
+            let joined: Vec<String> = sargv
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(safe_text)
+                .collect();
+            if !joined.is_empty() {
+                println!("  stack_argv  : {}", joined.join(" "));
+            }
+        }
+        if let Some(gmod) = id.get("go_module_path").and_then(|x| x.as_str()) {
+            let gmain = id
+                .get("go_main_module")
+                .and_then(|x| x.as_str())
+                .unwrap_or("-");
+            println!(
+                "  go_module   : {} (main={})",
+                safe_text(gmod),
+                safe_text(gmain)
+            );
+        }
+        if let Some(mounts) = id.get("host_mounts").and_then(|x| x.as_array()) {
+            let mut notable = Vec::new();
+            let mut hidden_kubelet = 0usize;
+            for m in mounts {
+                let dst = m
+                    .get("mountpoint")
+                    .or_else(|| m.get("mount_point"))
+                    .or_else(|| m.get("destination"))
+                    .or_else(|| m.get("container_path"))
+                    .or_else(|| m.get("path"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("-");
+                let src = m
+                    .get("source_path")
+                    .or_else(|| m.get("source"))
+                    .or_else(|| m.get("root"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("-");
+                let kind = m
+                    .get("exposure_kind")
+                    .or_else(|| m.get("kind"))
+                    .or_else(|| m.get("fs_type"))
+                    .or_else(|| m.get("reason"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("-");
+                if !col.detail && kind == "kubelet_dir" {
+                    hidden_kubelet += 1;
+                    continue;
+                }
+                notable.push((dst, src, kind));
+            }
+            if !notable.is_empty() || hidden_kubelet > 0 {
+                println!(
+                    "  host_mounts ({}{}):",
+                    notable.len(),
+                    if hidden_kubelet > 0 {
+                        format!(" shown, {hidden_kubelet} kubelet_dir hidden; --detail")
+                    } else {
+                        String::new()
+                    }
+                );
+                for (dst, src, kind) in notable {
+                    println!(
+                        "    {} <- {} ({})",
+                        safe_text(dst),
+                        safe_text(src),
+                        safe_text(kind)
+                    );
+                }
             }
         }
         if let Some(env) = id.get("environ").and_then(|x| x.as_array()) {
@@ -1820,7 +2306,7 @@ pub fn render_files(files: &[DcacheFileView], col: &Colorizer) {
 }
 
 pub fn render_save_file(res: &SaveFileResult, col: &Colorizer) {
-    println!("{}", col.cyan("Page-cache file recovery complete"));
+    println!("{}", col.bold("Captured File Content Export"));
     println!("  file_id         : {}", res.file_id);
     println!("  source_path     : {}", safe_text(&res.path));
     println!("  status          : {}", res.status);
@@ -1832,6 +2318,9 @@ pub fn render_save_file(res: &SaveFileResult, col: &Colorizer) {
         println!("  sha256          : {s}");
     }
     println!("  report_path     : {}", res.report_path);
+    println!("  missing_ranges  : {}", res.missing_gaps.len());
+    println!("  output_limit    : {}", res.output_limit_reached);
+    println!("  read_failures   : {}", res.read_failures.len());
     for w in &res.written_files {
         println!("  written         : {w}");
     }
@@ -2107,21 +2596,66 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
     for c in chains.iter().take(limit) {
         let src = format_chain_side(c, false, col.detail);
         let dst = format_chain_side(c, true, col.detail);
-        println!();
+        evidence_divider(&c.chain_kind, col);
         println!(
             "{}  {}  {}",
             col.cyan(&c.chain_kind),
             col.badge(&c.confidence),
             col.dim(&c.scope)
         );
-        let correlated = c.chain_kind == "multi_hop_correlation";
+        let correlated = matches!(
+            c.chain_kind.as_str(),
+            "multi_hop_correlation" | "go_http_request_association"
+        );
         println!("  {}  {src}", if correlated { "AT  " } else { "FROM" });
         if let Some(vip) = c.service_vip.as_deref() {
             println!("  VIA   {}", col.yellow(vip));
         }
         println!("  {}  {dst}", if correlated { "AND " } else { "TO  " });
         if !c.correlation_ids.is_empty() {
-            println!("    correlation_ids : {}", c.correlation_ids.join(", "));
+            recovered_text("MATCHING TEXT", &c.correlation_ids.join(", "), col);
+        }
+        if let Some(ref b) = c.basis {
+            let mut basis_parts = Vec::new();
+            if let Some(cs) = b.get("caller_scope").and_then(Value::as_str) {
+                basis_parts.push(format!("caller_scope={cs}"));
+            }
+            if let Some(m) = b.get("cri_method").and_then(Value::as_str) {
+                basis_parts.push(format!("cri_method={m}"));
+            }
+            if let Some(ew) = b.get("exit_code_wire_present").and_then(Value::as_bool) {
+                basis_parts.push(format!("exit_code_wire_present={ew}"));
+            }
+            if let Some(sni) = b.get("sni").and_then(Value::as_str) {
+                basis_parts.push(format!("sni={}", safe_text(sni)));
+            }
+            if let Some(cipher) = b.get("cipher_suite").and_then(Value::as_str) {
+                basis_parts.push(format!("cipher={}", safe_text(cipher)));
+            }
+            if let Some(snat) = b.get("snat_reply_dst").and_then(Value::as_str) {
+                basis_parts.push(format!("snat_reply_dst={}", safe_text(snat)));
+            }
+            if !basis_parts.is_empty() {
+                println!("    basis           : {}", basis_parts.join("  "));
+            }
+            if col.detail {
+                if let Some(cv) = b.get("command_verification").and_then(Value::as_object) {
+                    let parts: Vec<String> = cv
+                        .iter()
+                        .map(|(k, v)| {
+                            let state = if v == "unobserved" {
+                                "unobserved".to_string()
+                            } else {
+                                truncate_display(&safe_text(&v.to_string()), 64)
+                            };
+                            format!("{k}={state}")
+                        })
+                        .collect();
+                    if !parts.is_empty() {
+                        println!("    cmd_verify      : {}", parts.join(" | "));
+                    }
+                }
+            }
         }
         if col.detail && !c.data_artifacts.is_empty() {
             println!(
@@ -2130,7 +2664,7 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
             );
         }
         if let Some(ps) = c.payload_summary.as_ref().filter(|_| col.detail) {
-            println!("    payload_summary : {}", truncate_display(ps, 140));
+            recovered_text("PAYLOAD", ps, col);
         }
     }
     if chains.len() > limit {
@@ -2158,7 +2692,11 @@ pub fn render_chains(chains: &[ChainView], col: &Colorizer) {
 }
 
 fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colorizer) {
-    for s in secrets.iter().take(limit) {
+    for (idx, s) in secrets.iter().take(limit).enumerate() {
+        evidence_divider(
+            &format!("Secret {} / {}", idx + 1, secrets.len().min(limit)),
+            col,
+        );
         let mut flags = Vec::new();
         if s.cross_pod_spread {
             flags.push(col.yellow("CROSS_POD_SPREAD"));
@@ -2166,53 +2704,125 @@ fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colori
         if s.cross_node_spread {
             flags.push(col.red("CROSS_NODE_SPREAD"));
         }
+        let holder_mismatch = s
+            .basis
+            .as_ref()
+            .and_then(|b| b.get("holder_mismatch"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || s.basis
+                .as_ref()
+                .and_then(|b| b.get("anomaly_code"))
+                .and_then(Value::as_str)
+                == Some("TOKEN_POD_UID_MISMATCH");
+        if holder_mismatch {
+            flags.push(col.red("TOKEN_POD_UID_MISMATCH"));
+        }
         let flag_str = if flags.is_empty() {
             col.green("LOCAL")
         } else {
             flags.join(" ")
         };
+        let origin_pod = s
+            .origin_pod_name
+            .as_deref()
+            .or(s.origin_pod_uid.as_deref())
+            .unwrap_or("-");
         println!(
-            "  [{} | sha256:{} | sightings={}] {}  origin={}/{}  {}",
+            "  [{}] {}  ({} sightings)  {}",
             col.cyan(&s.secret_kind),
-            s.sha256_prefix,
-            s.sighting_count,
             col.bold(&s.key_or_label),
-            s.origin_node.as_deref().unwrap_or("-"),
-            s.origin_pod_name
-                .as_deref()
-                .or(s.origin_pod_uid.as_deref())
-                .unwrap_or("-"),
+            s.sighting_count,
             flag_str,
         );
+        println!(
+            "    Expected Owner   : {}/{}",
+            s.origin_node.as_deref().unwrap_or("-"),
+            origin_pod
+        );
+        if let Some(holders) = s
+            .basis
+            .as_ref()
+            .and_then(|b| b.get("mismatched_holder_pods"))
+            .and_then(Value::as_array)
+        {
+            let resolved: Vec<String> = holders
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|uid| {
+                    if let Some(sg) = s
+                        .sightings
+                        .iter()
+                        .find(|sg| sg.pod_uid.as_deref() == Some(uid))
+                    {
+                        let pname = sg.pod_name.as_deref().unwrap_or(uid);
+                        match sg.host_pid {
+                            Some(pid) => format!("{pname} (pid={pid})"),
+                            None => pname.to_string(),
+                        }
+                    } else {
+                        safe_text(uid)
+                    }
+                })
+                .collect();
+            if !resolved.is_empty() {
+                println!("    Mismatched Holder: {}", col.red(&resolved.join(", ")));
+            }
+        }
         if let (Some(ns), Some(sa)) = (s.jwt_namespace.as_deref(), s.jwt_service_account.as_deref())
         {
+            let exp_str = s
+                .jwt_exp
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string());
             println!(
-                "    jwt_claims      : sa={ns}/{sa}  pod={}  exp={:?}  iss={}",
+                "    JWT Claims       : sa={ns}/{sa}  pod={}  exp={exp_str}  iss={}",
                 s.jwt_pod_name.as_deref().unwrap_or("-"),
-                s.jwt_exp,
                 s.jwt_issuer.as_deref().unwrap_or("-"),
             );
         }
-        if let Some(ref raw) = s.raw_value {
-            println!("    raw_value       : {raw}");
+        if !s.sightings.is_empty() {
+            println!();
+            let srows: Vec<Vec<String>> = s
+                .sightings
+                .iter()
+                .map(|sg| {
+                    let role = if sg.is_origin_pod {
+                        "ORIGIN"
+                    } else if holder_mismatch {
+                        "MISMATCH"
+                    } else {
+                        "PEER_COPY"
+                    };
+                    vec![
+                        role.to_string(),
+                        sg.node_name.clone(),
+                        sg.pod_name
+                            .as_deref()
+                            .or(sg.pod_uid.as_deref())
+                            .unwrap_or("-")
+                            .to_string(),
+                        sg.host_pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        sg.comm.as_deref().unwrap_or("-").to_string(),
+                        sg.location_kind.clone(),
+                        sg.address_or_path.as_deref().unwrap_or("-").to_string(),
+                    ]
+                })
+                .collect();
+            print_table(
+                &["ROLE", "NODE", "POD", "PID", "COMM", "LOCATION", "ADDRESS"],
+                &srows,
+                col,
+            );
         }
-        for sg in s.sightings.iter() {
-            let role = if sg.is_origin_pod {
-                col.green("ORIGIN")
-            } else {
-                col.yellow("PEER_COPY")
-            };
-            println!(
-                "    sighting [{role}] node={} pod={} pid={:?} comm={} loc={} addr={}",
-                sg.node_name,
-                sg.pod_name
-                    .as_deref()
-                    .or(sg.pod_uid.as_deref())
-                    .unwrap_or("-"),
-                sg.host_pid,
-                sg.comm.as_deref().unwrap_or("-"),
-                sg.location_kind,
-                sg.address_or_path.as_deref().unwrap_or("-"),
+        if let Some(ref raw) = s.raw_value {
+            println!();
+            recovered_text(
+                &format!("VALUE (raw, sha256:{})", s.sha256_prefix),
+                raw,
+                col,
             );
         }
     }
@@ -2240,8 +2850,29 @@ pub fn render_secrets(secrets: &[SecretLineageView], col: &Colorizer) {
     render_secret_lines(secrets, secrets.len(), col);
 }
 
+fn evidence_divider(label: &str, col: &Colorizer) {
+    println!();
+    println!("{}", col.dim(&"─".repeat(crate::terminal::width().min(96))));
+    println!("{}", col.bold(label));
+}
+
+fn recovered_text(label: &str, value: &str, col: &Colorizer) {
+    println!("  {label}");
+    for line in value.lines() {
+        println!("    {}", col.cyan(&safe_text(line)));
+    }
+}
+
 fn render_session_lines(sessions: &[SessionBufferView], limit: usize, col: &Colorizer) {
-    for s in sessions.iter().take(limit) {
+    for (index, s) in sessions.iter().take(limit).enumerate() {
+        evidence_divider(
+            &format!(
+                "Session buffer {} / {}",
+                index + 1,
+                sessions.len().min(limit)
+            ),
+            col,
+        );
         let ep = format!(
             "{} -> {}",
             s.local_endpoint.as_deref().unwrap_or("-"),
@@ -2253,7 +2884,7 @@ fn render_session_lines(sessions: &[SessionBufferView], limit: usize, col: &Colo
             _ => String::new(),
         };
         println!(
-            "\n{}  {}  {}B  {}/{}  pid={}  {}",
+            "{}  {}  {}B  {}/{}  pid={}  {}",
             col.cyan(&s.protocol),
             s.direction.as_deref().unwrap_or("-"),
             s.byte_length,
@@ -2293,12 +2924,10 @@ fn render_session_lines(sessions: &[SessionBufferView], limit: usize, col: &Colo
             );
         }
         if !s.correlation_ids.is_empty() {
-            println!("  ID    {}", s.correlation_ids.join(", "));
+            recovered_text("MATCHING TEXT", &s.correlation_ids.join(", "), col);
         }
         if let Some(ref prev) = s.preview_utf8 {
-            if col.detail || s.direction.as_deref() != Some("request") {
-                println!("  DATA  {}", truncate_display(prev, 160));
-            }
+            recovered_text("RECOVERED DATA", prev, col);
         }
     }
     if sessions.len() > limit {
@@ -2322,14 +2951,86 @@ pub fn render_sessions(sessions: &[SessionBufferView], col: &Colorizer) {
         col.bold("Plaintext Session Buffers"),
         sessions.len()
     );
+    println!("{}", col.dim("Matching text is a correlation clue. A memory fragment alone does not prove transmission."));
     render_session_lines(sessions, sessions.len(), col);
+}
+
+pub fn render_requests(requests: &[SessionBufferView], col: &Colorizer) {
+    println!(
+        "{} ({} requests)",
+        col.bold("Go HTTP/1 Server Requests"),
+        requests.len()
+    );
+    println!("{}",col.dim("Current-response pointers and endpoint checks identify requests. Matching text is not used."));
+    for r in requests {
+        evidence_divider(
+            &format!(
+                "{}/{}  pid={}",
+                r.node_name,
+                r.pod_name.as_deref().unwrap_or("-"),
+                r.host_pid.map(|p| p.to_string()).unwrap_or_default()
+            ),
+            col,
+        );
+        recovered_text(
+            "REQUEST",
+            &format!(
+                "{} {}",
+                r.method_or_status.as_deref().unwrap_or("-"),
+                r.path_or_uri.as_deref().unwrap_or("-")
+            ),
+            col,
+        );
+        let b = r.basis.as_ref();
+        let get = |key: &str| {
+            b.and_then(|v| v.get(key))
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_str().map(safe_text).unwrap_or_else(|| v.to_string()))
+                .unwrap_or_else(|| "-".into())
+        };
+        println!(
+            "  STATE      {}  socket={}",
+            get("request_state"),
+            get("socket_status")
+        );
+        println!(
+            "  GOROUTINE  {}  request={}  response={}",
+            get("goid"),
+            get("request_address"),
+            get("response_address")
+        );
+        println!(
+            "  SOCKET     fd={}  {} -> {}",
+            r.fd.map(|f| f.to_string())
+                .unwrap_or_else(|| "unresolved".into()),
+            r.local_endpoint.as_deref().unwrap_or("-"),
+            r.remote_endpoint.as_deref().unwrap_or("-")
+        );
+        println!(
+            "  PEER POD   {}  uid={}",
+            r.peer_pod_name.as_deref().unwrap_or("unresolved"),
+            r.peer_pod_uid.as_deref().unwrap_or("-")
+        );
+        if col.detail {
+            for key in [
+                "basis",
+                "goroutine_basis",
+                "stack_references",
+                "kernel_match_basis",
+                "peer_basis",
+            ] {
+                recovered_text(key, &get(key), col);
+            }
+        }
+    }
 }
 
 fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
     if !col.detail {
         for d in items.iter().take(limit) {
+            evidence_divider(&d.drift_id, col);
             println!(
-                "\n{}/{}  {}",
+                "{}/{}  {}",
                 d.node_name,
                 d.pod_name
                     .as_deref()
@@ -2337,23 +3038,46 @@ fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
                     .unwrap_or("-"),
                 col.cyan(&d.path)
             );
+            let meaning = match d.drift_kind.as_str() {
+                "modified_exec_vma" if d.path.starts_with("anon_exec:") => {
+                    "Executable memory with no backing file; modification is not established"
+                }
+                "modified_exec_vma" => "Executable memory differs from its backing evidence",
+                "memfd_fileless" => "Memory-backed executable file (memfd)",
+                "unlinked_artifact" => "Unlinked file still referenced in memory",
+                "writable_container_artifact" => {
+                    "File in a writable container area; creation time is not established"
+                }
+                "host_socket_mount" => {
+                    "Host runtime socket or sensitive host path mounted inside container"
+                }
+                "identity_mismatch" => {
+                    "Process comm, argv, exe path, or Go module identity fields diverge"
+                }
+                _ => "File or executable-memory evidence",
+            };
+            println!("  MEANING  {meaning}");
             println!(
-                "  TYPE  {}  {}",
+                "  TYPE     {}{}",
                 d.drift_kind,
-                if d.unlinked { "unlinked" } else { "" }
+                if d.unlinked { " (unlinked)" } else { "" }
             );
             println!(
-                "  FILE  {}  size={}B  recovered={}B",
-                d.file_id.as_deref().unwrap_or("-"),
+                "  FILE     {}\n  SIZE     {}\n  CONTENT  {}",
+                d.file_id.as_deref().unwrap_or("no cached file ID"),
                 d.size_bytes
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
+                    .map(|v| format!("{v} B"))
+                    .unwrap_or_else(|| "not established".into()),
                 d.recovered_bytes
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into())
+                    .map(|v| if v == 0 {
+                        "0 B recovered".into()
+                    } else {
+                        format!("{v} B captured")
+                    })
+                    .unwrap_or_else(|| "no recovered content recorded".into())
             );
             if let Some(prev) = &d.preview_text {
-                println!("  DATA  {}", safe_text(prev));
+                recovered_text("RECOVERED DATA", prev, col);
             }
         }
         return;
@@ -2418,33 +3142,67 @@ pub fn render_drift(items: &[DriftFileView], col: &Colorizer) {
     }
     println!(
         "{} ({} drift artifacts)",
-        col.bold("Post-Start Container Drift & Kernel ELF Reconstruction"),
+        col.bold("File & Executable Memory Findings (drift)"),
         items.len()
     );
+    println!("{}", col.dim("Observed file and memory state. Change since startup requires a baseline or other evidence."));
     render_drift_lines(items, items.len(), col);
 }
 
 pub fn render_timeline(entries: &[TimelineEntry], col: &Colorizer) {
-    let rows: Vec<Vec<String>> = entries
-        .iter()
-        .map(|e| {
-            vec![
-                e.clock_domain.clone(),
-                e.timestamp_display.clone(),
-                e.node_name.clone(),
-                e.kind.clone(),
-                truncate_display(&e.summary, 68),
-            ]
-        })
-        .collect();
-    print_table(
-        &["CLOCK_DOMAIN", "TIME", "NODE", "KIND", "SUMMARY"],
-        &rows,
-        col,
+    println!("{}", col.bold("Evidence Timeline"));
+    println!(
+        "{}",
+        col.dim("UTC capture times, per-node boot times, and undated remnants are separate.")
     );
+    if entries.is_empty() {
+        println!("0 timeline entries");
+        return;
+    }
+    let mut idx = 0usize;
+    while idx < entries.len() {
+        let node = &entries[idx].node_name;
+        let domain = &entries[idx].clock_domain;
+        let mut end = idx + 1;
+        while end < entries.len()
+            && &entries[end].node_name == node
+            && &entries[end].clock_domain == domain
+        {
+            end += 1;
+        }
+        let slice = &entries[idx..end];
+        evidence_divider(&format!("{node} / {domain} ({} events)", slice.len()), col);
+        if col.detail {
+            let rows: Vec<Vec<String>> = slice
+                .iter()
+                .map(|e| {
+                    vec![
+                        e.timestamp_display.clone(),
+                        e.kind.clone(),
+                        safe_text(&e.summary),
+                        safe_text(&e.time_basis),
+                    ]
+                })
+                .collect();
+            print_table(&["TIME", "EVENT", "EVIDENCE", "TIME_BASIS"], &rows, col);
+        } else {
+            let rows: Vec<Vec<String>> = slice
+                .iter()
+                .map(|e| {
+                    vec![
+                        e.timestamp_display.clone(),
+                        e.kind.clone(),
+                        safe_text(&e.summary),
+                    ]
+                })
+                .collect();
+            print_table(&["TIME", "EVENT", "EVIDENCE"], &rows, col);
+        }
+        idx = end;
+    }
 }
 
-pub fn render_diagnostics(diags: &[DiagnosticView], col: &Colorizer) {
+fn render_diagnostics(diags: &[DiagnosticView], col: &Colorizer) {
     let rows: Vec<Vec<String>> = diags
         .iter()
         .map(|d| {
@@ -2463,57 +3221,6 @@ pub fn render_diagnostics(diags: &[DiagnosticView], col: &Colorizer) {
         &rows,
         col,
     );
-}
-
-pub fn render_artifacts(v: &ArtifactsView, col: &Colorizer) {
-    println!("{}", col.bold("Inputs"));
-    let irows: Vec<Vec<String>> = v
-        .inputs
-        .iter()
-        .map(|i| {
-            vec![
-                i.input_id.clone(),
-                i.input_kind.clone(),
-                i.size_bytes.to_string(),
-                i.capture_status.clone(),
-                truncate_display(&i.file_path, 60),
-            ]
-        })
-        .collect();
-    print_table(
-        &["INPUT_ID", "KIND", "BYTES", "STATUS", "PATH"],
-        &irows,
-        col,
-    );
-    println!();
-    println!("{}", col.bold("Output Artifacts"));
-    let arows: Vec<Vec<String>> = v
-        .artifacts
-        .iter()
-        .map(|a| {
-            vec![
-                a.kind.clone(),
-                a.size_bytes.to_string(),
-                a.path.clone(),
-                a.sha256.chars().take(16).collect::<String>(),
-            ]
-        })
-        .collect();
-    print_table(&["KIND", "BYTES", "PATH", "SHA256_PREFIX"], &arows, col);
-}
-
-pub fn render_memory_reads(list: &[MemoryReadArtifactView], col: &Colorizer) {
-    let rows: Vec<Vec<String>> = list
-        .iter()
-        .map(|m| {
-            vec![
-                m.node_name.clone(),
-                m.size_bytes.to_string(),
-                m.path.clone(),
-            ]
-        })
-        .collect();
-    print_table(&["NODE", "BYTES", "ARTIFACT_PATH"], &rows, col);
 }
 
 pub fn render_find(v: &FindView, col: &Colorizer) {
@@ -2540,6 +3247,201 @@ pub fn render_find(v: &FindView, col: &Colorizer) {
     }
 }
 
+fn diff_side_label(side: &str) -> &str {
+    match side {
+        "left_only" => "- baseline",
+        "right_only" => "+ target",
+        "changed" => "~ changed",
+        other => other,
+    }
+}
+
+fn is_key_runtime_diff_object(g: &rrudrok_storage::diff::GoObjectFieldDiff) -> bool {
+    g.category.is_some()
+        || g.side == "changed"
+        || g.type_name.starts_with("tls.")
+        || g.type_name.starts_with("x509.")
+        || g.type_name.starts_with("gcm.")
+        || g.type_name.starts_with("aes.")
+        || g.type_name.starts_with("net.")
+        || g.type_name.starts_with("http.Serve")
+}
+
+pub fn render_diff(v: &DiffView, col: &Colorizer) {
+    if v.pairs.is_empty() {
+        println!("0 pod diff pairs (mode={})", v.mode);
+        if !v.unmatched_groups.is_empty() {
+            println!("  unmatched_groups: {}", v.unmatched_groups.join(", "));
+        }
+        return;
+    }
+    println!(
+        "{} (mode={}, {} pair(s))",
+        col.bold("Pod Comparison"),
+        v.mode,
+        v.pairs.len()
+    );
+    for pair in &v.pairs {
+        evidence_divider(&format!("Workload: {}", pair.workload_stem), col);
+        println!(
+            "  {} {} (node={}, uid={})",
+            col.dim("[-] BASELINE:"),
+            col.bold(pair.baseline.pod_name.as_deref().unwrap_or("-")),
+            pair.baseline.node_name,
+            pair.baseline.pod_uid,
+        );
+        println!(
+            "  {} {} (node={}, uid={})",
+            col.cyan("[+] TARGET  :"),
+            col.bold(pair.target.pod_name.as_deref().unwrap_or("-")),
+            pair.target.node_name,
+            pair.target.pod_uid,
+        );
+        let key_go_diffs: Vec<&rrudrok_storage::diff::GoObjectFieldDiff> = if col.detail {
+            pair.go_object_diffs.iter().collect()
+        } else {
+            pair.go_object_diffs
+                .iter()
+                .filter(|g| is_key_runtime_diff_object(g))
+                .collect()
+        };
+        let hidden_go_count = pair
+            .go_object_diffs
+            .len()
+            .saturating_sub(key_go_diffs.len());
+        println!(
+            "  Summary     : processes {} | drift {} | network {} | credentials {} | key objects {}",
+            pair.process_diffs.len(),
+            pair.drift_diffs.len(),
+            pair.network_diffs.len(),
+            pair.credential_diffs.len(),
+            key_go_diffs.len(),
+        );
+        if !pair.process_diffs.is_empty() {
+            let rows: Vec<Vec<String>> = pair
+                .process_diffs
+                .iter()
+                .map(|p| {
+                    vec![
+                        diff_side_label(&p.side).to_string(),
+                        p.kind.clone(),
+                        p.host_pid
+                            .map(|x| x.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        safe_text(&p.comm),
+                        safe_text(p.exe_path.as_deref().unwrap_or("-")),
+                        safe_text(p.go_module_path.as_deref().unwrap_or("-")),
+                    ]
+                })
+                .collect();
+            println!("\n  [Process Differences]");
+            print_table(
+                &["SIDE", "KIND", "PID", "COMM", "EXE", "GO_MODULE"],
+                &rows,
+                col,
+            );
+        }
+        if !pair.drift_diffs.is_empty() {
+            let rows: Vec<Vec<String>> = pair
+                .drift_diffs
+                .iter()
+                .map(|d| {
+                    vec![
+                        diff_side_label(&d.side).to_string(),
+                        d.drift_kind.clone(),
+                        safe_text(&d.path),
+                        d.elf_classification.clone().unwrap_or_else(|| "-".into()),
+                    ]
+                })
+                .collect();
+            println!("\n  [Drift Differences]");
+            print_table(&["SIDE", "KIND", "PATH", "ELF_CLASS"], &rows, col);
+        }
+        if !key_go_diffs.is_empty() {
+            let rows: Vec<Vec<String>> = key_go_diffs
+                .iter()
+                .map(|g| {
+                    vec![
+                        diff_side_label(&g.side).to_string(),
+                        g.category.clone().unwrap_or_else(|| "-".into()),
+                        safe_text(&g.type_name),
+                        safe_text(&g.field_path),
+                        safe_text(g.left_value.as_deref().unwrap_or("-")),
+                        safe_text(g.right_value.as_deref().unwrap_or("-")),
+                    ]
+                })
+                .collect();
+            println!("\n  [Key Runtime Object Differences]");
+            print_table(
+                &["SIDE", "CAT", "TYPE", "FIELD", "BASELINE", "TARGET"],
+                &rows,
+                col,
+            );
+            if hidden_go_count > 0 {
+                println!(
+                    "{}",
+                    col.dim(&format!(
+                        "  (+{hidden_go_count} Go stdlib/internal types hidden; pass --detail to show)"
+                    ))
+                );
+            }
+        }
+        if !pair.goroutine_diffs.left_only_funcs.is_empty()
+            || !pair.goroutine_diffs.right_only_funcs.is_empty()
+            || pair.goroutine_diffs.left_count != pair.goroutine_diffs.right_count
+        {
+            println!(
+                "\n  [Goroutine Differences] baseline={} target={}",
+                pair.goroutine_diffs.left_count, pair.goroutine_diffs.right_count
+            );
+            if !pair.goroutine_diffs.left_only_funcs.is_empty() {
+                println!(
+                    "    baseline_only : {}",
+                    pair.goroutine_diffs.left_only_funcs.join(", ")
+                );
+            }
+            if !pair.goroutine_diffs.right_only_funcs.is_empty() {
+                println!(
+                    "    target_only   : {}",
+                    pair.goroutine_diffs.right_only_funcs.join(", ")
+                );
+            }
+        }
+        if !pair.network_diffs.is_empty() {
+            let rows: Vec<Vec<String>> = pair
+                .network_diffs
+                .iter()
+                .map(|n| {
+                    vec![
+                        diff_side_label(&n.side).to_string(),
+                        n.kind.clone(),
+                        safe_text(&n.summary),
+                    ]
+                })
+                .collect();
+            println!("\n  [Network Differences]");
+            print_table(&["SIDE", "KIND", "SUMMARY"], &rows, col);
+        }
+        if !pair.credential_diffs.is_empty() {
+            let rows: Vec<Vec<String>> = pair
+                .credential_diffs
+                .iter()
+                .map(|c| {
+                    vec![
+                        diff_side_label(&c.side).to_string(),
+                        c.secret_kind.clone(),
+                        safe_text(&c.key_or_label),
+                        c.anomaly_code.clone().unwrap_or_else(|| "-".into()),
+                        safe_text(&c.details),
+                    ]
+                })
+                .collect();
+            println!("\n  [Credential Differences]");
+            print_table(&["SIDE", "KIND", "LABEL", "ANOMALY", "DETAILS"], &rows, col);
+        }
+    }
+}
+
 pub fn render_read_memory(res: &ReadMemoryResult, col: &Colorizer) {
     println!(
         "{} {} bytes at {} (space={}, kind={}, sha256={})",
@@ -2551,7 +3453,7 @@ pub fn render_read_memory(res: &ReadMemoryResult, col: &Colorizer) {
         &res.sha256[..16.min(res.sha256.len())]
     );
     for line in &res.hexdump_lines {
-        println!("{line}");
+        println!("{}", col.cyan(line));
     }
 }
 
@@ -2994,5 +3896,18 @@ mod tests {
         assert!(section_enabled(&f, "04", &["tty", "pty"]));
         assert!(!section_enabled(&f, "02", &["slab"]));
         assert!(section_enabled(&[], "08", &["gaps"]));
+    }
+
+    #[test]
+    fn virtual_tty_screen_applies_sgr_backspace_and_blocks_osc_injection() {
+        let stream =
+            "\\u001b]0;EVIL_TITLE\\u0007\\u001b[32mroot@pod\\u001b[0m:# idd\\u0008\r\nuid=0(root)";
+        let plain_lines = emulate_virtual_tty_lines(stream, 60, false);
+        assert_eq!(plain_lines, vec!["root@pod:# id", "uid=0(root)"]);
+
+        let colored_lines = emulate_virtual_tty_lines(stream, 60, true);
+        assert!(colored_lines[0].contains("\x1b[32mroot@pod\x1b[0m"));
+        assert!(!colored_lines[0].contains("EVIL_TITLE"));
+        assert!(!colored_lines[0].contains('\x07'));
     }
 }

@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct KernelSocketRecord {
     pub sock_address: String,
     pub file_address: Option<String>,
@@ -82,7 +82,7 @@ pub struct ConntrackRecord {
     pub translated: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SocketQueuePayloadRecord {
     pub sock_address: String,
     pub direction: String,
@@ -95,6 +95,8 @@ pub struct SocketQueuePayloadRecord {
     pub cri_pod_name: Option<String>,
     pub cri_pod_namespace: Option<String>,
     pub cri_container_id: Option<String>,
+    pub cri_service_hint: Option<String>,
+    pub cri_messages: Vec<crate::cri_wire::CriWireMessage>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,6 +108,7 @@ pub struct KernelArpRecord {
     pub interface: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
 pub struct NetworkScanResult {
     pub sockets: Vec<KernelSocketRecord>,
     pub socket_states: Vec<KernelSocketStateRecord>,
@@ -343,11 +346,19 @@ pub fn scan_network(kernel: &LinuxKernel, fds: &[KernelFdRecord]) -> Result<Netw
                     sk_va,
                     sk_va + rx_off,
                     "receive",
+                    unix_path.as_deref(),
                     &mut socket_payloads,
                 );
             }
             if let Some(tx_off) = tx_head_off {
-                collect_skb_queue(kernel, sk_va, sk_va + tx_off, "write", &mut socket_payloads);
+                collect_skb_queue(
+                    kernel,
+                    sk_va,
+                    sk_va + tx_off,
+                    "write",
+                    unix_path.as_deref(),
+                    &mut socket_payloads,
+                );
             }
         }
 
@@ -905,6 +916,7 @@ fn collect_skb_queue(
     sk_va: u64,
     head_va: u64,
     direction: &str,
+    unix_path: Option<&str>,
     out: &mut Vec<SocketQueuePayloadRecord>,
 ) {
     let qlen_off = kernel
@@ -1014,7 +1026,36 @@ fn collect_skb_queue(
                         .collect();
                     let text_preview = Some(printable.clone());
                     let http_start_line = extract_http_start_line(&payload);
-                    let (cri_uid, cri_name, cri_ns, cri_cid) = extract_cri_hints(&payload);
+                    let (mut cri_uid, mut cri_name, mut cri_ns, mut cri_cid) =
+                        extract_cri_hints(&payload);
+                    let cri_messages =
+                        crate::cri_wire::decode_cri_wire_messages(&payload, unix_path);
+                    let mut cri_service_hint = None;
+                    for msg in &cri_messages {
+                        if cri_service_hint.is_none() {
+                            cri_service_hint = match (&msg.service, &msg.method) {
+                                (Some(s), Some(m)) => Some(format!("{s}/{m}")),
+                                (None, Some(m)) => Some(m.clone()),
+                                (Some(s), None) => Some(s.clone()),
+                                (None, None) => None,
+                            };
+                        }
+                        if cri_uid.is_none() {
+                            cri_uid = msg.pod_uid.clone();
+                        }
+                        if cri_name.is_none() {
+                            cri_name = msg.pod_name.clone();
+                        }
+                        if cri_ns.is_none() {
+                            cri_ns = msg.pod_namespace.clone();
+                        }
+                        if cri_cid.is_none() {
+                            cri_cid = msg
+                                .container_id
+                                .clone()
+                                .or_else(|| msg.pod_sandbox_id.clone());
+                        }
+                    }
 
                     out.push(SocketQueuePayloadRecord {
                         sock_address: format!("{sk_va:#x}"),
@@ -1028,6 +1069,8 @@ fn collect_skb_queue(
                         cri_pod_name: cri_name,
                         cri_pod_namespace: cri_ns,
                         cri_container_id: cri_cid,
+                        cri_service_hint,
+                        cri_messages,
                     });
                 }
             }
