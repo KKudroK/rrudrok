@@ -1,7 +1,9 @@
 pub mod carve;
+pub mod control_socket;
 pub mod cri_wire;
 pub mod dcache;
 pub mod file_path;
+pub mod isolation;
 pub mod network;
 pub mod page_cache;
 pub mod page_layout;
@@ -38,6 +40,8 @@ pub struct KernelAnalysisReport {
     pub code_anomalies: Vec<vma::KernelCodeAnomalyRecord>,
     pub dcache_files: Vec<dcache::DcacheFileRecord>,
     pub network: network::NetworkScanResult,
+    pub control_trace: rrudrok_core::control_socket::ControlTrace,
+    pub isolation: rrudrok_core::isolation::IsolationSnapshot,
     pub printk_events: Vec<printk::PrintkEventRecord>,
     pub slab: slab::SlabScanResult,
     pub tty_buffers: Vec<tty::KernelTtyBufferRecord>,
@@ -68,6 +72,75 @@ pub fn analyze_kernel_with_progress(
     daemon_cores: &[PathBuf],
     progress: &Reporter,
 ) -> Result<KernelAnalysisReport> {
+    let scope = rrudrok_core::control_socket::CaptureScope {
+        capture_id: case.directory.to_string_lossy().into_owned(),
+        node_name: case.source_node_name().into(),
+        boot_id: case.source_boot_id().into(),
+    };
+    analyze_kernel_with_isolation_options_and_progress(
+        case,
+        isf,
+        target_pids,
+        daemon_cores,
+        &scope,
+        &Default::default(),
+        &Default::default(),
+        progress,
+    )
+}
+
+pub fn analyze_kernel_with_control_options(
+    case: Arc<DumpCase>,
+    isf: Arc<Isf>,
+    target_pids: &HashSet<i64>,
+    daemon_cores: &[PathBuf],
+    scope: &rrudrok_core::control_socket::CaptureScope,
+    options: &rrudrok_core::control_socket::ControlSocketOptions,
+) -> Result<KernelAnalysisReport> {
+    analyze_kernel_with_isolation_options(
+        case,
+        isf,
+        target_pids,
+        daemon_cores,
+        scope,
+        options,
+        &Default::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_kernel_with_isolation_options(
+    case: Arc<DumpCase>,
+    isf: Arc<Isf>,
+    target_pids: &HashSet<i64>,
+    daemon_cores: &[PathBuf],
+    scope: &rrudrok_core::control_socket::CaptureScope,
+    options: &rrudrok_core::control_socket::ControlSocketOptions,
+    isolation_options: &rrudrok_core::isolation::IsolationOptions,
+) -> Result<KernelAnalysisReport> {
+    analyze_kernel_with_isolation_options_and_progress(
+        case,
+        isf,
+        target_pids,
+        daemon_cores,
+        scope,
+        options,
+        isolation_options,
+        &Reporter::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_kernel_with_isolation_options_and_progress(
+    case: Arc<DumpCase>,
+    isf: Arc<Isf>,
+    target_pids: &HashSet<i64>,
+    daemon_cores: &[PathBuf],
+    scope: &rrudrok_core::control_socket::CaptureScope,
+    options: &rrudrok_core::control_socket::ControlSocketOptions,
+    isolation_options: &rrudrok_core::isolation::IsolationOptions,
+    progress: &Reporter,
+) -> Result<KernelAnalysisReport> {
     let stage = progress.start("kernel", "address translation");
     #[allow(clippy::arc_with_non_send_sync)]
     let kernel = Arc::new(LinuxKernel::initialize(
@@ -91,8 +164,54 @@ pub fn analyze_kernel_with_progress(
     let stage = progress.start("kernel", "processes / FDs / threads / memory maps");
     let proc_res = processes::scan_processes(&kernel, target_pids)?;
     stage.finish("complete");
+    let stage = progress.start("kernel", "host sharing / host access");
+    let isolation = isolation::scan_isolation(
+        &kernel,
+        scope,
+        &proc_res.processes,
+        target_pids,
+        isolation_options,
+    );
+    stage.finish("complete");
     let stage = progress.start("kernel", "sockets / conntrack / network queues");
     let network_res = network::scan_network(&kernel, &proc_res.fds)?;
+    stage.finish("complete");
+    let stage = progress.start("kernel", "runtime control sockets");
+    let control_fds = control_socket::all_control_fds(&kernel, &proc_res.processes, &proc_res.fds);
+    let endpoints = control_socket::scan_control_endpoints(
+        &kernel,
+        &proc_res.processes,
+        &control_fds,
+        &network_res.sockets,
+        options,
+    );
+    let holders = control_socket::socket_holders(&proc_res.processes, &control_fds);
+    let connections =
+        control_socket::build_control_connections(scope, &endpoints, &holders, options);
+    let evidence = control_socket::scan_control_queue_evidence(&kernel, &connections, options);
+    let calls = connections
+        .iter()
+        .flat_map(|connection| {
+            rrudrok_core::control_protocol::decode_cri_calls(
+                &rrudrok_core::control_socket::ControlConnectionInput {
+                    connection,
+                    evidence: &evidence,
+                },
+                options,
+            )
+        })
+        .collect();
+    let mut diagnostics = control_socket::control_layout_diagnostics(&kernel.isf);
+    diagnostics.extend(endpoints.iter().flat_map(|e| e.reasons.iter().cloned()));
+    diagnostics.sort();
+    diagnostics.dedup();
+    let control_trace = rrudrok_core::control_socket::ControlTrace {
+        scope: scope.clone(),
+        diagnostics,
+        connections,
+        evidence,
+        calls,
+    };
     stage.finish("complete");
     let stage = progress.start("kernel", "file cache / VFS");
     let dcache_scan = dcache::scan_dcache_files(&kernel);
@@ -199,6 +318,8 @@ pub fn analyze_kernel_with_progress(
         code_anomalies: proc_res.code_anomalies,
         dcache_files: dcache_res.files,
         network: network_res,
+        control_trace,
+        isolation,
         printk_events,
         slab: slab_res,
         tty_buffers,

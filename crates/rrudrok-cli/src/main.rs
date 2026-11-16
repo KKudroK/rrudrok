@@ -70,8 +70,11 @@ enum Commands {
     Use { path: PathBuf },
     /// Analyze one node or multiple nodes (>=2 --kernel-dump triggers cluster mode)
     Analyze(AnalyzeCmd),
-    /// Inspect stored analysis findings across 3 investigation stages
+    /// Inspect stored findings across 3 investigation stages (Schema v6, v5, v4, v2)
     Show(ShowCmd),
+    /// Inspect stored evidence by ID (compatibility command)
+    #[command(hide = true)]
+    Inspect(InspectCmd),
     /// Read physical or virtual memory bytes from LiME kernel dumps or ELF cores
     #[command(name = "read-memory")]
     ReadMemory(ReadMemoryCmd),
@@ -136,6 +139,12 @@ struct AnalyzeCmd {
 
     #[arg(long = "timeout", help = "Soft analysis timeout budget in seconds")]
     timeout: Option<u64>,
+
+    #[arg(
+        long = "control-socket-path",
+        help = "Additional exact pathname candidate (repeatable)"
+    )]
+    control_socket_paths: Vec<String>,
 }
 
 #[derive(Args)]
@@ -207,6 +216,12 @@ struct ShowCmd {
 
 #[derive(Subcommand)]
 enum ShowView {
+    /// Namespace sharing with the host and observed task credentials
+    ShareHost,
+    /// Host path mappings, held resource FDs and runtime control references
+    HostAccess,
+    /// Runtime control socket peer links, FD holders and recovered CRI calls
+    ControlSockets,
     /// Run, node, capture window, and evidence count overview
     Summary,
     /// Per-node capture metadata, pod counts, and cross-node link status
@@ -222,14 +237,24 @@ enum ShowView {
         #[arg(long, help = "Restrict auto-replica comparison to a namespace")]
         namespace: Option<String>,
     },
-    /// Section 01-12 forensic case dossier for a single pod (or pass --all for all pods)
+    /// Section 01-15 forensic case dossier for a single pod (or pass --all for all pods)
     Pod {
         /// Pod UID, name, or namespace/name (omit when using --all)
         selector: Option<String>,
         #[arg(
             long = "section",
             value_delimiter = ',',
-            help = "Comma-separated case sections to show (01..12 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift)"
+            help = "Comma-separated case sections to show (01..15 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift,control,share-host,host-access)"
+        )]
+        sections: Vec<String>,
+    },
+    /// Section 01-15 forensic case dossiers across pods
+    #[command(hide = true)]
+    Cases {
+        #[arg(
+            long = "section",
+            value_delimiter = ',',
+            help = "Comma-separated case sections to show (01..15 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift,control,share-host,host-access)"
         )]
         sections: Vec<String>,
     },
@@ -393,6 +418,15 @@ enum ShowView {
 }
 
 #[derive(Args)]
+struct InspectCmd {
+    #[arg(long = "out", short = 'o', help = "Result directory")]
+    out: Option<PathBuf>,
+
+    #[arg(help = "Target record_id, blob_id, file_id, pod, PID, unit_id, or object_id")]
+    target: String,
+}
+
+#[derive(Args)]
 struct ReadMemoryCmd {
     #[arg(long = "out", short = 'o', help = "Result directory")]
     out: Option<PathBuf>,
@@ -549,12 +583,17 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer
     let stage = progress
         .reporter
         .start("input", "validate inputs / node and boot identity");
-    let (cluster, specs) = if let Some(path) = &cmd.case_file {
+    let (cluster, mut specs) = if let Some(path) = &cmd.case_file {
         let (name, specs) = workspace::load_case(path, cmd.verify_hashes)?;
         (Some(name), specs)
     } else {
         (None, distribute_manifests_to_nodes(cmd)?)
     };
+    for spec in &mut specs {
+        spec.control_socket_options
+            .endpoint_rules
+            .extend(cmd.control_socket_paths.iter().cloned());
+    }
     if !cmd.check_inputs {
         progress.configure(&specs, cmd.verify_hashes)?;
     }
@@ -744,6 +783,30 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
     let reader = AnalysisReader::open(out_dir)?;
     let view = cmd.view.as_ref().unwrap_or(&ShowView::Summary);
     match view {
+        ShowView::ShareHost => {
+            let data = reader.isolation(&base_filter)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render::render_share_host(&data, col);
+            }
+        }
+        ShowView::HostAccess => {
+            let data = reader.host_access(&base_filter)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render::render_host_access(&data, col);
+            }
+        }
+        ShowView::ControlSockets => {
+            let data = reader.control_sockets(&base_filter)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render::render_control_sockets(&data, col);
+            }
+        }
         ShowView::Summary => {
             let data = reader.summary()?;
             if json_out {
@@ -793,6 +856,14 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 anyhow::bail!(
                     "Specify a pod selector (`rrudrok show pod <POD>`) or pass `--all` to inspect all pod dossiers"
                 );
+            }
+        }
+        ShowView::Cases { sections } => {
+            let data = reader.cases(&base_filter)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render_cases(&data, sections, col);
             }
         }
         ShowView::Between => {
@@ -1084,6 +1155,19 @@ fn main() -> Result<()> {
         }
         Commands::Analyze(cmd) => handle_analyze(cmd, cli.json, cli.quiet, &col),
         Commands::Show(cmd) => handle_show(cmd, cli.json, &col),
+        Commands::Inspect(cmd) => {
+            let out = workspace::resolve_output(cmd.out.as_deref())?;
+            let reader = AnalysisReader::open(&out)?;
+            let data = reader.inspect(&cmd.target)?;
+            if !cli.json
+                && (cmd.target.starts_with("isolation:") || cmd.target.starts_with("host-access:"))
+            {
+                render::render_isolation_inspect(&data, &col);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            }
+            Ok(())
+        }
         Commands::ReadMemory(cmd) => {
             let res = execute_read_memory(&ReadMemoryArgs {
                 out_dir: if cmd.core_file.is_some() || cmd.kernel_dump.is_some() {

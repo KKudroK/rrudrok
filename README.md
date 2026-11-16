@@ -47,6 +47,27 @@ rrudrok show chains --detail
 
 Go의 실제 요청 연결은 `show requests`로 봅니다. 현재 HTTP/1 서버 요청을 가리키는 객체 주소, 고루틴의 스택 참조, 커널 소켓 양쪽 주소, 상대 소켓을 가진 Pod UID를 대조합니다. 같은 문자열이나 같은 프로세스라는 이유만으로 요청을 연결하지 않습니다. 실제 Go 1.26.8 서비스의 검증 범위와 제외 조건은 [Go 요청 분석](docs/go_request_analysis.md)에 적었습니다.
 
+## 런타임 제어 소켓 추적
+
+```bash
+rrudrok show control-sockets --pod namespace/pod --detail
+rrudrok show pod namespace/pod --section control
+rrudrok inspect <연결 또는 호출 ID>
+```
+
+KernelDump의 UNIX peer·FD 보유자·원본 수신 큐를 연결하고, 남아 있는 HTTP/2 gRPC CRI 요청·응답을 복원합니다. RPC 상태와 명령 종료 코드를 분리하며 공유 FD·누락 바이트·HPACK 문맥 유실은 불확실성으로 표시합니다. 사용자 소켓 경로는 `analyze --control-socket-path <PATH>`로 추가합니다. [로직·지원 범위·실제 K3s 검증](docs/CONTROL_SOCKETS.md)을 참고하세요.
+
+## 호스트 공유 상태와 접근 경로 분석
+
+```bash
+rrudrok show share-host --pod namespace/pod --detail
+rrudrok show host-access --pod namespace/pod --detail
+rrudrok show pod namespace/pod --section share-host,host-access
+rrudrok inspect <태스크 또는 호스트 접근 ID>
+```
+
+태스크별 namespace와 자격 정보를 호스트 기준과 비교하고, mount/dentry 관계와 보유 FD로 호스트 자원 연결을 복원합니다. 자원 노출, FD 보유, 완료된 I/O를 구분합니다. [로직과 검증 범위](docs/ISOLATION_HOST_ACCESS.md)를 참고하세요. `inspect`와 `show cases`는 기존 사용법을 위한 호환 명령으로 유지합니다.
+
 ## Analysis capabilities
 
 - **Typed Go HTTP/1 server requests (`show requests`)**: Shows current and retained request objects, unique active-stack goroutine references, endpoint-checked kernel FDs and uniquely owned reverse-socket peer Pods. TLS, HTTP/2 and client request ownership remain unresolved.
@@ -55,15 +76,15 @@ Go의 실제 요청 연결은 `show requests`로 봅니다. 현재 HTTP/1 서버
 - **Plaintext HTTP, TLS ClientHello & CRI wire session recovery (`show sessions`)**: Extracts HTTP/1 request/response lines, TLS ClientHello SNI/ALPN metadata, CRI `RuntimeService`/`ImageService` gRPC-HTTP/2 wire frames (`ExecSync`, `Exec`, `Attach`), hosts, socket FD peer metadata, and correlation tokens directly from heap/RW buffers and socket queues.
 - **File/memory findings, runtime sockets & identity checks (`show drift`)**: Surfaces `/memfd:...` fileless executables (`memfd_fileless`), `containerd-shim` child identity mismatches (`identity_mismatch` where `comm`/`cmdline` diverge from `exe`), exposed host runtime/kubelet socket mounts (`host_socket_mount`, recognizing containerd/CRI and k3s tmpfs paths while suppressing own-Pod kubelet mounts), anonymous executable VMAs (`modified_exec_vma`), `unlinked_artifact`, and `writable_container_artifact` entries. Export captured page-cache bytes with `--file-id <ID> --save-to <DIR>`; missing ranges remain explicit and are never zero-filled. Change since startup requires separate baseline evidence.
 - **Pod replica baseline comparison (`show diff`)**: Automatically compares Pod replicas sharing a derived workload stem against the cleanest baseline peer (`show diff`), or compares two explicit Pods (`show diff <BASELINE_POD> <TARGET_POD>`), across processes, drift findings, network endpoints, secrets, and Go runtime object fields.
-- **12-section Pod Case Dossier (`show pod <POD>`)**: Unifies sections `[01]`–`[12]` (`boundary`, `slab`, `tree`, `tty`, `runtime`, `net`, `vfs`, `gaps`, `chains`, `secrets`, `sessions`, `drift`) alongside 4-state pod lifecycle classification (`SANDBOX_ALIVE`, `OOM_KILL_CANDIDATE`, `RESTART_STAGED`, `POLICY_BOUNDARY_ONLY`).
-- **Go / Native / Rust runtime analysis & Schema compatibility**: Decodes Go `1.26`/`1.27` (`go_value`, `goroutines`) and Native/Rust (`C`/`C++`/`Rust`/`Tokio`: `rust_vec`, `rust_string`, `rust_hashmap`, `rust_tokio_task`, `rust_box_dyn`, `rust_arc_dyn`, `rust_ref_dyn`, `cpp_object_candidate`, `heap_block`), categorizes heap objects (`--category tls|crypto|http|config|...`), filters runtime stdlib boilerplate by default (`show objects --all` to inspect all), gates unsupported heap layouts (e.g., `CPython`, `Go 1.22`) explicitly as `unsupported`, and writes `Schema v4` SQLite + JSONL packs while preserving read-only `Schema v2` compatibility.
+- **15-section Pod Case Dossier (`show pod <POD>`)**: Unifies sections `[01]`–`[15]` (`boundary`, `slab`, `tree`, `tty`, `runtime`, `net`, `vfs`, `gaps`, `chains`, `secrets`, `sessions`, `drift`, `control`, `share-host`, `host-access`) alongside 4-state pod lifecycle classification (`SANDBOX_ALIVE`, `OOM_KILL_CANDIDATE`, `RESTART_STAGED`, `POLICY_BOUNDARY_ONLY`).
+- **Go / Native / Rust runtime analysis & Schema compatibility**: Decodes Go `1.26`/`1.27` (`go_value`, `goroutines`) and Native/Rust (`C`/`C++`/`Rust`/`Tokio`: `rust_vec`, `rust_string`, `rust_hashmap`, `rust_tokio_task`, `rust_box_dyn`, `rust_arc_dyn`, `rust_ref_dyn`, `cpp_object_candidate`, `heap_block`), categorizes heap objects (`--category tls|crypto|http|config|...`), filters runtime stdlib boilerplate by default (`show objects --all` to inspect all), gates unsupported heap layouts (e.g., `CPython`, `Go 1.22`) explicitly as `unsupported`, and writes `Schema v6` SQLite + JSONL packs while preserving read-only `Schema v2`/`v4`/`v5` compatibility.
 
 ## Workspace Structure
 
-- `crates/rrudrok-core`: Dump ingestion (`LiME`, ELF cores, manifests), strict Kubernetes Pod UUID parsing, `Schema v2`/`v4` shared models
+- `crates/rrudrok-core`: Dump ingestion (`LiME`, ELF cores, manifests), strict Kubernetes Pod UUID parsing, shared models for Schema v2/v4/v5 and control sockets
 - `crates/rrudrok-kernel`: Linux kernel `ISF` parsing, socket/`conntrack`/TCP sequence, `dcache`/page cache, `PTY/TTY`, `SLAB` dead-task & `VFS` residual extraction
 - `crates/rrudrok-runtime`: `Go` (`1.26`/`1.27`), `Native` (`C`/`C++`/`Rust`/`Tokio`) object & unwind recovery, boundary pseudocode lifting, and RW core credential/session scanning
-- `crates/rrudrok-storage`: `Schema v4` SQLite writer/reader (`Schema v2` read-only compatible), cluster merger, `cross_layer` chains, secret `lineage`, `drift` builder, and page-cache extraction (`--save-to`)
+- `crates/rrudrok-storage`: `Schema v6` SQLite writer/reader (`Schema v2`/`v4`/`v5` read-only compatible), cluster merger, `cross_layer` chains, secret `lineage`, `drift` builder, and page-cache extraction (`--save-to`)
 - `crates/rrudrok-cli`: CLI (`init`, `analyze`, `use`, `show`, `read-memory`) and terminal/JSON renderers
 
 ## Build & Test

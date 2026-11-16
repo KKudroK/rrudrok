@@ -714,6 +714,9 @@ pub struct EvidenceGapEntry {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PodCaseView {
+    pub share_host: crate::isolation::IsolationView,
+    pub host_access: crate::isolation::HostAccessView,
+    pub control: crate::control_socket::ControlSocketView,
     pub pod: PodView,
     pub capture_window_start: Option<String>,
     pub capture_window_end: Option<String>,
@@ -4281,6 +4284,12 @@ impl AnalysisReader {
     }
 
     pub fn inspect(&self, target: &str) -> Result<Value> {
+        if target.starts_with("isolation:") || target.starts_with("host-access:") {
+            return self.inspect_isolation(target);
+        }
+        if target.starts_with("control:") {
+            return self.inspect_control(target);
+        }
         if let Ok(v) = self.raw_pointer(target) {
             return Ok(v);
         }
@@ -4975,7 +4984,26 @@ impl AnalysisReader {
             .cloned()
             .collect();
 
+        let control = self.control_sockets(&QueryFilter {
+            pod: Some(pod.pod_uid.clone()),
+            node: Some(pod.node_name.clone()),
+            all: true,
+            detail: true,
+            ..Default::default()
+        })?;
+        let isolation_filter = QueryFilter {
+            pod: Some(pod.pod_uid.clone()),
+            node: Some(pod.node_name.clone()),
+            all: true,
+            detail: true,
+            ..Default::default()
+        };
+        let share_host = self.isolation(&isolation_filter)?;
+        let host_access = self.host_access(&isolation_filter)?;
         Ok(PodCaseView {
+            share_host,
+            host_access,
+            control,
             pod,
             capture_window_start,
             capture_window_end,

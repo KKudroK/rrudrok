@@ -9,9 +9,11 @@ anyhow.workspace = true
 cpp_demangle.workspace = true
 goblin.workspace = true
 hex.workspace = true
+httlib-hpack = "=0.1.3"
 lru.workspace = true
 lzma-rs.workspace = true
 memmap2.workspace = true
+prost = "=0.14.6"
 rustc-demangle.workspace = true
 serde.workspace = true
 serde_json.workspace = true

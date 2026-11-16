@@ -23,7 +23,7 @@ use crate::net::{
 };
 use crate::writer::{
     new_run_id, resolve_isf_for_kernel, write_analysis_outputs_with_progress,
-    SingleNodeWriteSummary, WriteParams, SCHEMA_V1, SCHEMA_V2, SCHEMA_V4,
+    SingleNodeWriteSummary, WriteParams, SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
 };
 
 /// Explicit analysis input specification for one cluster node.
@@ -35,6 +35,8 @@ pub struct NodeInputSpec {
     pub pod_core_dirs: Vec<PathBuf>,
     pub daemon_core_paths: Vec<PathBuf>,
     pub verify_hashes: bool,
+    pub isolation_options: rrudrok_core::isolation::IsolationOptions,
+    pub control_socket_options: rrudrok_core::control_socket::ControlSocketOptions,
 }
 
 /// Summary returned after multi-node analysis + 4-tier horizontal correlation.
@@ -231,11 +233,18 @@ fn analyze_single_node_inner(
     let target_pids: HashSet<i64> = pod_targets.iter().map(|t| t.host_pid).collect();
 
     let kernel_stage = progress.start("kernel", "kernel analysis");
-    let kernel_report = rrudrok_kernel::analyze_kernel_with_progress(
-        case,
+    let kernel_report = rrudrok_kernel::analyze_kernel_with_isolation_options_and_progress(
+        Arc::clone(&case),
         isf,
         &target_pids,
         &spec.daemon_core_paths,
+        &rrudrok_core::control_socket::CaptureScope {
+            capture_id: rid.clone(),
+            node_name: case.source_node_name().into(),
+            boot_id: case.source_boot_id().into(),
+        },
+        &spec.control_socket_options,
+        &spec.isolation_options,
         &progress,
     )?;
     kernel_stage.finish("complete");
@@ -1406,7 +1415,8 @@ fn merge_and_correlate_node_dirs(
     conn.execute_batch(SCHEMA_V1)?;
     conn.execute_batch(SCHEMA_V2)?;
     conn.execute_batch(SCHEMA_V4)?;
-    conn.execute_batch("PRAGMA user_version = 4;")?;
+    conn.execute_batch(SCHEMA_V5)?;
+    conn.execute_batch(SCHEMA_V6)?;
 
     let finished_at = Utc::now().to_rfc3339();
     let tx = conn.transaction()?;
@@ -1441,6 +1451,8 @@ fn merge_and_correlate_node_dirs(
             node_dir.join("analysis.db"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
+
+        crate::control_socket::merge_control_tables(&tx, &ndb, &sub_rel)?;
 
         // Read node metadata
         type NodeMetaRow = (
@@ -1525,6 +1537,8 @@ fn merge_and_correlate_node_dirs(
                 )?;
             }
         }
+
+        crate::isolation::merge_isolation_tables(&tx, &ndb, &sub_rel)?;
 
         // Copy `processes`
         {
@@ -1728,20 +1742,25 @@ fn merge_and_correlate_node_dirs(
         }
 
         {
-            let mut s = ndb.prepare(
-                "SELECT engine, feature, target_id, status, record_id FROM capabilities",
-            )?;
+            let completeness = if ndb_has_col(&ndb, "capabilities", "completeness") {
+                "completeness"
+            } else {
+                "NULL"
+            };
+            let mut s = ndb.prepare(&format!("SELECT engine, feature, target_id, status, record_id, {completeness} FROM capabilities"))?;
             let mut rows = s.query([])?;
             while let Some(r) = rows.next()? {
                 let tid: Option<String> = r.get(2)?;
+                let feature: String = r.get(1)?;
                 tx.execute(
-                    "INSERT OR IGNORE INTO capabilities(engine, feature, target_id, status, record_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT OR IGNORE INTO capabilities(engine, feature, target_id, status, record_id, completeness) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![
                         r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        tid.map(|t| format!("{slug}:{t}")),
+                        feature,
+                        tid.map(|t| if matches!(feature.as_str(),"control_sockets"|"share_host"|"host_access") {t} else {format!("{slug}:{t}")}),
                         r.get::<_, String>(3)?,
                         Option::<String>::None,
+                        r.get::<_, Option<String>>(5)?,
                     ],
                 )?;
             }
@@ -2097,7 +2116,7 @@ fn merge_and_correlate_node_dirs(
     )?;
 
     let manifest_bytes = serde_json::to_vec_pretty(&json!({
-        "storage_version": 4,
+        "storage_version": 6,
         "cluster": true,
         "node_count": node_summaries.len(),
         "packs": [],

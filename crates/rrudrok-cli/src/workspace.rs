@@ -59,6 +59,7 @@ pub fn load_case(path: &Path, verify_hashes: bool) -> Result<(String, Vec<NodeIn
             pod_core_dirs: n.pod_core_dirs.iter().map(|p| resolve(base, p)).collect(),
             daemon_core_paths: n.daemon_cores.iter().map(|p| resolve(base, p)).collect(),
             verify_hashes,
+            ..Default::default()
         })
         .collect::<Vec<_>>();
     validate_specs(&specs)?;
