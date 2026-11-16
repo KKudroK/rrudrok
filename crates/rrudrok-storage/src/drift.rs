@@ -975,8 +975,20 @@ pub(crate) fn populate_process_drift_findings(
                     .map(|(_, m)| m.clone())
             });
 
+        let is_k3s_multicall = exe_s.ends_with("/k3s")
+            && matches!(
+                kp.comm.as_str(),
+                "containerd"
+                    | "crictl"
+                    | "ctr"
+                    | "kubectl"
+                    | "kubelet"
+                    | "runc"
+                    | "k3s-server"
+                    | "k3s-agent"
+            );
         let mut reasons: Vec<&'static str> = Vec::new();
-        if kp.spoofed_comm {
+        if kp.spoofed_comm && !is_k3s_multicall {
             reasons.push("kernel_spoofed_comm");
         }
         if !mm_arg0.is_empty()

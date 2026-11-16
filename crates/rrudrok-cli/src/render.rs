@@ -2194,8 +2194,11 @@ pub fn render_chains(chains: &[ChainView], col: &Colorizer) {
 }
 
 fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colorizer) {
-    for s in secrets.iter().take(limit) {
-        evidence_divider("Secret", col);
+    for (idx, s) in secrets.iter().take(limit).enumerate() {
+        evidence_divider(
+            &format!("Secret {} / {}", idx + 1, secrets.len().min(limit)),
+            col,
+        );
         let mut flags = Vec::new();
         if s.cross_pod_spread {
             flags.push(col.yellow("CROSS_POD_SPREAD"));
@@ -2222,18 +2225,22 @@ fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colori
         } else {
             flags.join(" ")
         };
+        let origin_pod = s
+            .origin_pod_name
+            .as_deref()
+            .or(s.origin_pod_uid.as_deref())
+            .unwrap_or("-");
         println!(
-            "  [{} | sha256:{} | sightings={}] {}  origin={}/{}  {}",
+            "  [{}] {}  ({} sightings)  {}",
             col.cyan(&s.secret_kind),
-            s.sha256_prefix,
-            s.sighting_count,
             col.bold(&s.key_or_label),
-            s.origin_node.as_deref().unwrap_or("-"),
-            s.origin_pod_name
-                .as_deref()
-                .or(s.origin_pod_uid.as_deref())
-                .unwrap_or("-"),
+            s.sighting_count,
             flag_str,
+        );
+        println!(
+            "    Expected Owner   : {}/{}",
+            s.origin_node.as_deref().unwrap_or("-"),
+            origin_pod
         );
         if let Some(holders) = s
             .basis
@@ -2241,44 +2248,83 @@ fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colori
             .and_then(|b| b.get("mismatched_holder_pods"))
             .and_then(Value::as_array)
         {
-            let vals: Vec<String> = holders
+            let resolved: Vec<String> = holders
                 .iter()
                 .filter_map(Value::as_str)
-                .map(safe_text)
+                .map(|uid| {
+                    if let Some(sg) = s
+                        .sightings
+                        .iter()
+                        .find(|sg| sg.pod_uid.as_deref() == Some(uid))
+                    {
+                        let pname = sg.pod_name.as_deref().unwrap_or(uid);
+                        match sg.host_pid {
+                            Some(pid) => format!("{pname} (pid={pid})"),
+                            None => pname.to_string(),
+                        }
+                    } else {
+                        safe_text(uid)
+                    }
+                })
                 .collect();
-            if !vals.is_empty() {
-                println!("    holder_mismatch : {}", vals.join(", "));
+            if !resolved.is_empty() {
+                println!("    Mismatched Holder: {}", col.red(&resolved.join(", ")));
             }
         }
         if let (Some(ns), Some(sa)) = (s.jwt_namespace.as_deref(), s.jwt_service_account.as_deref())
         {
+            let exp_str = s
+                .jwt_exp
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string());
             println!(
-                "    jwt_claims      : sa={ns}/{sa}  pod={}  exp={:?}  iss={}",
+                "    JWT Claims       : sa={ns}/{sa}  pod={}  exp={exp_str}  iss={}",
                 s.jwt_pod_name.as_deref().unwrap_or("-"),
-                s.jwt_exp,
                 s.jwt_issuer.as_deref().unwrap_or("-"),
             );
         }
-        if let Some(ref raw) = s.raw_value {
-            recovered_text("VALUE", raw, col);
+        if !s.sightings.is_empty() {
+            println!();
+            let srows: Vec<Vec<String>> = s
+                .sightings
+                .iter()
+                .map(|sg| {
+                    let role = if sg.is_origin_pod {
+                        "ORIGIN"
+                    } else if holder_mismatch {
+                        "MISMATCH"
+                    } else {
+                        "PEER_COPY"
+                    };
+                    vec![
+                        role.to_string(),
+                        sg.node_name.clone(),
+                        sg.pod_name
+                            .as_deref()
+                            .or(sg.pod_uid.as_deref())
+                            .unwrap_or("-")
+                            .to_string(),
+                        sg.host_pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        sg.comm.as_deref().unwrap_or("-").to_string(),
+                        sg.location_kind.clone(),
+                        sg.address_or_path.as_deref().unwrap_or("-").to_string(),
+                    ]
+                })
+                .collect();
+            print_table(
+                &["ROLE", "NODE", "POD", "PID", "COMM", "LOCATION", "ADDRESS"],
+                &srows,
+                col,
+            );
         }
-        for sg in s.sightings.iter() {
-            let role = if sg.is_origin_pod {
-                col.green("ORIGIN")
-            } else {
-                col.yellow("PEER_COPY")
-            };
-            println!(
-                "    sighting [{role}] node={} pod={} pid={:?} comm={} loc={} addr={}",
-                sg.node_name,
-                sg.pod_name
-                    .as_deref()
-                    .or(sg.pod_uid.as_deref())
-                    .unwrap_or("-"),
-                sg.host_pid,
-                sg.comm.as_deref().unwrap_or("-"),
-                sg.location_kind,
-                sg.address_or_path.as_deref().unwrap_or("-"),
+        if let Some(ref raw) = s.raw_value {
+            println!();
+            recovered_text(
+                &format!("VALUE (raw, sha256:{})", s.sha256_prefix),
+                raw,
+                col,
             );
         }
     }
@@ -2611,16 +2657,50 @@ pub fn render_timeline(entries: &[TimelineEntry], col: &Colorizer) {
         "{}",
         col.dim("UTC capture times, per-node boot times, and undated remnants are separate.")
     );
-    let mut previous = None;
-    for e in entries {
-        let group = (&e.clock_domain, &e.node_name);
-        if previous != Some(group) {
-            evidence_divider(&format!("{} / {}", e.node_name, e.clock_domain), col);
-            previous = Some(group);
+    if entries.is_empty() {
+        println!("0 timeline entries");
+        return;
+    }
+    let mut idx = 0usize;
+    while idx < entries.len() {
+        let node = &entries[idx].node_name;
+        let domain = &entries[idx].clock_domain;
+        let mut end = idx + 1;
+        while end < entries.len()
+            && &entries[end].node_name == node
+            && &entries[end].clock_domain == domain
+        {
+            end += 1;
         }
-        println!("  {}  {}", col.bold(&e.timestamp_display), e.kind);
-        recovered_text("EVIDENCE", &e.summary, col);
-        println!("    {}", col.dim(&e.time_basis));
+        let slice = &entries[idx..end];
+        evidence_divider(&format!("{node} / {domain} ({} events)", slice.len()), col);
+        if col.detail {
+            let rows: Vec<Vec<String>> = slice
+                .iter()
+                .map(|e| {
+                    vec![
+                        e.timestamp_display.clone(),
+                        e.kind.clone(),
+                        safe_text(&e.summary),
+                        safe_text(&e.time_basis),
+                    ]
+                })
+                .collect();
+            print_table(&["TIME", "EVENT", "EVIDENCE", "TIME_BASIS"], &rows, col);
+        } else {
+            let rows: Vec<Vec<String>> = slice
+                .iter()
+                .map(|e| {
+                    vec![
+                        e.timestamp_display.clone(),
+                        e.kind.clone(),
+                        safe_text(&e.summary),
+                    ]
+                })
+                .collect();
+            print_table(&["TIME", "EVENT", "EVIDENCE"], &rows, col);
+        }
+        idx = end;
     }
 }
 
@@ -2742,11 +2822,22 @@ pub fn render_find(v: &FindView, col: &Colorizer) {
 
 fn diff_side_label(side: &str) -> &str {
     match side {
-        "left_only" => "BASELINE_ONLY",
-        "right_only" => "TARGET_ONLY",
-        "changed" => "CHANGED",
+        "left_only" => "- baseline",
+        "right_only" => "+ target",
+        "changed" => "~ changed",
         other => other,
     }
+}
+
+fn is_key_runtime_diff_object(g: &rrudrok_storage::diff::GoObjectFieldDiff) -> bool {
+    g.category.is_some()
+        || g.side == "changed"
+        || g.type_name.starts_with("tls.")
+        || g.type_name.starts_with("x509.")
+        || g.type_name.starts_with("gcm.")
+        || g.type_name.starts_with("aes.")
+        || g.type_name.starts_with("net.")
+        || g.type_name.starts_with("http.Serve")
 }
 
 pub fn render_diff(v: &DiffView, col: &Colorizer) {
@@ -2759,27 +2850,46 @@ pub fn render_diff(v: &DiffView, col: &Colorizer) {
     }
     println!(
         "{} (mode={}, {} pair(s))",
-        col.bold("Pod Differential Analysis"),
+        col.bold("Pod Comparison"),
         v.mode,
         v.pairs.len()
     );
     for pair in &v.pairs {
-        evidence_divider(&pair.workload_stem, col);
+        evidence_divider(&format!("Workload: {}", pair.workload_stem), col);
         println!(
-            "  BASELINE  {}/{}/{} [{}]",
+            "  {} {} (node={}, uid={})",
+            col.dim("[-] BASELINE:"),
+            col.bold(pair.baseline.pod_name.as_deref().unwrap_or("-")),
             pair.baseline.node_name,
-            pair.baseline.pod_namespace.as_deref().unwrap_or("-"),
-            pair.baseline.pod_name.as_deref().unwrap_or("-"),
             pair.baseline.pod_uid,
         );
         println!(
-            "  TARGET    {}/{}/{} [{}]",
+            "  {} {} (node={}, uid={})",
+            col.cyan("[+] TARGET  :"),
+            col.bold(pair.target.pod_name.as_deref().unwrap_or("-")),
             pair.target.node_name,
-            pair.target.pod_namespace.as_deref().unwrap_or("-"),
-            pair.target.pod_name.as_deref().unwrap_or("-"),
             pair.target.pod_uid,
         );
-        println!("  total_differences: {}", pair.total_differences);
+        let key_go_diffs: Vec<&rrudrok_storage::diff::GoObjectFieldDiff> = if col.detail {
+            pair.go_object_diffs.iter().collect()
+        } else {
+            pair.go_object_diffs
+                .iter()
+                .filter(|g| is_key_runtime_diff_object(g))
+                .collect()
+        };
+        let hidden_go_count = pair
+            .go_object_diffs
+            .len()
+            .saturating_sub(key_go_diffs.len());
+        println!(
+            "  Summary     : processes {} | drift {} | network {} | credentials {} | key objects {}",
+            pair.process_diffs.len(),
+            pair.drift_diffs.len(),
+            pair.network_diffs.len(),
+            pair.credential_diffs.len(),
+            key_go_diffs.len(),
+        );
         if !pair.process_diffs.is_empty() {
             let rows: Vec<Vec<String>> = pair
                 .process_diffs
@@ -2820,9 +2930,8 @@ pub fn render_diff(v: &DiffView, col: &Colorizer) {
             println!("\n  [Drift Differences]");
             print_table(&["SIDE", "KIND", "PATH", "ELF_CLASS"], &rows, col);
         }
-        if !pair.go_object_diffs.is_empty() {
-            let rows: Vec<Vec<String>> = pair
-                .go_object_diffs
+        if !key_go_diffs.is_empty() {
+            let rows: Vec<Vec<String>> = key_go_diffs
                 .iter()
                 .map(|g| {
                     vec![
@@ -2835,12 +2944,20 @@ pub fn render_diff(v: &DiffView, col: &Colorizer) {
                     ]
                 })
                 .collect();
-            println!("\n  [Go Struct Field Differences]");
+            println!("\n  [Key Runtime Object Differences]");
             print_table(
                 &["SIDE", "CAT", "TYPE", "FIELD", "BASELINE", "TARGET"],
                 &rows,
                 col,
             );
+            if hidden_go_count > 0 {
+                println!(
+                    "{}",
+                    col.dim(&format!(
+                        "  (+{hidden_go_count} Go stdlib/internal types hidden; pass --detail to show)"
+                    ))
+                );
+            }
         }
         if !pair.goroutine_diffs.left_only_funcs.is_empty()
             || !pair.goroutine_diffs.right_only_funcs.is_empty()

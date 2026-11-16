@@ -405,10 +405,7 @@ fn show_diff_and_orthogonal_filters_work_end_to_end() {
 
     let out_s = out_dir.to_str().unwrap();
     let diff_text = run(&["show", "-o", out_s, "diff"]);
-    assert!(
-        diff_text.contains("Pod Differential Analysis"),
-        "{diff_text}"
-    );
+    assert!(diff_text.contains("Pod Comparison"), "{diff_text}");
     assert!(diff_text.contains("AuthBypass"), "{diff_text}");
 
     let diff_json: serde_json::Value =
