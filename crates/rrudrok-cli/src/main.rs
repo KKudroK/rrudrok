@@ -325,7 +325,7 @@ enum ShowView {
         protocol: Option<String>,
         #[arg(
             long,
-            help = "Filter by buffer source (e.g. go_tls_decrypted_skb, go_tls_decrypted_raw_input, go_http_client, kernel_cri_skb, core_rw_buffer)"
+            help = "Filter by buffer source (e.g. go_tls_decrypted_skb, runtime_tls_decrypted_skb, go_tls_decrypted_rtx_skb, runtime_tls_decrypted_freed_skb, ktls_decrypted_skb, go_http_client, kernel_cri_skb, core_rw_buffer)"
         )]
         source: Option<String>,
     },

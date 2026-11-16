@@ -174,7 +174,7 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
     );
     stage.finish("complete");
     let stage = progress.start("kernel", "sockets / conntrack / network queues");
-    let network_res = network::scan_network(&kernel, &proc_res.fds)?;
+    let mut network_res = network::scan_network(&kernel, &proc_res.fds)?;
     stage.finish("complete");
     let stage = progress.start("kernel", "runtime control sockets");
     let control_fds = control_socket::all_control_fds(&kernel, &proc_res.processes, &proc_res.fds);
@@ -233,22 +233,24 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
     });
     let printk_events = printk_scan.unwrap_or_default();
     let stage = progress.start("kernel", "SLAB / terminated task remnants");
-    let slab_scan = slab::scan_slab(
+    let live_skbs: HashSet<u64> = network_res
+        .socket_payloads
+        .iter()
+        .filter_map(|p| u64::from_str_radix(p.skb_address.trim_start_matches("0x"), 16).ok())
+        .collect();
+    let slab_scan = slab::scan_slab_with_live_skbs(
         &kernel,
         &proc_res.live_task_addrs,
         &proc_res.live_nsproxy_addrs,
+        &live_skbs,
     );
     stage.finish(if slab_scan.is_ok() {
         "complete"
     } else {
         "unavailable"
     });
-    let mut slab_res = slab_scan.unwrap_or(slab::SlabScanResult {
-        dead_tasks: Vec::new(),
-        namespaces: Vec::new(),
-        vfs_residuals: Vec::new(),
-        pod_hints: Vec::new(),
-    });
+    let mut slab_res = slab_scan.unwrap_or_default();
+    network_res.residual_tls_skbs = slab_res.residual_tls_skbs.clone();
 
     // Merge dcache superblock residuals + extract any /var/log/pods hints from dcache paths too
     let mut seen_res: HashSet<String> = slab_res
