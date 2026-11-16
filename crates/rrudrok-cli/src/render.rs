@@ -2923,11 +2923,64 @@ fn render_session_lines(sessions: &[SessionBufferView], limit: usize, col: &Colo
                 col.cyan(s.method_or_status.as_deref().unwrap_or("-"))
             );
         }
+        let tag_verified = s
+            .basis
+            .as_ref()
+            .and_then(|b| b.get("tag_verified"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if tag_verified {
+            let aead = s
+                .basis
+                .as_ref()
+                .and_then(|b| b.get("aead_algorithm"))
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let tls_ver = s
+                .basis
+                .as_ref()
+                .and_then(|b| b.get("tls_version_label"))
+                .and_then(Value::as_str)
+                .unwrap_or("TLS");
+            let seqs = s
+                .basis
+                .as_ref()
+                .and_then(|b| b.get("matched_seqs"))
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_u64)
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .filter(|x| !x.is_empty())
+                .unwrap_or_else(|| "-".into());
+            let sni = s
+                .basis
+                .as_ref()
+                .and_then(|b| b.get("server_name"))
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            println!(
+                "  {}  {aead}  {tls_ver}  seq={seqs}  sni={sni}  {}",
+                col.bold("TLS DECRYPT"),
+                col.green("tag=VERIFIED (128-bit)")
+            );
+        }
         if !s.correlation_ids.is_empty() {
             recovered_text("MATCHING TEXT", &s.correlation_ids.join(", "), col);
         }
         if let Some(ref prev) = s.preview_utf8 {
-            recovered_text("RECOVERED DATA", prev, col);
+            recovered_text(
+                if tag_verified {
+                    "DECRYPTED TLS DATA"
+                } else {
+                    "RECOVERED DATA"
+                },
+                prev,
+                col,
+            );
         }
     }
     if sessions.len() > limit {
@@ -2948,7 +3001,7 @@ pub fn render_sessions(sessions: &[SessionBufferView], col: &Colorizer) {
     }
     println!(
         "{} ({} session buffers)",
-        col.bold("Plaintext Session Buffers"),
+        col.bold("Session Buffers"),
         sessions.len()
     );
     println!("{}", col.dim("Matching text is a correlation clue. A memory fragment alone does not prove transmission."));

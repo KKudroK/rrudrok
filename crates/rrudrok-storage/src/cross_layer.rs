@@ -1,7 +1,8 @@
 //! Cross-layer semantic linking, plaintext HTTP/wire session recovery, and dead-pod peer reconstruction.
 
 use anyhow::Result;
-use rrudrok_kernel::cri_wire::is_cri_socket_path;
+use rrudrok_core::tls_crypto::{decrypt_tls_stream, DecryptedTlsRecord, TlsHalfConnState};
+use rrudrok_kernel::cri_wire::{decode_http2_plain_streams, is_cri_socket_path};
 use rrudrok_kernel::network::{KernelSocketRecord, NetworkScanResult};
 use rrudrok_kernel::processes::{KernelFdRecord, ProcessRecord};
 use rrudrok_runtime::core_scan::extract_correlation_ids;
@@ -178,6 +179,61 @@ fn classify_text_session(
         return ("json_wire", None, None, None, None);
     }
     ("wire_payload", None, None, None, None)
+}
+
+fn format_decrypted_tls_payload(
+    plaintext: &[u8],
+    alpn: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>, String) {
+    let lossy = String::from_utf8_lossy(plaintext);
+    let (_proto, _dir, method, uri, host) = classify_text_session(&lossy);
+    if method.is_some() {
+        return (method, uri, host, clean_preview(&lossy, 800));
+    }
+
+    if alpn == Some("h2") || plaintext.starts_with(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") {
+        let streams = decode_http2_plain_streams(plaintext);
+        if !streams.is_empty() {
+            let first = &streams[0];
+            let m = first.method.clone().or_else(|| first.status.clone());
+            let p = first.path.clone();
+            let h = first.authority.clone();
+            let mut parts = Vec::new();
+            for st in streams.iter().take(4) {
+                let head = st
+                    .method
+                    .as_deref()
+                    .or(st.status.as_deref())
+                    .unwrap_or("H2");
+                let path = st.path.as_deref().unwrap_or("-");
+                let body = if st.data.is_empty() {
+                    String::new()
+                } else {
+                    format!(" body={}", String::from_utf8_lossy(&st.data))
+                };
+                parts.push(format!("stream={} {} {}{}", st.stream_id, head, path, body));
+            }
+            return (m, p, h, clean_preview(&parts.join(" | "), 800));
+        }
+    }
+
+    let printable = plaintext
+        .iter()
+        .filter(|&&b| (0x20..=0x7e).contains(&b) || matches!(b, b'\r' | b'\n' | b'\t'))
+        .count();
+    if !plaintext.is_empty() && printable * 4 >= plaintext.len() * 3 {
+        return (None, None, None, clean_preview(&lossy, 800));
+    }
+    (
+        None,
+        None,
+        None,
+        format!(
+            "binary({}B): {}",
+            plaintext.len(),
+            hex::encode(&plaintext[..plaintext.len().min(96)])
+        ),
+    )
 }
 
 fn is_trivial_goroutine_func(func: &str) -> bool {
@@ -572,6 +628,36 @@ pub(crate) fn populate_handles_and_sessions(
     let mut bind_seq = 0usize;
     let mut sess_seq = 0usize;
     let mut bound_keys: HashSet<(String, i64)> = HashSet::new();
+
+    // Aggregate raw kernel socket queue bytes by (sock_address, direction) for AEAD TLS decryption.
+    let mut skb_streams: HashMap<(String, String), (Vec<u8>, Vec<String>)> = HashMap::new();
+    let mut peer_sk_by_addr: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(net) = kernel_network {
+        for sp in &net.socket_payloads {
+            if sp.raw_bytes.is_empty() {
+                continue;
+            }
+            let entry = skb_streams
+                .entry((sp.sock_address.clone(), sp.direction.clone()))
+                .or_default();
+            if entry.0.len() < 256 * 1024 {
+                let avail = (256usize * 1024).saturating_sub(entry.0.len());
+                entry
+                    .0
+                    .extend_from_slice(&sp.raw_bytes[..sp.raw_bytes.len().min(avail)]);
+                entry.1.push(sp.skb_address.clone());
+            }
+        }
+        for sr in &net.sockets {
+            if let Some(ref peer_va) = sr.peer_sk_address {
+                peer_sk_by_addr
+                    .entry(sr.sock_address.clone())
+                    .or_default()
+                    .push(peer_va.clone());
+            }
+        }
+    }
+    let mut decrypted_queue_keys: HashSet<(String, String, u64)> = HashSet::new();
 
     for rt in runtime_results {
         let tid = &rt.target_id;
@@ -1086,6 +1172,395 @@ pub(crate) fn populate_handles_and_sessions(
                     rid,
                 ])?;
                 bound_keys.insert((p.process_key.clone(), f));
+            }
+        }
+
+        // Attempt tag-verified AEAD decryption for Go crypto/tls connections across rawInput and kernel queues.
+        for rec in rt.records.iter().filter(|r| r.kind == "go_tls_session") {
+            let v = &rec.payload;
+            let tls_conn_addr = v
+                .get("tls_conn_address")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let fd = v.get("fd").and_then(Value::as_i64);
+            let v_local = v.get("local_endpoint").and_then(Value::as_str);
+            let v_remote = v.get("remote_endpoint").and_then(Value::as_str);
+            let fi = pmeta
+                .zip(fd)
+                .and_then(|(p, f)| fd_by_pkey_fd.get(&(p.process_key.clone(), f)));
+            let sk = fi
+                .and_then(|f| f.sk_address.as_ref())
+                .and_then(|a| sock_by_addr.get(a))
+                .map(|&i| &socks[i]);
+            let matched = sk
+                .filter(|s| {
+                    pmeta.is_some_and(|p| s.owner_pids.contains(&p.host_pid))
+                        && v_local.is_none_or(|ep| {
+                            endpoint_matches(Some(ep), s.src_ip.as_deref(), s.src_port)
+                        })
+                        && v_remote.is_none_or(|ep| {
+                            endpoint_matches(Some(ep), s.dst_ip.as_deref(), s.dst_port)
+                        })
+                })
+                .or_else(|| {
+                    let hpid = pmeta.map(|p| p.host_pid)?;
+                    let idxs = socks_by_pid.get(&hpid)?;
+                    let (le, re) = (v_local?, v_remote?);
+                    let mut cands = idxs.iter().map(|&i| &socks[i]).filter(|s| {
+                        s.state != "LISTEN"
+                            && endpoint_matches(Some(le), s.src_ip.as_deref(), s.src_port)
+                            && endpoint_matches(Some(re), s.dst_ip.as_deref(), s.dst_port)
+                    });
+                    let first = cands.next()?;
+                    cands.next().is_none().then_some(first)
+                });
+            let local_ep = v_local
+                .map(str::to_string)
+                .or_else(|| matched.and_then(|s| format_ep(s.src_ip.as_deref(), s.src_port)));
+            let remote_ep = v_remote
+                .map(str::to_string)
+                .or_else(|| matched.and_then(|s| format_ep(s.dst_ip.as_deref(), s.dst_port)));
+            let peer_pod = matched
+                .and_then(|s| {
+                    socks
+                        .iter()
+                        .filter(|r| {
+                            r.protocol.eq_ignore_ascii_case("tcp")
+                                && r.src_ip == s.dst_ip
+                                && r.src_port == s.dst_port
+                                && r.dst_ip == s.src_ip
+                                && r.dst_port == s.src_port
+                        })
+                        .flat_map(|r| r.owner_pids.iter())
+                        .find_map(|pid| proc_by_pid.get(pid).and_then(|p| p.pod_uid.as_ref()))
+                        .and_then(|uid| pod_by_uid.get(uid))
+                })
+                .or_else(|| {
+                    remote_ep
+                        .as_deref()
+                        .and_then(|ep| split_host_port(ep).0)
+                        .and_then(|ip| ip_to_pod.get(&ip))
+                });
+            let sni = v.get("server_name").and_then(Value::as_str);
+            let alpn = v.get("alpn").and_then(Value::as_str);
+            let tls_ver_label = v
+                .get("tls_version_label")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let cipher_name = v
+                .get("cipher_suite_name")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let in_state: Option<TlsHalfConnState> = v
+                .get("in_cipher")
+                .and_then(|c| serde_json::from_value(c.clone()).ok());
+            let out_state: Option<TlsHalfConnState> = v
+                .get("out_cipher")
+                .and_then(|c| serde_json::from_value(c.clone()).ok());
+
+            struct DecryptedEmitSpec<'a> {
+                direction: &'a str,
+                source_kind: &'a str,
+                plaintext: Vec<u8>,
+                tag_verified: bool,
+                aead_algorithm: Option<String>,
+                seqs: Vec<u64>,
+                skipped_non_app: usize,
+                skb_addrs: Vec<String>,
+                queue_sock: Option<String>,
+            }
+            let mut emits: Vec<DecryptedEmitSpec<'_>> = Vec::new();
+
+            let push_records =
+                |records: Vec<DecryptedTlsRecord>,
+                 direction: &'static str,
+                 source_kind: &'static str,
+                 skb_addrs: Vec<String>,
+                 queue_sock: Option<String>,
+                 emits: &mut Vec<DecryptedEmitSpec<'_>>| {
+                    let mut app_bytes = Vec::new();
+                    let mut seqs = Vec::new();
+                    let mut skipped = 0usize;
+                    let mut alg = None;
+                    for r in records {
+                        if r.inner_type == 23 {
+                            if alg.is_none() {
+                                alg = Some(r.aead_algorithm.clone());
+                            }
+                            seqs.push(r.matched_seq);
+                            app_bytes.extend_from_slice(&r.plaintext);
+                        } else {
+                            skipped += 1;
+                        }
+                    }
+                    if !app_bytes.is_empty() {
+                        emits.push(DecryptedEmitSpec {
+                            direction,
+                            source_kind,
+                            plaintext: app_bytes,
+                            tag_verified: true,
+                            aead_algorithm: alg,
+                            seqs,
+                            skipped_non_app: skipped,
+                            skb_addrs,
+                            queue_sock,
+                        });
+                    }
+                };
+
+            if let (Some(ist), Some(raw_hex)) = (
+                in_state.as_ref(),
+                v.get("raw_input_hex").and_then(Value::as_str),
+            ) {
+                if let Ok(raw_bytes) = hex::decode(raw_hex) {
+                    let recs = decrypt_tls_stream(
+                        ist,
+                        &raw_bytes,
+                        ist.seq.saturating_sub(2),
+                        ist.seq.saturating_add(16),
+                    );
+                    push_records(
+                        recs,
+                        "inbound",
+                        "go_tls_decrypted_raw_input",
+                        Vec::new(),
+                        None,
+                        &mut emits,
+                    );
+                }
+            }
+
+            if let Some(inp_hex) = v.get("unread_input_hex").and_then(Value::as_str) {
+                if let Ok(inp_bytes) = hex::decode(inp_hex) {
+                    if !inp_bytes.is_empty() {
+                        emits.push(DecryptedEmitSpec {
+                            direction: "inbound",
+                            source_kind: "go_tls_unread_input",
+                            plaintext: inp_bytes,
+                            tag_verified: false,
+                            aead_algorithm: cipher_name.clone(),
+                            seqs: Vec::new(),
+                            skipped_non_app: 0,
+                            skb_addrs: Vec::new(),
+                            queue_sock: None,
+                        });
+                    }
+                }
+            }
+
+            if let (Some(ist), Some(sk)) = (in_state.as_ref(), matched) {
+                if let Some((rx_bytes, skb_addrs)) =
+                    skb_streams.get(&(sk.sock_address.clone(), "receive".to_string()))
+                {
+                    let recs = decrypt_tls_stream(
+                        ist,
+                        rx_bytes,
+                        ist.seq.saturating_sub(4),
+                        ist.seq.saturating_add(24),
+                    );
+                    let filt: Vec<DecryptedTlsRecord> = recs
+                        .into_iter()
+                        .filter(|r| {
+                            r.inner_type != 23
+                                || decrypted_queue_keys.insert((
+                                    sk.sock_address.clone(),
+                                    "receive".to_string(),
+                                    r.matched_seq,
+                                ))
+                        })
+                        .collect();
+                    push_records(
+                        filt,
+                        "inbound",
+                        "go_tls_decrypted_skb",
+                        skb_addrs.clone(),
+                        Some(sk.sock_address.clone()),
+                        &mut emits,
+                    );
+                }
+            }
+
+            if let (Some(ost), Some(sk)) = (out_state.as_ref(), matched) {
+                let mut probe = ost.clone();
+                probe.seq = ost.seq.saturating_sub(1);
+                let mut q_targets: Vec<(String, &str, &'static str)> =
+                    vec![(sk.sock_address.clone(), "write", "go_tls_decrypted_skb")];
+                for r in socks.iter().filter(|r| {
+                    r.sock_address != sk.sock_address
+                        && ((r.protocol.eq_ignore_ascii_case("tcp")
+                            && r.src_ip == sk.dst_ip
+                            && r.src_port == sk.dst_port
+                            && r.dst_ip == sk.src_ip
+                            && r.dst_port == sk.src_port)
+                            || peer_sk_by_addr
+                                .get(&sk.sock_address)
+                                .is_some_and(|pv| pv.contains(&r.sock_address)))
+                }) {
+                    q_targets.push((
+                        r.sock_address.clone(),
+                        "receive",
+                        "go_tls_decrypted_peer_skb",
+                    ));
+                }
+                for (q_sock, q_dir, src_kind) in q_targets {
+                    if let Some((tx_bytes, skb_addrs)) =
+                        skb_streams.get(&(q_sock.clone(), q_dir.to_string()))
+                    {
+                        let recs = decrypt_tls_stream(
+                            &probe,
+                            tx_bytes,
+                            ost.seq.saturating_sub(24),
+                            ost.seq.saturating_add(4),
+                        );
+                        let filt: Vec<DecryptedTlsRecord> = recs
+                            .into_iter()
+                            .filter(|r| {
+                                r.inner_type != 23
+                                    || decrypted_queue_keys.insert((
+                                        q_sock.clone(),
+                                        q_dir.to_string(),
+                                        r.matched_seq,
+                                    ))
+                            })
+                            .collect();
+                        push_records(
+                            filt,
+                            "outbound",
+                            src_kind,
+                            skb_addrs.clone(),
+                            Some(q_sock),
+                            &mut emits,
+                        );
+                    }
+                }
+            }
+
+            for spec in emits {
+                let (method_s, uri_s, host_h, preview_utf8) =
+                    format_decrypted_tls_payload(&spec.plaintext, alpn);
+                let host_eff = host_h.as_deref().or(sni);
+                let corr = extract_correlation_ids(&preview_utf8);
+                let basis = json!({
+                    "tag_verified": spec.tag_verified,
+                    "aead_algorithm": spec.aead_algorithm,
+                    "tls_version_label": tls_ver_label,
+                    "cipher_suite_name": cipher_name,
+                    "server_name": sni,
+                    "alpn": alpn,
+                    "tls_conn_address": tls_conn_addr,
+                    "matched_seqs": spec.seqs,
+                    "skipped_non_appdata_records": spec.skipped_non_app,
+                    "skb_addresses": spec.skb_addrs,
+                    "queue_sock_address": spec.queue_sock,
+                    "source_kind": spec.source_kind,
+                });
+                sess_seq += 1;
+                let sid = format!("sess:{sess_seq}:{}", spec.source_kind);
+                stmt_sess.execute(params![
+                    sid,
+                    node_name,
+                    pmeta.and_then(|p| p.pod_uid.as_deref()),
+                    pmeta.and_then(|p| p.pod_name.as_deref()),
+                    pmeta.and_then(|p| p.pod_namespace.as_deref()),
+                    pmeta.map(|p| p.process_key.as_str()),
+                    tid,
+                    pmeta.map(|p| p.host_pid),
+                    pmeta.map(|p| p.comm.as_str()),
+                    "tls",
+                    spec.direction,
+                    spec.source_kind,
+                    fd,
+                    matched.map(|s| s.sock_address.as_str()),
+                    local_ep,
+                    remote_ep,
+                    peer_pod.map(|_| node_name),
+                    peer_pod.map(|p| p.pod_uid.as_str()),
+                    peer_pod.and_then(|p| p.pod_name.as_deref()),
+                    method_s,
+                    uri_s,
+                    host_eff,
+                    serde_json::to_string(&corr)?,
+                    spec.plaintext.len() as i64,
+                    tls_conn_addr.as_deref(),
+                    preview_utf8,
+                    hex::encode(&spec.plaintext[..spec.plaintext.len().min(96)]),
+                    basis.to_string(),
+                ])?;
+
+                art_seq += 1;
+                let aid = format!("rart:{art_seq}:{tid}");
+                let arid = format!("rref:rart:{art_seq}");
+                append_rec(
+                    &arid,
+                    "runtime_artifact",
+                    &rt.engine,
+                    Some(tid),
+                    Some(input_id),
+                    &format!("/runtime_artifacts/{art_seq}"),
+                    &basis,
+                )?;
+                stmt_art.execute(params![
+                    aid,
+                    &rt.engine,
+                    tid,
+                    input_id,
+                    if spec.tag_verified {
+                        "tls_decrypted_payload"
+                    } else {
+                        "tls_unread_input"
+                    },
+                    Option::<String>::None,
+                    if spec.tag_verified {
+                        "verified"
+                    } else {
+                        "observed"
+                    },
+                    clean_preview(&preview_utf8, 240),
+                    1i64,
+                    fd,
+                    local_ep,
+                    remote_ep,
+                    tls_conn_addr.as_deref(),
+                    uri_s.as_deref(),
+                    method_s.as_deref(),
+                    arid,
+                ])?;
+
+                if let (Some(p), Some(s), Some(f)) = (pmeta, matched, fd) {
+                    if !bound_keys.contains(&(p.process_key.clone(), f)) {
+                        bind_seq += 1;
+                        let brid = format!("rref:rbin:{bind_seq}");
+                        append_rec(
+                            &brid,
+                            "runtime_resource_binding",
+                            &rt.engine,
+                            Some(tid),
+                            Some(input_id),
+                            "/go_tls_decrypted",
+                            &basis,
+                        )?;
+                        stmt_bind.execute(params![
+                            format!("rbin:{bind_seq}:{}", p.host_pid),
+                            &rt.engine,
+                            tid,
+                            p.process_key,
+                            fi.and_then(|finfo| finfo.resource_id.as_deref())
+                                .filter(|id| valid_resources.contains(*id)),
+                            f,
+                            "go_tls_decrypted_socket",
+                            "linked",
+                            "HIGH",
+                            format!(
+                                "Decrypted TLS {} payload on fd={} -> {} ({})",
+                                spec.direction, f, s.sock_address, spec.source_kind
+                            ),
+                            Some(&aid),
+                            Option::<String>::None,
+                            brid,
+                        ])?;
+                        bound_keys.insert((p.process_key.clone(), f));
+                    }
+                }
             }
         }
 

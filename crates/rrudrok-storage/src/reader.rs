@@ -3443,7 +3443,12 @@ impl AnalysisReader {
                 continue;
             }
             if let Some(ref want_proto) = filter.protocol {
-                if !protocol.eq_ignore_ascii_case(want_proto) {
+                let proto_ok = if want_proto.eq_ignore_ascii_case("tls") {
+                    protocol.eq_ignore_ascii_case("tls") || protocol.eq_ignore_ascii_case("https")
+                } else {
+                    protocol.eq_ignore_ascii_case(want_proto)
+                };
+                if !proto_ok {
                     continue;
                 }
             }

@@ -97,6 +97,9 @@ pub struct SocketQueuePayloadRecord {
     pub cri_container_id: Option<String>,
     pub cri_service_hint: Option<String>,
     pub cri_messages: Vec<crate::cri_wire::CriWireMessage>,
+    /// Preserved raw queue bytes (up to 64 KiB) for cross-layer cryptographic inspection; omitted from JSON summary.
+    #[serde(skip)]
+    pub raw_bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1071,6 +1074,7 @@ fn collect_skb_queue(
                         cri_container_id: cri_cid,
                         cri_service_hint,
                         cri_messages,
+                        raw_bytes: payload[..payload.len().min(65_536)].to_vec(),
                     });
                 }
             }
