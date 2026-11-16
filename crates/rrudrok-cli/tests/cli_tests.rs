@@ -293,11 +293,14 @@ fn host_sharing_commands_expose_old_bundle_limitations() {
     let db = rusqlite::Connection::open(dir.path().join("analysis.db")).unwrap();
     db.execute_batch("PRAGMA user_version=5;").unwrap();
     drop(db);
-    for view in ["share-host", "host-access"] {
+    let mut sections = serde_json::Map::new();
+    for kind in ["sharing", "access"] {
         let output = Command::new(bin())
             .args([
                 "show",
-                view,
+                "share-host",
+                "--kind",
+                kind,
                 "--out",
                 dir.path().to_str().unwrap(),
                 "--json",
@@ -316,7 +319,18 @@ fn host_sharing_commands_expose_old_bundle_limitations() {
             .unwrap()
             .iter()
             .any(|r| r.as_str().unwrap().contains("not_preserved")));
+        sections.insert(kind.into(), data);
     }
+    let output = Command::new(bin())
+        .args(["show", "share-host", "--json", "--out"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        serde_json::Value::Object(sections)
+    );
 }
 
 #[test]
@@ -379,7 +393,6 @@ fn show_help_lists_v070_diff_and_grouped_views() {
         "diff",
         "Investigation Stages:",
         "share-host",
-        "host-access",
         "control-sockets",
         "requests",
         "objects",
@@ -392,6 +405,10 @@ fn show_help_lists_v070_diff_and_grouped_views() {
     }
 
     let checks: &[(&[&str], &[&str])] = &[
+        (
+            &["show", "share-host", "--help"],
+            &["--kind", "sharing", "access"],
+        ),
         (&["show", "diff", "--help"], &["--namespace"]),
         (&["show", "chains", "--help"], &["--kind", "--scope"]),
         (
@@ -608,4 +625,142 @@ fn show_diff_and_orthogonal_filters_work_end_to_end() {
     let socks = net_json["sockets"].as_array().unwrap();
     assert_eq!(socks.len(), 1);
     assert_eq!(socks[0]["dst_ip"], "1.1.1.1");
+}
+
+#[test]
+fn host_sharing_kind_rejects_removed_command_and_invalid_values() {
+    for args in [
+        vec!["show", "host-access", "--help"],
+        vec!["show", "share-host", "--kind", "all"],
+        vec!["show", "share-host", "--kind", "unknown"],
+        vec!["show", "share-host", "--kind"],
+    ] {
+        let output = Command::new(bin()).args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+    let output = Command::new(bin())
+        .args(["show", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("host-access"));
+}
+
+#[test]
+fn host_sharing_combines_filtered_results_with_independent_pagination() {
+    use rrudrok_core::{control_socket::CaptureScope, isolation::*};
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("analysis.db")).unwrap();
+    for schema in [
+        include_str!("../../rrudrok-storage/sql/schema.sql"),
+        include_str!("../../rrudrok-storage/sql/schema_v2.sql"),
+        include_str!("../../rrudrok-storage/sql/schema_v4.sql"),
+        include_str!("../../rrudrok-storage/sql/schema_v6.sql"),
+    ] {
+        db.execute_batch(schema).unwrap();
+    }
+    let scope = CaptureScope {
+        node_name: "node".into(),
+        capture_id: "capture".into(),
+        boot_id: "boot".into(),
+    };
+    let snapshot = IsolationSnapshot {
+        scope: scope.clone(),
+        feature_status: "available".into(),
+        access_status: "partial".into(),
+        diagnostics: vec!["fd_scan_budget".into()],
+        ..Default::default()
+    };
+    let mut bytes = Vec::new();
+    let mut insert = |table: &str, id: &str, task: &str, pid: i64, pod: &str, value: Value| {
+        let data = serde_json::to_vec(&value).unwrap();
+        db.execute(&format!("INSERT INTO {table}(id,scope_id,node_name,capture_id,boot_id,task_id,process_key,host_tid,host_tgid,pod_uid,pod_name,pod_namespace,detail_file,byte_offset,byte_length) VALUES (?1,'scope','node','capture','boot',?2,?2,?3,?3,?4,?4,'demo','records/details.jsonl',?5,?6)"),rusqlite::params![id,task,pid,pod,bytes.len() as i64,data.len() as i64]).unwrap();
+        bytes.extend(data);
+        bytes.push(b'\n');
+    };
+    insert("isolation_scopes", "scope", "", 0, "", json!(snapshot));
+    for (pid, pod) in [(10, "app"), (20, "other")] {
+        let task = TaskIsolationRecord {
+            id: format!("isolation:task:{pid}"),
+            scope: scope.clone(),
+            host_tid: pid,
+            host_tgid: pid,
+            pod_uid: Some(pod.into()),
+            pod_name: Some(pod.into()),
+            namespace: Some("demo".into()),
+            ..Default::default()
+        };
+        insert("isolation_tasks", &task.id, &task.id, pid, pod, json!(task));
+        for fd in 4..if pid == 10 { 6 } else { 5 } {
+            let access = HostAccessRecord {
+                id: format!("host-access:{pid}:{fd}"),
+                scope: scope.clone(),
+                task_id: task.id.clone(),
+                fd: Some(fd),
+                host_paths: vec![format!("/host/{pod}/{fd}")],
+                ..Default::default()
+            };
+            insert(
+                "host_accesses",
+                &access.id,
+                &task.id,
+                pid,
+                pod,
+                json!(access),
+            );
+        }
+    }
+    fs::create_dir(dir.path().join("records")).unwrap();
+    fs::write(dir.path().join("records/details.jsonl"), bytes).unwrap();
+    drop(db);
+    let run = |args: &[&str], json_output: bool| {
+        let mut cmd = Command::new(bin());
+        cmd.args(["show", "share-host", "--color", "never", "--out"])
+            .arg(dir.path())
+            .args(args);
+        if json_output {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for filters in [
+        vec![],
+        vec!["--pod", "demo/app"],
+        vec!["--node", "node", "--pid", "10"],
+        vec!["--target-id", "isolation:task:10"],
+        vec!["--pod", "demo/missing"],
+        vec!["--pod", "demo/app", "--pid", "20"],
+        vec!["--limit", "1", "--offset", "1"],
+        vec!["--limit", "1", "--all"],
+    ] {
+        let combined: Value = serde_json::from_str(&run(&filters, true)).unwrap();
+        let mut texts = Vec::new();
+        for kind in ["sharing", "access"] {
+            let mut args = filters.clone();
+            args.extend(["--kind", kind]);
+            let single: Value = serde_json::from_str(&run(&args, true)).unwrap();
+            assert_eq!(combined[kind], single, "{filters:?} {kind}");
+            texts.push(run(&args, false));
+        }
+        assert_eq!(run(&filters, false), format!("{}\n{}", texts[0], texts[1]));
+    }
+    let scoped: Value = serde_json::from_str(&run(&["--pod", "demo/app"], true)).unwrap();
+    assert_eq!(scoped["sharing"]["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(scoped["access"]["accesses"].as_array().unwrap().len(), 2);
+    assert_eq!(scoped["sharing"]["feature_status"], "available");
+    assert_eq!(scoped["access"]["feature_status"], "partial");
+    let paged: Value =
+        serde_json::from_str(&run(&["--limit", "1", "--offset", "1"], true)).unwrap();
+    assert_eq!(paged["sharing"]["tasks"][0]["host_tid"], 20);
+    assert_eq!(paged["access"]["accesses"][0]["fd"], 5);
+    let all: Value = serde_json::from_str(&run(&["--limit", "1", "--all"], true)).unwrap();
+    assert_eq!(all["sharing"]["tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(all["access"]["accesses"].as_array().unwrap().len(), 3);
 }

@@ -1,16 +1,21 @@
 # 호스트 공유 상태와 접근 경로 분석
 
-`rrudrok show share-host`는 수집된 커널 메모리에서 태스크의 namespace와 호스트 기준 객체를 비교한다. `show host-access`는 host path mapping, 열린 FD, namespace/device handle과 기존 runtime control 연결을 조회한다. 새 분석 결과는 schema 6이며 기존 결과는 읽기 전용으로 조회한다.
+`rrudrok show share-host`는 수집된 커널 메모리에서 호스트 공유 상태와 접근 경로를 함께 조회한다. `--kind sharing`은 태스크의 namespace와 호스트 기준 객체 및 자격 정보를 비교하고, `--kind access`는 host path mapping, 열린 FD, namespace/device handle과 기존 runtime control 연결을 조회한다. 이 분석 자료는 schema 6부터 저장하며 기존 결과는 읽기 전용으로 조회한다.
 
 ```sh
 rrudrok show share-host --pod namespace/pod --detail
-rrudrok show host-access --pod namespace/pod --detail
+rrudrok show share-host --pod namespace/pod --kind sharing --detail
+rrudrok show share-host --pod namespace/pod --kind access --detail
 rrudrok show pod namespace/pod --section share-host,host-access
 rrudrok inspect isolation:task:<ID>
 rrudrok inspect host-access:<ID>
 ```
 
-`--json`은 필드별 값, 복원 상태, 원본 메모리 주소·길이·입력 식별자와 제한을 제공한다. 기존 `--section boundary`는 수집 범위·시점 설명이다.
+`--kind`를 생략하면 기존 Host sharing과 Host access 출력 영역을 함께 보여준다. 독립된 `show host-access` 명령은 제거했다. Pod 보고서의 `share-host`, `host-access` 섹션 이름과 근거 ID 및 `inspect`는 유지한다.
+
+`--pod`, `--node`, `--pid`, `--target-id`는 두 결과에 동일하게 적용한다. `--target-id`는 저장된 PodDump 대상 ID를 의미하며 같은 노드·수집·부팅 범위에서 연결된 process key를 따라 태스크를 선택한다. container ID나 근거 ID를 대신 받지 않는다. 여러 노드의 ID가 중복되면 `--node` 또는 노드 접두사 ID로 구분한다. `--limit`과 `--offset`은 공유 태스크 목록과 접근 관찰 목록에 각각 적용하며 `--all`은 각 목록의 개수 제한을 해제한다. `--all`은 분석 종류 선택과 별개이므로 `--kind access --all`은 접근 관찰 전체를 뜻한다.
+
+`--json`은 필드별 값, 복원 상태, 원본 메모리 주소·길이·입력 식별자와 제한을 제공한다. 종류를 지정하면 해당 기존 JSON 구조를 그대로 반환하며 생략하면 `{"sharing": {...}, "access": {...}}`로 반환한다. 각 영역의 복원 상태를 따로 유지하므로 구버전 자료의 unavailable이나 일부 자료의 partial이 숨겨지지 않는다. 기존 `--section boundary`는 수집 범위·시점 설명이다.
 
 ## 핵심 로직
 
@@ -44,3 +49,5 @@ rrudrok inspect host-access:<ID>
 최종 검증: 전체 테스트 133개, Clippy `-D warnings`, Rust 1.85 check, formatting 통과. 주 실험 8개 Pod/18개 태스크에서 namespace 108건과 자격·제약 값 72건 및 FD 대응을 확인했다. 별도 캡처의 보강 실험 2개 Pod/4개 태스크에서 `CAP_NET_BIND_SERVICE`만 부여한 상태와 동일 경로의 컨테이너 내부 decoy가 호스트 경로로 판정되지 않는 것을 확인했다. 서로 다른 수집의 태스크 ID와 capture ID가 겹치지 않는 것도 검사했다. 최종 주 실험 결과는 `outputs/isolation-host-access-lab/analysis-final/`, 보강 결과는 `outputs/isolation-host-access-lab/supplemental/analysis/`다.
 
 [설명 슬라이드](https://www.figma.com/slides/08LcX8BsZybZ483YiBx6cr)는 13~20장이다. 로직 설명의 도형·텍스트는 개별 편집할 수 있고, 실행 화면은 검증된 실제 출력의 발췌를 이미지로 재구성했다.
+
+명령 통합 검증에서는 기존 두 K3s 분석 결과(주 실험 태스크 18개·접근 관찰 213개, 보강 실험 태스크 4개·접근 관찰 29개)를 재사용했다. 16개 필터·페이지 조건과 Pod 보고서·inspect 6개 조건에서 JSON 및 터미널 출력 108개를 비교해 기존 단일 결과와의 일치를 확인했다. 기존 기능 브랜치에서 통합 후 전체 테스트 176개, Clippy, Rust 1.85, 포맷 검사를 통과했다. 비교 기록은 `outputs/host-sharing-cli/verification.json`이다.

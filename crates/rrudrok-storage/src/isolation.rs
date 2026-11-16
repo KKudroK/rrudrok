@@ -182,7 +182,7 @@ fn rows<T: DeserializeOwned>(
 ) -> Result<Vec<T>> {
     let task_table = table == "isolation_tasks" || table == "host_accesses";
     let sql = if task_table {
-        format!("SELECT detail_file,byte_offset,byte_length FROM {table} WHERE (?1 IS NULL OR node_name=?1) AND (?2 IS NULL OR pod_uid=?2) AND (?3 IS NULL OR host_tid=?3 OR host_tgid=?3) AND (?4 IS NULL OR process_key=?4 OR container_id=?4 OR id=?4) ORDER BY id")
+        format!("SELECT detail_file,byte_offset,byte_length FROM {table} WHERE (?1 IS NULL OR node_name=?1) AND (?2 IS NULL OR pod_uid=?2) AND (?3 IS NULL OR host_tid=?3 OR host_tgid=?3) ORDER BY id")
     } else {
         format!("SELECT detail_file,byte_offset,byte_length FROM {table} WHERE (?1 IS NULL OR node_name=?1) ORDER BY id")
     };
@@ -195,11 +195,8 @@ fn rows<T: DeserializeOwned>(
         ))
     };
     let refs = if task_table {
-        stmt.query_map(
-            params![filter.node, pod, filter.pid, filter.target_id],
-            decode,
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?
+        stmt.query_map(params![filter.node, pod, filter.pid], decode)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
     } else {
         stmt.query_map(params![filter.node], decode)?
             .collect::<rusqlite::Result<Vec<_>>>()?
@@ -286,6 +283,7 @@ impl AnalysisReader {
         Ok(reasons)
     }
     pub fn isolation(&self, filter: &QueryFilter) -> Result<IsolationView> {
+        let target = self.resolve_target_filter(filter)?;
         if !self.caps.has_table("isolation_scopes") {
             return Ok(IsolationView {
                 feature_status: "unavailable".into(),
@@ -297,6 +295,9 @@ impl AnalysisReader {
         let mut scopes: Vec<IsolationSnapshot> = rows(self, "isolation_scopes", filter, None)?;
         let mut tasks: Vec<TaskIsolationRecord> =
             rows(self, "isolation_tasks", filter, pod.as_deref())?;
+        if let Some(target) = &target {
+            tasks.retain(|t| target.matches_process(&t.scope, &t.process_key));
+        }
         // Scope metadata covers the scan even when a selector matches no retained task.
         if !tasks.is_empty() {
             scopes.retain(|s| tasks.iter().any(|t| t.scope == s.scope));

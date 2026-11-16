@@ -8,7 +8,7 @@ mod terminal;
 mod workspace;
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use read_mem::{execute_read_memory, ReadMemoryArgs};
 use render::{
     render_between, render_cases, render_chains, render_cluster_analyze, render_code, render_diff,
@@ -149,7 +149,7 @@ struct AnalyzeCmd {
 
 #[derive(Args)]
 #[command(
-    after_help = "Investigation Stages:\n  1. Overview & Diff  : summary, nodes, pods, diff [BASE] [TARGET], pod <POD|--all> [--section]\n  2. Key Findings     : drift [--kind], secrets [--kind|--mismatch-only], chains [--kind|--scope],\n                        sessions [--protocol|--source], requests, control-sockets, timeline [--kind]\n  3. Drill-Down       : processes [--tree], process <SEL>, between, net [--protocol|--external-only],\n                        share-host, host-access, files [--save-to], objects [--category], goroutines, code, find <QUERY>\n     Low-Level Kernel : fds, threads, vfs, slab, printk"
+    after_help = "Investigation Stages:\n  1. Overview & Diff  : summary, nodes, pods, diff [BASE] [TARGET], pod <POD|--all> [--section]\n  2. Key Findings     : drift [--kind], secrets [--kind|--mismatch-only], chains [--kind|--scope],\n                        sessions [--protocol|--source], requests, control-sockets, timeline [--kind]\n  3. Drill-Down       : processes [--tree], process <SEL>, between, net [--protocol|--external-only],\n                        share-host [--kind], files [--save-to], objects [--category], goroutines, code, find <QUERY>\n     Low-Level Kernel : fds, threads, vfs, slab, printk"
 )]
 struct ShowCmd {
     #[arg(
@@ -214,12 +214,23 @@ struct ShowCmd {
     view: Option<ShowView>,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum HostKind {
+    Sharing,
+    Access,
+}
+
 #[derive(Subcommand)]
 enum ShowView {
-    /// Namespace sharing with the host and observed task credentials
-    ShareHost,
-    /// Host path mappings, held resource FDs and runtime control references
-    HostAccess,
+    /// Host namespace sharing, task credentials and resource access paths
+    ShareHost {
+        #[arg(
+            long,
+            value_enum,
+            help = "Select sharing or access results (default: both)"
+        )]
+        kind: Option<HostKind>,
+    },
     /// Runtime control socket peer links, FD holders and recovered CRI calls
     ControlSockets,
     /// Run, node, capture window, and evidence count overview
@@ -783,7 +794,9 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
     let reader = AnalysisReader::open(out_dir)?;
     let view = cmd.view.as_ref().unwrap_or(&ShowView::Summary);
     match view {
-        ShowView::ShareHost => {
+        ShowView::ShareHost {
+            kind: Some(HostKind::Sharing),
+        } => {
             let data = reader.isolation(&base_filter)?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
@@ -791,12 +804,28 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 render::render_share_host(&data, col);
             }
         }
-        ShowView::HostAccess => {
+        ShowView::ShareHost {
+            kind: Some(HostKind::Access),
+        } => {
             let data = reader.host_access(&base_filter)?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
                 render::render_host_access(&data, col);
+            }
+        }
+        ShowView::ShareHost { kind: None } => {
+            let sharing = reader.isolation(&base_filter)?;
+            let access = reader.host_access(&base_filter)?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"sharing": sharing, "access": access}))?
+                );
+            } else {
+                render::render_share_host(&sharing, col);
+                println!();
+                render::render_host_access(&access, col);
             }
         }
         ShowView::ControlSockets => {

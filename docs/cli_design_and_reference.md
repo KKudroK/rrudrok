@@ -83,8 +83,7 @@
 | `show process <SEL>` | 단일 프로세스(`PID`, `process_key`, `target_id`, `comm`)의 위장 여부, 초기 스택 `argv`, Go 모듈, 호스트 마운트, 열린 FD 상세 | - |
 | `show between` | 노드 간·파드 간 확인된 통신 관계와 미연결 파드 수 요약(별칭 `relations`) | - |
 | `show net` | 커널 소켓, 소켓 큐 데이터, `TIME_WAIT`, `conntrack`(NAT 변환), ARP 이웃 | `--protocol <tcp\|udp\|unix>`, `--external-only` |
-| `show share-host` | 태스크별 호스트 네임스페이스 공유 상태와 자격 정보(`euid`, capabilities, seccomp) 비교 | - |
-| `show host-access` | 마운트·dentry 매핑 및 보유 FD 기반 호스트 자원 접근 경로 조회 | - |
+| `show share-host` | 태스크별 호스트 네임스페이스·자격 정보 공유(`sharing`)와 마운트·보유 FD 기반 호스트 자원 접근 경로(`access`) 통합 조회(생략 시 둘 다 출력) | `--kind <sharing\|access>` |
 | `show files [SELECTOR]` | 커널 페이지 캐시 파일 목록 조회 및 확보된 구간 추출(빈 구간을 0으로 채우지 않음) | `--file-id <ID>`, `--save-to <DIR>`, `--max-bytes <N>`, `--kernel-dump <DIR>` |
 | `show objects [QUERY]` | 복구된 Go·Rust·C++ 런타임 힙/비동기 객체 | `--category <tls\|crypto\|net\|cri\|config\|runtime>` |
 | `show goroutines` | Go 고루틴 상태·호출 프레임 수·상위 함수 및 미지원 런타임 안내 | - |
