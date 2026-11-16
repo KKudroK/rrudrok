@@ -594,7 +594,7 @@ fn parse_section_symtab(
     symbols: &mut BTreeMap<u64, SymbolInfo>,
     fn_set: &mut HashMap<(u64, u64), (String, String)>,
 ) {
-    if core.map.len() < 64 || &core.map[0..4] != b"\x7fELF" {
+    if core.map.len() < 64 || !core.is_file_range_covered(0, 64) || &core.map[0..4] != b"\x7fELF" {
         return;
     }
     let e_shoff = u64::from_le_bytes(core.map[40..48].try_into().unwrap()) as usize;
@@ -606,7 +606,9 @@ fn parse_section_symtab(
     let Some(sh_end) = e_shoff.checked_add(e_shnum.saturating_mul(e_shentsize)) else {
         return;
     };
-    if sh_end > core.map.len() {
+    if sh_end > core.map.len()
+        || !core.is_file_range_covered(e_shoff as u64, (sh_end - e_shoff) as u64)
+    {
         return;
     }
     for i in 0..e_shnum {
@@ -621,7 +623,11 @@ fn parse_section_symtab(
         let sh_link = u32::from_le_bytes(core.map[off + 40..off + 44].try_into().unwrap()) as usize;
         let sym_entsz =
             u64::from_le_bytes(core.map[off + 56..off + 64].try_into().unwrap()) as usize;
-        if sym_entsz < 24 || sym_off.saturating_add(sym_sz) > core.map.len() || sh_link >= e_shnum {
+        if sym_entsz < 24
+            || sym_off.saturating_add(sym_sz) > core.map.len()
+            || !core.is_file_range_covered(sym_off as u64, sym_sz as u64)
+            || sh_link >= e_shnum
+        {
             continue;
         }
         let str_sh = e_shoff + sh_link * e_shentsize;
@@ -629,7 +635,9 @@ fn parse_section_symtab(
             u64::from_le_bytes(core.map[str_sh + 24..str_sh + 32].try_into().unwrap()) as usize;
         let str_sz =
             u64::from_le_bytes(core.map[str_sh + 32..str_sh + 40].try_into().unwrap()) as usize;
-        if str_off.saturating_add(str_sz) > core.map.len() {
+        if str_off.saturating_add(str_sz) > core.map.len()
+            || !core.is_file_range_covered(str_off as u64, str_sz as u64)
+        {
             continue;
         }
         let strtab = &core.map[str_off..str_off + str_sz];

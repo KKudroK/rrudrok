@@ -2659,6 +2659,93 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
                         println!("    cmd_verify      : {}", parts.join(" | "));
                     }
                 }
+                if let Some(lineage) = b.get("execution_lineage").and_then(Value::as_array) {
+                    for step in lineage {
+                        let role = step.get("role").and_then(Value::as_str).unwrap_or("-");
+                        let pid = step
+                            .get("host_pid")
+                            .and_then(Value::as_i64)
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "-".to_string());
+                        let comm = step.get("comm").and_then(Value::as_str).unwrap_or("-");
+                        let exe = step.get("exe_path").and_then(Value::as_str).unwrap_or("-");
+                        let rk = step
+                            .get("runtime_kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        let gcnt = step
+                            .get("goroutine_count")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        let ccnt = step
+                            .get("code_unit_count")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        let mut line = format!(
+                            "role={role} pid={pid} comm={} exe={} runtime={rk} goroutines={gcnt} code_units={ccnt}",
+                            safe_text(comm),
+                            safe_text(exe)
+                        );
+                        if let Some(md) = step.get("memfd_drift").and_then(Value::as_object) {
+                            let cov = md.get("byte_and_code_coverage");
+                            let rbytes = md
+                                .get("recovered_bytes")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0);
+                            let ebytes = cov
+                                .and_then(|c| c.get("expected_bytes"))
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0);
+                            let mbytes = cov
+                                .and_then(|c| c.get("missing_bytes"))
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0);
+                            let sha = md.get("sha256").and_then(Value::as_str).unwrap_or("none");
+                            line.push_str(&format!(
+                                " memfd_bytes={rbytes}/{ebytes} missing={mbytes} sha256={sha}"
+                            ));
+                        }
+                        println!("    lineage_step    : {line}");
+                    }
+                }
+                if let Some(res) = b.get("post_exit_residuals").and_then(Value::as_object) {
+                    let proven = res
+                        .get("live_lineage_proven")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let dead_cnt = res
+                        .get("slab_dead_tasks")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    let memfd_cnt = res
+                        .get("memfd_dcache_residuals")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    println!(
+                        "    post_exit       : live_lineage_proven={proven} slab_dead_tasks={dead_cnt} memfd_residuals={memfd_cnt}"
+                    );
+                }
+                if let Some(files) = b.get("file_impact_attribution").and_then(Value::as_array) {
+                    for f in files {
+                        let tier = f.get("tier").and_then(Value::as_str).unwrap_or("-");
+                        let proven = f
+                            .get("actor_proven")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let fpath = f.get("path").and_then(Value::as_str).unwrap_or("-");
+                        let ino = f
+                            .get("inode_address")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        let sha = f.get("sha256").and_then(Value::as_str).unwrap_or("none");
+                        println!(
+                            "    file_impact     : tier={tier} actor_proven={proven} path={} inode={ino} sha256={sha}",
+                            safe_text(fpath)
+                        );
+                    }
+                }
             }
         }
         if col.detail && !c.data_artifacts.is_empty() {
@@ -3124,19 +3211,32 @@ fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
                 d.drift_kind,
                 if d.unlinked { " (unlinked)" } else { "" }
             );
+            let missing_bytes = d
+                .basis
+                .as_ref()
+                .and_then(|b| b.get("byte_and_code_coverage"))
+                .and_then(|c| c.get("missing_bytes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let content_disp = d
+                .recovered_bytes
+                .map(|v| {
+                    if v == 0 {
+                        "0 B recovered".into()
+                    } else if missing_bytes > 0 {
+                        format!("{v} B captured ({missing_bytes} B missing)")
+                    } else {
+                        format!("{v} B captured")
+                    }
+                })
+                .unwrap_or_else(|| "no recovered content recorded".into());
             println!(
                 "  FILE     {}\n  SIZE     {}\n  CONTENT  {}",
                 d.file_id.as_deref().unwrap_or("no cached file ID"),
                 d.size_bytes
                     .map(|v| format!("{v} B"))
                     .unwrap_or_else(|| "not established".into()),
-                d.recovered_bytes
-                    .map(|v| if v == 0 {
-                        "0 B recovered".into()
-                    } else {
-                        format!("{v} B captured")
-                    })
-                    .unwrap_or_else(|| "no recovered content recorded".into())
+                content_disp
             );
             if let Some(prev) = &d.preview_text {
                 recovered_text("RECOVERED DATA", prev, col);
@@ -3184,6 +3284,58 @@ fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
         col,
     );
     for d in items.iter().take(limit) {
+        if let Some(cov) = d
+            .basis
+            .as_ref()
+            .and_then(|b| b.get("byte_and_code_coverage"))
+            .and_then(Value::as_object)
+        {
+            let mode = cov
+                .get("reconstruction_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let rbytes = cov
+                .get("recovered_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ebytes = cov
+                .get("expected_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let mbytes = cov
+                .get("missing_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let pc = cov
+                .get("page_cache_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let vma = cov
+                .get("core_vma_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let sha_ok = cov
+                .get("whole_file_sha256_verified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let f_comp = cov
+                .get("functions_complete")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let f_part = cov
+                .get("functions_partial")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let f_unrec = cov
+                .get("functions_unrecovered")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            println!(
+                "  {} ({}) coverage: mode={mode} bytes={rbytes}/{ebytes} missing={mbytes} (pc={pc} vma={vma}) sha256_verified={sha_ok} funcs=complete:{f_comp}/partial:{f_part}/unrecovered:{f_unrec}",
+                col.dim(&d.drift_id),
+                d.path
+            );
+        }
         if d.reconstructed_unit_count > 0 || d.elf_classification.is_some() {
             if let Some(ref prev) = d.preview_text {
                 println!(

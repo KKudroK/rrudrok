@@ -2061,10 +2061,11 @@ pub fn write_analysis_outputs_with_progress(
 
     // 14. Container drift, runtime handles, session buffers, secret lineage, and cross-layer semantic chains
     let stage = progress.start("storage", "container drift / recovered ELF analysis");
-    crate::drift::populate_container_drift(
+    crate::drift::populate_container_drift_with_targets(
         &tx,
         &node_name,
         p.kernel_report,
+        p.pod_targets,
         p.runtime_results,
         &mut details_pack,
         &mut blob_pack,
@@ -2084,16 +2085,6 @@ pub fn write_analysis_outputs_with_progress(
         &mut inserted_records,
     )?;
     record_count += crate::credentials::populate_credentials(&tx, p)?;
-    crate::cross_layer::populate_cross_layer_chains(
-        &tx,
-        &node_name,
-        &p.kernel_report.processes,
-        Some(&p.kernel_report.network),
-        &p.kernel_report.fds,
-    )?;
-    stage.finish("complete");
-    let stage = progress.start("storage", "flush records / commit database");
-
     let control_summary = crate::control_socket::persist_control_trace(
         &tx,
         &p.kernel_report.control_trace,
@@ -2107,6 +2098,16 @@ pub fn write_analysis_outputs_with_progress(
         &p.kernel_report.control_trace,
         &mut details_pack,
     )?;
+    crate::cross_layer::populate_cross_layer_chains_with_control(
+        &tx,
+        &node_name,
+        &p.kernel_report.processes,
+        Some(&p.kernel_report.network),
+        &p.kernel_report.fds,
+        Some(&p.kernel_report.control_trace),
+    )?;
+    stage.finish("complete");
+    let stage = progress.start("storage", "flush records / commit database");
 
     // Flush pack writers and register every artifact in `artifacts`
     let (details_rel, details_sz, details_sha) = details_pack.finish()?;

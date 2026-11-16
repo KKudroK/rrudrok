@@ -766,15 +766,52 @@ fn reconstruct_one(
     let bytes_opt = core.read_virt(start, span);
     let mut issues = Vec::new();
     let mut gaps = Vec::new();
-    if bytes_opt.is_none() {
+    let raw_bytes = if let Some(full) = bytes_opt {
+        full
+    } else if let Some(seg) = core.segment_at(start) {
+        let avail = seg
+            .p_vaddr
+            .saturating_add(seg.p_filesz)
+            .saturating_sub(start)
+            .min(span as u64) as usize;
+        if avail > 0 && avail < span {
+            if let Some(prefix) = core.read_virt(start, avail) {
+                gaps.push(serde_json::json!({
+                    "start": format!("{:#x}", start.saturating_add(avail as u64)),
+                    "size": span - avail,
+                    "reason": "unmapped_or_uncaptured"
+                }));
+                issues.push(
+                    "partial function code bytes recovered; trailing gap excluded".to_string(),
+                );
+                prefix
+            } else {
+                gaps.push(serde_json::json!({
+                    "start": format!("{start:#x}"),
+                    "size": span,
+                    "reason": "unmapped_or_uncaptured"
+                }));
+                issues.push("function code bytes unavailable".to_string());
+                Vec::new()
+            }
+        } else {
+            gaps.push(serde_json::json!({
+                "start": format!("{start:#x}"),
+                "size": span,
+                "reason": "unmapped_or_uncaptured"
+            }));
+            issues.push("function code bytes unavailable".to_string());
+            Vec::new()
+        }
+    } else {
         gaps.push(serde_json::json!({
             "start": format!("{start:#x}"),
             "size": span,
             "reason": "unmapped_or_uncaptured"
         }));
         issues.push("function code bytes unavailable".to_string());
-    }
-    let raw_bytes = bytes_opt.unwrap_or_default();
+        Vec::new()
+    };
     let file_offset = core
         .segment_at(start)
         .map(|s| s.p_offset + (start - s.p_vaddr));
