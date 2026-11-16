@@ -1058,8 +1058,11 @@ fn emulate_virtual_tty_lines(
 
 fn render_virtual_tty_screen(title: &str, stream: &str, col: &Colorizer) {
     let term_w = crate::terminal::width().clamp(52, 100);
-    let inner_w = term_w.saturating_sub(4);
+    let inner_w = term_w.saturating_sub(6);
     let lines = emulate_virtual_tty_lines(stream, inner_w, col.enabled());
+    if lines.iter().all(|l| l.trim().is_empty()) {
+        return;
+    }
     let header_label = format!("─ {title} ");
     let fill_len = inner_w.saturating_sub(UnicodeWidthStr::width(header_label.as_str()));
     println!("  ┌{header_label}{}──┐", "─".repeat(fill_len));
