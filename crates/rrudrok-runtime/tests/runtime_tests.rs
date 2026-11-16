@@ -1121,3 +1121,33 @@ fn correlation_candidates_accept_arbitrary_request_ids_without_fixture_names() {
     assert!(extract_correlation_ids("runtime.stack-grow linux-vdso std::vector").is_empty());
     assert!(extract_correlation_ids("BILLING_SERVICE_PORT_18443_TCP_ADDR=10.0.0.1").is_empty());
 }
+
+#[test]
+fn environment_jwt_evidence_points_to_value_and_preserves_assignment_address() {
+    let token="eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzeXN0ZW06c2VydmljZWFjY291bnQ6dGVhbTpyZWFkZXIifQ.c2lnbmF0dXJl";
+    let mut stack = vec![0u8; 32];
+    stack.extend_from_slice(format!("SA_TOKEN={token}\0").as_bytes());
+    let bytes = build_synthetic_elf_core(&[SegSpec {
+        vaddr: 0x700000,
+        flags: 6,
+        path: "[stack]",
+        data: stack,
+    }]);
+    let td = TempDir::new("env_jwt_address");
+    let path = td.path.join("env.core");
+    fs::write(&path, bytes).unwrap();
+    let core = ElfCore::open(&path).unwrap();
+    let scan = rrudrok_runtime::core_scan::scan_elf_core_generic(&core);
+    let env = scan.env_vars.iter().find(|e| e.name == "SA_TOKEN").unwrap();
+    assert_eq!(env.va, 0x700020);
+    let hit = scan
+        .jwts
+        .iter()
+        .find(|j| j.source_kind == "process_environ")
+        .unwrap();
+    assert_eq!(hit.va, Some(0x700029));
+    assert_eq!(
+        core.read_virt(hit.va.unwrap(), token.len()).unwrap(),
+        token.as_bytes()
+    );
+}

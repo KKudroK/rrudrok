@@ -1564,6 +1564,10 @@ pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
         section_header("15", "Host Access", col);
         render_host_access(&v.host_access, col);
     }
+    if section_enabled(sections, "16", &["api", "api-usage"]) {
+        section_header("16", "ServiceAccount token API usage", col);
+        crate::api_render::render(&v.api, col);
+    }
 }
 
 pub fn render_control_sockets(
@@ -2816,6 +2820,11 @@ fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colori
                 &srows,
                 col,
             );
+        }
+        if col.detail {
+            if let Some(api) = &s.api_usage {
+                crate::api_render::render_secret_usage(api, col);
+            }
         }
         if let Some(ref raw) = s.raw_value {
             println!();

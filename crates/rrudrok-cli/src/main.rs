@@ -1,6 +1,7 @@
 //! Command-line entrypoint for `rrudrok` (`init`, `analyze`, `use`, `show`, `read-memory`).
 
 mod analysis_progress;
+mod api_render;
 mod progress_view;
 mod read_mem;
 mod render;
@@ -70,7 +71,7 @@ enum Commands {
     Use { path: PathBuf },
     /// Analyze one node or multiple nodes (>=2 --kernel-dump triggers cluster mode)
     Analyze(AnalyzeCmd),
-    /// Inspect stored findings across 3 investigation stages (Schema v6, v5, v4, v2)
+    /// Inspect stored findings across 3 investigation stages (Schema v7, v6, v5, v4, v2)
     Show(ShowCmd),
     /// Inspect stored evidence by ID (compatibility command)
     #[command(hide = true)]
@@ -149,7 +150,7 @@ struct AnalyzeCmd {
 
 #[derive(Args)]
 #[command(
-    after_help = "Investigation Stages:\n  1. Overview & Diff  : summary, nodes, pods, diff [BASE] [TARGET], pod <POD|--all> [--section]\n  2. Key Findings     : drift [--kind], secrets [--kind|--mismatch-only], chains [--kind|--scope],\n                        sessions [--protocol|--source], requests, control-sockets, timeline [--kind]\n  3. Drill-Down       : processes [--tree], process <SEL>, between, net [--protocol|--external-only],\n                        share-host [--kind], files [--save-to], objects [--category], goroutines, code, find <QUERY>\n     Low-Level Kernel : fds, threads, vfs, slab, printk"
+    after_help = "Investigation Stages:\n  1. Overview & Diff  : summary, nodes, pods, diff [BASE] [TARGET], pod <POD|--all> [--section]\n  2. Key Findings     : drift [--kind], secrets [--kind|--mismatch-only|--service-account|--token], chains [--kind|--scope],\n                        sessions [--protocol|--source], requests, control-sockets, timeline [--kind]\n  3. Drill-Down       : processes [--tree], process <SEL>, between, net [--protocol|--external-only],\n                        share-host [--kind], files [--save-to], objects [--category], goroutines, code, find <QUERY>\n     Low-Level Kernel : fds, threads, vfs, slab, printk"
 )]
 struct ShowCmd {
     #[arg(
@@ -248,24 +249,24 @@ enum ShowView {
         #[arg(long, help = "Restrict auto-replica comparison to a namespace")]
         namespace: Option<String>,
     },
-    /// Section 01-15 forensic case dossier for a single pod (or pass --all for all pods)
+    /// Section 01-16 forensic case dossier for a single pod (or pass --all for all pods)
     Pod {
         /// Pod UID, name, or namespace/name (omit when using --all)
         selector: Option<String>,
         #[arg(
             long = "section",
             value_delimiter = ',',
-            help = "Comma-separated case sections to show (01..15 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift,control,share-host,host-access)"
+            help = "Comma-separated case sections to show (01..16 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift,control,share-host,host-access,api)"
         )]
         sections: Vec<String>,
     },
-    /// Section 01-15 forensic case dossiers across pods
+    /// Section 01-16 forensic case dossiers across pods
     #[command(hide = true)]
     Cases {
         #[arg(
             long = "section",
             value_delimiter = ',',
-            help = "Comma-separated case sections to show (01..15 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift,control,share-host,host-access)"
+            help = "Comma-separated case sections to show (01..16 or boundary,slab,tree,tty,runtime,net,vfs,gaps,chains,secrets,sessions,drift,control,share-host,host-access,api)"
         )]
         sections: Vec<String>,
     },
@@ -299,7 +300,7 @@ enum ShowView {
         )]
         kind: Option<String>,
     },
-    /// Recovered ServiceAccount JWTs and environment/KV secret lineage across pods and nodes
+    /// Credential lineage with SA request/response relations under --detail
     #[command(visible_alias = "lineage")]
     Secrets {
         query: Option<String>,
@@ -313,6 +314,10 @@ enum ShowView {
             help = "Show only secrets with holder Pod UID mismatch or cross-Pod spread"
         )]
         mismatch_only: bool,
+        #[arg(long, help = "Filter by ServiceAccount claim namespace/name")]
+        service_account: Option<String>,
+        #[arg(long, help = "Filter by exact shared SA token ID")]
+        token: Option<String>,
     },
     /// Cross-layer semantic evidence chains (runtime -> FD -> socket/conntrack -> peer / dead-pod RAM)
     #[command(visible_alias = "chain")]
@@ -939,11 +944,15 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
             query,
             kind,
             mismatch_only,
+            service_account,
+            token,
         } => {
             let f = QueryFilter {
                 query: query.clone(),
                 kind: kind.clone(),
                 mismatch_only: *mismatch_only,
+                service_account: service_account.clone(),
+                token: token.clone(),
                 ..base_filter
             };
             let data = reader.secrets(&f)?;
@@ -1188,7 +1197,9 @@ fn main() -> Result<()> {
             let out = workspace::resolve_output(cmd.out.as_deref())?;
             let reader = AnalysisReader::open(&out)?;
             let data = reader.inspect(&cmd.target)?;
-            if !cli.json
+            if !cli.json && cmd.target.starts_with("api:") {
+                api_render::inspect(&data, &col);
+            } else if !cli.json
                 && (cmd.target.starts_with("isolation:") || cmd.target.starts_with("host-access:"))
             {
                 render::render_isolation_inspect(&data, &col);
