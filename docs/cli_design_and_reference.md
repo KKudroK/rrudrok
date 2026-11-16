@@ -67,9 +67,9 @@
 
 | 명령어 | 설명 | 전용 옵션 |
 |---|---|---|
-| `show drift [SELECTOR]` | 파일리스 실행(`memfd_fileless`), 프로세스 정체성 불일치(`identity_mismatch`), 호스트 런타임 소켓 마운트(`host_socket_mount`), 실행 메모리 이상(`modified_exec_vma`) 조회 및 파일 추출 | `--kind <KIND>`, `--file-id <ID>`, `--save-to <DIR>`, `--max-bytes <N>`, `--kernel-dump <DIR>` |
+| `show drift [SELECTOR]` | 파일리스 실행(`memfd_fileless`), 프로세스 정체성 불일치(`identity_mismatch`), 호스트 런타임 소켓 마운트(`host_socket_mount`), 실행 메모리 이상(`modified_exec_vma`), 하이브리드(`KernelDump` 페이지 캐시 + 비가변 `PodDump` VMA) ELF 바이트·함수 복원 커버리지 조회 및 파일 추출 | `--kind <KIND>`, `--file-id <ID>`, `--save-to <DIR>`, `--max-bytes <N>`, `--kernel-dump <DIR>` |
 | `show secrets [QUERY]` | 복구된 Kubernetes ServiceAccount JWT와 환경변수·힙 비밀정보 계보, 소유 파드와 실제 보유 파드 비교 및 `--detail` 시 연결된 API 요청·응답 조회(별칭 `lineage`) | `--kind <k8s_sa_jwt\|env_secret\|runtime_credential>`, `--mismatch-only`, `--service-account <NS/NAME>`, `--token <ID>` |
-| `show chains [QUERY]` | CRI 실행(`cri_exec_chain`), 사이드카 루프백·유닉스 소켓(`intra_pod_loopback`, `intra_pod_unix`), 호스트 SNAT 외부 통신(`conntrack_snat_egress`), TLS SNI(`tls_egress_chain`), 토큰 불일치(`credential_pod_mismatch`) 등 교차 계층 연쇄 근거(별칭 `chain`) | `--kind <KIND>`, `--scope <single_node\|intra_node\|cross_node\|cluster>` |
+| `show chains [QUERY]` | CRI 실행·발신자 엄격 귀속·자손(`shim` -> `memfd` 자식)·3단계 파일 피해(`cri_exec_chain`), 사이드카 루프백·유닉스 소켓(`intra_pod_loopback`, `intra_pod_unix`), 호스트 SNAT 외부 통신(`conntrack_snat_egress`), TLS SNI(`tls_egress_chain`), 토큰 불일치(`credential_pod_mismatch`) 등 교차 계층 연쇄 근거(별칭 `chain`) | `--kind <KIND>`, `--scope <single_node\|intra_node\|cross_node\|cluster>` |
 | `show sessions [QUERY]` | 메모리·소켓 버퍼에서 복구한 평문 HTTP, 복호화 검증된 TLS 세션(Go `crypto/tls`·OpenSSL 3·`rustls`·`kTLS`), CRI gRPC/HTTP2 세션 조각 | `--protocol <http\|tls\|cri_grpc\|http2>`, `--source <SOURCE>` |
 | `show requests [QUERY]` | 타입이 확인된 Go HTTP/1 서버 요청 객체와 활성 고루틴 스택, 커널 소켓 FD, 상대 파드 연결 | - |
 | `show control-sockets` | 런타임 UNIX 제어 소켓 피어 연결, FD 보유자, 복원된 HTTP/2 gRPC CRI 요청·응답 조회 | - |

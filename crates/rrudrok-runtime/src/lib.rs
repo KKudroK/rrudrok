@@ -195,11 +195,157 @@ pub fn analyze_target_with_progress(
 
 /// Reconstruct functions, CFG, disassembly, and pseudocode directly from kernel-recovered ELF64 bytes
 /// (e.g., `memfd:` or unlinked cached files in `memory.lime`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FunctionRecoveryCoverage {
+    pub name: String,
+    pub start_addr: u64,
+    pub end_addr: u64,
+    pub recovered_bytes: u64,
+    pub expected_bytes: u64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ElfCodeCoverageSummary {
+    pub functions_total: usize,
+    pub functions_complete: usize,
+    pub functions_partial: usize,
+    pub functions_unrecovered: usize,
+    #[serde(default)]
+    pub functions: Vec<FunctionRecoveryCoverage>,
+}
+
+fn summarize_elf_code_coverage(
+    core: &ElfCore,
+    ctx: &rrudrok_core::elf_image::ElfAnalysisContext,
+    code: &CodeReport,
+) -> ElfCodeCoverageSummary {
+    use rrudrok_core::elf_core::{normalize_file_byte_ranges, FileByteRange};
+    use std::collections::BTreeMap;
+
+    let mut by_start: BTreeMap<u64, (u64, String, Option<&ReconstructedFunction>)> =
+        BTreeMap::new();
+    for (start, end, name, _) in &ctx.functions {
+        if *end > *start {
+            by_start
+                .entry(*start)
+                .and_modify(|e| {
+                    e.0 = e.0.max(*end);
+                    if e.1.is_empty() && !name.is_empty() {
+                        e.1 = name.clone();
+                    }
+                })
+                .or_insert((*end, name.clone(), None));
+        }
+    }
+    for rf in &code.functions {
+        by_start
+            .entry(rf.start)
+            .and_modify(|e| {
+                e.2 = Some(rf);
+                if e.0 <= rf.start && rf.end > rf.start {
+                    e.0 = rf.end;
+                }
+                if e.1.is_empty() && !rf.display_name.is_empty() {
+                    e.1 = rf.display_name.clone();
+                }
+            })
+            .or_insert((rf.end.max(rf.start), rf.display_name.clone(), Some(rf)));
+    }
+
+    let mut summary = ElfCodeCoverageSummary::default();
+    for (start, (expected_end, name, opt_rf)) in by_start {
+        let expected_bytes = expected_end.saturating_sub(start);
+        let mut cov_ranges = Vec::new();
+        for seg in &core.segments {
+            let seg_end = seg.p_vaddr.saturating_add(seg.p_filesz);
+            let ov_start = start.max(seg.p_vaddr);
+            let ov_end = expected_end.min(seg_end);
+            if ov_end > ov_start {
+                cov_ranges.push(FileByteRange {
+                    start: ov_start,
+                    end: ov_end,
+                });
+            }
+        }
+        let recovered_bytes: u64 = normalize_file_byte_ranges(&cov_ranges)
+            .into_iter()
+            .map(|r| r.end - r.start)
+            .sum();
+        let has_insns = opt_rf.is_some_and(|rf| !rf.instructions.is_empty());
+        let status = if expected_bytes == 0 {
+            if has_insns {
+                "complete"
+            } else {
+                "unrecovered"
+            }
+        } else if recovered_bytes == 0 {
+            "unrecovered"
+        } else if recovered_bytes < expected_bytes {
+            "partial"
+        } else if has_insns {
+            "complete"
+        } else {
+            "unrecovered"
+        };
+        summary.functions_total += 1;
+        match status {
+            "complete" => summary.functions_complete += 1,
+            "partial" => summary.functions_partial += 1,
+            _ => summary.functions_unrecovered += 1,
+        }
+        summary.functions.push(FunctionRecoveryCoverage {
+            name,
+            start_addr: start,
+            end_addr: expected_end,
+            recovered_bytes,
+            expected_bytes,
+            status: status.to_string(),
+        });
+    }
+    summary
+}
+
 pub fn reconstruct_elf_image_bytes(
     input_id: &str,
     target_id: &str,
     module_path: &str,
     bytes: &[u8],
+) -> anyhow::Result<Option<TargetAnalysisResult>> {
+    let full = rrudrok_core::elf_core::FileByteRange {
+        start: 0,
+        end: bytes.len() as u64,
+    };
+    reconstruct_elf_image_inner(input_id, target_id, module_path, bytes, &[full], None)
+}
+
+/// Reconstruct ELF functions and return per-function coverage summary restricted to `covered_ranges`.
+pub fn reconstruct_elf_image_with_coverage(
+    input_id: &str,
+    target_id: &str,
+    module_path: &str,
+    bytes: &[u8],
+    covered_ranges: &[rrudrok_core::elf_core::FileByteRange],
+) -> anyhow::Result<Option<(TargetAnalysisResult, ElfCodeCoverageSummary)>> {
+    let mut cov = ElfCodeCoverageSummary::default();
+    let res = reconstruct_elf_image_inner(
+        input_id,
+        target_id,
+        module_path,
+        bytes,
+        covered_ranges,
+        Some(&mut cov),
+    )?;
+    Ok(res.map(|r| (r, cov)))
+}
+
+fn reconstruct_elf_image_inner(
+    input_id: &str,
+    target_id: &str,
+    module_path: &str,
+    bytes: &[u8],
+    covered_ranges: &[rrudrok_core::elf_core::FileByteRange],
+    cov_out: Option<&mut ElfCodeCoverageSummary>,
 ) -> anyhow::Result<Option<TargetAnalysisResult>> {
     use rrudrok_core::elf_core::{inspect_elf_bytes, ElfByteClassification};
     let e_entry = match inspect_elf_bytes(bytes) {
@@ -207,7 +353,7 @@ pub fn reconstruct_elf_image_bytes(
         _ => return Ok(None),
     };
     let vpath = std::path::PathBuf::from(module_path);
-    let core = ElfCore::from_elf_image_bytes(vpath.clone(), bytes)?;
+    let core = ElfCore::from_elf_image_bytes_with_coverage(vpath.clone(), bytes, covered_ranges)?;
     let mut ctx = rrudrok_core::elf_image::ElfAnalysisContext::build(&core);
     code_recon::discover_eh_less_functions(&core, &mut ctx);
     let mut seeds = Vec::new();
@@ -217,6 +363,9 @@ pub fn reconstruct_elf_image_bytes(
         seeds.push(e_entry);
     }
     let code = code_recon::reconstruct_code(&core, &ctx, false, &seeds);
+    if let Some(out) = cov_out {
+        *out = summarize_elf_code_coverage(&core, &ctx, &code);
+    }
     let prefix = format!("kernel:elf:{target_id}");
     let dummy_target = PodTarget {
         target_id: target_id.to_string(),

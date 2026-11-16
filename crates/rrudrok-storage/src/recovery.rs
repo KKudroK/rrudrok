@@ -2,6 +2,9 @@
 
 use anyhow::{Context, Result};
 use rrudrok_core::capture::DumpCase;
+use rrudrok_core::elf_core::{
+    normalize_file_byte_ranges, subtract_file_byte_ranges, FileByteRange,
+};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -379,9 +382,133 @@ pub fn save_file_with_limit(
             })
         },
     )?;
-    let missing_gaps = selected.missing;
+    let mut merged_chunks = selected.chunks;
+    let mut existing_ranges = normalize_file_byte_ranges(
+        &merged_chunks
+            .iter()
+            .map(|(off, bytes)| FileByteRange {
+                start: *off,
+                end: off.saturating_add(bytes.len() as u64),
+            })
+            .collect::<Vec<_>>(),
+    );
+    let budget_limit = max_bytes;
+    let mut exported_total: u64 = merged_chunks.iter().map(|(_, b)| b.len() as u64).sum();
+    let mut vma_filled_ranges: Vec<FileByteRange> = Vec::new();
+    let mut core_vma_supplement_bytes: u64 = 0;
+    let mut omitted_all = selected.omitted;
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT basis_json FROM container_drift_files WHERE file_id = ?1 OR path = ?2 ORDER BY drift_id LIMIT 1",
+    ) {
+        if let Ok(basis_raw) = stmt.query_row(params![&file_id, &vfs_path], |r| r.get::<_, String>(0)) {
+            if let Ok(basis_val) = serde_json::from_str::<Value>(&basis_raw) {
+                let blobs_path = out_dir.join("blobs").join("captured.bin");
+                if let (Some(supps), Ok(mut pack_file)) = (
+                    basis_val
+                        .get("core_vma_supplement_blobs")
+                        .and_then(|v| v.as_array()),
+                    File::open(&blobs_path),
+                ) {
+                    for item in supps {
+                        let Some(file_off) = item.get("file_offset").and_then(parse_u64_json) else {
+                            continue;
+                        };
+                        let Some(length) = item.get("length").and_then(parse_u64_json) else {
+                            continue;
+                        };
+                        let Some(pack_off) = item.get("pack_offset").and_then(parse_u64_json) else {
+                            continue;
+                        };
+                        let Some(pack_len) = item.get("pack_length").and_then(parse_u64_json) else {
+                            continue;
+                        };
+                        if length == 0 || pack_len < length || pack_len > 32 * 1024 * 1024 {
+                            continue;
+                        }
+                        let gap_targets = subtract_file_byte_ranges(
+                            &[FileByteRange {
+                                start: file_off,
+                                end: file_off.saturating_add(length),
+                            }],
+                            &existing_ranges,
+                        );
+                        if gap_targets.is_empty() {
+                            continue;
+                        }
+                        if pack_file.seek(SeekFrom::Start(pack_off)).is_err() {
+                            continue;
+                        }
+                        let mut raw = vec![0u8; pack_len as usize];
+                        if pack_file.read_exact(&mut raw).is_err() {
+                            continue;
+                        }
+                        if let Some(expected_sha) = item.get("sha256").and_then(|v| v.as_str()) {
+                            let actual_sha = hex::encode(Sha256::digest(&raw));
+                            if actual_sha != expected_sha {
+                                continue;
+                            }
+                        }
+                        for g in gap_targets {
+                            if exported_total >= budget_limit {
+                                omitted_all.push(MissingGapRange {
+                                    file_offset: g.start,
+                                    length: g.end - g.start,
+                                });
+                                continue;
+                            }
+                            let avail_budget = budget_limit - exported_total;
+                            let want_len = g.end - g.start;
+                            let take_len = want_len.min(avail_budget);
+                            if take_len > 0 {
+                                let s_off = (g.start - file_off) as usize;
+                                let slice = raw[s_off..s_off + take_len as usize].to_vec();
+                                merged_chunks.push((g.start, slice));
+                                let filled = FileByteRange {
+                                    start: g.start,
+                                    end: g.start + take_len,
+                                };
+                                vma_filled_ranges.push(filled);
+                                existing_ranges.push(filled);
+                                existing_ranges = normalize_file_byte_ranges(&existing_ranges);
+                                exported_total += take_len;
+                                core_vma_supplement_bytes += take_len;
+                            }
+                            if take_len < want_len {
+                                omitted_all.push(MissingGapRange {
+                                    file_offset: g.start + take_len,
+                                    length: want_len - take_len,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    merged_chunks.sort_by_key(|(off, _)| *off);
+    let orig_missing_ranges: Vec<FileByteRange> = selected
+        .missing
+        .iter()
+        .map(|g| FileByteRange {
+            start: g.file_offset,
+            end: g.file_offset.saturating_add(g.length),
+        })
+        .collect();
+    let missing_gaps: Vec<MissingGapRange> = subtract_file_byte_ranges(
+        &orig_missing_ranges,
+        &normalize_file_byte_ranges(&vma_filled_ranges),
+    )
+    .into_iter()
+    .map(|r| MissingGapRange {
+        file_offset: r.start,
+        length: r.end - r.start,
+    })
+    .collect();
+
     let mut grouped_runs: Vec<(u64, Vec<u8>)> = Vec::new();
-    for (offset, data) in selected.chunks {
+    for (offset, data) in merged_chunks {
         if let Some((start, bytes)) = grouped_runs.last_mut() {
             if *start + bytes.len() as u64 == offset {
                 bytes.extend(data);
@@ -436,7 +563,7 @@ pub fn save_file_with_limit(
     };
 
     let source_status = status;
-    let output_limit_reached = !selected.omitted.is_empty();
+    let output_limit_reached = !omitted_all.is_empty();
     let status = if output_limit_reached {
         "output_limit"
     } else if single_clean {
@@ -457,6 +584,7 @@ pub fn save_file_with_limit(
         "source_status": source_status,
         "size_bytes": size_bytes.max(0) as u64,
         "recovered_bytes": recovered_bytes,
+        "core_vma_supplement_bytes": core_vma_supplement_bytes,
         "kernel_dump_dir": kdump_dir.to_string_lossy(),
         "zero_padded": false,
         "sha256": overall_sha,
@@ -465,7 +593,7 @@ pub fn save_file_with_limit(
         "missing_gaps": missing_gaps,
         "zero_filled_gaps": [],
         "output_limit_reached": output_limit_reached,
-        "available_but_not_exported": selected.omitted,
+        "available_but_not_exported": omitted_all,
         "read_failures": selected.failures,
     });
     fs::write(&report_path, serde_json::to_vec_pretty(&report_val)?)?;
@@ -484,7 +612,7 @@ pub fn save_file_with_limit(
         sha256: overall_sha,
         report_path: report_path.to_string_lossy().to_string(),
         output_limit_reached,
-        available_but_not_exported: selected.omitted,
+        available_but_not_exported: omitted_all,
         read_failures: selected.failures,
     })
 }

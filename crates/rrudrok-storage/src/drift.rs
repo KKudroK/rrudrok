@@ -1,12 +1,14 @@
 //! Post-start container drift classification and kernel page-cache ELF64 reconstruction.
 
 use anyhow::Result;
-use rrudrok_core::elf_core::{inspect_elf_bytes, ElfByteClassification};
+use rrudrok_core::elf_core::{
+    inspect_elf_bytes, normalize_file_byte_ranges, subtract_file_byte_ranges,
+    ElfByteClassification, ElfCore, FileByteRange, PodTarget,
+};
 use rrudrok_kernel::dcache::DcacheFileRecord;
-use rrudrok_kernel::page_cache::recover_file_bytes;
 use rrudrok_kernel::processes::ProcessRecord;
 use rrudrok_kernel::KernelAnalysisReport;
-use rrudrok_runtime::{reconstruct_elf_image_bytes, TargetAnalysisResult};
+use rrudrok_runtime::{reconstruct_elf_image_with_coverage, TargetAnalysisResult};
 use rusqlite::{params, Transaction};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -101,13 +103,19 @@ fn is_workload_dropped_path(path: &str) -> bool {
         || lower.starts_with("/var/tmp/")
         || lower.starts_with("/dev/shm/")
         || lower.starts_with("/data/")
+        || lower.starts_with("/victim/")
     {
         return true;
     }
     for kw in [
-        "stealth", "implant", "exploit", "stolen", "payload", "receipt",
+        "stealth", "implant", "exploit", "stolen", "payload", "receipt", "ransom",
     ] {
         if lower.contains(kw) {
+            return true;
+        }
+    }
+    for ext in [".enc", ".locked", ".crypt", ".encrypted", ".ransom", ".bak"] {
+        if lower.ends_with(ext) {
             return true;
         }
     }
@@ -217,11 +225,284 @@ fn printable_preview_from_bytes(bytes: &[u8], max_chars: usize) -> Option<String
     }
 }
 
+#[derive(Clone, Debug)]
+struct PendingVmaSlice {
+    file_offset: u64,
+    bytes: Vec<u8>,
+    source_target_id: String,
+    source_host_pid: i64,
+}
+
+#[derive(Default)]
+struct HybridAssembly {
+    bytes: Option<Vec<u8>>,
+    expected_bytes: u64,
+    page_cache_ranges: Vec<FileByteRange>,
+    core_vma_ranges: Vec<FileByteRange>,
+    cow_writable_excluded_ranges: Vec<FileByteRange>,
+    covered_ranges: Vec<FileByteRange>,
+    missing_ranges: Vec<FileByteRange>,
+    pending_vma_slices: Vec<PendingVmaSlice>,
+}
+
+fn sum_file_ranges(ranges: &[FileByteRange]) -> u64 {
+    ranges.iter().map(|r| r.end.saturating_sub(r.start)).sum()
+}
+
 #[allow(clippy::too_many_arguments)]
+fn assemble_hybrid_drift_bytes(
+    kernel_report: &KernelAnalysisReport,
+    pod_targets: &[PodTarget],
+    core_cache: &mut HashMap<usize, Option<ElfCore>>,
+    drift_kind: &str,
+    path: &str,
+    host_pid: Option<i64>,
+    container_id: Option<&str>,
+    pod_uid: Option<&str>,
+    dcache_rec: Option<&DcacheFileRecord>,
+    fallback_size: Option<i64>,
+    fallback_bytes: Option<Vec<u8>>,
+) -> HybridAssembly {
+    const MAX_ELF_BYTES: u64 = 32 * 1024 * 1024;
+    let dcache_size = dcache_rec
+        .and_then(|d| u64::try_from(d.size_bytes).ok())
+        .filter(|&s| s > 0);
+    let fb_size = fallback_size
+        .and_then(|s| u64::try_from(s).ok())
+        .filter(|&s| s > 0);
+
+    let mut expected_bytes = dcache_size.or(fb_size).unwrap_or(0);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut pc_ranges_raw: Vec<FileByteRange> = Vec::new();
+
+    if let Some(dc) = dcache_rec {
+        if !dc.extents.is_empty() && dc.size_bytes > 0 && (dc.size_bytes as u64) <= MAX_ELF_BYTES {
+            expected_bytes = dc.size_bytes as u64;
+            buf = vec![0u8; expected_bytes as usize];
+            for ext in &dc.extents {
+                if ext.file_offset >= expected_bytes || ext.length == 0 {
+                    continue;
+                }
+                let rlen = ext.length.min(expected_bytes - ext.file_offset);
+                if let Ok(chunk) = kernel_report
+                    .kernel
+                    .case
+                    .read_physical(ext.phys_addr, rlen as usize)
+                {
+                    let start = ext.file_offset as usize;
+                    let end = start.saturating_add(chunk.len()).min(buf.len());
+                    let copy_len = end.saturating_sub(start);
+                    if copy_len > 0 {
+                        buf[start..end].copy_from_slice(&chunk[..copy_len]);
+                        pc_ranges_raw.push(FileByteRange {
+                            start: ext.file_offset,
+                            end: ext.file_offset + copy_len as u64,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if pc_ranges_raw.is_empty() {
+        if let Some(fb) = fallback_bytes {
+            let fb_len = fb.len() as u64;
+            if expected_bytes == 0 {
+                expected_bytes = fb_len;
+            }
+            buf = fb;
+            if expected_bytes > buf.len() as u64 && expected_bytes <= MAX_ELF_BYTES {
+                buf.resize(expected_bytes as usize, 0);
+            }
+            if fb_len > 0 {
+                pc_ranges_raw.push(FileByteRange {
+                    start: 0,
+                    end: fb_len.min(buf.len() as u64),
+                });
+            }
+        }
+    }
+
+    let page_cache_ranges = normalize_file_byte_ranges(&pc_ranges_raw);
+    let mut core_vma_raw: Vec<FileByteRange> = Vec::new();
+    let mut cow_writable_raw: Vec<FileByteRange> = Vec::new();
+    let mut pending_vma_slices: Vec<PendingVmaSlice> = Vec::new();
+
+    let vma_eligible = !pod_targets.is_empty()
+        && (expected_bytes == 0 || expected_bytes <= MAX_ELF_BYTES)
+        && (drift_kind == "memfd_fileless"
+            || drift_kind == "modified_exec_vma"
+            || drift_kind == "unlinked_artifact"
+            || path.starts_with("memfd:")
+            || path.contains("/memfd:"));
+
+    if vma_eligible {
+        let mut candidate_indices: Vec<usize> = Vec::new();
+        let mut seen_idx: HashSet<usize> = HashSet::new();
+        for (idx, t) in pod_targets.iter().enumerate() {
+            if host_pid.is_some_and(|p| p == t.host_pid) && seen_idx.insert(idx) {
+                candidate_indices.push(idx);
+            }
+        }
+        if let Some(cid) = container_id {
+            for (idx, t) in pod_targets.iter().enumerate() {
+                if normalize_container_id(t.container_id.as_deref()).as_deref() == Some(cid)
+                    && seen_idx.insert(idx)
+                {
+                    candidate_indices.push(idx);
+                }
+            }
+        }
+        if let Some(uid) = pod_uid {
+            for (idx, t) in pod_targets.iter().enumerate() {
+                if normalize_pod_uid(t.pod_uid.as_deref()).as_deref() == Some(uid)
+                    && seen_idx.insert(idx)
+                {
+                    candidate_indices.push(idx);
+                }
+            }
+        }
+
+        for idx in candidate_indices {
+            let core_opt = core_cache.entry(idx).or_insert_with(|| {
+                let t = &pod_targets[idx];
+                if t.core_path.is_file() {
+                    ElfCore::open_with_mappings(&t.core_path, &t.manifest_mappings).ok()
+                } else {
+                    None
+                }
+            });
+            let Some(core) = core_opt.as_ref() else {
+                continue;
+            };
+            let extracted = core.extract_file_backed_vma_bytes(
+                path,
+                (expected_bytes > 0).then_some(expected_bytes),
+            );
+            if extracted.total_mapped_bytes == 0 && extracted.chunks.is_empty() {
+                continue;
+            }
+            if expected_bytes == 0 {
+                let max_cov_end = extracted
+                    .covered_ranges
+                    .iter()
+                    .chain(extracted.cow_writable_excluded_ranges.iter())
+                    .map(|r| r.end)
+                    .max()
+                    .unwrap_or(0);
+                expected_bytes = max_cov_end
+                    .max(extracted.total_mapped_bytes)
+                    .min(MAX_ELF_BYTES);
+            }
+            if expected_bytes > 0 && expected_bytes <= MAX_ELF_BYTES {
+                if buf.is_empty() {
+                    buf = vec![0u8; expected_bytes as usize];
+                } else if (buf.len() as u64) < expected_bytes {
+                    buf.resize(expected_bytes as usize, 0);
+                }
+            }
+            let buf_limit = buf.len() as u64;
+            for (chunk_off, chunk_data) in extracted.chunks {
+                let chunk_end = chunk_off
+                    .saturating_add(chunk_data.len() as u64)
+                    .min(buf_limit);
+                if chunk_end <= chunk_off {
+                    continue;
+                }
+                let gaps = subtract_file_byte_ranges(
+                    &[FileByteRange {
+                        start: chunk_off,
+                        end: chunk_end,
+                    }],
+                    &page_cache_ranges,
+                );
+                let src_target = &pod_targets[idx];
+                for g in gaps {
+                    let s_off = (g.start - chunk_off) as usize;
+                    let len = (g.end - g.start) as usize;
+                    let slice = chunk_data[s_off..s_off + len].to_vec();
+                    buf[g.start as usize..g.end as usize].copy_from_slice(&slice);
+                    core_vma_raw.push(g);
+                    pending_vma_slices.push(PendingVmaSlice {
+                        file_offset: g.start,
+                        bytes: slice,
+                        source_target_id: src_target.target_id.clone(),
+                        source_host_pid: src_target.host_pid,
+                    });
+                }
+            }
+            cow_writable_raw.extend(extracted.cow_writable_excluded_ranges);
+            break;
+        }
+    }
+
+    let core_vma_ranges = normalize_file_byte_ranges(&core_vma_raw);
+    let mut combined = page_cache_ranges.clone();
+    combined.extend(core_vma_ranges.iter().copied());
+    let covered_ranges = normalize_file_byte_ranges(&combined);
+    let cow_writable_excluded_ranges = subtract_file_byte_ranges(
+        &normalize_file_byte_ranges(&cow_writable_raw),
+        &page_cache_ranges,
+    );
+    let missing_ranges = if expected_bytes > 0 {
+        subtract_file_byte_ranges(
+            &[FileByteRange {
+                start: 0,
+                end: expected_bytes,
+            }],
+            &covered_ranges,
+        )
+    } else {
+        Vec::new()
+    };
+    let bytes = if !covered_ranges.is_empty() && !buf.is_empty() {
+        Some(buf)
+    } else {
+        None
+    };
+
+    HybridAssembly {
+        bytes,
+        expected_bytes,
+        page_cache_ranges,
+        core_vma_ranges,
+        cow_writable_excluded_ranges,
+        covered_ranges,
+        missing_ranges,
+        pending_vma_slices,
+    }
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn populate_container_drift(
     tx: &Transaction,
     node_name: &str,
     kernel_report: &KernelAnalysisReport,
+    runtime_results: &[TargetAnalysisResult],
+    details_pack: &mut JsonlPackWriter,
+    blob_pack: &mut BinPackWriter,
+    record_count: &mut usize,
+    inserted_records: &mut HashSet<String>,
+) -> Result<()> {
+    populate_container_drift_with_targets(
+        tx,
+        node_name,
+        kernel_report,
+        &[],
+        runtime_results,
+        details_pack,
+        blob_pack,
+        record_count,
+        inserted_records,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn populate_container_drift_with_targets(
+    tx: &Transaction,
+    node_name: &str,
+    kernel_report: &KernelAnalysisReport,
+    pod_targets: &[PodTarget],
     runtime_results: &[TargetAnalysisResult],
     details_pack: &mut JsonlPackWriter,
     blob_pack: &mut BinPackWriter,
@@ -267,19 +548,28 @@ pub(crate) fn populate_container_drift(
         dcache_by_path.entry(f.path.clone()).or_insert(f);
     }
 
-    // Track inode/path -> process owner hints from open FDs and VMAs
+    // Track inode/path -> process owner hints from open FDs, VMAs, and process executables
     let mut owner_by_path: HashMap<String, ProcOwnerInfo> = HashMap::new();
     let mut owner_by_inode: HashMap<String, ProcOwnerInfo> = HashMap::new();
+    let mut insert_owner_path = |p: &str, info: &ProcOwnerInfo| {
+        if p.is_empty() {
+            return;
+        }
+        owner_by_path
+            .entry(p.to_string())
+            .or_insert_with(|| info.clone());
+        if let Some(stripped) = p.strip_suffix(" (deleted)") {
+            owner_by_path
+                .entry(stripped.to_string())
+                .or_insert_with(|| info.clone());
+        }
+    };
     for fd in &kernel_report.fds {
         if let Some(info) = proc_by_pkey
             .get(&fd.process_key)
             .or_else(|| proc_by_pid.get(&fd.host_pid))
         {
-            if !fd.path.is_empty() {
-                owner_by_path
-                    .entry(fd.path.clone())
-                    .or_insert_with(|| info.clone());
-            }
+            insert_owner_path(&fd.path, info);
             if let Some(ref ino) = fd.inode_address {
                 owner_by_inode
                     .entry(ino.clone())
@@ -292,12 +582,23 @@ pub(crate) fn populate_container_drift(
             .get(&vma.process_key)
             .or_else(|| proc_by_pid.get(&vma.host_pid))
         {
-            if !vma.file_path.is_empty() {
-                owner_by_path
-                    .entry(vma.file_path.clone())
+            insert_owner_path(&vma.file_path, info);
+            if let Some(ref ino) = vma.inode_address {
+                owner_by_inode
+                    .entry(ino.clone())
                     .or_insert_with(|| info.clone());
             }
-            if let Some(ref ino) = vma.inode_address {
+        }
+    }
+    for kp in &kernel_report.processes {
+        if let Some(info) = proc_by_pkey
+            .get(&kp.process_key)
+            .or_else(|| proc_by_pid.get(&kp.host_pid))
+        {
+            if let Some(ref exe) = kp.exe_path {
+                insert_owner_path(exe, info);
+            }
+            if let Some(ref ino) = kp.exe_inode_addr {
                 owner_by_inode
                     .entry(ino.clone())
                     .or_insert_with(|| info.clone());
@@ -308,6 +609,7 @@ pub(crate) fn populate_container_drift(
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
     let mut drift_idx = 0usize;
     let mut recovered_go_mod_by_pid_path: HashMap<(Option<i64>, String), String> = HashMap::new();
+    let mut core_cache: HashMap<usize, Option<ElfCore>> = HashMap::new();
 
     let mut stmt_drift = tx.prepare(
         "INSERT OR REPLACE INTO container_drift_files(
@@ -361,27 +663,32 @@ pub(crate) fn populate_container_drift(
             .and_then(|o| o.pod_uid.clone())
             .or_else(|| path_pod.as_ref().and_then(|p| p.pod_uid.clone()));
         let host_pid = owner.map(|o| o.host_pid);
+        let container_id = owner.and_then(|o| o.container_id.clone());
+        let comm = owner.map(|o| o.comm.clone());
 
-        let raw_bytes: Option<Vec<u8>> = if let Some(dc) = dcache_rec {
-            if !dc.extents.is_empty() && dc.size_bytes <= 32 * 1024 * 1024 {
-                recover_file_bytes(
-                    &kernel_report.kernel.case,
-                    dc.size_bytes.max(0) as u64,
-                    &dc.extents,
-                )
-                .ok()
-            } else {
-                fallback_bytes
-            }
-        } else {
-            fallback_bytes
-        };
+        let assembled = assemble_hybrid_drift_bytes(
+            kernel_report,
+            pod_targets,
+            &mut core_cache,
+            drift_kind,
+            path,
+            host_pid,
+            container_id.as_deref(),
+            pod_uid.as_deref(),
+            dcache_rec,
+            fallback_size,
+            fallback_bytes,
+        );
+        let page_cache_bytes = sum_file_ranges(&assembled.page_cache_ranges);
+        let core_vma_bytes = sum_file_ranges(&assembled.core_vma_ranges);
+        let recovered_total = sum_file_ranges(&assembled.covered_ranges);
+        let missing_bytes = sum_file_ranges(&assembled.missing_ranges);
 
         // Suppress unattributed host temp ghosts that yielded no recoverable bytes
         if pod_uid.is_none()
             && drift_kind != "memfd_fileless"
             && drift_kind != "modified_exec_vma"
-            && raw_bytes.is_none()
+            && assembled.bytes.is_none()
         {
             return Ok(());
         }
@@ -398,6 +705,37 @@ pub(crate) fn populate_container_drift(
         drift_idx += 1;
         let drift_id = format!("drift:{drift_idx}");
 
+        let mut core_vma_supplement_blobs: Vec<Value> = Vec::new();
+        for slice in &assembled.pending_vma_slices {
+            if slice.bytes.is_empty() {
+                continue;
+            }
+            let (boff, blen, bsha) = blob_pack.append_bytes(&slice.bytes)?;
+            let blob_id = format!("blob:drift:{drift_idx}:vma:{:x}", slice.file_offset);
+            let src_input_id = format!("core:{}", slice.source_target_id);
+            stmt_blob.execute(params![
+                blob_id,
+                "storage",
+                src_input_id,
+                "file_vma",
+                slice.file_offset.to_be_bytes().as_slice(),
+                slice.file_offset as i64,
+                boff as i64,
+                blen as i64,
+                bsha,
+            ])?;
+            core_vma_supplement_blobs.push(json!({
+                "file_offset": slice.file_offset,
+                "length": slice.bytes.len() as u64,
+                "blob_id": blob_id,
+                "pack_offset": boff,
+                "pack_length": blen,
+                "sha256": bsha,
+                "source_target_id": slice.source_target_id,
+                "source_pid": slice.source_host_pid,
+            }));
+        }
+
         let (pod_name, pod_ns) = match pod_uid.as_deref().and_then(|u| pod_meta_by_uid.get(u)) {
             Some((n, ns)) => (n.clone(), ns.clone()),
             None => (
@@ -405,15 +743,28 @@ pub(crate) fn populate_container_drift(
                 path_pod.as_ref().and_then(|p| p.pod_namespace.clone()),
             ),
         };
-        let container_id = owner.and_then(|o| o.container_id.clone());
-        let comm = owner.map(|o| o.comm.clone());
 
-        let size_bytes = dcache_rec.map(|d| d.size_bytes).or(fallback_size);
-        let recovered_bytes = raw_bytes
-            .as_ref()
-            .map(|b| b.len() as i64)
-            .or_else(|| dcache_rec.map(|d| d.cached_bytes));
-        let sha256 = raw_bytes.as_ref().map(|b| hex::encode(Sha256::digest(b)));
+        let size_bytes = if assembled.expected_bytes > 0 {
+            Some(assembled.expected_bytes as i64)
+        } else {
+            dcache_rec.map(|d| d.size_bytes).or(fallback_size)
+        };
+        let recovered_bytes = if recovered_total > 0 {
+            Some(recovered_total as i64)
+        } else {
+            dcache_rec.map(|d| d.cached_bytes)
+        };
+        let whole_file_complete = assembled.expected_bytes > 0
+            && missing_bytes == 0
+            && recovered_total == assembled.expected_bytes;
+        let sha256 = if whole_file_complete {
+            assembled
+                .bytes
+                .as_ref()
+                .map(|b| hex::encode(Sha256::digest(b)))
+        } else {
+            None
+        };
 
         let mut is_executable =
             if drift_kind == "memfd_fileless" || drift_kind == "modified_exec_vma" {
@@ -424,8 +775,9 @@ pub(crate) fn populate_container_drift(
         let mut elf_classification = "non_elf_data".to_string();
         let mut reconstructed_unit_count = 0i64;
         let mut elf_detail = json!({});
+        let mut code_cov_summary: Option<rrudrok_runtime::ElfCodeCoverageSummary> = None;
 
-        if let Some(ref bytes) = raw_bytes {
+        if let Some(ref bytes) = assembled.bytes {
             match inspect_elf_bytes(bytes) {
                 ElfByteClassification::ValidElf64X86_64 {
                     e_type,
@@ -447,9 +799,14 @@ pub(crate) fn populate_container_drift(
                             || (!path.ends_with(".so") && !path.contains(".so.")));
                     if allow_recon {
                         let recon_tid = format!("kernel_drift:{drift_idx}");
-                        if let Ok(Some(rt)) =
-                            reconstruct_elf_image_bytes("lime:primary", &recon_tid, path, bytes)
-                        {
+                        if let Ok(Some((rt, code_cov))) = reconstruct_elf_image_with_coverage(
+                            "lime:primary",
+                            &recon_tid,
+                            path,
+                            bytes,
+                            &assembled.covered_ranges,
+                        ) {
+                            code_cov_summary = Some(code_cov);
                             for rec in &rt.records {
                                 if rec.kind == "elf_buildinfo" {
                                     elf_detail["go_buildinfo"] = rec.payload.clone();
@@ -532,7 +889,11 @@ pub(crate) fn populate_container_drift(
                                     rep.record_id,
                                 ])?;
                             }
-                            reconstructed_unit_count = rt.code_units.len() as i64;
+                            reconstructed_unit_count =
+                                rt.code_reps
+                                    .iter()
+                                    .filter(|r| r.kind == "disassembly")
+                                    .count() as i64;
                         }
                     }
                 }
@@ -557,10 +918,45 @@ pub(crate) fn populate_container_drift(
             elf_classification = "unrecovered_backing".to_string();
         }
 
-        let preview_text = raw_bytes
+        let preview_text = assembled
+            .bytes
             .as_deref()
             .and_then(|b| printable_preview_from_bytes(b, 240))
             .or(fallback_preview);
+
+        let reconstruction_mode =
+            if page_cache_bytes > 0 && core_vma_bytes > 0 && missing_bytes == 0 {
+                "hybrid_page_cache_plus_core_vma"
+            } else if page_cache_bytes > 0 && core_vma_bytes > 0 {
+                "partial_hybrid_with_missing_gaps"
+            } else if page_cache_bytes > 0 && missing_bytes == 0 {
+                "complete_page_cache"
+            } else if core_vma_bytes > 0 && missing_bytes == 0 {
+                "complete_core_vma_only"
+            } else if recovered_total > 0 {
+                "partial_with_missing_gaps"
+            } else {
+                "unrecovered"
+            };
+
+        let byte_and_code_coverage = json!({
+            "expected_bytes": assembled.expected_bytes,
+            "page_cache_bytes": page_cache_bytes,
+            "core_vma_bytes": core_vma_bytes,
+            "recovered_bytes": recovered_total,
+            "missing_bytes": missing_bytes,
+            "page_cache_ranges": assembled.page_cache_ranges,
+            "core_vma_ranges": assembled.core_vma_ranges,
+            "cow_writable_vma_excluded_ranges": assembled.cow_writable_excluded_ranges,
+            "missing_ranges": assembled.missing_ranges,
+            "whole_file_sha256_verified": sha256.is_some(),
+            "reconstruction_mode": reconstruction_mode,
+            "functions_total": code_cov_summary.as_ref().map(|c| c.functions_total).unwrap_or(0),
+            "functions_complete": code_cov_summary.as_ref().map(|c| c.functions_complete).unwrap_or(0),
+            "functions_partial": code_cov_summary.as_ref().map(|c| c.functions_partial).unwrap_or(0),
+            "functions_unrecovered": code_cov_summary.as_ref().map(|c| c.functions_unrecovered).unwrap_or(0),
+            "function_coverage": code_cov_summary.as_ref().map(|c| &c.functions),
+        });
 
         let basis = json!({
             "backing_source": backing_source,
@@ -568,8 +964,10 @@ pub(crate) fn populate_container_drift(
             "elf_detail": elf_detail,
             "reconstructed_unit_count": reconstructed_unit_count,
             "page_cache_issues": dcache_rec.map(|d| &d.issues),
-            "contiguous_bytes_available": raw_bytes.is_some(),
+            "contiguous_bytes_available": whole_file_complete,
             "zero_padded": false,
+            "byte_and_code_coverage": byte_and_code_coverage,
+            "core_vma_supplement_blobs": core_vma_supplement_blobs,
             "extra": extra_basis,
         });
 
@@ -643,7 +1041,8 @@ pub(crate) fn populate_container_drift(
         let owner = proc_by_pkey
             .get(&fd.process_key)
             .or_else(|| proc_by_pid.get(&fd.host_pid));
-        let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some();
+        let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some()
+            || parse_pod_path(&fd.path).and_then(|p| p.pod_uid).is_some();
         let unlinked = fd.unlinked.unwrap_or(0);
         let Some(kind) = classify_drift_candidate(&fd.path, unlinked, false, has_pod) else {
             continue;
@@ -677,7 +1076,10 @@ pub(crate) fn populate_container_drift(
         let owner = proc_by_pkey
             .get(&vma.process_key)
             .or_else(|| proc_by_pid.get(&vma.host_pid));
-        let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some();
+        let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some()
+            || parse_pod_path(&vma.file_path)
+                .and_then(|p| p.pod_uid)
+                .is_some();
         let unlinked = if vma.is_unlinked_exec { 1 } else { 0 };
         let path = if vma.is_anonymous_exec && vma.file_path.is_empty() {
             format!("anon_exec:{:#x}-{:#x}", vma.vm_start, vma.vm_end)
@@ -714,7 +1116,8 @@ pub(crate) fn populate_container_drift(
         let owner = owner_by_inode
             .get(&dc.inode_address)
             .or_else(|| owner_by_path.get(&dc.path));
-        let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some();
+        let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some()
+            || parse_pod_path(&dc.path).and_then(|p| p.pod_uid).is_some();
         let Some(kind) = classify_drift_candidate(&dc.path, dc.unlinked, false, has_pod) else {
             continue;
         };
@@ -743,7 +1146,8 @@ pub(crate) fn populate_container_drift(
         let owner = owner_by_inode
             .get(&vf.inode_address)
             .or_else(|| owner_by_path.get(p));
-        let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some();
+        let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some()
+            || parse_pod_path(p).and_then(|p| p.pod_uid).is_some();
         let Some(kind) = classify_drift_candidate(p, vf.unlinked, false, has_pod) else {
             continue;
         };

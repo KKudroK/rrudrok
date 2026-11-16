@@ -216,6 +216,77 @@ pub fn inspect_elf_bytes(data: &[u8]) -> ElfByteClassification {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExtractedVmaFileBytes {
+    pub total_mapped_bytes: u64,
+    pub covered_ranges: Vec<FileByteRange>,
+    pub cow_writable_excluded_ranges: Vec<FileByteRange>,
+    pub missing_core_ranges: Vec<FileByteRange>,
+    pub chunks: Vec<(u64, Vec<u8>)>,
+}
+
+/// Sort and merge overlapping or contiguous file byte ranges `[start, end)`.
+pub fn normalize_file_byte_ranges(ranges: &[FileByteRange]) -> Vec<FileByteRange> {
+    let mut sorted: Vec<FileByteRange> =
+        ranges.iter().copied().filter(|r| r.end > r.start).collect();
+    sorted.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<FileByteRange> = Vec::with_capacity(sorted.len());
+    for r in sorted {
+        if let Some(last) = merged.last_mut() {
+            if r.start <= last.end {
+                last.end = last.end.max(r.end);
+                continue;
+            }
+        }
+        merged.push(r);
+    }
+    merged
+}
+
+/// Subtract sorted/arbitrary `remove` byte intervals from `base`, returning normalized remaining ranges.
+pub fn subtract_file_byte_ranges(
+    base: &[FileByteRange],
+    remove: &[FileByteRange],
+) -> Vec<FileByteRange> {
+    let base_norm = normalize_file_byte_ranges(base);
+    let remove_norm = normalize_file_byte_ranges(remove);
+    let mut out = Vec::new();
+    for b in base_norm {
+        let mut cur = b.start;
+        for r in &remove_norm {
+            if r.end <= cur {
+                continue;
+            }
+            if r.start >= b.end {
+                break;
+            }
+            if r.start > cur {
+                out.push(FileByteRange {
+                    start: cur,
+                    end: r.start.min(b.end),
+                });
+            }
+            cur = cur.max(r.end);
+            if cur >= b.end {
+                break;
+            }
+        }
+        if cur < b.end {
+            out.push(FileByteRange {
+                start: cur,
+                end: b.end,
+            });
+        }
+    }
+    out
+}
+
 pub struct ElfCore {
     pub path: PathBuf,
     pub map: Mmap,
@@ -225,6 +296,7 @@ pub struct ElfCore {
     pub mapped_files: Vec<MappedFileEntry>,
     pub mappings: Vec<MappingInfo>,
     pub auxv: Vec<(u64, u64)>,
+    pub covered_file_ranges: Vec<FileByteRange>,
 }
 
 impl ElfCore {
@@ -300,6 +372,14 @@ impl ElfCore {
             manifest_mappings,
         );
 
+        let covered_file_ranges = if map.is_empty() {
+            Vec::new()
+        } else {
+            vec![FileByteRange {
+                start: 0,
+                end: map.len() as u64,
+            }]
+        };
         Ok(Self {
             path: path.to_path_buf(),
             map,
@@ -309,12 +389,27 @@ impl ElfCore {
             mapped_files,
             mappings,
             auxv,
+            covered_file_ranges,
         })
     }
 
     /// Build a synthetic in-memory `ElfCore` view from recovered ELF64 executable/shared-object
     /// image bytes (e.g., from kernel page cache `memfd:` or unlinked open files).
     pub fn from_elf_image_bytes(virtual_path: PathBuf, data: &[u8]) -> Result<Self> {
+        let full = FileByteRange {
+            start: 0,
+            end: data.len() as u64,
+        };
+        Self::from_elf_image_bytes_with_coverage(virtual_path, data, &[full])
+    }
+
+    /// Build a synthetic in-memory `ElfCore` view whose segments and direct file reads are
+    /// restricted to `covered_ranges`, preventing zero-filled missing gaps from being treated as code.
+    pub fn from_elf_image_bytes_with_coverage(
+        virtual_path: PathBuf,
+        data: &[u8],
+        covered_ranges: &[FileByteRange],
+    ) -> Result<Self> {
         let (e_type, e_entry, phnum) = match inspect_elf_bytes(data) {
             ElfByteClassification::ValidElf64X86_64 {
                 e_type,
@@ -431,6 +526,34 @@ impl ElfCore {
         let prstatus = Vec::new();
         let mappings = Self::build_mappings(&segments, &mapped_files, &prstatus, &auxv, &[]);
 
+        let covered_file_ranges = normalize_file_byte_ranges(covered_ranges);
+        let full_image_covered = covered_file_ranges.len() == 1
+            && covered_file_ranges[0].start == 0
+            && covered_file_ranges[0].end >= data.len() as u64;
+        let segments = if full_image_covered {
+            segments
+        } else {
+            let mut covered_segments = Vec::new();
+            for seg in segments {
+                let seg_end = seg.p_offset.saturating_add(seg.p_filesz);
+                for cov in &covered_file_ranges {
+                    let ov_start = seg.p_offset.max(cov.start);
+                    let ov_end = seg_end.min(cov.end);
+                    if ov_end > ov_start {
+                        let delta = ov_start - seg.p_offset;
+                        let sub_len = ov_end - ov_start;
+                        let mut sub = seg.clone();
+                        sub.p_offset = ov_start;
+                        sub.p_vaddr = seg.p_vaddr.saturating_add(delta);
+                        sub.p_filesz = sub_len;
+                        sub.p_memsz = sub_len;
+                        covered_segments.push(sub);
+                    }
+                }
+            }
+            covered_segments.sort_by_key(|s| s.p_vaddr);
+            covered_segments
+        };
         Ok(Self {
             path: virtual_path,
             map,
@@ -440,6 +563,7 @@ impl ElfCore {
             mapped_files,
             mappings,
             auxv,
+            covered_file_ranges,
         })
     }
 
@@ -528,8 +652,8 @@ impl ElfCore {
                             out.push(MappingInfo {
                                 start: ov_start,
                                 end: ov_end,
-                                file_offset: seg.p_offset + (ov_start - s_start),
-                                flags: seg.p_flags,
+                                file_offset: mm.file_offset.saturating_add(ov_start - mm.start),
+                                flags: mm.flags,
                                 path,
                             });
                         }
@@ -851,6 +975,135 @@ impl ElfCore {
             }
         }
         (total_memsz, captured_filesz, excluded_segments)
+    }
+
+    /// Return true if `[offset, offset + len)` in the underlying core/image file is covered
+    /// by reconstructed/mapped bytes rather than a zero-filled sparse gap.
+    pub fn is_file_range_covered(&self, offset: u64, len: u64) -> bool {
+        if len == 0 {
+            return offset <= self.map.len() as u64;
+        }
+        let Some(end) = offset.checked_add(len) else {
+            return false;
+        };
+        if end > self.map.len() as u64 {
+            return false;
+        }
+        self.covered_file_ranges
+            .iter()
+            .any(|r| r.start <= offset && end <= r.end)
+    }
+
+    /// Extract non-writable (`!PF_W && PF_R`) file-backed VMA bytes whose mapping path matches
+    /// `target_path`. Writable COW VMAs (`rw-p`) are excluded and reported separately.
+    pub fn extract_file_backed_vma_bytes(
+        &self,
+        target_path: &str,
+        expected_file_size: Option<u64>,
+    ) -> ExtractedVmaFileBytes {
+        let norm_target = target_path
+            .strip_suffix(" (deleted)")
+            .unwrap_or(target_path);
+        let matches_path = |mpath: &str| {
+            let norm_m = mpath.strip_suffix(" (deleted)").unwrap_or(mpath);
+            norm_m == norm_target
+                || (!norm_target.starts_with('/') && norm_m.strip_prefix('/') == Some(norm_target))
+        };
+
+        let mut all_mapped_raw = Vec::new();
+        let mut covered_raw = Vec::new();
+        let mut cow_writable_raw = Vec::new();
+        let mut missing_raw = Vec::new();
+        let mut chunks = Vec::new();
+
+        for m in &self.mappings {
+            if !matches_path(&m.path) {
+                continue;
+            }
+            let vma_len = m.end.saturating_sub(m.start);
+            if vma_len == 0 {
+                continue;
+            }
+            let usable_len = match expected_file_size {
+                Some(sz) if sz > 0 => {
+                    if m.file_offset >= sz {
+                        continue;
+                    }
+                    vma_len.min(sz - m.file_offset)
+                }
+                _ => vma_len,
+            };
+            if usable_len == 0 {
+                continue;
+            }
+            let full_range = FileByteRange {
+                start: m.file_offset,
+                end: m.file_offset.saturating_add(usable_len),
+            };
+            all_mapped_raw.push(full_range);
+
+            let is_writable = (m.flags & 2) != 0;
+            let is_readable = (m.flags & 4) != 0;
+            if is_writable {
+                cow_writable_raw.push(full_range);
+                continue;
+            }
+            if !is_readable {
+                missing_raw.push(full_range);
+                continue;
+            }
+
+            let vma_end = m.start.saturating_add(usable_len);
+            let mut local_covered = Vec::new();
+            for seg in &self.segments {
+                let seg_file_end = seg.p_vaddr.saturating_add(seg.p_filesz);
+                let ov_start = m.start.max(seg.p_vaddr);
+                let ov_end = vma_end.min(seg_file_end);
+                if ov_end <= ov_start {
+                    continue;
+                }
+                let core_off = (seg.p_offset + (ov_start - seg.p_vaddr)) as usize;
+                let byte_len = (ov_end - ov_start) as usize;
+                if let Some(core_end) = core_off.checked_add(byte_len) {
+                    if core_end <= self.map.len() {
+                        let file_off = m.file_offset + (ov_start - m.start);
+                        chunks.push((file_off, self.map[core_off..core_end].to_vec()));
+                        let r = FileByteRange {
+                            start: file_off,
+                            end: file_off + byte_len as u64,
+                        };
+                        local_covered.push(r);
+                        covered_raw.push(r);
+                    }
+                }
+            }
+            let local_norm = normalize_file_byte_ranges(&local_covered);
+            missing_raw.extend(subtract_file_byte_ranges(&[full_range], &local_norm));
+        }
+
+        chunks.sort_by_key(|(off, _)| *off);
+        let all_mapped = normalize_file_byte_ranges(&all_mapped_raw);
+        let covered_ranges = normalize_file_byte_ranges(&covered_raw);
+        let cow_writable_excluded_ranges = subtract_file_byte_ranges(
+            &normalize_file_byte_ranges(&cow_writable_raw),
+            &covered_ranges,
+        );
+        let mut occupied = covered_ranges.clone();
+        occupied.extend(cow_writable_excluded_ranges.iter().copied());
+        let occupied = normalize_file_byte_ranges(&occupied);
+        let missing_core_ranges = subtract_file_byte_ranges(
+            &normalize_file_byte_ranges(&[missing_raw, all_mapped.clone()].concat()),
+            &occupied,
+        );
+        let total_mapped_bytes = all_mapped.iter().map(|r| r.end - r.start).sum();
+
+        ExtractedVmaFileBytes {
+            total_mapped_bytes,
+            covered_ranges,
+            cow_writable_excluded_ranges,
+            missing_core_ranges,
+            chunks,
+        }
     }
 
     #[inline]

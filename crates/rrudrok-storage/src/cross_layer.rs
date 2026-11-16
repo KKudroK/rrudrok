@@ -1,6 +1,7 @@
 //! Cross-layer semantic linking, plaintext HTTP/wire session recovery, and dead-pod peer reconstruction.
 
 use anyhow::Result;
+use rrudrok_core::control_socket::{ControlConnection, ControlTrace};
 use rrudrok_core::tls_crypto::{
     carve_tls_ciphertext_records, decrypt_tls_records_any_seq, decrypt_tls_stream,
     tls_version_label, try_decrypt_aes_gcm_with_carved_key, try_decrypt_chacha_with_candidate,
@@ -16,12 +17,12 @@ use rrudrok_runtime::TargetAnalysisResult;
 use rusqlite::{params, Connection, OpenFlags, Statement, Transaction};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use crate::net::{
-    is_loopback_or_unspecified, is_pseudo_fs_path, normalize_ip, normalize_pod_uid,
-    normalize_tcp_state,
+    is_loopback_or_unspecified, is_pseudo_fs_path, norm_hex, normalize_container_id, normalize_ip,
+    normalize_pod_uid, normalize_tcp_state,
 };
 use crate::writer::JsonlPackWriter;
 
@@ -2953,12 +2954,31 @@ pub(crate) fn populate_handles_and_sessions(
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn populate_cross_layer_chains(
     tx: &Transaction,
     node_name: &str,
     kernel_processes: &[ProcessRecord],
     kernel_network: Option<&NetworkScanResult>,
     kernel_fds: &[KernelFdRecord],
+) -> Result<()> {
+    populate_cross_layer_chains_with_control(
+        tx,
+        node_name,
+        kernel_processes,
+        kernel_network,
+        kernel_fds,
+        None,
+    )
+}
+
+pub(crate) fn populate_cross_layer_chains_with_control(
+    tx: &Transaction,
+    node_name: &str,
+    kernel_processes: &[ProcessRecord],
+    kernel_network: Option<&NetworkScanResult>,
+    kernel_fds: &[KernelFdRecord],
+    control_trace: Option<&ControlTrace>,
 ) -> Result<()> {
     let mut pod_by_uid: HashMap<String, PodInfo> = HashMap::new();
     let mut ip_to_pod: HashMap<String, PodInfo> = HashMap::new();
@@ -3424,6 +3444,7 @@ pub(crate) fn populate_cross_layer_chains(
         kernel_processes,
         kernel_network,
         kernel_fds,
+        control_trace,
         &mut stmt_chain,
         &mut chain_seq,
     )?;
@@ -3571,9 +3592,106 @@ fn emit_cri_chains(
     kernel_processes: &[ProcessRecord],
     kernel_network: Option<&NetworkScanResult>,
     kernel_fds: &[KernelFdRecord],
+    control_trace: Option<&ControlTrace>,
     stmt_chain: &mut Statement<'_>,
     chain_seq: &mut usize,
 ) -> Result<()> {
+    fn container_ids_compatible(a: &str, b: &str) -> bool {
+        let Some(na) = normalize_container_id(Some(a)) else {
+            return false;
+        };
+        let Some(nb) = normalize_container_id(Some(b)) else {
+            return false;
+        };
+        if na == nb {
+            return true;
+        }
+        na.len() >= 12
+            && nb.len() >= 12
+            && na.bytes().all(|c| c.is_ascii_hexdigit())
+            && nb.bytes().all(|c| c.is_ascii_hexdigit())
+            && (na.starts_with(&nb) || nb.starts_with(&na))
+    }
+
+    fn norm_exec_path(p: &str) -> &str {
+        let trimmed = p.trim();
+        trimmed.strip_suffix(" (deleted)").unwrap_or(trimmed)
+    }
+
+    fn norm_sock_str(raw: Option<&str>) -> Option<String> {
+        let s = raw?.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let no_0x = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .unwrap_or(s);
+        if (s.starts_with("0x") || s.starts_with("0X"))
+            && !no_0x.is_empty()
+            && no_0x.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            if let Ok(v) = u64::from_str_radix(no_0x, 16) {
+                return Some(norm_hex(v));
+            }
+        }
+        Some(s.to_ascii_lowercase())
+    }
+
+    fn cmd_matches_exec(cmd: &[String], argv: &[String], exe_path: Option<&str>) -> bool {
+        if cmd.is_empty() {
+            return false;
+        }
+        if argv == cmd {
+            return true;
+        }
+        if cmd.len() == 1 && argv.len() == 1 {
+            return norm_exec_path(&argv[0]) == norm_exec_path(&cmd[0]);
+        }
+        if argv.is_empty() && cmd.len() == 1 {
+            return exe_path.is_some_and(|ep| norm_exec_path(ep) == norm_exec_path(&cmd[0]));
+        }
+        false
+    }
+
+    fn resolve_target_pod_ref(
+        raw: Option<&str>,
+        pod_by_uid: &HashMap<String, PodInfo>,
+    ) -> (Option<String>, Option<String>) {
+        let Some(r) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return (None, None);
+        };
+        if let Some(uid) = normalize_pod_uid(Some(r)) {
+            if let Some(p) = pod_by_uid.get(&uid) {
+                return (Some(uid), p.pod_name.clone());
+            }
+            if r.len() >= 32
+                && r.chars()
+                    .all(|c| c.is_ascii_hexdigit() || c == '-' || c == '_')
+            {
+                return (Some(uid), None);
+            }
+        }
+        let (ns_hint, name_hint) = match r.split_once('/') {
+            Some((ns, nm)) => (Some(ns), nm),
+            None => (None, r),
+        };
+        let matches: Vec<&PodInfo> = pod_by_uid
+            .values()
+            .filter(|p| {
+                p.pod_name.as_deref() == Some(name_hint)
+                    && (ns_hint.is_none() || p.pod_namespace.as_deref() == ns_hint)
+            })
+            .collect();
+        if matches.len() == 1 {
+            return (
+                Some(matches[0].pod_uid.clone()),
+                matches[0].pod_name.clone(),
+            );
+        }
+        (None, Some(name_hint.to_string()))
+    }
+
     #[derive(Clone, Debug)]
     struct CriSessRow {
         session_id: String,
@@ -3585,6 +3703,9 @@ fn emit_cri_chains(
         sock_address: Option<String>,
         local_endpoint: Option<String>,
         source_kind: String,
+        stream_id: Option<u32>,
+        direction_hint: Option<String>,
+        decode_status: Option<String>,
         method: Option<String>,
         container_id: Option<String>,
         pod_sandbox_id: Option<String>,
@@ -3594,6 +3715,312 @@ fn emit_cri_chains(
         exit_code: Option<i64>,
         exit_code_wire_present: bool,
         basis: Value,
+    }
+
+    #[allow(dead_code)]
+    #[derive(Clone, Debug)]
+    struct UnifiedCriWire {
+        session_ids: Vec<String>,
+        pod_uid: Option<String>,
+        pod_name: Option<String>,
+        host_pid: Option<i64>,
+        comm: Option<String>,
+        fd: Option<i64>,
+        sock_address: Option<String>,
+        local_endpoint: Option<String>,
+        stream_id: Option<u32>,
+        control_conn_id: Option<String>,
+        request_present: bool,
+        method: Option<String>,
+        container_id: Option<String>,
+        pod_sandbox_id: Option<String>,
+        target_pod_uid: Option<String>,
+        target_pod_name: Option<String>,
+        cmd: Vec<String>,
+        exit_code: Option<i64>,
+        exit_code_wire_present: bool,
+        basis: Value,
+    }
+
+    #[derive(Clone, Debug)]
+    struct CriFdHolder {
+        host_pid: i64,
+        comm: String,
+        pod_uid: Option<String>,
+        pod_name: Option<String>,
+        fd: i64,
+        path: String,
+        sock_norm: Option<String>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct DriftRowBrief {
+        drift_id: String,
+        pod_uid: Option<String>,
+        host_pid: Option<i64>,
+        drift_kind: String,
+        path: String,
+        file_id: Option<String>,
+        inode_address: Option<String>,
+        size_bytes: Option<i64>,
+        recovered_bytes: Option<i64>,
+        sha256: Option<String>,
+        reconstructed_unit_count: i64,
+        elf_classification: Option<String>,
+        basis: Value,
+    }
+
+    // Build container_id -> (pod_uid, pod_name) resolver across live, drift, and slab dead tasks
+    let mut container_meta: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    if let Ok(mut s) = tx.prepare(
+        "SELECT container_id, pod_uid, pod_name FROM processes WHERE container_id IS NOT NULL",
+    ) {
+        if let Ok(mut rows) = s.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let Some(cid) = normalize_container_id(r.get::<_, Option<String>>(0)?.as_deref())
+                {
+                    let puid = normalize_pod_uid(r.get::<_, Option<String>>(1)?.as_deref());
+                    let pname: Option<String> = r.get(2)?;
+                    container_meta.push((cid, puid, pname));
+                }
+            }
+        }
+    }
+    for kp in kernel_processes {
+        if let Some(cid) = normalize_container_id(kp.container_id.as_deref()) {
+            let puid = normalize_pod_uid(kp.pod_uid.as_deref());
+            let pname = puid
+                .as_deref()
+                .and_then(|u| pod_by_uid.get(u))
+                .and_then(|p| p.pod_name.clone());
+            container_meta.push((cid, puid, pname));
+        }
+    }
+
+    // Preload container_drift_files, runtime metadata, open FDs, inflight syscalls, and SLAB tasks
+    let mut drift_rows: Vec<DriftRowBrief> = Vec::new();
+    let mut dead_tasks_by_pod: HashMap<String, Vec<Value>> = HashMap::new();
+    if let Ok(mut s) = tx.prepare(
+        "SELECT drift_id, pod_uid, pod_name, container_id, host_pid, drift_kind, path, file_id,
+                inode_address, size_bytes, recovered_bytes, sha256, reconstructed_unit_count,
+                elf_classification, basis_json
+         FROM container_drift_files",
+    ) {
+        if let Ok(mut rows) = s.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                let puid = normalize_pod_uid(r.get::<_, Option<String>>(1)?.as_deref());
+                let pname: Option<String> = r.get(2)?;
+                if let Some(cid) = normalize_container_id(r.get::<_, Option<String>>(3)?.as_deref())
+                {
+                    container_meta.push((cid, puid.clone(), pname));
+                }
+                let basis = r
+                    .get::<_, Option<String>>(14)?
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .unwrap_or_else(|| json!({}));
+                drift_rows.push(DriftRowBrief {
+                    drift_id: r.get(0)?,
+                    pod_uid: puid,
+                    host_pid: r.get(4)?,
+                    drift_kind: r.get(5)?,
+                    path: r.get(6)?,
+                    file_id: r.get(7)?,
+                    inode_address: r.get(8)?,
+                    size_bytes: r.get(9)?,
+                    recovered_bytes: r.get(10)?,
+                    sha256: r.get(11)?,
+                    reconstructed_unit_count: r.get::<_, Option<i64>>(12)?.unwrap_or(0),
+                    elf_classification: r.get(13)?,
+                    basis,
+                });
+            }
+        }
+    }
+    if let Ok(mut s) = tx.prepare(
+        "SELECT pod_uid, pod_name, container_id, host_pid, comm, parent_comm, state, exit_code
+         FROM slab_dead_tasks",
+    ) {
+        if let Ok(mut rows) = s.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                let puid = normalize_pod_uid(r.get::<_, Option<String>>(0)?.as_deref());
+                let pname: Option<String> = r.get(1)?;
+                let cid_raw: Option<String> = r.get(2)?;
+                if let Some(cid) = normalize_container_id(cid_raw.as_deref()) {
+                    container_meta.push((cid, puid.clone(), pname));
+                }
+                if let Some(u) = puid {
+                    dead_tasks_by_pod.entry(u).or_default().push(json!({
+                        "host_pid": r.get::<_, Option<i64>>(3)?,
+                        "comm": r.get::<_, Option<String>>(4)?,
+                        "parent_comm": r.get::<_, Option<String>>(5)?,
+                        "state": r.get::<_, Option<String>>(6)?,
+                        "exit_code": r.get::<_, Option<i64>>(7)?,
+                        "container_id": cid_raw,
+                    }));
+                }
+            }
+        }
+    }
+
+    let resolve_pod_from_cid = |cid: Option<&str>| -> Option<(Option<String>, Option<String>)> {
+        let c = cid?;
+        let mut matched: Vec<(&Option<String>, &Option<String>)> = Vec::new();
+        for (known_cid, puid, pname) in &container_meta {
+            if container_ids_compatible(known_cid, c) && puid.is_some() {
+                matched.push((puid, pname));
+            }
+        }
+        let uniq_puids: BTreeSet<&str> = matched.iter().filter_map(|(u, _)| u.as_deref()).collect();
+        if uniq_puids.len() == 1 {
+            let u = uniq_puids.into_iter().next().unwrap().to_string();
+            let pname = matched
+                .iter()
+                .find_map(|(_, n)| (*n).clone())
+                .or_else(|| pod_by_uid.get(&u).and_then(|p| p.pod_name.clone()));
+            Some((Some(u), pname))
+        } else {
+            None
+        }
+    };
+
+    let mut goroutine_count_by_tid: HashMap<String, i64> = HashMap::new();
+    if let Ok(mut s) = tx.prepare("SELECT target_id, COUNT(*) FROM goroutines GROUP BY target_id") {
+        if let Ok(mut rows) = s.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                goroutine_count_by_tid.insert(r.get(0)?, r.get(1)?);
+            }
+        }
+    }
+    let mut code_unit_count_by_tid: HashMap<String, i64> = HashMap::new();
+    if let Ok(mut s) = tx.prepare("SELECT target_id, COUNT(*) FROM code_units GROUP BY target_id") {
+        if let Ok(mut rows) = s.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                code_unit_count_by_tid.insert(r.get(0)?, r.get(1)?);
+            }
+        }
+    }
+    let mut runtime_kind_by_tid: HashMap<String, String> = HashMap::new();
+    if let Ok(mut s) =
+        tx.prepare("SELECT target_id, runtime_kind FROM processes WHERE target_id IS NOT NULL")
+    {
+        if let Ok(mut rows) = s.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let Some(rk) = r.get::<_, Option<String>>(1)? {
+                    runtime_kind_by_tid.insert(r.get(0)?, rk);
+                }
+            }
+        }
+    }
+
+    let mut open_fd_paths_by_pid: HashMap<i64, Vec<(i64, String, Option<String>)>> = HashMap::new();
+    for kf in kernel_fds {
+        if !kf.path.is_empty() {
+            open_fd_paths_by_pid.entry(kf.host_pid).or_default().push((
+                kf.fd,
+                kf.path.clone(),
+                kf.inode_address.clone(),
+            ));
+        }
+    }
+    if let Ok(mut s) = tx
+        .prepare("SELECT host_pid, fd, path, inode_address FROM kernel_fds WHERE path IS NOT NULL")
+    {
+        if let Ok(mut rows) = s.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                let pid: i64 = r.get(0)?;
+                let fd: i64 = r.get(1)?;
+                let path: String = r.get(2)?;
+                let ino: Option<String> = r.get(3)?;
+                let entry = open_fd_paths_by_pid.entry(pid).or_default();
+                if !entry.iter().any(|(efd, ep, _)| *efd == fd && ep == &path) {
+                    entry.push((fd, path, ino));
+                }
+            }
+        }
+    }
+
+    let mut inflight_paths_by_pid: HashMap<i64, Vec<(Option<i64>, String, String)>> =
+        HashMap::new();
+    if let Ok(mut s) = tx.prepare(
+        "SELECT p.host_pid, a.target_fd, COALESCE(f.path, ''), COALESCE(a.syscall_name, 'syscall')
+         FROM kernel_thread_activities a
+         JOIN processes p ON p.process_key = a.process_key
+         LEFT JOIN kernel_fds f ON f.process_key = a.process_key AND f.fd = a.target_fd
+         WHERE a.target_fd IS NOT NULL",
+    ) {
+        if let Ok(mut rows) = s.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                let pid: i64 = r.get(0)?;
+                let fd: Option<i64> = r.get(1)?;
+                let path: String = r.get(2)?;
+                let sc: String = r.get(3)?;
+                if !path.is_empty() {
+                    inflight_paths_by_pid
+                        .entry(pid)
+                        .or_default()
+                        .push((fd, path, sc));
+                }
+            }
+        }
+    }
+    if let Ok(mut s) = tx.prepare(
+        "SELECT p.host_pid, b.fd, COALESCE(f.path, ''), COALESCE(b.role, 'syscall_buffer')
+         FROM kernel_syscall_buffers b
+         JOIN processes p ON p.process_key = b.process_key
+         LEFT JOIN kernel_fds f ON f.process_key = b.process_key AND f.fd = b.fd
+         WHERE b.fd IS NOT NULL",
+    ) {
+        if let Ok(mut rows) = s.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                let pid: i64 = r.get(0)?;
+                let fd: Option<i64> = r.get(1)?;
+                let path: String = r.get(2)?;
+                let role: String = r.get(3)?;
+                if !path.is_empty() {
+                    inflight_paths_by_pid
+                        .entry(pid)
+                        .or_default()
+                        .push((fd, path, role));
+                }
+            }
+        }
+    }
+
+    let mut runtime_paths_by_tid: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    if let Ok(mut s) = tx
+        .prepare("SELECT target_id, path, handle_kind FROM runtime_handles WHERE path IS NOT NULL")
+    {
+        if let Ok(mut rows) = s.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                let tid: String = r.get(0)?;
+                let path: String = r.get(1)?;
+                let kind: String = r.get(2)?;
+                if !path.is_empty() {
+                    runtime_paths_by_tid
+                        .entry(tid)
+                        .or_default()
+                        .push((path, format!("runtime_handle:{kind}")));
+                }
+            }
+        }
+    }
+    if let Ok(mut s) = tx.prepare(
+        "SELECT target_id, path, artifact_kind FROM runtime_artifacts WHERE path IS NOT NULL",
+    ) {
+        if let Ok(mut rows) = s.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                let tid: String = r.get(0)?;
+                let path: String = r.get(1)?;
+                let kind: String = r.get(2)?;
+                if !path.is_empty() {
+                    runtime_paths_by_tid
+                        .entry(tid)
+                        .or_default()
+                        .push((path, format!("runtime_artifact:{kind}")));
+                }
+            }
+        }
     }
 
     let mut cri_rows: Vec<CriSessRow> = Vec::new();
@@ -3623,6 +4050,18 @@ fn emit_cri_chains(
                         .collect()
                 })
                 .unwrap_or_default();
+            let stream_id = wire
+                .and_then(|w| w.get("stream_id"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let direction_hint = wire
+                .and_then(|w| w.get("direction_hint"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let decode_status = wire
+                .and_then(|w| w.get("decode_status"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let method = r
                 .get::<_, Option<String>>(9)?
                 .or_else(|| {
@@ -3646,18 +4085,26 @@ fn emit_cri_chains(
                 .or_else(|| basis.get("pod_sandbox_id"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let target_puid = normalize_pod_uid(
+            let mut target_puid = normalize_pod_uid(
                 r.get::<_, Option<String>>(10)?
                     .as_deref()
                     .or_else(|| wire.and_then(|w| w.get("pod_uid")).and_then(Value::as_str))
                     .or_else(|| basis.get("pod_uid").and_then(Value::as_str)),
             );
-            let target_pname = r.get::<_, Option<String>>(11)?.or_else(|| {
+            let mut target_pname = r.get::<_, Option<String>>(11)?.or_else(|| {
                 wire.and_then(|w| w.get("pod_name"))
                     .or_else(|| basis.get("pod_name"))
                     .and_then(Value::as_str)
                     .map(str::to_string)
             });
+            if target_puid.is_none() {
+                if let Some((u, nm)) = resolve_pod_from_cid(cid.as_deref()) {
+                    target_puid = u;
+                    if target_pname.is_none() {
+                        target_pname = nm;
+                    }
+                }
+            }
             let exit_wire_present = wire
                 .and_then(|w| w.get("exit_code_wire_present"))
                 .and_then(Value::as_bool)
@@ -3676,6 +4123,9 @@ fn emit_cri_chains(
                 sock_address: r.get(6)?,
                 local_endpoint: r.get(7)?,
                 source_kind,
+                stream_id,
+                direction_hint,
+                decode_status,
                 method,
                 container_id: cid,
                 pod_sandbox_id: sandbox_id,
@@ -3689,26 +4139,186 @@ fn emit_cri_chains(
         }
     }
 
-    let sock_by_addr: HashMap<&str, &KernelSocketRecord> = kernel_network
+    // Build unified CRI wire calls from session_buffers + ControlTrace (deduplicated by socket + stream)
+    let mut unified_wires: Vec<UnifiedCriWire> = Vec::new();
+    for r in cri_rows
+        .iter()
+        .filter(|r| r.source_kind == "kernel_cri_skb")
+    {
+        let req_missing = r
+            .decode_status
+            .as_deref()
+            .is_some_and(|s| s.contains("request_missing"))
+            || (r.direction_hint.as_deref() == Some("response")
+                && r.cmd.is_empty()
+                && r.container_id.is_none()
+                && r.pod_sandbox_id.is_none());
+        unified_wires.push(UnifiedCriWire {
+            session_ids: vec![r.session_id.clone()],
+            pod_uid: r.pod_uid.clone(),
+            pod_name: r.pod_name.clone(),
+            host_pid: r.host_pid,
+            comm: r.comm.clone(),
+            fd: r.fd,
+            sock_address: r.sock_address.clone(),
+            local_endpoint: r.local_endpoint.clone(),
+            stream_id: r.stream_id,
+            control_conn_id: None,
+            request_present: !req_missing,
+            method: r.method.clone(),
+            container_id: r.container_id.clone(),
+            pod_sandbox_id: r.pod_sandbox_id.clone(),
+            target_pod_uid: r.target_pod_uid.clone(),
+            target_pod_name: r.target_pod_name.clone(),
+            cmd: r.cmd.clone(),
+            exit_code: r.exit_code,
+            exit_code_wire_present: r.exit_code_wire_present,
+            basis: r.basis.get("cri_wire").unwrap_or(&r.basis).clone(),
+        });
+    }
+
+    let conn_by_id: HashMap<&str, &ControlConnection> = control_trace
+        .map(|ct| ct.connections.iter().map(|c| (c.id.as_str(), c)).collect())
+        .unwrap_or_default();
+
+    if let Some(ct) = control_trace {
+        for call in &ct.calls {
+            let looks_like_cri = call.method.as_deref().is_some_and(|m| {
+                m.contains("RuntimeService")
+                    || m.contains("Exec")
+                    || m.contains("Container")
+                    || m.contains("PodSandbox")
+            }) || call.target_container_id.is_some()
+                || call
+                    .request
+                    .as_ref()
+                    .and_then(|r| r.get("cmd").or_else(|| r.get("container_id")))
+                    .is_some();
+            if !looks_like_cri {
+                continue;
+            }
+            let conn = conn_by_id.get(call.connection_id.as_str()).copied();
+            let srv_sock_hex = conn.and_then(|c| c.server_socket).map(norm_hex);
+            let local_ep = conn.and_then(|c| c.candidate_paths.first().cloned());
+            let req_present =
+                call.request.is_some() && !call.reasons.iter().any(|r| r == "request_missing");
+            let cmd: Vec<String> = call
+                .request
+                .as_ref()
+                .and_then(|r| r.get("cmd"))
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cid = call.target_container_id.clone().or_else(|| {
+                call.request
+                    .as_ref()
+                    .and_then(|r| r.get("container_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+            let sandbox_id = call
+                .request
+                .as_ref()
+                .and_then(|r| r.get("pod_sandbox_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let (mut target_puid, mut target_pname) =
+                resolve_target_pod_ref(call.target_pod.as_deref(), pod_by_uid);
+            if target_puid.is_none() {
+                if let Some((u, nm)) = resolve_pod_from_cid(cid.as_deref()) {
+                    target_puid = u;
+                    if target_pname.is_none() {
+                        target_pname = nm;
+                    }
+                }
+            }
+            let exit_code = call.exit_code.map(|v| v as i64);
+            let exit_wire_present = call
+                .response
+                .as_ref()
+                .and_then(|r| r.get("exit_code"))
+                .is_some();
+            let call_basis = serde_json::to_value(call).unwrap_or_else(|_| json!({}));
+
+            let srv_norm = norm_sock_str(srv_sock_hex.as_deref());
+            let dup = unified_wires.iter_mut().find(|w| {
+                srv_norm.is_some()
+                    && norm_sock_str(w.sock_address.as_deref()) == srv_norm
+                    && call.stream_id > 0
+                    && w.stream_id == Some(call.stream_id)
+            });
+            if let Some(existing) = dup {
+                if !existing.session_ids.contains(&call.id) {
+                    existing.session_ids.push(call.id.clone());
+                }
+                existing.control_conn_id = Some(call.connection_id.clone());
+                if !req_present {
+                    existing.request_present = false;
+                }
+                if existing.cmd.is_empty() && !cmd.is_empty() {
+                    existing.cmd = cmd;
+                }
+                if existing.container_id.is_none() {
+                    existing.container_id = cid;
+                }
+                if existing.target_pod_uid.is_none() {
+                    existing.target_pod_uid = target_puid;
+                }
+                if existing.target_pod_name.is_none() {
+                    existing.target_pod_name = target_pname;
+                }
+                if !existing.exit_code_wire_present && exit_wire_present {
+                    existing.exit_code_wire_present = true;
+                    existing.exit_code = exit_code;
+                }
+                if existing.local_endpoint.is_none() {
+                    existing.local_endpoint = local_ep;
+                }
+                existing.basis = call_basis;
+            } else {
+                unified_wires.push(UnifiedCriWire {
+                    session_ids: vec![call.id.clone()],
+                    pod_uid: None,
+                    pod_name: None,
+                    host_pid: None,
+                    comm: None,
+                    fd: None,
+                    sock_address: srv_sock_hex,
+                    local_endpoint: local_ep,
+                    stream_id: Some(call.stream_id),
+                    control_conn_id: Some(call.connection_id.clone()),
+                    request_present: req_present,
+                    method: call.method.clone(),
+                    container_id: cid,
+                    pod_sandbox_id: sandbox_id,
+                    target_pod_uid: target_puid,
+                    target_pod_name: target_pname,
+                    cmd,
+                    exit_code,
+                    exit_code_wire_present: exit_wire_present,
+                    basis: call_basis,
+                });
+            }
+        }
+    }
+
+    let sock_by_norm_addr: HashMap<String, &KernelSocketRecord> = kernel_network
         .map(|net| {
             net.sockets
                 .iter()
-                .map(|s| (s.sock_address.as_str(), s))
+                .filter_map(|s| norm_sock_str(Some(&s.sock_address)).map(|k| (k, s)))
                 .collect()
         })
         .unwrap_or_default();
 
-    // Find processes holding an open CRI runtime socket FD (directly or via UNIX peer socket)
-    #[derive(Clone, Debug)]
-    struct CriFdHolder {
-        host_pid: i64,
-        comm: String,
-        pod_uid: Option<String>,
-        pod_name: Option<String>,
-        fd: i64,
-        path: String,
-    }
+    // Find all non-daemon processes holding an open CRI runtime socket FD
     let mut fd_holders: Vec<CriFdHolder> = Vec::new();
+    let mut fd_holders_by_norm_sock: HashMap<String, Vec<CriFdHolder>> = HashMap::new();
     let mut seen_fd_holders: HashSet<(i64, i64)> = HashSet::new();
     let mut consider_fd = |pid: i64, fd: i64, path: &str, sk_addr: Option<&str>| {
         if !seen_fd_holders.insert((pid, fd)) {
@@ -3720,10 +4330,12 @@ fn emit_cri_chains(
         if is_cri_daemon_comm(&pr.comm) {
             return;
         }
-        let peer_path = sk_addr
-            .and_then(|sa| sock_by_addr.get(sa).copied())
-            .and_then(|s| s.peer_sk_address.as_deref())
-            .and_then(|pa| sock_by_addr.get(pa).copied())
+        let sk_norm = norm_sock_str(sk_addr);
+        let peer_path = sk_norm
+            .as_deref()
+            .and_then(|sa| sock_by_norm_addr.get(sa).copied())
+            .and_then(|s| norm_sock_str(s.peer_sk_address.as_deref()))
+            .and_then(|pa| sock_by_norm_addr.get(&pa).copied())
             .and_then(|ps| ps.unix_path.as_deref());
         let matched_path = if is_cri_socket_path(Some(path)) {
             Some(path.to_string())
@@ -3732,15 +4344,23 @@ fn emit_cri_chains(
                 .filter(|pp| is_cri_socket_path(Some(pp)))
                 .map(|pp| pp.to_string())
         };
-        if let Some(mpath) = matched_path {
-            fd_holders.push(CriFdHolder {
-                host_pid: pid,
-                comm: pr.comm.clone(),
-                pod_uid: pr.pod_uid.clone(),
-                pod_name: pr.pod_name.clone(),
-                fd,
-                path: mpath,
-            });
+        let holder = CriFdHolder {
+            host_pid: pid,
+            comm: pr.comm.clone(),
+            pod_uid: pr.pod_uid.clone(),
+            pod_name: pr.pod_name.clone(),
+            fd,
+            path: matched_path.clone().unwrap_or_else(|| path.to_string()),
+            sock_norm: sk_norm.clone(),
+        };
+        if let Some(sn) = sk_norm {
+            fd_holders_by_norm_sock
+                .entry(sn)
+                .or_default()
+                .push(holder.clone());
+        }
+        if matched_path.is_some() {
+            fd_holders.push(holder);
         }
     };
     for kf in kernel_fds {
@@ -3761,7 +4381,6 @@ fn emit_cri_chains(
         }
     }
 
-    // Processes in Pods with host-mounted container runtime sockets
     let mut mount_exposed_pods: Vec<(String, Option<String>, i64, String, String)> = Vec::new();
     for kp in kernel_processes {
         let Some(uid) = normalize_pod_uid(kp.pod_uid.as_deref()) else {
@@ -3829,7 +4448,9 @@ fn emit_cri_chains(
                 while let Ok(Some(r)) = rows.next() {
                     let tname: String = r.get(0).unwrap_or_default();
                     let pgrp: Option<i64> = r.get(1).unwrap_or(None);
-                    let puid = normalize_pod_uid(r.get::<_, Option<String>>(2).unwrap_or(None).as_deref());
+                    let puid = normalize_pod_uid(
+                        r.get::<_, Option<String>>(2).unwrap_or(None).as_deref(),
+                    );
                     let prev: String = r.get(3).unwrap_or_default();
                     if (shim_pid.is_some() && pgrp == shim_pid)
                         || (tgt_uid.is_some() && puid.as_deref() == tgt_uid)
@@ -3849,27 +4470,307 @@ fn emit_cri_chains(
         }
     };
 
-    // Group wire and heap CRI records together when they describe the same container/cmd
+    let build_execution_lineage = |root_shim: &ProcessRecord,
+                                   tgt_puid: Option<&str>|
+     -> (Vec<Value>, HashSet<i64>, Option<&DriftRowBrief>) {
+        let mut lineage_procs: Vec<&ProcessRecord> = vec![root_shim];
+        let mut visited: HashSet<i64> = HashSet::from([root_shim.host_pid]);
+        let mut queue: VecDeque<&ProcessRecord> = VecDeque::from([root_shim]);
+        while let Some(parent) = queue.pop_front() {
+            for kp in kernel_processes {
+                if kp.ppid != parent.host_pid || visited.contains(&kp.host_pid) {
+                    continue;
+                }
+                let container_ok =
+                    match (parent.container_id.as_deref(), kp.container_id.as_deref()) {
+                        (Some(a), Some(b)) => container_ids_compatible(a, b),
+                        _ => {
+                            let par_u = normalize_pod_uid(parent.pod_uid.as_deref());
+                            let ch_u = normalize_pod_uid(kp.pod_uid.as_deref());
+                            ch_u.is_some() && (ch_u == par_u || ch_u.as_deref() == tgt_puid)
+                        }
+                    };
+                if !container_ok {
+                    continue;
+                }
+                if parent.starttime_ticks > 0
+                    && kp.starttime_ticks > 0
+                    && kp.starttime_ticks < parent.starttime_ticks
+                {
+                    continue;
+                }
+                visited.insert(kp.host_pid);
+                lineage_procs.push(kp);
+                queue.push_back(kp);
+            }
+        }
+
+        let mut steps = Vec::new();
+        let mut primary_memfd_drift: Option<&DriftRowBrief> = None;
+        for kp in &lineage_procs {
+            let tid = proc_by_pid
+                .get(&kp.host_pid)
+                .and_then(|p| p.target_id.as_deref());
+            let norm_kp_exe = kp.exe_path.as_deref().map(norm_exec_path);
+            let memfd_drift = drift_rows.iter().find(|d| {
+                (d.drift_kind == "memfd_fileless" || d.path.contains("memfd:"))
+                    && (d.host_pid == Some(kp.host_pid)
+                        || (d.pod_uid.as_deref() == tgt_puid
+                            && norm_kp_exe.is_some_and(|e| norm_exec_path(&d.path) == e)))
+            });
+            if memfd_drift.is_some() && primary_memfd_drift.is_none() {
+                primary_memfd_drift = memfd_drift;
+            }
+            let is_memfd = kp.exe_path.as_deref().is_some_and(|e| e.contains("memfd:"))
+                || memfd_drift.is_some();
+            let role = if kp.host_pid == root_shim.host_pid {
+                "shim_exec_child"
+            } else if is_memfd {
+                "memfd_descendant"
+            } else {
+                "descendant_process"
+            };
+            steps.push(json!({
+                "role": role,
+                "host_pid": kp.host_pid,
+                "ppid": kp.ppid,
+                "comm": kp.comm,
+                "exe_path": kp.exe_path,
+                "argv": kp.argv,
+                "container_id": kp.container_id,
+                "target_id": tid,
+                "runtime_kind": tid.and_then(|t| runtime_kind_by_tid.get(t)).cloned(),
+                "goroutine_count": tid.and_then(|t| goroutine_count_by_tid.get(t)).copied().unwrap_or(0),
+                "code_unit_count": tid.and_then(|t| code_unit_count_by_tid.get(t)).copied().unwrap_or(0),
+                "memfd_drift": memfd_drift.map(|d| json!({
+                    "drift_id": d.drift_id,
+                    "path": d.path,
+                    "file_id": d.file_id,
+                    "inode_address": d.inode_address,
+                    "size_bytes": d.size_bytes,
+                    "recovered_bytes": d.recovered_bytes,
+                    "sha256": d.sha256,
+                    "reconstructed_unit_count": d.reconstructed_unit_count,
+                    "elf_classification": d.elf_classification,
+                    "byte_and_code_coverage": d.basis.get("byte_and_code_coverage"),
+                })),
+            }));
+        }
+        (steps, visited, primary_memfd_drift)
+    };
+
+    let build_file_impact_attribution = |tgt_puid: Option<&str>,
+                                         lineage_pids: &HashSet<i64>|
+     -> (Vec<Value>, Vec<String>) {
+        let Some(uid) = tgt_puid else {
+            return (Vec::new(), Vec::new());
+        };
+        #[derive(Clone)]
+        struct VictimCandidate {
+            path: String,
+            norm_path: String,
+            inode_address: Option<String>,
+            size_bytes: Option<i64>,
+            recovered_bytes: Option<i64>,
+            sha256: Option<String>,
+            drift_id: Option<String>,
+            file_id: Option<String>,
+        }
+        let mut by_norm_path: BTreeMap<String, VictimCandidate> = BTreeMap::new();
+        for d in &drift_rows {
+            if d.pod_uid.as_deref() != Some(uid)
+                || d.drift_kind == "memfd_fileless"
+                || d.drift_kind == "host_socket_mount"
+                || d.path.contains("memfd:")
+                || is_cri_socket_path(Some(&d.path))
+            {
+                continue;
+            }
+            let np = norm_exec_path(&d.path).to_string();
+            by_norm_path
+                .entry(np.clone())
+                .or_insert_with(|| VictimCandidate {
+                    path: d.path.clone(),
+                    norm_path: np,
+                    inode_address: d.inode_address.clone(),
+                    size_bytes: d.size_bytes,
+                    recovered_bytes: d.recovered_bytes,
+                    sha256: d.sha256.clone(),
+                    drift_id: Some(d.drift_id.clone()),
+                    file_id: d.file_id.clone(),
+                });
+        }
+        for &pid in lineage_pids {
+            if let Some(fds) = open_fd_paths_by_pid.get(&pid) {
+                for (_, p, ino) in fds {
+                    if is_pseudo_fs_path(p)
+                        || p.starts_with("pipe:")
+                        || p.starts_with("socket:")
+                        || p.starts_with("anon_inode:")
+                        || p.contains("memfd:")
+                        || is_cri_socket_path(Some(p))
+                    {
+                        continue;
+                    }
+                    let np = norm_exec_path(p).to_string();
+                    by_norm_path
+                        .entry(np.clone())
+                        .or_insert_with(|| VictimCandidate {
+                            path: p.clone(),
+                            norm_path: np,
+                            inode_address: ino.clone(),
+                            size_bytes: None,
+                            recovered_bytes: None,
+                            sha256: None,
+                            drift_id: None,
+                            file_id: None,
+                        });
+                }
+            }
+        }
+
+        let lineage_tids: Vec<(i64, &str)> = lineage_pids
+            .iter()
+            .filter_map(|pid| {
+                proc_by_pid
+                    .get(pid)
+                    .and_then(|p| p.target_id.as_deref())
+                    .map(|tid| (*pid, tid))
+            })
+            .collect();
+
+        let mut out = Vec::new();
+        let mut summary_artifacts = Vec::new();
+        for cand in by_norm_path.into_values() {
+            let mut open_ev: Vec<Value> = Vec::new();
+            for &pid in lineage_pids {
+                if let Some(fds) = open_fd_paths_by_pid.get(&pid) {
+                    for (fd, fp, _) in fds {
+                        if norm_exec_path(fp) == cand.norm_path {
+                            open_ev.push(json!({"kind": "open_fd", "host_pid": pid, "fd": fd}));
+                        }
+                    }
+                }
+                if let Some(inf) = inflight_paths_by_pid.get(&pid) {
+                    for (fd, fp, sc) in inf {
+                        if norm_exec_path(fp) == cand.norm_path {
+                            open_ev.push(json!({"kind": "inflight_syscall", "host_pid": pid, "fd": fd, "syscall": sc}));
+                        }
+                    }
+                }
+            }
+            let mut rt_ev: Vec<Value> = Vec::new();
+            if open_ev.is_empty() {
+                for &(pid, tid) in &lineage_tids {
+                    if let Some(rps) = runtime_paths_by_tid.get(tid) {
+                        for (rp, rkind) in rps {
+                            if norm_exec_path(rp) == cand.norm_path {
+                                rt_ev.push(
+                                    json!({"kind": rkind, "host_pid": pid, "target_id": tid}),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            let (tier, actor_proven, basis_ev) = if !open_ev.is_empty() {
+                ("open_fd_or_inflight_syscall", true, open_ev)
+            } else if !rt_ev.is_empty() {
+                ("closed_fd_runtime_object_ref", true, rt_ev)
+            } else {
+                ("co_located_in_pod_actor_unproven", false, Vec::new())
+            };
+            summary_artifacts.push(format!(
+                "[{}] {} (actor_proven={})",
+                tier, cand.path, actor_proven
+            ));
+            out.push(json!({
+                "path": cand.path,
+                "tier": tier,
+                "actor_proven": actor_proven,
+                "drift_id": cand.drift_id,
+                "file_id": cand.file_id,
+                "inode_address": cand.inode_address,
+                "size_bytes": cand.size_bytes,
+                "recovered_bytes": cand.recovered_bytes,
+                "sha256": cand.sha256,
+                "evidence": basis_ev,
+            }));
+        }
+        (out, summary_artifacts)
+    };
+
+    let build_post_exit_residuals = |tgt_puid: Option<&str>| -> Value {
+        let Some(uid) = tgt_puid else {
+            return json!("unobserved");
+        };
+        let dead_tasks = dead_tasks_by_pod.get(uid).cloned().unwrap_or_default();
+        let memfd_res: Vec<Value> = drift_rows
+            .iter()
+            .filter(|d| {
+                d.pod_uid.as_deref() == Some(uid)
+                    && (d.drift_kind == "memfd_fileless" || d.path.contains("memfd:"))
+            })
+            .map(|d| {
+                json!({
+                    "drift_id": d.drift_id,
+                    "path": d.path,
+                    "inode_address": d.inode_address,
+                    "size_bytes": d.size_bytes,
+                    "recovered_bytes": d.recovered_bytes,
+                    "sha256": d.sha256,
+                    "reconstructed_unit_count": d.reconstructed_unit_count,
+                })
+            })
+            .collect();
+        if dead_tasks.is_empty() && memfd_res.is_empty() {
+            json!("unobserved")
+        } else {
+            json!({
+                "live_lineage_proven": false,
+                "slab_dead_tasks": dead_tasks,
+                "memfd_dcache_residuals": memfd_res,
+            })
+        }
+    };
+
     let mut used_heap_idxs: HashSet<usize> = HashSet::new();
     let mut used_shim_pids: HashSet<i64> = HashSet::new();
 
-    for wire in cri_rows
-        .iter()
-        .filter(|r| r.source_kind == "kernel_cri_skb")
-    {
-        let heap_match = cri_rows
-            .iter()
-            .enumerate()
-            .filter(|(idx, r)| !used_heap_idxs.contains(idx) && r.source_kind == "go_cri_object")
-            .find(|(_, h)| {
-                (wire.container_id.is_some() && h.container_id == wire.container_id)
-                    || (!wire.cmd.is_empty() && h.cmd == wire.cmd)
-                    || (wire.target_pod_uid.is_some() && h.target_pod_uid == wire.target_pod_uid)
-            });
-        let heap_row = heap_match.map(|(idx, h)| {
-            used_heap_idxs.insert(idx);
-            h
-        });
+    for wire in &unified_wires {
+        // Strict Go heap corroboration: container_id compatible AND cmd identical AND unambiguous
+        let mut heap_corroboration_status = "unobserved";
+        let heap_row: Option<&CriSessRow> = if wire.request_present && !wire.cmd.is_empty() {
+            if let Some(ref wcid) = wire.container_id {
+                let heap_matches: Vec<(usize, &CriSessRow)> = cri_rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, r)| {
+                        !used_heap_idxs.contains(idx)
+                            && r.source_kind == "go_cri_object"
+                            && r.container_id
+                                .as_deref()
+                                .is_some_and(|hcid| container_ids_compatible(wcid, hcid))
+                            && r.cmd == wire.cmd
+                    })
+                    .collect();
+                if heap_matches.len() == 1 {
+                    let (idx, h) = heap_matches[0];
+                    used_heap_idxs.insert(idx);
+                    heap_corroboration_status = "exact_container_and_cmd";
+                    Some(h)
+                } else if heap_matches.len() > 1 {
+                    heap_corroboration_status = "ambiguous_multiple_heap_objects";
+                    None
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let target_puid = wire
             .target_pod_uid
@@ -3877,56 +4778,138 @@ fn emit_cri_chains(
             .or_else(|| heap_row.and_then(|h| h.target_pod_uid.as_deref()));
         let target_pod = target_puid.and_then(|u| pod_by_uid.get(u));
 
-        // Resolve direct socket client OR CRI FD holder
-        let wire_non_daemon_owner = wire.host_pid.and_then(|pid| {
-            let pr = proc_by_pid.get(&pid)?;
-            if !is_cri_daemon_comm(&pr.comm) {
-                Some(CriFdHolder {
-                    host_pid: pr.host_pid,
-                    comm: pr.comm.clone(),
-                    pod_uid: pr.pod_uid.clone(),
-                    pod_name: pr.pod_name.clone(),
-                    fd: wire.fd.unwrap_or(-1),
-                    path: wire.local_endpoint.clone().unwrap_or_default(),
-                })
-            } else {
-                None
-            }
-        });
-        let peer_sock_owner = wire
-            .sock_address
-            .as_deref()
-            .and_then(|sa| sock_by_addr.get(sa).copied())
-            .and_then(|s| s.peer_sk_address.as_deref())
-            .and_then(|pa| sock_by_addr.get(pa).copied())
-            .and_then(|ps| {
-                ps.owner_pids.iter().find_map(|pid| {
-                    let pr = proc_by_pid.get(pid)?;
-                    if !is_cri_daemon_comm(&pr.comm) {
-                        let fd = fd_by_pid_sock
-                            .get(&(*pid, ps.sock_address.clone()))
+        // Strict sender resolution via bidirectional peer ownership; zero FD fallback promotion
+        let wire_norm = norm_sock_str(wire.sock_address.as_deref());
+        let mut peer_candidates: BTreeMap<i64, CriFdHolder> = BTreeMap::new();
+        if wire.request_present {
+            // 1) Bidirectional holders recorded directly in ControlConnection
+            if let Some(conn) = wire
+                .control_conn_id
+                .as_deref()
+                .and_then(|id| conn_by_id.get(id).copied())
+                .or_else(|| {
+                    wire_norm.as_deref().and_then(|wn| {
+                        conn_by_id
+                            .values()
                             .copied()
-                            .unwrap_or(-1);
-                        Some(CriFdHolder {
-                            host_pid: *pid,
-                            comm: pr.comm.clone(),
-                            pod_uid: pr.pod_uid.clone(),
-                            pod_name: pr.pod_name.clone(),
-                            fd,
-                            path: ps
-                                .unix_path
-                                .clone()
-                                .or_else(|| wire.local_endpoint.clone())
-                                .unwrap_or_default(),
-                        })
-                    } else {
-                        None
-                    }
+                            .find(|c| c.server_socket.map(norm_hex).as_deref() == Some(wn))
+                    })
                 })
-            });
-        let direct_caller = wire_non_daemon_owner.or(peer_sock_owner);
-        let fd_pod_caller = fd_holders.iter().find(|h| h.pod_uid.is_some()).cloned();
-        let fd_host_caller = fd_holders.iter().find(|h| h.pod_uid.is_none()).cloned();
+            {
+                if let Some(srv_sock) = conn.server_socket {
+                    for h in &conn.holders {
+                        if h.socket == srv_sock || is_cri_daemon_comm(&h.comm) {
+                            continue;
+                        }
+                        let bidir_ok = if conn.endpoints.is_empty() {
+                            h.caller_role != "daemon"
+                        } else {
+                            let e_cli_ok = conn
+                                .endpoints
+                                .iter()
+                                .any(|e| e.socket == h.socket && e.peer == Some(srv_sock));
+                            let e_srv_ok = conn
+                                .endpoints
+                                .iter()
+                                .any(|e| e.socket == srv_sock && e.peer == Some(h.socket));
+                            e_cli_ok && e_srv_ok
+                        };
+                        if bidir_ok {
+                            let pr = proc_by_pid.get(&h.host_pid);
+                            let puid = normalize_pod_uid(h.pod_uid.as_deref())
+                                .or_else(|| pr.and_then(|p| p.pod_uid.clone()));
+                            let pname = h
+                                .pod_name
+                                .clone()
+                                .or_else(|| pr.and_then(|p| p.pod_name.clone()));
+                            peer_candidates.entry(h.host_pid).or_insert(CriFdHolder {
+                                host_pid: h.host_pid,
+                                comm: h.comm.clone(),
+                                pod_uid: puid,
+                                pod_name: pname,
+                                fd: h.fds.first().copied().unwrap_or(-1),
+                                path: conn
+                                    .candidate_paths
+                                    .first()
+                                    .cloned()
+                                    .or_else(|| wire.local_endpoint.clone())
+                                    .unwrap_or_default(),
+                                sock_norm: Some(norm_hex(h.socket)),
+                            });
+                        }
+                    }
+                }
+            }
+            // 2) Kernel AF_UNIX bidirectional socket pair + shared-FD owners
+            if let Some(wn) = wire_norm.as_deref() {
+                if let Some(&srv) = sock_by_norm_addr.get(wn) {
+                    if let Some(cli_norm) = norm_sock_str(srv.peer_sk_address.as_deref()) {
+                        if let Some(&cli) = sock_by_norm_addr.get(&cli_norm) {
+                            let peer_back_ok = norm_sock_str(cli.peer_sk_address.as_deref())
+                                .as_deref()
+                                == Some(wn);
+                            if peer_back_ok {
+                                let ep_path = cli
+                                    .unix_path
+                                    .clone()
+                                    .or_else(|| srv.unix_path.clone())
+                                    .or_else(|| wire.local_endpoint.clone())
+                                    .unwrap_or_default();
+                                for &pid in &cli.owner_pids {
+                                    let Some(pr) = proc_by_pid.get(&pid) else {
+                                        continue;
+                                    };
+                                    if is_cri_daemon_comm(&pr.comm) {
+                                        continue;
+                                    }
+                                    let fd = fd_by_pid_sock
+                                        .get(&(pid, cli.sock_address.clone()))
+                                        .copied()
+                                        .unwrap_or(-1);
+                                    peer_candidates.entry(pid).or_insert_with(|| CriFdHolder {
+                                        host_pid: pid,
+                                        comm: pr.comm.clone(),
+                                        pod_uid: pr.pod_uid.clone(),
+                                        pod_name: pr.pod_name.clone(),
+                                        fd,
+                                        path: ep_path.clone(),
+                                        sock_norm: Some(cli_norm.clone()),
+                                    });
+                                }
+                                if let Some(fds) = fd_holders_by_norm_sock.get(&cli_norm) {
+                                    for h in fds {
+                                        peer_candidates
+                                            .entry(h.host_pid)
+                                            .or_insert_with(|| h.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 3) Direct client-side wire capture where kernel recorded non-daemon sender directly
+            if peer_candidates.is_empty() {
+                if let Some(pid) = wire.host_pid {
+                    if let Some(pr) = proc_by_pid.get(&pid) {
+                        if !is_cri_daemon_comm(&pr.comm) {
+                            peer_candidates.insert(
+                                pid,
+                                CriFdHolder {
+                                    host_pid: pid,
+                                    comm: pr.comm.clone(),
+                                    pod_uid: pr.pod_uid.clone(),
+                                    pod_name: pr.pod_name.clone(),
+                                    fd: wire.fd.unwrap_or(-1),
+                                    path: wire.local_endpoint.clone().unwrap_or_default(),
+                                    sock_norm: wire_norm.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         let (
             caller_scope,
@@ -3938,7 +4921,23 @@ fn emit_cri_chains(
             src_fd,
             src_ep,
             src_basis_extra,
-        ) = if let Some(c) = direct_caller {
+        ) = if !wire.request_present {
+            (
+                "request_consumed_or_unavailable",
+                None,
+                None,
+                Some("REQUEST_CONSUMED_OR_UNAVAILABLE".to_string()),
+                None,
+                None,
+                None,
+                wire.local_endpoint.clone(),
+                json!({
+                    "attribution": "request_consumed_or_unavailable",
+                    "reason": "cri_request_bytes_already_consumed_or_missing",
+                }),
+            )
+        } else if peer_candidates.len() == 1 {
+            let c = peer_candidates.into_values().next().unwrap();
             let scope = if c.pod_uid.is_some() {
                 "pod_mount_verified"
             } else {
@@ -3961,41 +4960,82 @@ fn emit_cri_chains(
                 Some(c.path),
                 json!({ "attribution": "wire_socket_peer_owner" }),
             )
-        } else if let Some(c) = fd_pod_caller {
-            let sp_state = c
-                .pod_uid
-                .as_deref()
-                .and_then(|u| pod_by_uid.get(u))
-                .map(|p| p.state.clone());
+        } else if peer_candidates.len() > 1 {
+            let cand_json: Vec<Value> = peer_candidates
+                .values()
+                .map(|c| {
+                    json!({
+                        "host_pid": c.host_pid,
+                        "comm": c.comm,
+                        "pod_uid": c.pod_uid,
+                        "pod_name": c.pod_name,
+                        "fd": (c.fd >= 0).then_some(c.fd),
+                        "sock": c.sock_norm,
+                    })
+                })
+                .collect();
             (
-                "pod_mount_verified",
-                c.pod_uid,
-                c.pod_name,
-                sp_state,
-                Some(c.host_pid),
-                Some(c.comm),
-                Some(c.fd),
-                Some(c.path),
-                json!({ "attribution": "pod_cri_socket_fd" }),
+                "sender_ambiguous",
+                None,
+                None,
+                Some("SENDER_AMBIGUOUS".to_string()),
+                None,
+                None,
+                None,
+                wire.local_endpoint.clone(),
+                json!({
+                    "attribution": "sender_ambiguous",
+                    "reason": "shared_fd_multiple_peer_holders",
+                    "candidate_holders": cand_json,
+                }),
             )
-        } else if let Some(c) = fd_host_caller {
+        } else if !fd_holders.is_empty() || !mount_exposed_pods.is_empty() {
+            let fd_cand_json: Vec<Value> = fd_holders
+                .iter()
+                .map(|c| {
+                    json!({
+                        "host_pid": c.host_pid,
+                        "comm": c.comm,
+                        "pod_uid": c.pod_uid,
+                        "pod_name": c.pod_name,
+                        "fd": c.fd,
+                        "path": c.path,
+                    })
+                })
+                .collect();
+            let mount_json: Vec<Value> = mount_exposed_pods
+                .iter()
+                .map(|(u, n, pid, cm, p)| {
+                    json!({
+                        "pod_uid": u,
+                        "pod_name": n,
+                        "host_pid": pid,
+                        "comm": cm,
+                        "mount": p,
+                    })
+                })
+                .collect();
             (
-                "host_cli",
+                "sender_ambiguous",
                 None,
                 None,
-                Some("HOST_PROCESS".to_string()),
-                Some(c.host_pid),
-                Some(c.comm),
-                Some(c.fd),
-                Some(c.path),
-                json!({ "attribution": "host_cli_cri_socket_fd" }),
+                Some("SENDER_AMBIGUOUS".to_string()),
+                None,
+                None,
+                None,
+                wire.local_endpoint.clone(),
+                json!({
+                    "attribution": "sender_ambiguous",
+                    "reason": "peer_closed_unlinked_fd_candidates",
+                    "fd_holder_candidates": fd_cand_json,
+                    "mount_exposed_pod_candidates": mount_json,
+                }),
             )
         } else {
-            let mount_hint = mount_exposed_pods.first().cloned();
             (
                 "daemon_side_only",
-                wire.pod_uid.clone(),
-                wire.pod_name.clone(),
+                None,
+                None,
                 Some("DAEMON_OR_UNRESOLVED_CALLER".to_string()),
                 wire.host_pid,
                 wire.comm.clone(),
@@ -4003,36 +5043,62 @@ fn emit_cri_chains(
                 wire.local_endpoint.clone(),
                 json!({
                     "attribution": "daemon_side_only",
-                    "mount_exposed_pod_candidates": mount_hint.map(|(u, n, pid, cm, p)| json!({
-                        "pod_uid": u, "pod_name": n, "host_pid": pid, "comm": cm, "mount": p
-                    })),
+                    "reason": "no_client_peer_or_fd_holder_observed",
                 }),
             )
         };
 
-        let matched_shim = shim_children
-            .iter()
-            .copied()
-            .find(|s| {
-                !used_shim_pids.contains(&s.host_pid)
-                    && ((target_puid.is_some()
-                        && normalize_pod_uid(s.pod_uid.as_deref()).as_deref() == target_puid)
-                        || (!wire.cmd.is_empty()
-                            && wire
-                                .cmd
-                                .iter()
-                                .any(|c| s.argv.iter().any(|a| a.contains(c)))))
-            })
-            .or_else(|| {
-                if shim_children.len() == 1 && !used_shim_pids.contains(&shim_children[0].host_pid)
-                {
-                    Some(shim_children[0])
-                } else {
-                    None
-                }
-            });
-        if let Some(s) = matched_shim {
-            used_shim_pids.insert(s.host_pid);
+        // Strict shim child match: compatible container/pod + exact argv/exe + unique match
+        let mut shim_match_status = "unobserved";
+        let matched_shim: Option<&ProcessRecord> = if wire.request_present && !wire.cmd.is_empty() {
+            let shim_cands: Vec<&ProcessRecord> = shim_children
+                .iter()
+                .copied()
+                .filter(|s| {
+                    if used_shim_pids.contains(&s.host_pid) {
+                        return false;
+                    }
+                    let cid_or_pod_ok =
+                        match (wire.container_id.as_deref(), s.container_id.as_deref()) {
+                            (Some(wc), Some(sc)) => container_ids_compatible(wc, sc),
+                            _ => {
+                                target_puid.is_some()
+                                    && normalize_pod_uid(s.pod_uid.as_deref()).as_deref()
+                                        == target_puid
+                            }
+                        };
+                    cid_or_pod_ok && cmd_matches_exec(&wire.cmd, &s.argv, s.exe_path.as_deref())
+                })
+                .collect();
+            if shim_cands.len() == 1 {
+                let s = shim_cands[0];
+                used_shim_pids.insert(s.host_pid);
+                shim_match_status = "unique_exact_match";
+                Some(s)
+            } else if shim_cands.len() > 1 {
+                shim_match_status = "ambiguous_concurrent_exec";
+                None
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (execution_lineage, lineage_pids, memfd_drift) = if let Some(s) = matched_shim {
+            build_execution_lineage(s, target_puid)
+        } else {
+            (Vec::new(), HashSet::new(), None)
+        };
+        let post_exit_residuals = if matched_shim.is_none() && wire.request_present {
+            build_post_exit_residuals(target_puid)
+        } else {
+            json!("unobserved")
+        };
+        let (file_impact_attribution, mut data_artifacts_vec) =
+            build_file_impact_attribution(target_puid, &lineage_pids);
+        if data_artifacts_vec.is_empty() {
+            data_artifacts_vec = wire.session_ids.clone();
         }
 
         let method_name = wire
@@ -4051,17 +5117,21 @@ fn emit_cri_chains(
 
         let v_heap = if let Some(h) = heap_row {
             json!({
+                "corroboration": heap_corroboration_status,
                 "session_id": h.session_id,
                 "method": h.method,
                 "cmd": h.cmd,
                 "container_id": h.container_id,
                 "exit_code": h.exit_code,
             })
+        } else if heap_corroboration_status == "ambiguous_multiple_heap_objects" {
+            json!({ "corroboration": heap_corroboration_status })
         } else {
             json!("unobserved")
         };
         let v_shim = if let Some(s) = matched_shim {
             json!({
+                "match_status": shim_match_status,
                 "host_pid": s.host_pid,
                 "comm": s.comm,
                 "parent_comm": s.parent_comm,
@@ -4069,6 +5139,8 @@ fn emit_cri_chains(
                 "argv": s.argv,
                 "delta_ticks_after_sandbox": s.delta_ticks_after_sandbox,
             })
+        } else if shim_match_status == "ambiguous_concurrent_exec" {
+            json!({ "match_status": shim_match_status })
         } else {
             json!("unobserved")
         };
@@ -4080,8 +5152,13 @@ fn emit_cri_chains(
         } else {
             wire.cmd.join(" ")
         };
+        let lineage_note = if let Some(md) = memfd_drift {
+            format!(" memfd_child={}({})", md.path, md.host_pid.unwrap_or(0))
+        } else {
+            String::new()
+        };
         let summary = format!(
-            "CRI {} caller_scope={} pod={} container={} cmd=[{}] exit_wire_present={}",
+            "CRI {} caller_scope={} pod={} container={} cmd=[{}] exit_wire_present={}{}",
             method_name,
             caller_scope,
             wire.target_pod_name
@@ -4091,6 +5168,7 @@ fn emit_cri_chains(
             wire.container_id.as_deref().unwrap_or("-"),
             cmd_str,
             wire.exit_code_wire_present,
+            lineage_note,
         );
         let dst_pid = matched_shim.map(|s| s.host_pid).or(wire.host_pid);
         let dst_comm = matched_shim
@@ -4101,20 +5179,38 @@ fn emit_cri_chains(
             .and_then(|u| actor_by_pod.get(u))
             .cloned();
         let dst_actor = target_puid.and_then(|u| actor_by_pod.get(u)).cloned();
+        let confidence = if !wire.request_present
+            || caller_scope == "sender_ambiguous"
+            || caller_scope == "daemon_side_only"
+        {
+            "LOW"
+        } else if (caller_scope == "pod_mount_verified" || caller_scope == "host_cli")
+            && matched_shim.is_some()
+        {
+            "HIGH"
+        } else {
+            "MEDIUM"
+        };
+
         let basis = json!({
             "caller_scope": caller_scope,
             "attribution_detail": src_basis_extra,
+            "request_present": wire.request_present,
             "cri_method": method_name,
+            "stream_id": wire.stream_id,
             "container_id": wire.container_id,
             "pod_sandbox_id": wire.pod_sandbox_id,
             "exit_code_wire_present": wire.exit_code_wire_present,
             "exit_code": if wire.exit_code_wire_present { wire.exit_code } else { None },
             "command_verification": {
-                "cri_wire_skb": wire.basis.get("cri_wire").unwrap_or(&wire.basis),
+                "cri_wire_skb": wire.basis,
                 "daemon_go_heap": v_heap,
                 "shim_child_argv": v_shim,
                 "tty_or_pipe": v_tty,
-            }
+            },
+            "execution_lineage": execution_lineage,
+            "post_exit_residuals": post_exit_residuals,
+            "file_impact_attribution": file_impact_attribution,
         });
         stmt_chain.execute(params![
             format!("chain:node:{chain_seq}"),
@@ -4145,19 +5241,15 @@ fn emit_cri_chains(
             wire.container_id
                 .as_deref()
                 .or(wire.pod_sandbox_id.as_deref()),
-            serde_json::to_string(&vec![&wire.session_id])?,
-            "[]",
+            serde_json::to_string(&data_artifacts_vec)?,
+            serde_json::to_string(&wire.session_ids)?,
             Some(summary),
-            if caller_scope == "pod_mount_verified" && matched_shim.is_some() {
-                "HIGH"
-            } else {
-                "MEDIUM"
-            },
+            confidence,
             basis.to_string(),
         ])?;
     }
 
-    // Remaining unmatched Go heap CRI objects or shim exec children
+    // Remaining unmatched Go heap CRI objects: never promote FD holders to sender and never bind shim children
     for (idx, h) in cri_rows.iter().enumerate() {
         if h.source_kind != "go_cri_object" || used_heap_idxs.contains(&idx) {
             continue;
@@ -4166,35 +5258,12 @@ fn emit_cri_chains(
         let target_pod = target_puid.and_then(|u| pod_by_uid.get(u));
         let method_name = h.method.as_deref().unwrap_or("CRI_HEAP_OBJ");
         let is_exec = method_name.to_ascii_lowercase().contains("exec") || !h.cmd.is_empty();
-        let caller_scope =
-            if !fd_holders.is_empty() && fd_holders.iter().any(|f| f.pod_uid.is_some()) {
-                "pod_mount_verified"
-            } else if fd_holders.iter().any(|f| f.pod_uid.is_none()) {
-                "host_cli"
-            } else {
-                "daemon_side_only"
-            };
-        let matched_shim = shim_children.iter().copied().find(|s| {
-            !used_shim_pids.contains(&s.host_pid)
-                && target_puid.is_some()
-                && normalize_pod_uid(s.pod_uid.as_deref()).as_deref() == target_puid
-        });
-        if let Some(s) = matched_shim {
-            used_shim_pids.insert(s.host_pid);
+        let (file_impact_attribution, mut data_artifacts_vec) =
+            build_file_impact_attribution(target_puid, &HashSet::new());
+        if data_artifacts_vec.is_empty() {
+            data_artifacts_vec.push(h.session_id.clone());
         }
-        let v_shim = matched_shim
-            .map(|s| {
-                json!({
-                    "host_pid": s.host_pid,
-                    "comm": s.comm,
-                    "parent_comm": s.parent_comm,
-                    "exe_path": s.exe_path,
-                    "argv": s.argv,
-                    "delta_ticks_after_sandbox": s.delta_ticks_after_sandbox,
-                })
-            })
-            .unwrap_or_else(|| json!("unobserved"));
-        let v_tty = inspect_tty_or_pipe(matched_shim.map(|s| s.host_pid), target_puid);
+        let post_exit_residuals = build_post_exit_residuals(target_puid);
         *chain_seq += 1;
         stmt_chain.execute(params![
             format!("chain:node:{chain_seq}"),
@@ -4205,12 +5274,12 @@ fn emit_cri_chains(
                 "cri_control_chain"
             },
             node_name,
-            h.pod_uid.as_deref(),
-            h.pod_name.as_deref(),
-            Some("DAEMON_OR_HEAP_ONLY"),
+            Option::<String>::None,
+            Option::<String>::None,
+            Some("DAEMON_HEAP_ONLY"),
             h.host_pid,
             h.comm.as_deref(),
-            h.pod_uid.as_deref().and_then(|u| actor_by_pod.get(u)),
+            Option::<String>::None,
             Option::<i64>::None,
             h.local_endpoint.as_deref(),
             Option::<String>::None,
@@ -4222,22 +5291,27 @@ fn emit_cri_chains(
             target_pod
                 .map(|p| p.state.as_str())
                 .unwrap_or("CONTAINER_OR_DAEMON"),
-            matched_shim.map(|s| s.host_pid),
-            matched_shim.map(|s| s.comm.as_str()),
+            Option::<i64>::None,
+            Option::<String>::None,
             target_puid.and_then(|u| actor_by_pod.get(u)),
             Option::<i64>::None,
             h.container_id.as_deref().or(h.pod_sandbox_id.as_deref()),
+            serde_json::to_string(&data_artifacts_vec)?,
             serde_json::to_string(&vec![&h.session_id])?,
-            "[]",
             Some(format!(
-                "CRI {} (daemon Go heap) caller_scope={} cmd=[{}]",
+                "CRI {} (daemon Go heap only; send unproven) cmd=[{}]",
                 method_name,
-                caller_scope,
                 h.cmd.join(" ")
             )),
-            "MEDIUM",
+            "LOW",
             json!({
-                "caller_scope": caller_scope,
+                "caller_scope": "heap_object_only_send_unproven",
+                "attribution_detail": {
+                    "attribution": "heap_object_only_send_unproven",
+                    "reason": "no_corroborating_cri_wire_request",
+                    "daemon_pod_uid_hint": h.pod_uid,
+                },
+                "request_present": false,
                 "cri_method": method_name,
                 "container_id": h.container_id,
                 "pod_sandbox_id": h.pod_sandbox_id,
@@ -4245,9 +5319,12 @@ fn emit_cri_chains(
                 "command_verification": {
                     "cri_wire_skb": "unobserved",
                     "daemon_go_heap": h.basis,
-                    "shim_child_argv": v_shim,
-                    "tty_or_pipe": v_tty,
-                }
+                    "shim_child_argv": "unobserved",
+                    "tty_or_pipe": "unobserved",
+                },
+                "execution_lineage": [],
+                "post_exit_residuals": post_exit_residuals,
+                "file_impact_attribution": file_impact_attribution,
             })
             .to_string(),
         ])?;
@@ -4260,6 +5337,10 @@ fn emit_cri_chains(
         let target_puid = normalize_pod_uid(s.pod_uid.as_deref());
         let target_pod = target_puid.as_deref().and_then(|u| pod_by_uid.get(u));
         let v_tty = inspect_tty_or_pipe(Some(s.host_pid), target_puid.as_deref());
+        let (execution_lineage, lineage_pids, _) =
+            build_execution_lineage(s, target_puid.as_deref());
+        let (file_impact_attribution, data_artifacts_vec) =
+            build_file_impact_attribution(target_puid.as_deref(), &lineage_pids);
         *chain_seq += 1;
         stmt_chain.execute(params![
             format!("chain:node:{chain_seq}"),
@@ -4284,7 +5365,7 @@ fn emit_cri_chains(
             target_puid.as_deref().and_then(|u| actor_by_pod.get(u)),
             Option::<i64>::None,
             s.exe_path.as_deref(),
-            "[]",
+            serde_json::to_string(&data_artifacts_vec)?,
             "[]",
             Some(format!(
                 "Shim exec child pid={} comm={} parent={} delta_ticks={:?}",
@@ -4296,6 +5377,11 @@ fn emit_cri_chains(
             "MEDIUM",
             json!({
                 "caller_scope": "daemon_side_only",
+                "attribution_detail": {
+                    "attribution": "shim_child_without_cri_wire",
+                    "reason": "shim_parent_observed_without_cri_request",
+                },
+                "request_present": false,
                 "exit_code_wire_present": false,
                 "command_verification": {
                     "cri_wire_skb": "unobserved",
@@ -4309,7 +5395,9 @@ fn emit_cri_chains(
                         "delta_ticks_after_sandbox": s.delta_ticks_after_sandbox,
                     },
                     "tty_or_pipe": v_tty,
-                }
+                },
+                "execution_lineage": execution_lineage,
+                "file_impact_attribution": file_impact_attribution,
             })
             .to_string(),
         ])?;

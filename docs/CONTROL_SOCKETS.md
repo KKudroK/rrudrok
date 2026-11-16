@@ -25,7 +25,7 @@ rrudrok analyze --case case.json \
 2. **원본 큐 보존**: receive 큐의 skb 순서, linear/fragment 범위, 읽기 실패 구간, `consumed_offset`을 저장합니다. 알려진 소비 위치를 기준으로 `residual`, `queued`를 구분하고 위치 미복원은 `unknown`으로 남깁니다. UNIX write 큐를 송신 이력으로 해석하지 않습니다. 원본은 `blobs/captured.bin`, 메타데이터는 JSONL에 저장하며 offset·length·SHA-256으로 연결합니다.
 3. **HTTP/2와 gRPC 복원**: 연결·방향별 HPACK 문맥과 stream별 DATA를 분리합니다. HEADERS/CONTINUATION, padding, 5-byte gRPC prefix와 길이를 검사합니다. 불연속을 넘겨 조립하지 않으며 헤더 해석 실패 뒤의 압축 상태를 재사용하지 않습니다. 연결 중간에서 시작한 조각은 `boundary_unknown`을 유지합니다.
 4. **CRI 필드 해석**: 검증된 method와 완전한 메시지에만 protobuf 모델을 적용합니다. 같은 연결·stream의 응답만 결합합니다. caller Pod와 요청자가 적은 Pod metadata, 대상 container의 inventory Pod는 별도 정보입니다. 다른 Pod 대상이라는 관측은 공격 판정이 아닙니다.
-5. **결과의 의미 분리**: `grpc_status=0`은 RPC 성공입니다. ExecSync의 `exit_code`는 별도 값이며 Exec·Attach·PortForward URL은 `streaming_endpoint_prepared`입니다. FD 보유자는 실제 송신자로 확정되지 않습니다. `complete`는 해당 메시지 복원 범위이며 전체 호출 이력을 뜻하지 않습니다.
+5. **결과의 의미 분리와 체인 연계**: `grpc_status=0`은 RPC 성공입니다. ExecSync의 `exit_code`는 별도 값이며 Exec·Attach·PortForward URL은 `streaming_endpoint_prepared`입니다. FD 보유자는 실제 송신자로 확정되지 않습니다. `complete`는 해당 메시지 복원 범위이며 전체 호출 이력을 뜻하지 않습니다. `show chains`는 `ControlTrace`와 `session_buffers`를 통합해 양방향 단일 peer일 때만 발신자를 확정(`pod_mount_verified` / `host_cli`)하고, 공유 FD·미확인 후보는 `sender_ambiguous`, 이미 소비된 요청은 `request_consumed_or_unavailable`, 단독 Go 힙 객체는 `heap_object_only_send_unproven`으로 유보합니다. `shim` 자식 실행은 컨테이너·명령 정확 일치와 자손 프로세스(`memfd` 자식)·3단계 파일 귀속(`open_fd_or_inflight_syscall` / `closed_fd_runtime_object_ref` / `co_located_in_pod_actor_unproven`)까지 구분해 연결합니다.
 
 기능 전체의 ISF 누락은 capabilities에 보존하여 연결이 0개여도 `unavailable/partial`로 표시합니다. 개별 큐의 누락 사유와 byte coverage도 호출 결과에 전파됩니다.
 
