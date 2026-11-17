@@ -36,7 +36,7 @@
 | 명령어 | 역할 | 주요 옵션 |
 |---|---|---|
 | `rrudrok init [PATH]` | 노드별 입력 경로를 적는 `case.json` 템플릿 생성 (기본 `case.json`, 기존 파일 보존) | - |
-| `rrudrok analyze` | 단일·다중 노드 메모리 덤프 분석 실행 | `--case <FILE>`, `-o/--out <DIR>`, `--check-inputs`, `--verify-hashes`, `--timeout <SEC>`, `--kernel-dump`, `--isf`, `--pod-manifest`, `--pod-core-dir`, `--daemon-core`, `--control-socket-path` |
+| `rrudrok analyze` | 단일·다중 노드 메모리 덤프 분석 실행 (`--daemon-core` 호스트 CRI 데몬 Go 런타임 코어 및 커널 상주 데몬 VMA 분석 포함) | `--case <FILE>`, `-o/--out <DIR>`, `--check-inputs`, `--verify-hashes`, `--timeout <SEC>`, `--kernel-dump`, `--isf`, `--pod-manifest`, `--pod-core-dir`, `--daemon-core`, `--control-socket-path` |
 | `rrudrok use <OUT_DIR>` | 현재 작업 폴더에 기본 결과 디렉터리(`.rrudrok.json`) 저장 | - |
 | `rrudrok show [SUBCOMMAND]` | 분석 결과 조회 (하위 명령 생략 시 `summary`) | 아래 공통 옵션 및 단계별 명령 참고 |
 | `rrudrok read-memory` | `LiME` 물리/가상 주소 또는 ELF Core 가상 주소 바이트 직접 읽기 | `--address <ADDR>`, `--size/--length <BYTES>`, `--space <virtual\|physical>`, `--input-id`, `--pid`, `--target-id`, `--pgd`, `-o/--out`, `--save` |
@@ -69,7 +69,7 @@
 |---|---|---|
 | `show drift [SELECTOR]` | 파일리스 실행(`memfd_fileless`), 프로세스 정체성 불일치(`identity_mismatch`), 호스트 런타임 소켓 마운트(`host_socket_mount`), 실행 메모리 이상(`modified_exec_vma`), 하이브리드(`KernelDump` 페이지 캐시 + 비가변 `PodDump` VMA) ELF 바이트·함수 복원 커버리지 조회 및 파일 추출 | `--kind <KIND>`, `--file-id <ID>`, `--save-to <DIR>`, `--max-bytes <N>`, `--kernel-dump <DIR>` |
 | `show secrets [QUERY]` | 복구된 Kubernetes ServiceAccount JWT와 환경변수·힙 비밀정보 계보, 소유 파드와 실제 보유 파드 비교 및 `--detail` 시 연결된 API 요청·응답 조회(별칭 `lineage`) | `--kind <k8s_sa_jwt\|env_secret\|runtime_credential>`, `--mismatch-only`, `--service-account <NS/NAME>`, `--token <ID>` |
-| `show chains [QUERY]` | CRI 실행·발신자 엄격 귀속·자손(`shim` -> `memfd` 자식)·3단계 파일 피해(`cri_exec_chain`), 사이드카 루프백·유닉스 소켓(`intra_pod_loopback`, `intra_pod_unix`), 호스트 SNAT 외부 통신(`conntrack_snat_egress`), TLS SNI(`tls_egress_chain`), 토큰 불일치(`credential_pod_mismatch`) 등 교차 계층 연쇄 근거(별칭 `chain`) | `--kind <KIND>`, `--scope <single_node\|intra_node\|cross_node\|cluster>` |
+| `show chains [QUERY]` | CRI 실행·발신자 엄격 귀속·자손(`shim` -> `memfd` 자식)·3단계 파일 피해(`cri_exec_chain`: 와이어 확인 `cri_wire_confirmed` `HIGH`와 `W1` 단일 시점 `containerd` 고루틴 기반 `server_runtime_inferred` 3단계 분리 및 `host_kubelet`/`sender_unknown`/`sender_ambiguous`/`ambiguous_concurrent_exec` 구분), 사이드카 루프백·유닉스 소켓(`intra_pod_loopback`, `intra_pod_unix`), 호스트 SNAT 외부 통신(`conntrack_snat_egress`), TLS SNI(`tls_egress_chain`), 토큰 불일치(`credential_pod_mismatch`) 등 교차 계층 연쇄 근거(별칭 `chain`) | `--kind <KIND>`, `--scope <single_node\|intra_node\|cross_node\|cluster>` |
 | `show sessions [QUERY]` | 메모리·소켓 버퍼에서 복구한 평문 HTTP, 복호화 검증된 TLS 세션(Go `crypto/tls`·OpenSSL 3·`rustls`·`kTLS`), CRI gRPC/HTTP2 세션 조각 | `--protocol <http\|tls\|cri_grpc\|http2>`, `--source <SOURCE>` |
 | `show requests [QUERY]` | 타입이 확인된 Go HTTP/1 서버 요청 객체와 활성 고루틴 스택, 커널 소켓 FD, 상대 파드 연결 | - |
 | `show control-sockets` | 런타임 UNIX 제어 소켓 피어 연결, FD 보유자, 복원된 HTTP/2 gRPC CRI 요청·응답 조회 | - |
@@ -80,7 +80,7 @@
 | 명령어 | 설명 | 전용 옵션 |
 |---|---|---|
 | `show processes` | Core 수집 프로세스와 커널 전용 프로세스 목록 | `--tree` (부모→자식 트리) |
-| `show process <SEL>` | 단일 프로세스(`PID`, `process_key`, `target_id`, `comm`)의 위장 여부, 초기 스택 `argv`, Go 모듈, 호스트 마운트, 열린 FD 상세 | - |
+| `show process <SEL>` | 단일 프로세스(`PID`, `process_key`, `target_id`, `comm`)의 위장 여부, 초기 스택 `argv`, Go 모듈, 호스트 마운트, 열린 FD 및 호스트 데몬 수집 provenance·VMA 가용 범위(`vma_availability`) 상세 | - |
 | `show between` | 노드 간·파드 간 확인된 통신 관계와 미연결 파드 수 요약(별칭 `relations`) | - |
 | `show net` | 커널 소켓, 소켓 큐 데이터, `TIME_WAIT`, `conntrack`(NAT 변환), ARP 이웃 | `--protocol <tcp\|udp\|unix>`, `--external-only` |
 | `show share-host` | 태스크별 호스트 네임스페이스·자격 정보 공유(`sharing`)와 마운트·보유 FD 기반 호스트 자원 접근 경로(`access`) 통합 조회(생략 시 둘 다 출력) | `--kind <sharing\|access>` |
@@ -99,7 +99,7 @@
 
 | 런타임 | 현재 지원 수준 | `show requests` 수준 연결 가능 여부와 이유 |
 |---|---|---|
-| **Go (`1.26` / `1.27`)** | `requests`, `objects`, `goroutines`, `sessions`(자동 TLS 복호화 포함), `secrets --detail`(SA API 요청·응답 연결), `code` 전용 지원 (`1.22` 등 미지원 버전은 명시적으로 `unsupported` 처리) | **지원됨**. Go 실행 파일은 심볼을 제거(`strip`)해도 가비지 컬렉션과 리플렉션을 위해 구조체 필드 이름·오프셋(`abi.Type`)과 고루틴 스택 경계(`[sp, hi)`)를 읽기 전용 영역에 남긴다. 따라서 현재 처리 중인 `http.response.req == conn.curReq` 관계, 클라이언트 `Response.Request` 역참조, 고루틴 스택 참조, `netFD`의 소켓 번호를 정확히 검증할 수 있다. 또한 `crypto/tls.Conn`(`in`/`out` `halfConn`의 AES-128/256-GCM·ChaCha20-Poly1305 키·논스·`seq`와 `rawInput`/`input`)을 복구해 커널 소켓 큐(`sk_receive_queue`/`sk_write_queue`) 또는 `rawInput`에 남아 있는 미처리 암호문을 best-effort로 복호화하고, 128비트 AEAD 인증 태그가 검증된 평문만 `show sessions --protocol tls`에 표시한다(수집 시점 전에 이미 읽어 덮어써진 패킷은 복구할 수 없다). |
+| **Go (`1.26` / `1.27`, `-buildmode=exe\|pie`, `CGO_ENABLED=0\|1`)** | `requests`, `objects`, `goroutines`, `sessions`(자동 TLS 복호화 포함), `secrets --detail`(SA API 요청·응답 연결), `code`, 호스트 CRI 데몬(`--daemon-core` 및 커널 상주 VMA)의 `ExecSync` 서버 고루틴·스트림 분석 전용 지원 (`1.22` 등 미지원 버전이나 `runtime.g` ABI 불일치는 명시적으로 `unsupported` 처리) | **지원됨**. Go 실행 파일은 심볼을 제거(`strip`)해도 가비지 컬렉션과 리플렉션을 위해 구조체 필드 이름·오프셋(`abi.Type`), `_func` GC 스택맵, 고루틴 스택 경계(`[sp, hi)`)를 읽기 전용 영역에 남긴다. 따라서 `mspan`(`<=512B` `heapBitsInSpan`, `>512B` `mallocHeader`) 생존 여부와 활성 핸들러 스택 참조, `http2Server.activeStreams`→`server_fd` 매핑, `http.response.req == conn.curReq` 관계, `netFD` 소켓 번호를 정확히 검증할 수 있다. 또한 `crypto/tls.Conn` 키·논스·`seq`를 복구해 128비트 AEAD 인증 태그가 검증된 평문만 `show sessions --protocol tls`에 표시한다(수집 시점 전에 이미 읽어 덮어써진 패킷은 복구할 수 없다). |
 | **Rust / Tokio, C / C++** | `objects`(`String`, `Vec`, `HashMap`, `Tokio` 태스크 상태, C++ vtable 객체), `code`, `sessions`(OpenSSL 3/`rustls`/AES 라운드 키·ChaCha20 후보·커널 큐/재전송 큐/해제 `sk_buff` TLS 자동 복호화 포함) 지원 | **배포용 스트립 바이너리에서는 타입 기반 `requests` 불가**. C/C++와 `#[repr(Rust)]` 구조체는 컴파일러가 필드 순서를 재배치하고 제네릭·비동기 상태 기계를 단형화(monomorphization)하며, 디버그 심볼(`DWARF`)이 없으면 메모리에 필드 오프셋 표가 남지 않는다. 대신 평문/프로토콜 버퍼, 소유 소켓 큐 일치, 128비트 AEAD 인증 태그를 통과한 TLS 복호화 세션은 `show sessions`에서 확인한다. |
 | **CPython, Node.js(V8), JVM** | 런타임 식별 후 전용 힙 해석은 `unsupported`로 구분 (프로세스·커널·`sessions`·`secrets` 원문 검사는 동작) | **전용 VM 디코더 추가 시 확장 가능**. 가상머신 기반 런타임은 디버그 심볼이 없어도 힙 안에 타입·클래스 기술자(`PyTypeObject`, V8 `Map`, JVM `Klass`)와 프레임 스택을 유지하므로, 버전별 VM 구조체 해석기를 구현하면 Go처럼 요청 객체→실행 프레임→FD 연결을 확장할 수 있다. |
 

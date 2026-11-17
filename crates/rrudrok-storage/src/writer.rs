@@ -267,7 +267,10 @@ pub fn write_analysis_outputs_with_progress(
         p.kernel_report.boot_id.clone()
     };
     let kernel_release = if p.kernel_report.kernel_release.is_empty() {
-        case.kernel_banner().unwrap_or("").to_string()
+        p.kernel_report
+            .kernel
+            .read_kernel_banner()
+            .unwrap_or_else(|| case.kernel_banner().unwrap_or("").to_string())
     } else {
         p.kernel_report.kernel_release.clone()
     };
@@ -288,14 +291,34 @@ pub fn write_analysis_outputs_with_progress(
         .map(|r| (r.target_id.as_str(), r))
         .collect();
 
-    let runtime_status = if p.runtime_results.is_empty() {
+    let is_opportunistic_resident_daemon = |r: &TargetAnalysisResult| -> bool {
+        r.records.iter().any(|rec| {
+            rec.kind == "host_daemon_provenance"
+                && rec.payload.get("memory_source").and_then(Value::as_str)
+                    == Some("resident_kernel_lime")
+        })
+    };
+    let significant_rts: Vec<&TargetAnalysisResult> = p
+        .runtime_results
+        .iter()
+        .filter(|r| !is_opportunistic_resident_daemon(r))
+        .collect();
+    let runtime_status = if significant_rts.is_empty() {
         if p.pod_targets.is_empty() {
-            "not_requested"
+            if p.runtime_results.is_empty()
+                || p.runtime_results
+                    .iter()
+                    .all(|r| r.status == "unavailable_by_capture_policy")
+            {
+                "not_requested"
+            } else {
+                "partial"
+            }
         } else {
             "partial"
         }
-    } else if p.runtime_results.iter().any(|r| r.status == "failed") {
-        if p.runtime_results
+    } else if significant_rts.iter().any(|r| r.status == "failed") {
+        if significant_rts
             .iter()
             .any(|r| matches!(r.status.as_str(), "complete" | "partial"))
         {
@@ -303,8 +326,7 @@ pub fn write_analysis_outputs_with_progress(
         } else {
             "failed"
         }
-    } else if p
-        .runtime_results
+    } else if significant_rts
         .iter()
         .any(|r| r.status == "partial" || r.status == "unsupported")
     {
@@ -420,6 +442,7 @@ pub fn write_analysis_outputs_with_progress(
         .and_then(|x| x.as_str())
         .unwrap_or("complete_for_policy");
 
+    let mut inserted_input_ids: HashSet<String> = HashSet::new();
     tx.execute(
         "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, captured_started_at, captured_ended_at, capture_status)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -435,44 +458,49 @@ pub fn write_analysis_outputs_with_progress(
             kernel_cap_status,
         ],
     )?;
+    inserted_input_ids.insert("lime:primary".to_string());
 
-    let (man_sha, man_sz) = input_fingerprint(
-        &case.directory.join("manifest.json"),
-        p.verify_hashes,
-        Some(&case.manifest_sha256),
-    )?;
-    tx.execute(
-        "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, captured_started_at, captured_ended_at, capture_status)
+    let man_path = case.directory.join("manifest.json");
+    if man_path.is_file() {
+        let (man_sha, man_sz) =
+            input_fingerprint(&man_path, p.verify_hashes, Some(&case.manifest_sha256))?;
+        tx.execute(
+            "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, captured_started_at, captured_ended_at, capture_status)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            "kernel:manifest",
-            p.run_id,
-            "kernel_manifest",
-            case.directory.join("manifest.json").to_string_lossy().as_ref(),
-            man_sha,
-            man_sz as i64,
-            cap_start,
-            cap_end,
-            kernel_cap_status,
-        ],
-    )?;
+            params![
+                "kernel:manifest",
+                p.run_id,
+                "kernel_manifest",
+                man_path.to_string_lossy().as_ref(),
+                man_sha,
+                man_sz as i64,
+                cap_start,
+                cap_end,
+                kernel_cap_status,
+            ],
+        )?;
+        inserted_input_ids.insert("kernel:manifest".to_string());
+    }
 
-    let (rng_sha, rng_sz) = input_fingerprint(&case.ledger_path, p.verify_hashes, None)?;
-    tx.execute(
-        "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, captured_started_at, captured_ended_at, capture_status)
+    if case.ledger_path != case.image_path && case.ledger_path.is_file() {
+        let (rng_sha, rng_sz) = input_fingerprint(&case.ledger_path, p.verify_hashes, None)?;
+        tx.execute(
+            "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, captured_started_at, captured_ended_at, capture_status)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            "kernel:ranges",
-            p.run_id,
-            "kernel_ranges",
-            case.ledger_path.to_string_lossy().as_ref(),
-            rng_sha,
-            rng_sz as i64,
-            cap_start,
-            cap_end,
-            kernel_cap_status,
-        ],
-    )?;
+            params![
+                "kernel:ranges",
+                p.run_id,
+                "kernel_ranges",
+                case.ledger_path.to_string_lossy().as_ref(),
+                rng_sha,
+                rng_sz as i64,
+                cap_start,
+                cap_end,
+                kernel_cap_status,
+            ],
+        )?;
+        inserted_input_ids.insert("kernel:ranges".to_string());
+    }
 
     let (isf_sha, isf_sz) = input_fingerprint(p.isf_path, p.verify_hashes, None)?;
     tx.execute(
@@ -490,14 +518,16 @@ pub fn write_analysis_outputs_with_progress(
             "provided",
         ],
     )?;
+    inserted_input_ids.insert("kernel:isf".to_string());
 
     for (idx, m) in p.pod_manifests.iter().enumerate() {
         let (_, m_sz) = input_fingerprint(&m.manifest_path, false, Some(&m.manifest_sha256))?;
+        let mid = format!("pod:manifest:{idx}");
         tx.execute(
             "INSERT OR IGNORE INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, captured_started_at, captured_ended_at, capture_status)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
-                format!("pod:manifest:{idx}"),
+                mid,
                 p.run_id,
                 "poddump_manifest",
                 m.manifest_path.to_string_lossy().as_ref(),
@@ -508,6 +538,7 @@ pub fn write_analysis_outputs_with_progress(
                 m.status.as_deref().unwrap_or("provided"),
             ],
         )?;
+        inserted_input_ids.insert(mid);
     }
 
     let mut target_input_ids: HashMap<String, String> = HashMap::new();
@@ -534,6 +565,7 @@ pub fn write_analysis_outputs_with_progress(
                 t.capture_status,
             ],
         )?;
+        inserted_input_ids.insert(input_id.clone());
         target_input_ids.insert(t.target_id.clone(), input_id);
     }
 
@@ -893,6 +925,91 @@ pub fn write_analysis_outputs_with_progress(
             inserted_process_keys.insert(pkey.clone());
             process_key_by_target.insert(t.target_id.clone(), pkey.clone());
             process_key_by_pid.entry(t.host_pid).or_insert(pkey);
+        }
+
+        // Link host daemon runtime results (--daemon-core and resident LiME daemon VMAs)
+        // without polling PodInventory (`pod_uid` remains NULL).
+        for rt in p.runtime_results {
+            let Some(prov) = rt
+                .records
+                .iter()
+                .find(|r| r.kind == "host_daemon_provenance")
+            else {
+                continue;
+            };
+            let mem_src = prov
+                .payload
+                .get("memory_source")
+                .and_then(Value::as_str)
+                .unwrap_or("resident_kernel_lime");
+            let input_id = prov
+                .payload
+                .get("input_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("core:{}", rt.target_id));
+
+            if mem_src == "daemon_core" {
+                if let Some(cpath) = prov.payload.get("core_path").and_then(Value::as_str) {
+                    let cp = PathBuf::from(cpath);
+                    if let Ok((dsha, dsz)) = input_fingerprint(&cp, p.verify_hashes, None) {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, captured_started_at, captured_ended_at, capture_status)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                            params![
+                                input_id,
+                                p.run_id,
+                                "daemon_core",
+                                cpath,
+                                dsha,
+                                dsz as i64,
+                                cap_start,
+                                cap_end,
+                                "provided",
+                            ],
+                        )?;
+                        inserted_input_ids.insert(input_id.clone());
+                    }
+                }
+            }
+            if inserted_input_ids.contains(&input_id) {
+                target_input_ids.insert(rt.target_id.clone(), input_id.clone());
+            } else if inserted_input_ids.contains("lime:primary") {
+                target_input_ids.insert(rt.target_id.clone(), "lime:primary".to_string());
+            }
+
+            let pkey = prov
+                .payload
+                .get("process_identity")
+                .and_then(|pi| pi.get("process_key"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    prov.payload
+                        .get("process_identity")
+                        .and_then(|pi| pi.get("host_pid"))
+                        .and_then(Value::as_i64)
+                        .and_then(|pid| process_key_by_pid.get(&pid).cloned())
+                });
+            if let Some(ref pk) = pkey {
+                let mstatus = if mem_src == "daemon_core" {
+                    "daemon_core"
+                } else {
+                    "daemon_lime_resident"
+                };
+                tx.execute(
+                    "UPDATE processes SET target_id = ?1, core_input_id = ?2, match_status = ?3, runtime_family = ?4, runtime_version = ?5, runtime_kind = ?4 WHERE process_key = ?6",
+                    params![
+                        rt.target_id,
+                        input_id,
+                        mstatus,
+                        rt.runtime,
+                        rt.version,
+                        pk,
+                    ],
+                )?;
+                process_key_by_target.insert(rt.target_id.clone(), pk.clone());
+            }
         }
     }
 
@@ -1852,17 +1969,28 @@ pub fn write_analysis_outputs_with_progress(
         for rt in p.runtime_results {
             let core_input_id = target_input_ids
                 .get(&rt.target_id)
+                .filter(|id| inserted_input_ids.contains(id.as_str()))
                 .cloned()
-                .unwrap_or_else(|| format!("core:{}", rt.target_id));
+                .unwrap_or_else(|| {
+                    let cand = format!("core:{}", rt.target_id);
+                    if inserted_input_ids.contains(&cand) {
+                        cand
+                    } else {
+                        "lime:primary".to_string()
+                    }
+                });
 
             for rec in &rt.records {
                 let (off, len, rsha) = details_pack.append_value(&rec.payload)?;
                 record_count += 1;
-                let rec_input = if rec.input_id.is_empty() {
-                    Some(core_input_id.clone())
-                } else {
-                    Some(rec.input_id.clone())
-                };
+                let rec_input =
+                    if !rec.input_id.is_empty() && inserted_input_ids.contains(&rec.input_id) {
+                        Some(rec.input_id.clone())
+                    } else if inserted_input_ids.contains(&core_input_id) {
+                        Some(core_input_id.clone())
+                    } else {
+                        None
+                    };
                 stmt_rref.execute(params![
                     rec.record_id,
                     rec.kind,
@@ -1883,10 +2011,11 @@ pub fn write_analysis_outputs_with_progress(
                     continue;
                 }
                 let (boff, blen, bsha) = blob_pack.append_bytes(&b.data)?;
-                let b_input = if b.input_id.is_empty() {
-                    core_input_id.as_str()
-                } else {
+                let b_input = if !b.input_id.is_empty() && inserted_input_ids.contains(&b.input_id)
+                {
                     b.input_id.as_str()
+                } else {
+                    core_input_id.as_str()
                 };
                 stmt_blob.execute(params![
                     b.blob_id,
@@ -1918,11 +2047,12 @@ pub fn write_analysis_outputs_with_progress(
                 let rec_ref = inserted_records
                     .contains(&cu.record_id)
                     .then_some(cu.record_id.as_str());
-                let cu_input = if cu.input_id.is_empty() {
-                    core_input_id.as_str()
-                } else {
-                    cu.input_id.as_str()
-                };
+                let cu_input =
+                    if !cu.input_id.is_empty() && inserted_input_ids.contains(&cu.input_id) {
+                        cu.input_id.as_str()
+                    } else {
+                        core_input_id.as_str()
+                    };
                 stmt_cu.execute(params![
                     cu.unit_id,
                     "runtime",
@@ -1985,11 +2115,12 @@ pub fn write_analysis_outputs_with_progress(
                     synth_id
                 };
                 let addr_bytes = obj.address.unwrap_or(0).to_be_bytes();
-                let obj_input = if obj.input_id.is_empty() {
-                    core_input_id.as_str()
-                } else {
-                    obj.input_id.as_str()
-                };
+                let obj_input =
+                    if !obj.input_id.is_empty() && inserted_input_ids.contains(&obj.input_id) {
+                        obj.input_id.as_str()
+                    } else {
+                        core_input_id.as_str()
+                    };
                 stmt_obj.execute(params![
                     obj.object_id,
                     rt.engine,
@@ -2041,6 +2172,20 @@ pub fn write_analysis_outputs_with_progress(
                     iss.message,
                     Option::<String>::None,
                 ])?;
+            }
+
+            if let Some(prov) = rt
+                .records
+                .iter()
+                .find(|r| r.kind == "host_daemon_provenance")
+            {
+                if let Some(pk) = process_key_by_target.get(&rt.target_id) {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO process_sections(process_key, section, engine, record_id, status)
+                         VALUES (?1, 'daemon_runtime', 'runtime', ?2, ?3)",
+                        params![pk, prov.record_id, rt.status],
+                    )?;
+                }
             }
         }
     }
@@ -2098,13 +2243,14 @@ pub fn write_analysis_outputs_with_progress(
         &p.kernel_report.control_trace,
         &mut details_pack,
     )?;
-    crate::cross_layer::populate_cross_layer_chains_with_control(
+    crate::cross_layer::populate_cross_layer_chains_with_runtime(
         &tx,
         &node_name,
         &p.kernel_report.processes,
         Some(&p.kernel_report.network),
         &p.kernel_report.fds,
         Some(&p.kernel_report.control_trace),
+        p.runtime_results,
     )?;
     stage.finish("complete");
     let stage = progress.start("storage", "flush records / commit database");
@@ -2329,7 +2475,13 @@ pub fn resolve_isf_for_kernel(case: &DumpCase, candidates: &[PathBuf]) -> Result
     if files.len() == 1 {
         return Ok(files.into_iter().next().unwrap());
     }
-    let banner = case.kernel_banner().unwrap_or("");
+    let scanned_banner;
+    let banner = if let Some(b) = case.kernel_banner() {
+        b
+    } else {
+        scanned_banner = case.scan_kernel_banner_ascii().unwrap_or_default();
+        scanned_banner.as_str()
+    };
     let release_token = banner
         .split_whitespace()
         .nth(2)

@@ -316,6 +316,8 @@ pub fn scan_processes(
 
             let process_key = format!("{pid}:{starttime_ticks}");
             let is_target = target_pids.is_empty() || target_pids.contains(&pid);
+            let is_daemon =
+                is_host_cri_daemon_candidate(pod_uid.as_deref(), &comm, exe_path.as_deref());
             let spoofed_comm = is_comm_spoofed(&comm, exe_path.as_deref(), &argv, mm_address);
             let mut host_mounts = if pod_uid.is_some() && comm != "pause" {
                 if let (Some(inum), Some(mns_va)) = (mntns_inum, mnt_ns_va) {
@@ -330,7 +332,7 @@ pub fn scan_processes(
                 Vec::new()
             };
 
-            if is_target {
+            if is_target || is_daemon {
                 let mut proc_fds = Vec::new();
                 if let Some(f_off) = files_off {
                     if let Ok(files_va) = kernel.layer.read_u64(cur + f_off) {
@@ -339,34 +341,44 @@ pub fn scan_processes(
                         }
                     }
                 }
-                collect_pipe_buffers(kernel, &process_key, pid, &proc_fds, &mut syscall_buffers);
+                if is_target {
+                    collect_pipe_buffers(
+                        kernel,
+                        &process_key,
+                        pid,
+                        &proc_fds,
+                        &mut syscall_buffers,
+                    );
+                }
 
                 let proc_vmas = if is_kvaddr(mm_address) {
                     let vmas = walk_mm_vmas(kernel, &process_key, pid, mm_address);
-                    let mut anomalies =
-                        inspect_exec_vmas(kernel, &process_key, pid, &comm, mm_pgd_phys, &vmas);
-                    if exe_unlinked
-                        && !anomalies
-                            .iter()
-                            .any(|a| a.anomaly_kind == "UNLINKED_EXEC_ACTIVE")
-                    {
-                        anomalies.push(KernelCodeAnomalyRecord {
-                            process_key: process_key.clone(),
-                            host_pid: pid,
-                            comm: comm.clone(),
-                            anomaly_kind: "UNLINKED_EXEC_ACTIVE".to_string(),
-                            vm_start: 0,
-                            vm_end: 0,
-                            perms: "r-xp".to_string(),
-                            path: exe_path.clone().unwrap_or_default(),
-                            page_va: None,
-                            page_sha256: None,
-                            preview_hex: None,
-                            note: "Process mm_exe_file refers to an unlinked/memfd inode"
-                                .to_string(),
-                        });
+                    if is_target {
+                        let mut anomalies =
+                            inspect_exec_vmas(kernel, &process_key, pid, &comm, mm_pgd_phys, &vmas);
+                        if exe_unlinked
+                            && !anomalies
+                                .iter()
+                                .any(|a| a.anomaly_kind == "UNLINKED_EXEC_ACTIVE")
+                        {
+                            anomalies.push(KernelCodeAnomalyRecord {
+                                process_key: process_key.clone(),
+                                host_pid: pid,
+                                comm: comm.clone(),
+                                anomaly_kind: "UNLINKED_EXEC_ACTIVE".to_string(),
+                                vm_start: 0,
+                                vm_end: 0,
+                                perms: "r-xp".to_string(),
+                                path: exe_path.clone().unwrap_or_default(),
+                                page_va: None,
+                                page_sha256: None,
+                                preview_hex: None,
+                                note: "Process mm_exe_file refers to an unlinked/memfd inode"
+                                    .to_string(),
+                            });
+                        }
+                        code_anomalies.extend(anomalies);
                     }
-                    code_anomalies.extend(anomalies);
                     vmas
                 } else {
                     Vec::new()
@@ -402,7 +414,7 @@ pub fn scan_processes(
                     );
                 }
 
-                if pod_uid.is_some() {
+                if is_target && pod_uid.is_some() {
                     for fd_rec in &proc_fds {
                         if crate::cri_wire::is_cri_socket_path(Some(&fd_rec.path))
                             && !host_mounts.iter().any(|hm| hm.mountpoint == fd_rec.path)
@@ -473,6 +485,34 @@ pub fn scan_processes(
         live_task_addrs,
         live_nsproxy_addrs,
     })
+}
+
+fn is_host_cri_daemon_candidate(pod_uid: Option<&str>, comm: &str, exe_path: Option<&str>) -> bool {
+    if pod_uid.is_some() {
+        return false;
+    }
+    let comm_base = comm.rsplit('/').next().unwrap_or(comm).to_ascii_lowercase();
+    let exe_base = exe_path
+        .and_then(|p| p.rsplit('/').next())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if comm_base.contains("shim") || exe_base.contains("shim") {
+        return false;
+    }
+    let is_name = |n: &str| {
+        matches!(
+            n,
+            "containerd"
+                | "k3s"
+                | "k3s-server"
+                | "k3s-agent"
+                | "kubelet"
+                | "crio"
+                | "cri-o"
+                | "dockerd"
+        )
+    };
+    is_name(&comm_base) || (!exe_base.is_empty() && is_name(&exe_base))
 }
 
 fn read_nul_strings(pt: &PageTable, start: u64, end: u64, cap: usize) -> Vec<String> {

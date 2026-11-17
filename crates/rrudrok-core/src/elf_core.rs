@@ -1,6 +1,9 @@
+use crate::capture::RangeStatus;
+use crate::paging::{PageMapResult, PageTable};
 use anyhow::{bail, Context, Result};
 use memmap2::{Mmap, MmapMut, MmapOptions};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -1138,6 +1141,560 @@ impl ElfCore {
     pub fn main_image_path(&self) -> Option<&str> {
         self.mapped_files.first().map(|m| m.path.as_str())
     }
+
+    pub fn summarize_vma_availability(&self) -> VmaAvailabilitySummary {
+        let mut summary = VmaAvailabilitySummary::default();
+        let push_range = |list: &mut Vec<VmaAvailabilityRange>,
+                          cap: usize,
+                          start_va: u64,
+                          end_va: u64,
+                          status: &str,
+                          perms: &str,
+                          path: &str| {
+            if start_va >= end_va {
+                return;
+            }
+            if let Some(last) = list.last_mut() {
+                if last.end_va == start_va
+                    && last.status == status
+                    && last.perms == perms
+                    && last.path == path
+                {
+                    last.end_va = end_va;
+                    return;
+                }
+            }
+            if list.len() < cap {
+                list.push(VmaAvailabilityRange {
+                    start_va,
+                    end_va,
+                    status: status.to_string(),
+                    perms: perms.to_string(),
+                    path: path.to_string(),
+                });
+            }
+        };
+
+        let mut segs: Vec<(u64, u64)> = self
+            .segments
+            .iter()
+            .filter(|s| s.p_filesz > 0)
+            .map(|s| (s.p_vaddr, s.p_vaddr.saturating_add(s.p_filesz)))
+            .collect();
+        segs.sort_by_key(|s| s.0);
+
+        if !self.mappings.is_empty() {
+            for m in &self.mappings {
+                if m.end <= m.start {
+                    continue;
+                }
+                let perms = format_perm_bits(m.flags);
+                let len = m.end - m.start;
+                summary.total_vma_bytes = summary.total_vma_bytes.saturating_add(len);
+                let mut cur = m.start;
+                let mut idx = segs.partition_point(|s| s.1 <= cur);
+                while cur < m.end {
+                    while idx < segs.len() && segs[idx].1 <= cur {
+                        idx += 1;
+                    }
+                    if idx >= segs.len() || segs[idx].0 >= m.end {
+                        let gap = m.end - cur;
+                        summary.unavailable_bytes = summary.unavailable_bytes.saturating_add(gap);
+                        *summary
+                            .unavailable_reason_counts
+                            .entry("excluded_or_missing_in_core".to_string())
+                            .or_insert(0) += gap;
+                        push_range(
+                            &mut summary.sample_unavailable_ranges,
+                            64,
+                            cur,
+                            m.end,
+                            "excluded_or_missing_in_core",
+                            &perms,
+                            &m.path,
+                        );
+                        break;
+                    }
+                    if segs[idx].0 > cur {
+                        let gap_end = segs[idx].0.min(m.end);
+                        let gap = gap_end - cur;
+                        summary.unavailable_bytes = summary.unavailable_bytes.saturating_add(gap);
+                        *summary
+                            .unavailable_reason_counts
+                            .entry("excluded_or_missing_in_core".to_string())
+                            .or_insert(0) += gap;
+                        push_range(
+                            &mut summary.sample_unavailable_ranges,
+                            64,
+                            cur,
+                            gap_end,
+                            "excluded_or_missing_in_core",
+                            &perms,
+                            &m.path,
+                        );
+                        cur = gap_end;
+                        continue;
+                    }
+                    let ov_end = segs[idx].1.min(m.end);
+                    let av = ov_end - cur;
+                    summary.available_bytes = summary.available_bytes.saturating_add(av);
+                    if (m.flags & 1) != 0 {
+                        summary.executable_available_bytes =
+                            summary.executable_available_bytes.saturating_add(av);
+                    }
+                    if m.path == "[stack]" || m.path.starts_with("[stack:") {
+                        summary.stack_rw_available_bytes =
+                            summary.stack_rw_available_bytes.saturating_add(av);
+                    } else if (m.flags & 2) != 0 && (m.flags & 1) == 0 {
+                        summary.heap_rw_available_bytes =
+                            summary.heap_rw_available_bytes.saturating_add(av);
+                    }
+                    push_range(
+                        &mut summary.available_ranges,
+                        128,
+                        cur,
+                        ov_end,
+                        "available",
+                        &perms,
+                        &m.path,
+                    );
+                    cur = ov_end;
+                }
+            }
+        } else {
+            for s in &self.segments {
+                let perms = format_perm_bits(s.p_flags);
+                let filesz = s.p_filesz.min(s.p_memsz);
+                let memsz = s.p_memsz.max(filesz);
+                summary.total_vma_bytes = summary.total_vma_bytes.saturating_add(memsz);
+                summary.available_bytes = summary.available_bytes.saturating_add(filesz);
+                if (s.p_flags & 1) != 0 {
+                    summary.executable_available_bytes =
+                        summary.executable_available_bytes.saturating_add(filesz);
+                } else if (s.p_flags & 2) != 0 {
+                    summary.heap_rw_available_bytes =
+                        summary.heap_rw_available_bytes.saturating_add(filesz);
+                }
+                push_range(
+                    &mut summary.available_ranges,
+                    128,
+                    s.p_vaddr,
+                    s.p_vaddr.saturating_add(filesz),
+                    "available",
+                    &perms,
+                    "",
+                );
+                if memsz > filesz {
+                    let gap = memsz - filesz;
+                    summary.unavailable_bytes = summary.unavailable_bytes.saturating_add(gap);
+                    *summary
+                        .unavailable_reason_counts
+                        .entry("excluded_or_missing_in_core".to_string())
+                        .or_insert(0) += gap;
+                    push_range(
+                        &mut summary.sample_unavailable_ranges,
+                        64,
+                        s.p_vaddr.saturating_add(filesz),
+                        s.p_vaddr.saturating_add(memsz),
+                        "excluded_or_missing_in_core",
+                        &perms,
+                        "",
+                    );
+                }
+            }
+        }
+        summary
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_resident_process_memory(
+        virtual_path: PathBuf,
+        pt: &PageTable,
+        pid: i32,
+        ppid: i32,
+        comm: &str,
+        psargs: &str,
+        vmas: &[ResidentVmaSpec],
+        threads: &[ResidentThreadSpec],
+        auxv: &[(u64, u64)],
+    ) -> Result<(Self, VmaAvailabilitySummary)> {
+        let mut sorted_vmas = vmas.to_vec();
+        sorted_vmas.sort_by_key(|v| (v.start, v.end));
+
+        let mut summary = VmaAvailabilitySummary::default();
+        struct AvailRun {
+            vaddr: u64,
+            flags: u32,
+            bytes: Vec<u8>,
+        }
+        let mut runs: Vec<AvailRun> = Vec::new();
+        let mut cur_run: Option<AvailRun> = None;
+
+        let push_range = |list: &mut Vec<VmaAvailabilityRange>,
+                          cap: usize,
+                          start_va: u64,
+                          end_va: u64,
+                          status: &str,
+                          perms: &str,
+                          path: &str| {
+            if start_va >= end_va {
+                return;
+            }
+            if let Some(last) = list.last_mut() {
+                if last.end_va == start_va
+                    && last.status == status
+                    && last.perms == perms
+                    && last.path == path
+                {
+                    last.end_va = end_va;
+                    return;
+                }
+            }
+            if list.len() < cap {
+                list.push(VmaAvailabilityRange {
+                    start_va,
+                    end_va,
+                    status: status.to_string(),
+                    perms: perms.to_string(),
+                    path: path.to_string(),
+                });
+            }
+        };
+
+        let flush_run = |cur_run: &mut Option<AvailRun>, runs: &mut Vec<AvailRun>| {
+            if let Some(r) = cur_run.take() {
+                if !r.bytes.is_empty() {
+                    runs.push(r);
+                }
+            }
+        };
+
+        let max_resident_cap: usize = 512 * 1024 * 1024;
+        let mut total_collected: usize = 0;
+
+        let mut mappings = Vec::with_capacity(sorted_vmas.len());
+        let mut mapped_files = Vec::new();
+
+        for vma in &sorted_vmas {
+            if vma.end <= vma.start {
+                continue;
+            }
+            mappings.push(MappingInfo {
+                start: vma.start,
+                end: vma.end,
+                file_offset: vma.file_offset,
+                flags: vma.flags,
+                path: vma.path.clone(),
+            });
+            if !vma.path.is_empty() && !vma.path.starts_with('[') {
+                mapped_files.push(MappedFileEntry {
+                    start: vma.start,
+                    end: vma.end,
+                    file_offset: vma.file_offset,
+                    path: vma.path.clone(),
+                });
+            }
+            let perms = format_perm_bits(vma.flags);
+            let mut va = vma.start;
+            summary.total_vma_bytes = summary.total_vma_bytes.saturating_add(vma.end - vma.start);
+
+            while va < vma.end {
+                let page_off = va & 4095;
+                let step = (4096 - page_off).min(vma.end - va);
+                match pt.translate_page(va) {
+                    Ok(PageMapResult::Mapped { phys, page_size }) => {
+                        let byte_phys = phys | page_off;
+                        let ps_step = (page_size - (va & (page_size - 1))).min(vma.end - va);
+                        // Sub-step by physical ranges inside the mapped page so partial LiME coverage is respected accurately
+                        let sub_step =
+                            ps_step.min(max_resident_cap.saturating_sub(total_collected) as u64);
+                        if sub_step == 0 {
+                            flush_run(&mut cur_run, &mut runs);
+                            let rem = vma.end - va;
+                            summary.unavailable_bytes =
+                                summary.unavailable_bytes.saturating_add(rem);
+                            *summary
+                                .unavailable_reason_counts
+                                .entry("resident_buffer_cap_reached".to_string())
+                                .or_insert(0) += rem;
+                            push_range(
+                                &mut summary.sample_unavailable_ranges,
+                                64,
+                                va,
+                                vma.end,
+                                "resident_buffer_cap_reached",
+                                &perms,
+                                &vma.path,
+                            );
+                            va = vma.end;
+                            continue;
+                        }
+                        if let Some(range) = pt.case.find_range(byte_phys) {
+                            if range.status == RangeStatus::Selected {
+                                let avail_in_range = (range.end - byte_phys).min(sub_step) as usize;
+                                if avail_in_range > 0 {
+                                    if let Some(bytes) =
+                                        pt.case.slice_physical(byte_phys, avail_in_range)
+                                    {
+                                        let len_u64 = avail_in_range as u64;
+                                        let can_append = cur_run.as_ref().is_some_and(|r| {
+                                            r.vaddr + r.bytes.len() as u64 == va
+                                                && r.flags == vma.flags
+                                        });
+                                        if !can_append {
+                                            flush_run(&mut cur_run, &mut runs);
+                                            cur_run = Some(AvailRun {
+                                                vaddr: va,
+                                                flags: vma.flags,
+                                                bytes: Vec::with_capacity(
+                                                    avail_in_range.min(65536),
+                                                ),
+                                            });
+                                        }
+                                        cur_run.as_mut().unwrap().bytes.extend_from_slice(bytes);
+                                        total_collected += avail_in_range;
+                                        summary.available_bytes =
+                                            summary.available_bytes.saturating_add(len_u64);
+                                        if (vma.flags & 1) != 0 {
+                                            summary.executable_available_bytes = summary
+                                                .executable_available_bytes
+                                                .saturating_add(len_u64);
+                                        } else if vma.path == "[stack]"
+                                            || vma.path.starts_with("[stack:")
+                                        {
+                                            summary.stack_rw_available_bytes = summary
+                                                .stack_rw_available_bytes
+                                                .saturating_add(len_u64);
+                                        } else if (vma.flags & 2) != 0 {
+                                            summary.heap_rw_available_bytes = summary
+                                                .heap_rw_available_bytes
+                                                .saturating_add(len_u64);
+                                        }
+                                        push_range(
+                                            &mut summary.available_ranges,
+                                            128,
+                                            va,
+                                            va + len_u64,
+                                            "available",
+                                            &perms,
+                                            &vma.path,
+                                        );
+                                        va += len_u64;
+                                        continue;
+                                    }
+                                }
+                            }
+                            flush_run(&mut cur_run, &mut runs);
+                            let status = range.status;
+                            let adv = (range.end - byte_phys).min(sub_step).max(1);
+                            summary.unavailable_bytes =
+                                summary.unavailable_bytes.saturating_add(adv);
+                            match status {
+                                RangeStatus::PolicyExcluded => {
+                                    summary.policy_excluded_bytes =
+                                        summary.policy_excluded_bytes.saturating_add(adv);
+                                }
+                                RangeStatus::UnsafePfn => {
+                                    summary.unsafe_pfn_bytes =
+                                        summary.unsafe_pfn_bytes.saturating_add(adv);
+                                }
+                                RangeStatus::Unmapped => {
+                                    summary.unmapped_bytes =
+                                        summary.unmapped_bytes.saturating_add(adv);
+                                }
+                                RangeStatus::Unprocessed => {
+                                    summary.unprocessed_bytes =
+                                        summary.unprocessed_bytes.saturating_add(adv);
+                                }
+                                _ => {
+                                    summary.outside_recorded_ram_bytes =
+                                        summary.outside_recorded_ram_bytes.saturating_add(adv);
+                                }
+                            }
+                            *summary
+                                .unavailable_reason_counts
+                                .entry(status.as_str().to_string())
+                                .or_insert(0) += adv;
+                            push_range(
+                                &mut summary.sample_unavailable_ranges,
+                                64,
+                                va,
+                                va + adv,
+                                status.as_str(),
+                                &perms,
+                                &vma.path,
+                            );
+                            va += adv;
+                        } else {
+                            flush_run(&mut cur_run, &mut runs);
+                            summary.unavailable_bytes =
+                                summary.unavailable_bytes.saturating_add(sub_step);
+                            summary.outside_recorded_ram_bytes =
+                                summary.outside_recorded_ram_bytes.saturating_add(sub_step);
+                            *summary
+                                .unavailable_reason_counts
+                                .entry("outside_recorded_ram".to_string())
+                                .or_insert(0) += sub_step;
+                            push_range(
+                                &mut summary.sample_unavailable_ranges,
+                                64,
+                                va,
+                                va + sub_step,
+                                "outside_recorded_ram",
+                                &perms,
+                                &vma.path,
+                            );
+                            va += sub_step;
+                        }
+                    }
+                    Ok(PageMapResult::Unmapped { step_size }) => {
+                        flush_run(&mut cur_run, &mut runs);
+                        let adv = (step_size - (va & (step_size - 1)))
+                            .min(vma.end - va)
+                            .max(4096.min(vma.end - va));
+                        summary.unavailable_bytes = summary.unavailable_bytes.saturating_add(adv);
+                        summary.unmapped_bytes = summary.unmapped_bytes.saturating_add(adv);
+                        *summary
+                            .unavailable_reason_counts
+                            .entry("unmapped".to_string())
+                            .or_insert(0) += adv;
+                        push_range(
+                            &mut summary.sample_unavailable_ranges,
+                            64,
+                            va,
+                            va + adv,
+                            "unmapped",
+                            &perms,
+                            &vma.path,
+                        );
+                        va += adv;
+                    }
+                    Err(_) => {
+                        flush_run(&mut cur_run, &mut runs);
+                        summary.unavailable_bytes = summary.unavailable_bytes.saturating_add(step);
+                        summary.unmapped_bytes = summary.unmapped_bytes.saturating_add(step);
+                        *summary
+                            .unavailable_reason_counts
+                            .entry("unmapped".to_string())
+                            .or_insert(0) += step;
+                        push_range(
+                            &mut summary.sample_unavailable_ranges,
+                            64,
+                            va,
+                            va + step,
+                            "unmapped",
+                            &perms,
+                            &vma.path,
+                        );
+                        va += step;
+                    }
+                }
+            }
+            flush_run(&mut cur_run, &mut runs);
+        }
+        flush_run(&mut cur_run, &mut runs);
+
+        let total_size: usize = runs.iter().map(|r| r.bytes.len()).sum();
+        let mut mmap_mut = MmapMut::map_anon(total_size.max(1))?;
+        let mut segments = Vec::with_capacity(runs.len());
+        let mut offset = 0u64;
+        for r in &runs {
+            let len = r.bytes.len();
+            if len > 0 {
+                let end_off = offset as usize + len;
+                mmap_mut[offset as usize..end_off].copy_from_slice(&r.bytes);
+                segments.push(PtLoadSegment {
+                    p_offset: offset,
+                    p_vaddr: r.vaddr,
+                    p_filesz: len as u64,
+                    p_memsz: len as u64,
+                    p_flags: r.flags,
+                });
+                offset = end_off as u64;
+            }
+        }
+        segments.sort_by_key(|s| s.p_vaddr);
+        mappings.sort_by_key(|m| m.start);
+        let map = mmap_mut.make_read_only()?;
+        let prstatus: Vec<PrStatus> = threads.iter().map(|t| t.prstatus.clone()).collect();
+        let prpsinfo = Some(PrPsInfo {
+            pid,
+            ppid,
+            fname: comm.to_string(),
+            psargs: psargs.to_string(),
+        });
+        let covered_file_ranges = if total_size == 0 {
+            Vec::new()
+        } else {
+            vec![FileByteRange {
+                start: 0,
+                end: total_size as u64,
+            }]
+        };
+        let core = Self {
+            path: virtual_path,
+            map,
+            segments,
+            prstatus,
+            prpsinfo,
+            mapped_files,
+            mappings,
+            auxv: auxv.to_vec(),
+            covered_file_ranges,
+        };
+        Ok((core, summary))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResidentVmaSpec {
+    pub start: u64,
+    pub end: u64,
+    pub flags: u32,
+    pub file_offset: u64,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResidentThreadSpec {
+    pub tid: i32,
+    pub prstatus: PrStatus,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VmaAvailabilityRange {
+    pub start_va: u64,
+    pub end_va: u64,
+    pub status: String,
+    pub perms: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VmaAvailabilitySummary {
+    pub total_vma_bytes: u64,
+    pub available_bytes: u64,
+    pub unavailable_bytes: u64,
+    pub policy_excluded_bytes: u64,
+    pub unmapped_bytes: u64,
+    pub unsafe_pfn_bytes: u64,
+    pub unprocessed_bytes: u64,
+    pub outside_recorded_ram_bytes: u64,
+    pub executable_available_bytes: u64,
+    pub heap_rw_available_bytes: u64,
+    pub stack_rw_available_bytes: u64,
+    pub unavailable_reason_counts: BTreeMap<String, u64>,
+    pub available_ranges: Vec<VmaAvailabilityRange>,
+    pub sample_unavailable_ranges: Vec<VmaAvailabilityRange>,
+}
+
+fn format_perm_bits(flags: u32) -> String {
+    let mut s = String::with_capacity(4);
+    s.push(if flags & 4 != 0 { 'r' } else { '-' });
+    s.push(if flags & 2 != 0 { 'w' } else { '-' });
+    s.push(if flags & 1 != 0 { 'x' } else { '-' });
+    s.push('p');
+    s
 }
 
 #[derive(Debug, Clone, Deserialize)]

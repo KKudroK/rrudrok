@@ -1815,7 +1815,27 @@ impl AnalysisReader {
                     params![rid],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
                 ) {
-                    return read_record_at(dir, &path, Some(off), Some(len));
+                    let mut val = read_record_at(dir, &path, Some(off), Some(len))?;
+                    if caps.has_table("process_sections") {
+                        if let Ok(prov_rid) = conn.query_row(
+                            "SELECT record_id FROM process_sections WHERE process_key = ?1 AND section = 'daemon_runtime' LIMIT 1",
+                            params![key_pat],
+                            |r| r.get::<_, String>(0),
+                        ) {
+                            if let Ok((pp, poff, plen)) = conn.query_row(
+                                "SELECT path, byte_offset, byte_length FROM record_refs WHERE record_id = ?1 LIMIT 1",
+                                params![prov_rid],
+                                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+                            ) {
+                                if let Some(prov) = read_record_at(dir, &pp, Some(poff), Some(plen)) {
+                                    if let Some(obj) = val.as_object_mut() {
+                                        obj.insert("host_daemon_provenance".to_string(), prov);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Some(val);
                 }
             None
         };

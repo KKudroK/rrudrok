@@ -150,7 +150,8 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
     stage.finish("complete");
 
     let policy_summary = carve::summarize_capture_policy(&case);
-    let banner = case.kernel_banner().unwrap_or("");
+    let banner_owned = kernel.read_kernel_banner().unwrap_or_default();
+    let banner = banner_owned.as_str();
     let parts: Vec<&str> = banner.split_whitespace().collect();
     let kernel_release = if parts.len() >= 3
         && parts[0].eq_ignore_ascii_case("linux")

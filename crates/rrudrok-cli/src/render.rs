@@ -2006,6 +2006,74 @@ pub fn render_process_detail(v: &ProcessDetailView, col: &Colorizer) {
                 safe_text(gmain)
             );
         }
+        if let Some(prov) = id.get("host_daemon_provenance") {
+            let mem_src = prov
+                .get("memory_source")
+                .and_then(|x| x.as_str())
+                .unwrap_or("-");
+            let cw = prov.get("capture_window");
+            let started = cw
+                .and_then(|c| c.get("started_at"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("-");
+            let finished = cw
+                .and_then(|c| c.get("finished_at"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("-");
+            println!(
+                "  daemon_src  : {}  capture={} -> {}",
+                safe_text(mem_src),
+                safe_text(started),
+                safe_text(finished)
+            );
+            if let Some(va) = prov.get("vma_availability") {
+                let total = va
+                    .get("total_vma_bytes")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let avail = va
+                    .get("available_bytes")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let unavail = va
+                    .get("unavailable_bytes")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let pol_excl = va
+                    .get("policy_excluded_bytes")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let unmap = va
+                    .get("unmapped_bytes")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let heap_av = va
+                    .get("heap_rw_available_bytes")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                println!(
+                    "  vma_avail   : total={}B  available={}B (heap_rw={}B)  unavailable={}B (policy_excluded={}B unmapped={}B)",
+                    total, avail, heap_av, unavail, pol_excl, unmap
+                );
+                if col.detail {
+                    if let Some(ranges) = va.get("available_ranges").and_then(|x| x.as_array()) {
+                        for r in ranges.iter().take(16) {
+                            let s = r.get("start_va").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let e = r.get("end_va").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let perms = r.get("perms").and_then(|x| x.as_str()).unwrap_or("-");
+                            let path = r.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                            println!(
+                                "    vma_range : {:#x}..{:#x} {} {}",
+                                s,
+                                e,
+                                safe_text(perms),
+                                safe_text(path)
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if let Some(mounts) = id.get("host_mounts").and_then(|x| x.as_array()) {
             let mut notable = Vec::new();
             let mut hidden_kubelet = 0usize;
@@ -2621,6 +2689,12 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
         }
         if let Some(ref b) = c.basis {
             let mut basis_parts = Vec::new();
+            if let Some(ek) = b.get("evidence_kind").and_then(Value::as_str) {
+                basis_parts.push(format!("evidence_kind={ek}"));
+            }
+            if let Some(vt) = b.get("verdict_tier").and_then(Value::as_str) {
+                basis_parts.push(format!("verdict_tier={vt}"));
+            }
             if let Some(cs) = b.get("caller_scope").and_then(Value::as_str) {
                 basis_parts.push(format!("caller_scope={cs}"));
             }
@@ -2650,7 +2724,8 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
                             let state = if v == "unobserved" {
                                 "unobserved".to_string()
                             } else {
-                                truncate_display(&safe_text(&v.to_string()), 64)
+                                let limit = if k == "daemon_go_runtime" { 180 } else { 64 };
+                                truncate_display(&safe_text(&v.to_string()), limit)
                             };
                             format!("{k}={state}")
                         })

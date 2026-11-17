@@ -1,9 +1,10 @@
 //! HTTP/1 and crypto/tls state relationships read from typed Go memory, never string proximity.
 use super::*;
+use crate::go_rt::GoGoroutineFrameSummary;
 use rrudrok_core::tls_crypto::{
     cipher_suite_name, tls_version_label, TlsAeadMode, TlsHalfConnState,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy)]
 struct Cursor {
@@ -28,6 +29,19 @@ fn resolve(core: &ElfCore, cat: &TypeCatalog, mut c: Cursor) -> Option<Cursor> {
                 } else if cat.types.contains_key(&tab) {
                     // Empty interface (`any` / eface) stores *abi.Type directly in word 0.
                     tab
+                } else if let (Some(inter), Some(conc)) =
+                    (core.read_u64(tab), core.read_u64(tab.saturating_add(8)))
+                {
+                    if cat
+                        .types
+                        .get(&inter)
+                        .is_some_and(|it| it.kind == KIND_INTERFACE)
+                        && cat.types.contains_key(&conc)
+                    {
+                        conc
+                    } else {
+                        return None;
+                    }
                 } else {
                     return None;
                 };
@@ -405,7 +419,7 @@ struct ConnDetails {
 
 fn extract_conn_details(core: &ElfCore, cat: &TypeCatalog, mut cur: Cursor) -> Option<ConnDetails> {
     let mut tls: Option<Value> = None;
-    for _ in 0..4 {
+    for _ in 0..8 {
         let resolved = resolve(core, cat, cur)?;
         let ty = cat.types.get(&resolved.typ)?;
         let tname = ty.name.as_str();
@@ -453,6 +467,14 @@ fn extract_conn_details(core: &ElfCore, cat: &TypeCatalog, mut cur: Cursor) -> O
         } else if is_net_conn {
             path(core, cat, resolved, &["conn", "fd"]).and_then(|c| resolve(core, cat, c))
         } else {
+            // Unwrap wrapper structs (e.g. gRPC/containerd net.Conn wrappers) up to the depth limit.
+            if let Some(inner) = ["conn", "Conn", "rwc", "netConn"]
+                .into_iter()
+                .find_map(|fname| field(core, cat, resolved, fname))
+            {
+                cur = inner;
+                continue;
+            }
             return tls.map(|t| ConnDetails {
                 conn_kind: tname.to_string(),
                 fd: None,
@@ -584,6 +606,26 @@ pub(super) fn recover_all(
     stacks: &[(u64, u64, u64, u64)],
     extra_tls_addrs: &[u64],
 ) -> HttpAndCriRecovery {
+    recover_all_with_live_heap(
+        core,
+        cat,
+        objects,
+        stacks,
+        &[],
+        &LiveHeapIndex::empty(),
+        extra_tls_addrs,
+    )
+}
+
+pub(super) fn recover_all_with_live_heap(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    objects: &[GoDecodedObject],
+    stacks: &[(u64, u64, u64, u64)],
+    goroutines: &[GoGoroutineStackInfo],
+    live_index: &LiveHeapIndex,
+    extra_tls_addrs: &[u64],
+) -> HttpAndCriRecovery {
     let (requests, server_req_addrs, server_conn_fds, mut all_tls_addrs) =
         recover_server_requests(core, cat, objects, stacks);
     let (clients, client_tls_addrs) = recover_http_clients(
@@ -604,7 +646,8 @@ pub(super) fn recover_all(
     }
     all_tls_addrs.extend(extra_tls_addrs.iter().copied());
     let tls_sessions = recover_tls_sessions(core, cat, stacks, &all_tls_addrs);
-    let cri_objects = recover_cri_objects(core, cat, objects, stacks);
+    let cri_objects =
+        recover_cri_objects_with_goroutines(core, cat, objects, stacks, goroutines, live_index);
     HttpAndCriRecovery {
         requests,
         clients,
@@ -1082,14 +1125,779 @@ fn recover_tls_sessions(
     out
 }
 
-fn recover_cri_objects(
+fn is_cri_server_execsync_frame(fn_name: &str) -> bool {
+    if fn_name.contains("remoteRuntimeService")
+        || fn_name.contains("kuberuntime")
+        || fn_name.contains("crictl")
+        || fn_name.contains("Client")
+        || fn_name.contains("Invoker")
+    {
+        return false;
+    }
+    fn_name.contains("_RuntimeService_ExecSync_Handler")
+        || (fn_name.contains("criGRPCServer") && fn_name.contains(".ExecSync"))
+        || (fn_name.contains("criGRPCServerWithTCP") && fn_name.contains(".ExecSync"))
+        || (fn_name.contains("instrumentedService") && fn_name.contains(".ExecSync"))
+        || (fn_name.contains("criService")
+            && (fn_name.contains(".ExecSync")
+                || fn_name.contains(".execInContainer")
+                || fn_name.contains(".execInternal")))
+        || fn_name.contains("drainExecSyncIO")
+}
+
+fn is_cri_client_execsync_frame(fn_name: &str) -> bool {
+    (fn_name.contains("remoteRuntimeService")
+        || fn_name.contains("kuberuntime")
+        || fn_name.contains("crictl"))
+        && fn_name.contains(".ExecSync")
+}
+
+fn is_grpc_server_transport_frame(fn_name: &str) -> bool {
+    fn_name.contains("grpc.(*Server).processUnaryRPC")
+        || fn_name.contains("grpc.(*Server).handleStream")
+        || fn_name.contains("grpc.(*Server).serveStreams")
+        || fn_name.contains("transport.(*http2Server).HandleStreams")
+        || fn_name.contains("transport.(*http2Server).operateHeaders")
+}
+
+fn read_go_string_slice(core: &ElfCore, addr: u64, max_elems: usize) -> Option<Vec<String>> {
+    let ptr = core.read_u64(addr)?;
+    let len = core.read_u64(addr + 8)?;
+    let cap = core.read_u64(addr + 16)?;
+    if len == 0 || len > cap || len > 1024 || ptr == 0 || ptr % 8 != 0 {
+        return None;
+    }
+    let count = (len as usize).min(max_elems);
+    let raw = core.read_virt(ptr, count * 16)?;
+    let mut out = Vec::with_capacity(count);
+    for chunk in raw.chunks_exact(16) {
+        let sptr = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let slen = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        if sptr == 0 || slen == 0 || slen > 8192 {
+            return None;
+        }
+        let sbytes = core.read_virt(sptr, slen as usize)?;
+        let s = std::str::from_utf8(&sbytes).ok()?;
+        if s.chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+        {
+            return None;
+        }
+        out.push(s.to_string());
+    }
+    Some(out)
+}
+
+fn extract_swiss_map_u32_ptr(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    map_cur: Cursor,
+) -> HashMap<u32, u64> {
+    let mut out = HashMap::new();
+    let Some(map_ty) = cat.types.get(&map_cur.typ) else {
+        return out;
+    };
+    if map_ty.kind != KIND_MAP {
+        return out;
+    }
+    let Some(ref layout) = map_ty.map_layout else {
+        return out;
+    };
+    let Some(map_va) = core.read_u64(map_cur.addr) else {
+        return out;
+    };
+    if map_va == 0 {
+        return out;
+    }
+    let Some(used) = core.read_u64(map_va) else {
+        return out;
+    };
+    let Some(dir_ptr) = core.read_u64(map_va + 16) else {
+        return out;
+    };
+    let Some(dir_len) = core.read_u64(map_va + 24) else {
+        return out;
+    };
+    if used == 0 || used > 1_000_000 || dir_ptr == 0 || dir_len > 65_536 {
+        return out;
+    }
+    let mut group_vas = Vec::new();
+    if dir_len == 0 {
+        group_vas.push(dir_ptr);
+    } else if let Some(dir_bytes) = core.read_virt(dir_ptr, (dir_len as usize) * 8) {
+        let mut seen_tables = HashSet::new();
+        for c in dir_bytes.chunks_exact(8) {
+            let table_va = u64::from_le_bytes(c.try_into().unwrap());
+            if table_va == 0 || !seen_tables.insert(table_va) {
+                continue;
+            }
+            let Some(groups_data) = core.read_u64(table_va + 16) else {
+                continue;
+            };
+            let Some(length_mask) = core.read_u64(table_va + 24) else {
+                continue;
+            };
+            if groups_data == 0 || length_mask > 4095 {
+                continue;
+            }
+            for g in 0..(length_mask + 1).min(512) {
+                group_vas.push(groups_data.saturating_add(g * layout.group_size));
+            }
+        }
+    }
+    for gva in group_vas {
+        let Some(ctrl) = core.read_virt(gva, 8) else {
+            continue;
+        };
+        for slot in 0..8u64 {
+            if (ctrl[slot as usize] & 0x80) != 0 {
+                continue;
+            }
+            let (key_va, elem_va) = if layout.is_soa {
+                (
+                    gva.saturating_add(layout.keys_off + slot * layout.key_stride),
+                    gva.saturating_add(layout.elems_off + slot * layout.elem_stride),
+                )
+            } else if layout.slot_size > 0 && 8 + 8 * layout.slot_size <= layout.group_size {
+                let kv = gva.saturating_add(8 + slot * layout.slot_size);
+                (kv, kv.saturating_add(layout.elem_off))
+            } else {
+                continue;
+            };
+            let actual_key_va = if (layout.flags & 4) != 0 {
+                core.read_u64(key_va).unwrap_or(0)
+            } else {
+                key_va
+            };
+            let actual_elem_va = if (layout.flags & 8) != 0 {
+                core.read_u64(elem_va).unwrap_or(0)
+            } else {
+                elem_va
+            };
+            if let (Some(sid), Some(ptr_val)) =
+                (core.read_u32(actual_key_va), core.read_u64(actual_elem_va))
+            {
+                if ptr_val >= 0x1_0000 && ptr_val % 8 == 0 {
+                    out.insert(sid, ptr_val);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_valid_container_id_str(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+fn validate_untagged_execsync_request(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    rty: &AbiTypeInfo,
+    addr: u64,
+) -> Option<(String, Vec<String>, Option<i64>)> {
+    let (cid, cmd, timeout_sec) = decode_execsync_request_at(core, cat, rty, addr)?;
+    if cid.len() < 12 {
+        return None;
+    }
+    if let Some(sc_f) = rty.fields.iter().find(|f| f.name == "sizeCache") {
+        let sc = core.read_u32(addr.saturating_add(sc_f.offset))? as i32;
+        if !(0..=1_048_576).contains(&sc) {
+            return None;
+        }
+    }
+    if let Some(uf_f) = rty
+        .fields
+        .iter()
+        .find(|f| matches!(f.name.as_str(), "unknownFields" | "XXX_unrecognized"))
+    {
+        let ubase = addr.saturating_add(uf_f.offset);
+        let ptr = core.read_u64(ubase)?;
+        let len = core.read_u64(ubase + 8)?;
+        let cap = core.read_u64(ubase + 16)?;
+        if len > cap || cap > 4096 {
+            return None;
+        }
+        if len > 0 && (ptr == 0 || core.find_mapping(ptr).is_none()) {
+            return None;
+        }
+    }
+    Some((cid, cmd, timeout_sec))
+}
+
+fn decode_execsync_request_at(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    req_ty: &AbiTypeInfo,
+    addr: u64,
+) -> Option<(String, Vec<String>, Option<i64>)> {
+    let cid_f = req_ty.fields.iter().find(|f| f.name == "ContainerId")?;
+    let cmd_f = req_ty.fields.iter().find(|f| f.name == "Cmd")?;
+    if cat.types.get(&cid_f.typ)?.kind != KIND_STRING
+        || cat.types.get(&cmd_f.typ)?.kind != KIND_SLICE
+    {
+        return None;
+    }
+    let cid = read_go_string(core, addr.saturating_add(cid_f.offset))?;
+    if !is_valid_container_id_str(&cid) {
+        return None;
+    }
+    let cmd = read_go_string_slice(core, addr.saturating_add(cmd_f.offset), 64)?;
+    if cmd.is_empty() {
+        return None;
+    }
+    let timeout_sec = req_ty
+        .fields
+        .iter()
+        .find(|f| f.name == "Timeout")
+        .and_then(|f| core.read_u64(addr.saturating_add(f.offset)))
+        .map(|v| v as i64);
+    if let Some(ts) = timeout_sec {
+        if !(0..=365 * 86400).contains(&ts) {
+            return None;
+        }
+    }
+    Some((cid, cmd, timeout_sec))
+}
+
+fn decode_exec_options_at(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    opt_ty: &AbiTypeInfo,
+    addr: u64,
+) -> Option<(String, Vec<String>)> {
+    let cid_f = opt_ty
+        .fields
+        .iter()
+        .find(|f| matches!(f.name.as_str(), "id" | "containerID" | "ContainerId"))?;
+    let cmd_f = opt_ty
+        .fields
+        .iter()
+        .find(|f| matches!(f.name.as_str(), "cmd" | "Cmd"))?;
+    if cat.types.get(&cid_f.typ)?.kind != KIND_STRING
+        || cat.types.get(&cmd_f.typ)?.kind != KIND_SLICE
+    {
+        return None;
+    }
+    let cid = read_go_string(core, addr.saturating_add(cid_f.offset))?;
+    if !is_valid_container_id_str(&cid) {
+        return None;
+    }
+    let cmd = read_go_string_slice(core, addr.saturating_add(cmd_f.offset), 64)?;
+    if cmd.is_empty() {
+        return None;
+    }
+    Some((cid, cmd))
+}
+
+#[derive(Clone)]
+struct Http2ServerInfo {
+    addr: u64,
+    fd: Option<u64>,
+    local_endpoint: Option<String>,
+    remote_endpoint: Option<String>,
+    active_streams: HashMap<u32, u64>,
+}
+
+fn inspect_http2_server_at(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    http2_ty: &AbiTypeInfo,
+    addr: u64,
+) -> Option<Http2ServerInfo> {
+    let cur = Cursor {
+        addr,
+        typ: http2_ty.addr,
+    };
+    let conn_cur = field(core, cat, cur, "conn")?;
+    let details = extract_conn_details(core, cat, conn_cur)?;
+    let active_streams = field(core, cat, cur, "activeStreams")
+        .map(|as_cur| extract_swiss_map_u32_ptr(core, cat, as_cur))
+        .unwrap_or_default();
+    Some(Http2ServerInfo {
+        addr,
+        fd: details.fd,
+        local_endpoint: details.local_endpoint,
+        remote_endpoint: details.remote_endpoint,
+        active_streams,
+    })
+}
+
+fn decode_server_stream_at(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    stream_ty: &AbiTypeInfo,
+    addr: u64,
+) -> Option<(u32, String, Option<u64>)> {
+    let cur = Cursor {
+        addr,
+        typ: stream_ty.addr,
+    };
+    let emb = field(core, cat, cur, "Stream");
+    let id_cur = ["id", "ID"].into_iter().find_map(|fname| {
+        field(core, cat, cur, fname).or_else(|| emb.and_then(|ec| field(core, cat, ec, fname)))
+    })?;
+    let id = core.read_u32(id_cur.addr)?;
+    if id == 0 {
+        return None;
+    }
+    let method = string(core, cat, cur, "method")
+        .or_else(|| emb.and_then(|ec| string(core, cat, ec, "method")))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    if !method.is_empty() && !method.starts_with('/') {
+        return None;
+    }
+    let st_va = ["st", "t"]
+        .into_iter()
+        .find_map(|fname| {
+            field(core, cat, cur, fname).or_else(|| emb.and_then(|ec| field(core, cat, ec, fname)))
+        })
+        .and_then(|f_cur| {
+            resolve(core, cat, f_cur).map(|r| r.addr).or_else(|| {
+                cat.types
+                    .get(&f_cur.typ)
+                    .is_some_and(|ft| ft.kind == KIND_PTR)
+                    .then(|| core.read_u64(f_cur.addr))
+                    .flatten()
+            })
+        })
+        .filter(|&v| v >= 0x1_0000 && v % 8 == 0);
+    Some((id, method, st_va))
+}
+
+fn recover_cri_objects_with_goroutines(
     core: &ElfCore,
     cat: &TypeCatalog,
     objects: &[GoDecodedObject],
     stacks: &[(u64, u64, u64, u64)],
+    goroutines: &[GoGoroutineStackInfo],
+    live_index: &LiveHeapIndex,
 ) -> Vec<Value> {
+    let types_base = cat.secs.types;
+    let types_hi = cat
+        .secs
+        .etypes
+        .max(cat.secs.types.saturating_add(cat.secs.typedesclen));
+
+    let req_types: Vec<&AbiTypeInfo> = cat
+        .types
+        .values()
+        .filter(|t| t.kind == KIND_STRUCT && t.name.rsplit('.').next() == Some("ExecSyncRequest"))
+        .collect();
+    let exec_opt_types: Vec<&AbiTypeInfo> = cat
+        .types
+        .values()
+        .filter(|t| t.kind == KIND_STRUCT && t.name.rsplit('.').next() == Some("execOptions"))
+        .collect();
+    let mut stream_types: Vec<&AbiTypeInfo> = cat
+        .types
+        .values()
+        .filter(|t| {
+            t.kind == KIND_STRUCT
+                && (t.name.ends_with("transport.ServerStream")
+                    || t.name.ends_with("transport.Stream")
+                    || t.name == "ServerStream")
+        })
+        .collect();
+    stream_types.sort_by_key(|t| !t.name.ends_with("ServerStream"));
+    let http2_types: Vec<&AbiTypeInfo> = cat
+        .types
+        .values()
+        .filter(|t| {
+            t.kind == KIND_STRUCT
+                && (t.name.ends_with("transport.http2Server") || t.name == "http2Server")
+        })
+        .collect();
+
+    // 1. Pre-index live gRPC http2Server objects (from heap objects and GC-live goroutine pointers)
+    let mut http2_servers: HashMap<u64, Http2ServerInfo> = HashMap::new();
+    let mut http2_cand_addrs: BTreeSet<u64> = objects
+        .iter()
+        .filter(|o| o.type_name.ends_with("http2Server"))
+        .map(|o| o.address)
+        .collect();
+    for g in goroutines {
+        for fr in &g.frames {
+            for &(_, ptr_val) in fr.gc_live_ptrs.iter().chain(fr.gc_closure_ptrs.iter()) {
+                http2_cand_addrs.insert(ptr_val);
+            }
+        }
+    }
+    for addr in http2_cand_addrs {
+        let heap_ok = live_index.is_empty()
+            || live_index
+                .lookup(core, cat, addr, types_base, types_hi)
+                .is_some();
+        if !heap_ok {
+            continue;
+        }
+        for &hty in &http2_types {
+            if let Some(info) = inspect_http2_server_at(core, cat, hty, addr) {
+                http2_servers.insert(addr, info);
+                break;
+            }
+        }
+    }
+
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen_addrs = HashSet::new();
+    let mut active_goid_reqs: HashSet<u64> = HashSet::new();
+
+    // 2. Recover in-flight CRI ExecSync calls bound via GC-verified stackmaps & mspan liveness
+    for g in goroutines {
+        if (g.atomicstatus & !4096) == 6 {
+            continue; // skip _Gdead goroutines
+        }
+        let server_frames: Vec<&GoGoroutineFrameSummary> = g
+            .frames
+            .iter()
+            .filter(|fr| {
+                fr.func_name
+                    .as_deref()
+                    .is_some_and(is_cri_server_execsync_frame)
+            })
+            .collect();
+        let client_frames: Vec<&GoGoroutineFrameSummary> = g
+            .frames
+            .iter()
+            .filter(|fr| {
+                fr.func_name
+                    .as_deref()
+                    .is_some_and(is_cri_client_execsync_frame)
+            })
+            .collect();
+        let is_server_g = !server_frames.is_empty();
+        let is_client_g = !is_server_g && !client_frames.is_empty();
+        if !is_server_g && !is_client_g {
+            continue;
+        }
+
+        struct StackCand {
+            frame_name: String,
+            slot_va: u64,
+            ptr_val: u64,
+            span_va: Option<u64>,
+            mspan_slot_va: Option<u64>,
+            payload_cap: Option<u64>,
+        }
+        let mut cands: Vec<StackCand> = Vec::new();
+        for fr in &g.frames {
+            let fname = fr.func_name.as_deref().unwrap_or("");
+            if !is_cri_server_execsync_frame(fname)
+                && !is_cri_client_execsync_frame(fname)
+                && !is_grpc_server_transport_frame(fname)
+            {
+                continue;
+            }
+            for &(slot_va, ptr_val) in fr.gc_live_ptrs.iter().chain(fr.gc_closure_ptrs.iter()) {
+                let hit = live_index.lookup(core, cat, ptr_val, types_base, types_hi);
+                if !live_index.is_empty() && hit.is_none() {
+                    continue;
+                }
+                cands.push(StackCand {
+                    frame_name: fname.to_string(),
+                    slot_va,
+                    ptr_val,
+                    span_va: hit.as_ref().map(|h| h.span_va),
+                    mspan_slot_va: hit.as_ref().map(|h| h.slot_addr),
+                    payload_cap: hit.as_ref().map(|h| h.payload_cap),
+                });
+            }
+        }
+
+        // 2a. Find GC-live ExecSyncRequest
+        #[derive(Clone)]
+        struct MatchedReq {
+            addr: u64,
+            container_id: String,
+            cmd: Vec<String>,
+            timeout_sec: Option<i64>,
+            handler_frame: String,
+            stack_slot_va: u64,
+            span_va: Option<u64>,
+            mspan_slot_va: Option<u64>,
+            liveness: &'static str,
+        }
+        let mut matched_reqs: BTreeMap<u64, MatchedReq> = BTreeMap::new();
+        for c in &cands {
+            if !is_cri_server_execsync_frame(&c.frame_name)
+                && !is_cri_client_execsync_frame(&c.frame_name)
+            {
+                continue;
+            }
+            for &rty in &req_types {
+                if c.payload_cap
+                    .is_some_and(|cap| rty.size > 0 && cap < rty.size)
+                {
+                    continue;
+                }
+                if let Some((cid, cmd, timeout_sec)) =
+                    decode_execsync_request_at(core, cat, rty, c.ptr_val)
+                {
+                    matched_reqs.entry(c.ptr_val).or_insert(MatchedReq {
+                        addr: c.ptr_val,
+                        container_id: cid,
+                        cmd,
+                        timeout_sec,
+                        handler_frame: c.frame_name.clone(),
+                        stack_slot_va: c.slot_va,
+                        span_va: c.span_va,
+                        mspan_slot_va: c.mspan_slot_va,
+                        liveness: "gc_stackmap_and_mspan_verified",
+                    });
+                    break;
+                }
+            }
+        }
+        if matched_reqs.is_empty() {
+            for c in &cands {
+                if !is_cri_server_execsync_frame(&c.frame_name) {
+                    continue;
+                }
+                for &oty in &exec_opt_types {
+                    if c.payload_cap
+                        .is_some_and(|cap| oty.size > 0 && cap < oty.size)
+                    {
+                        continue;
+                    }
+                    if let Some((cid, cmd)) = decode_exec_options_at(core, cat, oty, c.ptr_val) {
+                        matched_reqs.entry(c.ptr_val).or_insert(MatchedReq {
+                            addr: c.ptr_val,
+                            container_id: cid,
+                            cmd,
+                            timeout_sec: None,
+                            handler_frame: c.frame_name.clone(),
+                            stack_slot_va: c.slot_va,
+                            span_va: c.span_va,
+                            mspan_slot_va: c.mspan_slot_va,
+                            liveness: "request_reclaimed_exec_options_only",
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2b. Verify gRPC ServerStream -> http2Server.activeStreams -> server_fd
+        let mut matched_streams: BTreeMap<u64, (u32, String, Option<u64>)> = BTreeMap::new();
+        let mut matched_http2: BTreeSet<u64> = BTreeSet::new();
+        for c in &cands {
+            if let Some(hs) = http2_servers.get(&c.ptr_val) {
+                matched_http2.insert(hs.addr);
+            }
+            for &sty in &stream_types {
+                if c.payload_cap
+                    .is_some_and(|cap| sty.size > 0 && cap < sty.size)
+                {
+                    continue;
+                }
+                if let Some((sid, smethod, st_va)) =
+                    decode_server_stream_at(core, cat, sty, c.ptr_val)
+                {
+                    matched_streams.insert(c.ptr_val, (sid, smethod, st_va));
+                    break;
+                }
+            }
+        }
+
+        type VerifiedTransportRow = (u64, u32, String, u64, u64, Option<String>, Option<String>);
+        let mut verified_transports: Vec<VerifiedTransportRow> = Vec::new();
+        for (&stream_va, (sid, smethod, st_va)) in &matched_streams {
+            if let Some(h2_va) = st_va {
+                if !http2_servers.contains_key(h2_va) {
+                    let heap_ok = live_index.is_empty()
+                        || live_index
+                            .lookup(core, cat, *h2_va, types_base, types_hi)
+                            .is_some();
+                    if heap_ok {
+                        for &hty in &http2_types {
+                            if let Some(info) = inspect_http2_server_at(core, cat, hty, *h2_va) {
+                                http2_servers.insert(*h2_va, info);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(h2) = http2_servers.get(h2_va) {
+                    let active_ok = h2.active_streams.get(sid) == Some(&stream_va);
+                    if active_ok {
+                        if let Some(fd) = h2.fd {
+                            verified_transports.push((
+                                stream_va,
+                                *sid,
+                                smethod.clone(),
+                                h2.addr,
+                                fd,
+                                h2.local_endpoint.clone(),
+                                h2.remote_endpoint.clone(),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                for h2a in &matched_http2 {
+                    if let Some(h2) = http2_servers.get(h2a) {
+                        if h2.active_streams.get(sid) == Some(&stream_va) {
+                            if let Some(fd) = h2.fd {
+                                verified_transports.push((
+                                    stream_va,
+                                    *sid,
+                                    smethod.clone(),
+                                    h2.addr,
+                                    fd,
+                                    h2.local_endpoint.clone(),
+                                    h2.remote_endpoint.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback when st_va resolves cleanly to an active http2Server even if frame held only stream_va
+        if verified_transports.is_empty() && !matched_streams.is_empty() {
+            for (&stream_va, (sid, smethod, _)) in &matched_streams {
+                for h2 in http2_servers.values() {
+                    if h2.active_streams.get(sid) == Some(&stream_va) {
+                        if let Some(fd) = h2.fd {
+                            verified_transports.push((
+                                stream_va,
+                                *sid,
+                                smethod.clone(),
+                                h2.addr,
+                                fd,
+                                h2.local_endpoint.clone(),
+                                h2.remote_endpoint.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let distinct_fds: BTreeSet<u64> = verified_transports.iter().map(|t| t.4).collect();
+        let unique_transport = if verified_transports.len() == 1 || distinct_fds.len() == 1 {
+            verified_transports.first().cloned()
+        } else {
+            None
+        };
+
+        let record_role = if is_server_g {
+            "active_server_execsync"
+        } else {
+            "active_client_execsync"
+        };
+        let top_handler = server_frames
+            .first()
+            .or_else(|| client_frames.first())
+            .and_then(|f| f.func_name.as_deref())
+            .unwrap_or("ExecSync");
+
+        if matched_reqs.len() == 1 {
+            let req = matched_reqs.into_values().next().unwrap();
+            seen_addrs.insert(req.addr);
+            active_goid_reqs.insert(g.goid);
+            let (
+                stream_va,
+                stream_id,
+                stream_method,
+                h2_va,
+                server_fd,
+                local_ep,
+                remote_ep,
+                active_ok,
+            ) = if let Some((sva, sid, sm, h2a, fd, lep, rep)) = unique_transport {
+                (
+                    Some(format!("{sva:#x}")),
+                    Some(sid),
+                    (!sm.is_empty()).then_some(sm),
+                    Some(format!("{h2a:#x}")),
+                    Some(fd),
+                    lep,
+                    rep,
+                    true,
+                )
+            } else {
+                (None, None, None, None, None, None, None, false)
+            };
+            out.push(json!({
+                "address": format!("{:#x}", req.addr),
+                "holder": format!("goroutine:{}:{}", g.goid, req.handler_frame),
+                "type_name": if req.liveness == "request_reclaimed_exec_options_only" {
+                    "execOptions"
+                } else {
+                    "v1.ExecSyncRequest"
+                },
+                "cri_method_kind": "ExecSyncRequest",
+                "record_role": record_role,
+                "verdict_tier_runtime": if is_server_g { 2 } else { 1 },
+                "request_liveness": req.liveness,
+                "goroutine_address": format!("{:#x}", g.g_addr),
+                "goroutine_status": g.state_name,
+                "goroutine_waitreason": g.waitreason,
+                "handler_frame": req.handler_frame,
+                "stack_slot_address": format!("{:#x}", req.stack_slot_va),
+                "mspan_address": req.span_va.map(|v| format!("{v:#x}")),
+                "mspan_slot_address": req.mspan_slot_va.map(|v| format!("{v:#x}")),
+                "grpc_stream_address": stream_va,
+                "grpc_stream_id": stream_id,
+                "grpc_method": stream_method,
+                "http2_server_address": h2_va,
+                "active_streams_verified": active_ok,
+                "server_fd": server_fd,
+                "local_endpoint": local_ep,
+                "remote_endpoint": remote_ep,
+                "container_id": req.container_id,
+                "pod_sandbox_id": Value::Null,
+                "pod_uid": Value::Null,
+                "pod_name": Value::Null,
+                "pod_namespace": Value::Null,
+                "container_name": Value::Null,
+                "image": Value::Null,
+                "cmd": req.cmd,
+                "timeout_sec": req.timeout_sec,
+                "exit_code": Value::Null,
+                "exit_code_basis": Value::Null,
+                "stdout_preview": Value::Null,
+                "stderr_preview": Value::Null,
+                "goid": g.goid,
+                "basis": "GC stackmap + mspan live ExecSyncRequest + gRPC http2Server.activeStreams",
+                "execution_history": false,
+            }));
+        } else if matched_reqs.len() > 1 {
+            // Multiple live ExecSyncRequests on the same goroutine: record them conservatively without unique server binding
+            for req in matched_reqs.into_values() {
+                seen_addrs.insert(req.addr);
+                out.push(json!({
+                    "address": format!("{:#x}", req.addr),
+                    "holder": format!("goroutine:{}:{}", g.goid, req.handler_frame),
+                    "type_name": "v1.ExecSyncRequest",
+                    "cri_method_kind": "ExecSyncRequest",
+                    "record_role": record_role,
+                    "verdict_tier_runtime": 1,
+                    "request_liveness": "ambiguous_multiple_requests_on_goroutine",
+                    "goroutine_address": format!("{:#x}", g.g_addr),
+                    "goroutine_status": g.state_name,
+                    "handler_frame": req.handler_frame,
+                    "container_id": req.container_id,
+                    "cmd": req.cmd,
+                    "timeout_sec": req.timeout_sec,
+                    "goid": g.goid,
+                    "basis": "multiple candidate requests on goroutine; transport not uniquely bound",
+                    "execution_history": false,
+                }));
+            }
+        } else {
+            // Active server ExecSync goroutine whose original request object could not be proven live via GC stackmap + mspan
+            let _ = top_handler;
+        }
+    }
+
+    // 3. Remaining standalone / unverified Go heap CRI objects (never promote raw stack words)
     for obj in objects {
         let short = obj.type_name.rsplit('.').next().unwrap_or(&obj.type_name);
         let cri_kind = match short {
@@ -1103,14 +1911,19 @@ fn recover_cri_objects(
             | "StartContainerRequest" => short,
             _ => continue,
         };
-        if !seen.insert(obj.address) {
+        if !seen_addrs.insert(obj.address) {
             continue;
         }
         let Some(map_obj) = obj.fields.as_ref().and_then(|v| v.as_object()) else {
             continue;
         };
-        let refs = find_stack_refs(core, stacks, &[obj.address]);
-        let goid = (refs.len() == 1).then(|| refs[0].0);
+        let raw_refs = find_stack_refs(core, stacks, &[obj.address]);
+        let has_raw_stack_ref = !raw_refs.is_empty();
+        let request_liveness = if has_raw_stack_ref {
+            "raw_stack_unverified_not_promoted"
+        } else {
+            "heap_allocated_no_active_handler"
+        };
         let container_id = map_obj
             .get("ContainerId")
             .and_then(|v| v.as_str())
@@ -1186,12 +1999,16 @@ fn recover_cri_objects(
                 }
             }
         }
-        let _ = cat;
+        let _ = active_goid_reqs;
         out.push(json!({
             "address": format!("{:#x}", obj.address),
             "holder": obj.holder,
             "type_name": obj.type_name,
             "cri_method_kind": cri_kind,
+            "record_role": "heap_cri_object",
+            "verdict_tier_runtime": 1,
+            "request_liveness": request_liveness,
+            "raw_stack_ref_goids": raw_refs.iter().map(|r| r.0).collect::<Vec<_>>(),
             "container_id": container_id,
             "pod_sandbox_id": pod_sandbox_id,
             "pod_uid": pod_uid,
@@ -1205,10 +2022,99 @@ fn recover_cri_objects(
             "exit_code_basis": if exit_code.is_some() { Some("go_struct_field") } else { None },
             "stdout_preview": stdout_preview,
             "stderr_preview": stderr_preview,
-            "goid": goid,
-            "basis": "abi.Type CRI runtime.v1 Go struct decode",
+            "goid": if raw_refs.len() == 1 { Some(raw_refs[0].0) } else { None },
+            "basis": "abi.Type CRI runtime.v1 Go struct decode (unlinked to GC-live active handler)",
             "execution_history": false,
         }));
+    }
+
+    // 4. Residual untagged ExecSyncRequest fallback in <= 512B heapBitsInSpan spans (Tier 1 only).
+    if !req_types.is_empty() && !live_index.is_empty() {
+        let mut probed_slots = 0usize;
+        'span_scan: for sp in live_index.spans() {
+            if (sp.spanclass & 1) != 0
+                || (sp.spanclass >> 1) == 0
+                || sp.elemsize == 0
+                || sp.elemsize > 512
+                || sp.nelems == 0
+            {
+                continue;
+            }
+            let matching_rty: Vec<&AbiTypeInfo> = req_types
+                .iter()
+                .copied()
+                .filter(|rty| {
+                    rty.size > 0
+                        && sp.elemsize >= rty.size
+                        && sp.elemsize <= rty.size.saturating_add(96)
+                })
+                .collect();
+            if matching_rty.is_empty() {
+                continue;
+            }
+            for slot_idx in 0..sp.nelems as usize {
+                if probed_slots >= 25_000 {
+                    break 'span_scan;
+                }
+                probed_slots += 1;
+                let slot_addr = sp.start.saturating_add((slot_idx as u64) * sp.elemsize);
+                if seen_addrs.contains(&slot_addr) {
+                    continue;
+                }
+                let allocated = slot_idx < sp.freeindex as usize
+                    || sp
+                        .alloc_bitmap
+                        .as_ref()
+                        .and_then(|bm| {
+                            bm.get(slot_idx / 8)
+                                .map(|b| (b & (1u8 << (slot_idx % 8))) != 0)
+                        })
+                        .unwrap_or(false);
+                for &rty in &matching_rty {
+                    if let Some((cid, cmd, timeout_sec)) =
+                        validate_untagged_execsync_request(core, cat, rty, slot_addr)
+                    {
+                        seen_addrs.insert(slot_addr);
+                        let raw_refs = find_stack_refs(core, stacks, &[slot_addr]);
+                        let request_liveness = if !raw_refs.is_empty() {
+                            "raw_stack_unverified_not_promoted"
+                        } else if allocated {
+                            "heap_allocated_no_active_handler"
+                        } else {
+                            "heap_swept_unallocated_residual"
+                        };
+                        out.push(json!({
+                            "address": format!("{slot_addr:#x}"),
+                            "holder": format!("mspan:{:#x}", sp.span_va),
+                            "type_name": rty.name,
+                            "cri_method_kind": "ExecSyncRequest",
+                            "record_role": "heap_cri_object",
+                            "verdict_tier_runtime": 1,
+                            "request_liveness": request_liveness,
+                            "mspan_address": format!("{:#x}", sp.span_va),
+                            "mspan_slot_address": format!("{slot_addr:#x}"),
+                            "container_id": cid,
+                            "pod_sandbox_id": Value::Null,
+                            "pod_uid": Value::Null,
+                            "pod_name": Value::Null,
+                            "pod_namespace": Value::Null,
+                            "container_name": Value::Null,
+                            "image": Value::Null,
+                            "cmd": cmd,
+                            "timeout_sec": timeout_sec,
+                            "exit_code": Value::Null,
+                            "exit_code_basis": Value::Null,
+                            "stdout_preview": Value::Null,
+                            "stderr_preview": Value::Null,
+                            "goid": if raw_refs.len() == 1 { Some(raw_refs[0].0) } else { None },
+                            "basis": "heapBitsInSpan <=512B residual ExecSyncRequest decode (unlinked to GC-live active handler)",
+                            "execution_history": false,
+                        }));
+                        break;
+                    }
+                }
+            }
+        }
     }
     out
 }

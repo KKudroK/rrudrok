@@ -509,13 +509,12 @@ fn scan_go_buildinfo(
     let mut reasons = Vec::new();
 
     for m in main_ranges {
-        let span = (m.end - m.start).min(16 << 20);
-        let Some(data) = core.read_virt(m.start, span as usize) else {
-            continue;
-        };
-        let (h, r) = scan_go_buildinfo_bytes(m.start, &data);
-        hits.extend(h);
-        reasons.extend(r);
+        let end = m.end.min(m.start.saturating_add(384 << 20));
+        for (piece_va, data) in core.pieces(m.start, end) {
+            let (h, r) = scan_go_buildinfo_bytes(piece_va, data);
+            hits.extend(h);
+            reasons.extend(r);
+        }
     }
     (hits, reasons)
 }
@@ -556,10 +555,28 @@ fn evaluate_go_routing(hit: &GoBuildInfoHit) -> (String, Vec<String>) {
             )],
         );
     }
+    if let Some(buildmode) = hit.settings.get("-buildmode") {
+        if !matches!(buildmode.as_str(), "exe" | "pie") {
+            return (
+                "unsupported".to_string(),
+                vec![format!(
+                    "BuildInfo setting -buildmode={buildmode} outside supported policy (exe, pie)"
+                )],
+            );
+        }
+    }
+    if let Some(cgo) = hit.settings.get("CGO_ENABLED") {
+        if !matches!(cgo.as_str(), "0" | "1") {
+            return (
+                "unsupported".to_string(),
+                vec![format!(
+                    "BuildInfo setting CGO_ENABLED={cgo} outside supported policy (0, 1)"
+                )],
+            );
+        }
+    }
     let required = [
-        ("-buildmode", "exe"),
         ("-compiler", "gc"),
-        ("CGO_ENABLED", "0"),
         ("GOOS", "linux"),
         ("GOARCH", "amd64"),
         ("GOAMD64", "v1"),

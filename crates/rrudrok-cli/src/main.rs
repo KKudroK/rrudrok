@@ -120,7 +120,7 @@ struct AnalyzeCmd {
 
     #[arg(
         long = "daemon-core",
-        help = "Explicit containerd/shim ELF core dump path(s) for dead-pod metadata carving (repeatable)"
+        help = "Host containerd/shim/kubelet ELF core dump path(s) for structured Go runtime analysis and dead-pod carving (repeatable)"
     )]
     daemon_cores: Vec<PathBuf>,
 

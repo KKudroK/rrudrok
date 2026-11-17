@@ -259,7 +259,7 @@ fn analyze_single_node_inner(
         }
     }
     // Run PodDump ELF Core runtime analyses in parallel using rayon
-    let runtime_results: Vec<rrudrok_runtime::TargetAnalysisResult> = pod_targets
+    let mut runtime_results: Vec<rrudrok_runtime::TargetAnalysisResult> = pod_targets
         .par_iter()
         .map(|target| {
             let mut target_progress = progress.for_target(target);
@@ -274,6 +274,12 @@ fn analyze_single_node_inner(
             rrudrok_runtime::analyze_target_with_progress(target, &target_progress)
         })
         .collect();
+
+    // Host daemon Go runtime analysis: explicit --daemon-core files + resident LiME daemon VMAs
+    let daemon_stage = progress.start("runtime", "host daemon Go runtime extraction");
+    let daemon_runtime_results = analyze_host_daemons(spec, &case, &kernel_report, &progress);
+    runtime_results.extend(daemon_runtime_results);
+    daemon_stage.finish("complete");
 
     let finished_at = Utc::now().to_rfc3339();
     let wp = WriteParams {
@@ -2162,4 +2168,347 @@ fn merge_and_correlate_node_dirs(
         no_cross_link_nodes,
         nodes: node_summaries,
     })
+}
+
+fn is_host_cri_daemon_proc(kp: &rrudrok_kernel::processes::ProcessRecord) -> bool {
+    if kp.pod_uid.is_some() {
+        return false;
+    }
+    let comm_base = kp
+        .comm
+        .rsplit('/')
+        .next()
+        .unwrap_or(&kp.comm)
+        .to_ascii_lowercase();
+    let exe_base = kp
+        .exe_path
+        .as_deref()
+        .and_then(|p| p.rsplit('/').next())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if comm_base.contains("shim") || exe_base.contains("shim") {
+        return false;
+    }
+    let is_name = |n: &str| {
+        matches!(
+            n,
+            "containerd"
+                | "k3s"
+                | "k3s-server"
+                | "k3s-agent"
+                | "kubelet"
+                | "crio"
+                | "cri-o"
+                | "dockerd"
+        )
+    };
+    is_name(&comm_base) || (!exe_base.is_empty() && is_name(&exe_base))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_daemon_provenance_item(
+    target_id: &str,
+    input_id: &str,
+    memory_source: &str,
+    core_path: &Path,
+    kp: Option<&rrudrok_kernel::processes::ProcessRecord>,
+    pid_fallback: i64,
+    comm_fallback: &str,
+    case: &DumpCase,
+    vma_avail: &rrudrok_core::elf_core::VmaAvailabilitySummary,
+) -> rrudrok_runtime::EvidenceRecordItem {
+    let payload = json!({
+        "target_role": "host_daemon",
+        "memory_source": memory_source,
+        "core_path": core_path.to_string_lossy(),
+        "input_id": input_id,
+        "process_identity": {
+            "process_key": kp.map(|p| p.process_key.as_str()),
+            "host_pid": kp.map(|p| p.host_pid).unwrap_or(pid_fallback),
+            "ppid": kp.map(|p| p.ppid),
+            "comm": kp.map(|p| p.comm.as_str()).unwrap_or(comm_fallback),
+            "exe_path": kp.and_then(|p| p.exe_path.as_deref()),
+            "argv": kp.map(|p| &p.argv),
+            "starttime_ticks": kp.map(|p| p.starttime_ticks),
+            "task_address": kp.map(|p| p.task_address.as_str()),
+            "cgroup_path": kp.and_then(|p| p.cgroup_path.as_deref()),
+        },
+        "capture_window": {
+            "started_at": case.started_at(),
+            "finished_at": case.finished_at(),
+            "capture_policy": case.capture_policy(),
+        },
+        "vma_availability": vma_avail,
+    });
+    rrudrok_runtime::EvidenceRecordItem {
+        record_id: format!("runtime:core:{target_id}:host_daemon_provenance"),
+        target_id: target_id.to_string(),
+        input_id: input_id.to_string(),
+        kind: "host_daemon_provenance".to_string(),
+        detail_file: None,
+        json_pointer: None,
+        payload,
+    }
+}
+
+fn analyze_host_daemons(
+    spec: &NodeInputSpec,
+    case: &Arc<DumpCase>,
+    kernel_report: &rrudrok_kernel::KernelAnalysisReport,
+    progress: &Reporter,
+) -> Vec<rrudrok_runtime::TargetAnalysisResult> {
+    use rrudrok_core::elf_core::{ElfCore, PodTarget, ResidentThreadSpec, ResidentVmaSpec};
+    use rrudrok_core::paging::PageTable;
+
+    let mut out = Vec::new();
+    let mut covered_pids: HashSet<i64> = HashSet::new();
+
+    // 1. Explicit --daemon-core ELF core dumps
+    for (idx, path) in spec.daemon_core_paths.iter().enumerate() {
+        let Ok(core) = ElfCore::open(path) else {
+            continue;
+        };
+        let vma_avail = core.summarize_vma_availability();
+        let elf_pid = core
+            .prpsinfo
+            .as_ref()
+            .map(|p| p.pid as i64)
+            .filter(|&p| p > 0)
+            .or_else(|| {
+                core.prstatus
+                    .first()
+                    .map(|p| p.pid as i64)
+                    .filter(|&p| p > 0)
+            });
+        let elf_comm = core
+            .prpsinfo
+            .as_ref()
+            .map(|p| p.fname.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                core.main_image_path()
+                    .and_then(|p| p.rsplit('/').next())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "daemon".to_string());
+
+        let matched_proc = elf_pid
+            .and_then(|pid| {
+                kernel_report
+                    .processes
+                    .iter()
+                    .find(|kp| kp.pod_uid.is_none() && kp.host_pid == pid)
+            })
+            .or_else(|| {
+                let cands: Vec<_> = kernel_report
+                    .processes
+                    .iter()
+                    .filter(|kp| {
+                        is_host_cri_daemon_proc(kp) && kp.comm.eq_ignore_ascii_case(&elf_comm)
+                    })
+                    .collect();
+                (cands.len() == 1).then_some(cands[0])
+            });
+
+        let pid = matched_proc.map(|p| p.host_pid).or(elf_pid).unwrap_or(0);
+        let comm = matched_proc.map(|p| p.comm.clone()).unwrap_or(elf_comm);
+        if pid > 0 {
+            covered_pids.insert(pid);
+        }
+        let target_id = if pid > 0 {
+            format!("daemon:{comm}:{pid}")
+        } else {
+            format!("daemon:core:{idx}")
+        };
+        let target = PodTarget {
+            target_id: target_id.clone(),
+            host_pid: pid,
+            starttime_ticks: matched_proc.map(|p| p.starttime_ticks).unwrap_or(0),
+            pod_uid: None,
+            pod_name: None,
+            pod_namespace: None,
+            container_id: None,
+            container_name: None,
+            cgroup: matched_proc.and_then(|p| p.cgroup_path.clone()),
+            executable: matched_proc
+                .and_then(|p| p.exe_path.clone())
+                .or_else(|| core.main_image_path().map(str::to_string)),
+            args: matched_proc.map(|p| p.argv.clone()).unwrap_or_default(),
+            capture_status: "daemon_core".to_string(),
+            core_sha256: None,
+            begin_ns: None,
+            end_ns: None,
+            core_path: path.clone(),
+            manifest_path: PathBuf::new(),
+            manifest_mappings: Vec::new(),
+        };
+        let mut res = rrudrok_runtime::analyze_elf_core_with_target(&target, &core, progress);
+        let input_id = format!("core:{target_id}");
+        res.records.push(build_daemon_provenance_item(
+            &target_id,
+            &input_id,
+            "daemon_core",
+            path,
+            matched_proc,
+            pid,
+            &comm,
+            case,
+            &vma_avail,
+        ));
+        out.push(res);
+    }
+
+    // 2. Opportunistic resident host CRI daemon VMAs from KernelDump / raw LiME
+    for kp in &kernel_report.processes {
+        if !is_host_cri_daemon_proc(kp) || covered_pids.contains(&kp.host_pid) {
+            continue;
+        }
+        let Some(pgd_phys) = kp.mm_pgd_phys else {
+            continue;
+        };
+        let vmas: Vec<ResidentVmaSpec> = kernel_report
+            .vmas
+            .iter()
+            .filter(|v| v.process_key == kp.process_key && v.vm_end > v.vm_start)
+            .map(|v| {
+                let mut flags = 0u32;
+                if v.vm_flags & 0x1 != 0 {
+                    flags |= 4;
+                }
+                if v.vm_flags & 0x2 != 0 {
+                    flags |= 2;
+                }
+                if v.vm_flags & 0x4 != 0 {
+                    flags |= 1;
+                }
+                ResidentVmaSpec {
+                    start: v.vm_start,
+                    end: v.vm_end,
+                    flags,
+                    file_offset: v.vm_pgoff.saturating_mul(4096),
+                    path: v.file_path.clone(),
+                }
+            })
+            .collect();
+        if vmas.is_empty() {
+            continue;
+        }
+        let threads: Vec<ResidentThreadSpec> = kernel_report
+            .threads
+            .iter()
+            .filter(|t| t.process_key == kp.process_key)
+            .filter_map(|t| {
+                let va = u64::from_str_radix(t.task_address.trim_start_matches("0x"), 16).ok()?;
+                let prstatus = kernel_report.kernel.read_task_prstatus(va, t.tid as i32)?;
+                Some(ResidentThreadSpec {
+                    tid: t.tid as i32,
+                    prstatus,
+                })
+            })
+            .collect();
+        let auxv = kernel_report.kernel.read_mm_auxv(kp.mm_address);
+        let pt = PageTable::new(Arc::clone(case), pgd_phys);
+        let virtual_path = PathBuf::from(kp.exe_path.as_deref().unwrap_or(&kp.comm));
+        let Ok((core, vma_avail)) = ElfCore::from_resident_process_memory(
+            virtual_path,
+            &pt,
+            kp.host_pid as i32,
+            kp.ppid as i32,
+            &kp.comm,
+            &kp.argv.join(" "),
+            &vmas,
+            &threads,
+            &auxv,
+        ) else {
+            continue;
+        };
+
+        let target_id = format!("daemon:{}:{}", kp.comm, kp.host_pid);
+        let prov_item = build_daemon_provenance_item(
+            &target_id,
+            "lime:primary",
+            "resident_kernel_lime",
+            &case.image_path,
+            Some(kp),
+            kp.host_pid,
+            &kp.comm,
+            case,
+            &vma_avail,
+        );
+
+        if vma_avail.available_bytes == 0 || vma_avail.heap_rw_available_bytes == 0 {
+            let msg = format!(
+                "Host daemon {} pid={} resident VMA coverage insufficient in {} (available={}B, heap_rw={}B, policy_excluded={}B, unmapped={}B)",
+                kp.comm,
+                kp.host_pid,
+                case.capture_policy(),
+                vma_avail.available_bytes,
+                vma_avail.heap_rw_available_bytes,
+                vma_avail.policy_excluded_bytes,
+                vma_avail.unmapped_bytes,
+            );
+            out.push(rrudrok_runtime::TargetAnalysisResult {
+                target_id: target_id.clone(),
+                engine: "runtime".to_string(),
+                runtime: "go".to_string(),
+                version: None,
+                status: "unavailable_by_capture_policy".to_string(),
+                records: vec![prov_item],
+                observations: Vec::new(),
+                code_units: Vec::new(),
+                code_reps: Vec::new(),
+                blobs: Vec::new(),
+                runtime_objects: Vec::new(),
+                goroutines: Vec::new(),
+                capabilities: Vec::new(),
+                runtime_issues: vec![rrudrok_runtime::RuntimeIssueRecord {
+                    code: "daemon_lime_vma_unavailable".to_string(),
+                    severity: "warning".to_string(),
+                    target_id,
+                    runtime: "go".to_string(),
+                    message: msg,
+                }],
+                core_scan: None,
+            });
+            continue;
+        }
+
+        let target = PodTarget {
+            target_id: target_id.clone(),
+            host_pid: kp.host_pid,
+            starttime_ticks: kp.starttime_ticks,
+            pod_uid: None,
+            pod_name: None,
+            pod_namespace: None,
+            container_id: None,
+            container_name: None,
+            cgroup: kp.cgroup_path.clone(),
+            executable: kp.exe_path.clone(),
+            args: kp.argv.clone(),
+            capture_status: "resident_daemon_lime".to_string(),
+            core_sha256: None,
+            begin_ns: None,
+            end_ns: None,
+            core_path: case.image_path.clone(),
+            manifest_path: PathBuf::new(),
+            manifest_mappings: Vec::new(),
+        };
+        let mut res = rrudrok_runtime::analyze_elf_core_with_target(&target, &core, progress);
+        for rec in &mut res.records {
+            rec.input_id = "lime:primary".to_string();
+        }
+        for cu in &mut res.code_units {
+            cu.input_id = "lime:primary".to_string();
+        }
+        for b in &mut res.blobs {
+            b.input_id = "lime:primary".to_string();
+        }
+        for obj in &mut res.runtime_objects {
+            obj.input_id = "lime:primary".to_string();
+        }
+        res.records.push(prov_item);
+        out.push(res);
+    }
+
+    out
 }

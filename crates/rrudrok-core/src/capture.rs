@@ -82,15 +82,213 @@ pub struct DumpCase {
     pub policy_excluded_bytes: u64,
 }
 
+const LIME_MAGIC_V1: u32 = 0x4c69_4d45;
+const AVML_MAGIC_PREFIX: &[u8; 4] = b"AVML";
+
 impl DumpCase {
+    pub fn is_raw_lime(path: &Path) -> Result<bool> {
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let mut f = File::open(path)?;
+        let file_len = f.metadata()?.len();
+        if file_len < 32 {
+            return Ok(false);
+        }
+        let mut hdr = [0u8; 32];
+        f.read_exact(&mut hdr)?;
+        if &hdr[0..4] == AVML_MAGIC_PREFIX {
+            return Ok(true);
+        }
+        let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        let version = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        if magic != LIME_MAGIC_V1 || (version != 1 && version != 2) {
+            return Ok(false);
+        }
+        if version == 2 {
+            return Ok(true);
+        }
+        let s_addr = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let e_addr = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+        if e_addr < s_addr {
+            return Ok(false);
+        }
+        let Some(len) = (e_addr - s_addr).checked_add(1) else {
+            return Ok(false);
+        };
+        Ok(32u64.checked_add(len).is_some_and(|tot| tot <= file_len))
+    }
+
+    pub fn open_raw_lime_file(path: &Path) -> Result<Self> {
+        let canon = path
+            .canonicalize()
+            .with_context(|| format!("Cannot resolve raw LiME path: {}", path.display()))?;
+        let img_file = File::open(&canon)
+            .with_context(|| format!("Failed to open raw LiME image: {}", canon.display()))?;
+        let image_size = img_file.metadata()?.len();
+        if image_size < 32 {
+            bail!("Empty or truncated LiME image: {}", canon.display());
+        }
+        let map =
+            unsafe { MmapOptions::new().map(&img_file) }.context("Failed to mmap LiME image")?;
+        if map.get(0..4) == Some(AVML_MAGIC_PREFIX) {
+            bail!(
+                "Compressed AVML image is not directly supported; decompress to raw LiME first: {}",
+                canon.display()
+            );
+        }
+
+        let mut ranges = Vec::with_capacity(64);
+        let mut off = 0usize;
+        while off < map.len() {
+            if off + 32 > map.len() {
+                bail!("Truncated LiME header at offset {off:#x}");
+            }
+            let hdr = &map[off..off + 32];
+            let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+            let version = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+            if magic != LIME_MAGIC_V1 {
+                bail!("Invalid LiME magic {magic:#x} at offset {off:#x}");
+            }
+            if version == 2 {
+                bail!(
+                    "Compressed LiME/AVML v2 blocks are not directly supported; decompress to raw LiME v1 first: {}",
+                    canon.display()
+                );
+            }
+            if version != 1 {
+                bail!("Unsupported LiME header version {version} at offset {off:#x}");
+            }
+            let s_addr = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+            let e_addr = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+            if e_addr < s_addr {
+                bail!("Invalid LiME range {s_addr:#x}..={e_addr:#x} at offset {off:#x}");
+            }
+            let len = (e_addr - s_addr)
+                .checked_add(1)
+                .context("LiME range length overflow")?;
+            let end = s_addr.checked_add(len).context("LiME range end overflow")?;
+            let payload_off = (off as u64) + 32;
+            let payload_end = payload_off
+                .checked_add(len)
+                .context("LiME payload offset overflow")?;
+            if payload_end > map.len() as u64 {
+                bail!(
+                    "Truncated LiME payload at {off:#x}: need {len} bytes, file ends at {:#x}",
+                    map.len()
+                );
+            }
+            ranges.push(PhysRange {
+                start: s_addr,
+                end,
+                status: RangeStatus::Selected,
+                payload_offset: Some(payload_off),
+            });
+            off = payload_end as usize;
+        }
+        if ranges.is_empty() {
+            bail!("LiME file contains no ranges: {}", canon.display());
+        }
+        ranges.sort_by_key(|r| r.start);
+        for w in ranges.windows(2) {
+            if w[0].end > w[1].start {
+                bail!(
+                    "Overlapping LiME physical ranges {:#x}..{:#x} and {:#x}..{:#x}",
+                    w[0].start,
+                    w[0].end,
+                    w[1].start,
+                    w[1].end
+                );
+            }
+        }
+
+        let mut ram_ranges: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for r in &ranges {
+            if let Some(last) = ram_ranges.last_mut() {
+                if last.1 == r.start {
+                    last.1 = r.end;
+                    continue;
+                }
+            }
+            ram_ranges.push((r.start, r.end));
+        }
+        let selected_bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+        let node_label = canon
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && *s != "W1")
+            .or_else(|| canon.file_stem().and_then(|s| s.to_str()))
+            .unwrap_or("raw_lime");
+        let artifact_name = canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("memory.lime");
+        let manifest = serde_json::json!({
+            "schema": 2,
+            "tool": "raw_lime",
+            "raw_lime_only": true,
+            "scope": "raw_lime",
+            "status": "raw_lime",
+            "artifact": artifact_name,
+            "ram_ranges": ram_ranges,
+            "source": {
+                "node": node_label,
+                "boot_id": ""
+            }
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest)?;
+        let manifest_sha256 = hex::encode(Sha256::digest(&manifest_bytes));
+        let dir = canon
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        Ok(Self {
+            directory: dir,
+            image_path: canon.clone(),
+            ledger_path: canon,
+            manifest,
+            capture_record: None,
+            manifest_sha256,
+            image_size,
+            ranges,
+            map,
+            ram_ranges,
+            selected_bytes,
+            policy_excluded_bytes: 0,
+        })
+    }
+
     pub fn open(directory: &Path, verify_hashes: bool) -> Result<Self> {
-        let dir = directory
+        let canon = directory
             .canonicalize()
             .with_context(|| format!("Cannot resolve kernel dump dir: {}", directory.display()))?;
-        let dir = if dir.is_file() {
-            dir.parent().context("Invalid dump path")?.to_path_buf()
+        if canon.is_file() {
+            let parent = canon.parent().context("Invalid dump path")?;
+            let manifest_path = parent.join("manifest.json");
+            let ledger_path = parent.join("ranges.jsonl");
+            let use_parent_pkg = if manifest_path.is_file() && ledger_path.is_file() {
+                std::fs::read(&manifest_path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .and_then(|v| {
+                        v.get("artifact")
+                            .and_then(|a| a.as_str())
+                            .map(|art| canon.file_name().and_then(|n| n.to_str()) == Some(art))
+                    })
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if !use_parent_pkg && Self::is_raw_lime(&canon)? {
+                return Self::open_raw_lime_file(&canon);
+            }
+        }
+        let dir = if canon.is_file() {
+            canon.parent().context("Invalid dump path")?.to_path_buf()
         } else {
-            dir
+            canon
         };
         let manifest_path = dir.join("manifest.json");
         let raw_manifest = std::fs::read(&manifest_path)
@@ -245,6 +443,43 @@ impl DumpCase {
             .and_then(|v| v.get("finished_at"))
             .and_then(|v| v.as_str())
             .or_else(|| self.manifest.get("finished_at").and_then(|v| v.as_str()))
+    }
+
+    #[inline]
+    pub fn is_raw_lime_only(&self) -> bool {
+        self.manifest.get("raw_lime_only").and_then(|v| v.as_bool()) == Some(true)
+    }
+
+    pub fn scan_kernel_banner_ascii(&self) -> Option<String> {
+        if let Some(b) = self.kernel_banner() {
+            return Some(b.to_string());
+        }
+        let needle = b"Linux version ";
+        let max_scan = 256usize * 1024 * 1024;
+        let mut scanned = 0usize;
+        for r in &self.ranges {
+            if r.status != RangeStatus::Selected || scanned >= max_scan {
+                continue;
+            }
+            let avail = ((r.end - r.start) as usize).min(max_scan - scanned);
+            let Some(slice) = self.slice_physical(r.start, avail) else {
+                continue;
+            };
+            scanned += avail;
+            for (pos, w) in slice.windows(needle.len()).enumerate() {
+                if w == needle {
+                    let tail = &slice[pos..slice.len().min(pos + 256)];
+                    let nul = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+                    if nul > needle.len() && nul < 256 {
+                        let cand = &tail[..nul];
+                        if cand.iter().all(|&b| matches!(b, b'\n' | 0x20..=0x7e)) {
+                            return Some(String::from_utf8_lossy(cand).into_owned());
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     #[inline]

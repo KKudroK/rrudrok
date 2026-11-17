@@ -146,30 +146,69 @@ fn resolve_from_db(
 
     // 2. Explicit --target-id
     if let Some(ref tid) = args.target_id {
-        if let Ok((ciid, cpath)) = conn.query_row(
-            "SELECT i.input_id, i.file_path
+        if let Ok((ciid, ikind, cpath)) = conn.query_row(
+            "SELECT i.input_id, i.input_kind, i.file_path
              FROM processes p
              JOIN inputs i ON i.input_id = p.core_input_id OR i.input_id LIKE '%:' || p.core_input_id
              WHERE p.target_id = ?1 OR p.target_id LIKE '%:' || ?1 LIMIT 1",
             params![tid],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
         ) {
-            return Ok(("poddump_core".to_string(), PathBuf::from(cpath), Some(ciid), None));
+            if matches!(ikind.as_str(), "poddump_core" | "daemon_core" | "elf_core") {
+                return Ok((ikind, PathBuf::from(cpath), Some(ciid), None));
+            }
+            let pid_opt = conn
+                .query_row(
+                    "SELECT host_pid FROM processes WHERE target_id = ?1 OR target_id LIKE '%:' || ?1 LIMIT 1",
+                    params![tid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()
+                .or(args.pid);
+            let pgd = if let Some(ref p) = args.pgd {
+                Some(parse_u64_addr(p)?)
+            } else if let Some(pid) = pid_opt {
+                lookup_process_pgd(&conn, out_dir, pid).or_else(|| lookup_root_pgd(&conn, out_dir))
+            } else {
+                lookup_root_pgd(&conn, out_dir)
+            };
+            return Ok((ikind, PathBuf::from(cpath), Some(ciid), pgd));
         }
     }
 
     // 3. Explicit --pid
     if let Some(pid) = args.pid {
         if args.space == "virtual" {
-            if let Ok((Some(ciid), Some(cpath))) = conn.query_row(
-                "SELECT i.input_id, i.file_path
+            if let Ok((Some(ciid), Some(ikind), Some(cpath))) = conn.query_row(
+                "SELECT i.input_id, i.input_kind, i.file_path
                  FROM processes p
                  JOIN inputs i ON i.input_id = p.core_input_id OR i.input_id LIKE '%:' || p.core_input_id
                  WHERE p.host_pid = ?1 LIMIT 1",
                 params![pid],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
             ) {
-                return Ok(("poddump_core".to_string(), PathBuf::from(cpath), Some(ciid), None));
+                if matches!(ikind.as_str(), "poddump_core" | "daemon_core" | "elf_core") {
+                    return Ok((ikind, PathBuf::from(cpath), Some(ciid), None));
+                }
+                let pgd = if let Some(ref p) = args.pgd {
+                    Some(parse_u64_addr(p)?)
+                } else {
+                    lookup_process_pgd(&conn, out_dir, pid)
+                        .or_else(|| lookup_root_pgd(&conn, out_dir))
+                };
+                return Ok((ikind, PathBuf::from(cpath), Some(ciid), pgd));
             }
         }
     }
@@ -264,20 +303,28 @@ pub fn execute_read_memory(args: &ReadMemoryArgs) -> Result<ReadMemoryResult> {
             resolve_from_db(args)?
         };
 
-    let bytes = if source_kind == "poddump_core" {
+    let bytes = if matches!(
+        source_kind.as_str(),
+        "poddump_core" | "daemon_core" | "elf_core"
+    ) {
         anyhow::ensure!(
             space == "virtual",
-            "PodDump ELF core reads only support --space virtual"
+            "ELF core reads only support --space virtual"
         );
         read_from_elf_core(&source_path, addr, args.size)?
     } else {
         let dump_dir = if source_path.is_dir() {
             source_path.clone()
-        } else {
+        } else if source_path
+            .parent()
+            .is_some_and(|p| p.join("manifest.json").is_file())
+        {
             source_path
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
                 .to_path_buf()
+        } else {
+            source_path.clone()
         };
         let case = Arc::new(DumpCase::open(&dump_dir, false)?);
         if space == "physical" {

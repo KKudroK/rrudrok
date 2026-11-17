@@ -89,7 +89,8 @@ pub fn validate_specs(specs: &[NodeInputSpec]) -> Result<()> {
             }
             let pod = load_pod_manifest_detailed(path, &spec.pod_core_dirs, false)?;
             if let Some(boot) = pod.boot_id.as_deref().filter(|s| !s.is_empty()) {
-                if !boot.eq_ignore_ascii_case(kernel.source_boot_id()) {
+                let kboot = kernel.source_boot_id();
+                if !kboot.is_empty() && !boot.eq_ignore_ascii_case(kboot) {
                     bail!(
                         "PodDump boot_id does not match node '{}': {}",
                         kernel.source_node_name(),
@@ -97,13 +98,15 @@ pub fn validate_specs(specs: &[NodeInputSpec]) -> Result<()> {
                     );
                 }
             }
-            if let Some(node) = pod.node.as_deref().filter(|s| !s.is_empty()) {
-                if !node.eq_ignore_ascii_case(kernel.source_node_name()) {
-                    bail!(
-                        "PodDump node does not match '{}': {}",
-                        kernel.source_node_name(),
-                        path.display()
-                    );
+            if !kernel.is_raw_lime_only() {
+                if let Some(node) = pod.node.as_deref().filter(|s| !s.is_empty()) {
+                    if !node.eq_ignore_ascii_case(kernel.source_node_name()) {
+                        bail!(
+                            "PodDump node does not match '{}': {}",
+                            kernel.source_node_name(),
+                            path.display()
+                        );
+                    }
                 }
             }
         }

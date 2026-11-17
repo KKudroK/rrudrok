@@ -165,18 +165,27 @@ pub fn analyze_target_with_progress(
         }
     };
     stage.finish("complete");
+    analyze_elf_core_with_target(target, &core, &progress)
+}
+
+pub fn analyze_elf_core_with_target(
+    target: &PodTarget,
+    core: &ElfCore,
+    progress: &Reporter,
+) -> TargetAnalysisResult {
+    let progress = progress.for_target(target);
     let stage = progress.start("runtime", "HTTP buffers / credentials");
-    let core_scan = Some(core_scan::scan_elf_core_generic(&core));
+    let core_scan = Some(core_scan::scan_elf_core_generic(core));
     stage.finish("complete");
     let stage = progress.start("runtime", "identify runtime / version");
-    let identity = identify::identify_runtime(&core);
+    let identity = identify::identify_runtime(core);
     stage.finish("complete");
     let progress = progress.with_runtime(&identity.kind, identity.version.as_deref());
     let stage = progress.start("runtime", &format!("{} analysis", identity.kind));
     let mut res = match identity.kind.as_str() {
-        "native" => native_rt::analyze_native_with_progress(target, &core, &identity, &progress),
-        "rust" => rust_rt::analyze_rust_with_progress(target, &core, &identity, &progress),
-        "go" => go_rt::analyze_go_with_progress(target, &core, &identity, &progress),
+        "native" => native_rt::analyze_native_with_progress(target, core, &identity, &progress),
+        "rust" => rust_rt::analyze_rust_with_progress(target, core, &identity, &progress),
+        "go" => go_rt::analyze_go_with_progress(target, core, &identity, &progress),
         other => make_unsupported_managed(target, other, &identity),
     };
     stage.finish(&res.status);
@@ -184,7 +193,7 @@ pub fn analyze_target_with_progress(
         || (identity.kind == "go" && res.status == "complete")
     {
         let tls_stage = progress.start("runtime", "TLS key schedule / cipher state carving");
-        if let Some(tls_item) = tls_carve::scan_core_tls_material(target, &core) {
+        if let Some(tls_item) = tls_carve::scan_core_tls_material(target, core) {
             res.records.push(tls_item);
         }
         tls_stage.finish("complete");

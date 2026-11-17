@@ -49,7 +49,11 @@ pub fn analyze_go_with_progress(
     progress: &rrudrok_core::progress::Reporter,
 ) -> TargetAnalysisResult {
     let prefix = format!("runtime:core:{}", target.target_id);
-    let core_input_id = format!("core:{}", target.target_id);
+    let core_input_id = if target.capture_status == "resident_daemon_lime" {
+        "lime:primary".to_string()
+    } else {
+        format!("core:{}", target.target_id)
+    };
 
     // Gate unsupported Go versions (e.g., go1.22.2) honestly before touching runtime-private layouts.
     if identity.routing_status != "selected" {
@@ -90,13 +94,24 @@ pub fn analyze_go_with_progress(
         issues.push("Go pcHeader/moduledata metadata unavailable".to_string());
     }
 
+    // 1b. Build ABI type catalog once and verify runtime.g / runtime.m / runtime.mspan private ABI
+    // before traversing goroutine structs or heap spans.
+    let type_catalog = mod_meta
+        .as_ref()
+        .and_then(|meta| crate::go_objects::build_type_catalog_pub(core, meta.mod_va, is_go127));
+    let abi_mismatch = type_catalog
+        .as_ref()
+        .and_then(crate::go_objects::verify_runtime_private_abi);
+    if let Some(ref reason) = abi_mismatch {
+        issues.push(reason.clone());
+    }
+
     stage.finish("complete");
     let stage = progress.start("go", "goroutines / stack frames");
-    // 3. Recover runtime.allgs + thread anchors + g stacks.
-    let goroutines = if let Some(ref meta) = mod_meta {
-        recover_goroutines(core, meta)
-    } else {
-        Vec::new()
+    // 3. Recover runtime.allgs + thread anchors + g stacks (gated on runtime ABI check).
+    let goroutines = match (mod_meta.as_ref(), abi_mismatch.as_ref()) {
+        (Some(meta), None) => recover_goroutines(core, meta),
+        _ => Vec::new(),
     };
 
     stage.finish("complete");
@@ -106,7 +121,9 @@ pub fn analyze_go_with_progress(
     issues.extend(code.issues.clone());
 
     stage.finish("complete");
-    let state_status = if mod_meta.is_some() && !goroutines.is_empty() && issues.is_empty() {
+    let state_status = if abi_mismatch.is_some() {
+        "unsupported"
+    } else if mod_meta.is_some() && !goroutines.is_empty() && issues.is_empty() {
         "complete"
     } else if !goroutines.is_empty() || !code.functions.is_empty() {
         "partial"
@@ -123,7 +140,11 @@ pub fn analyze_go_with_progress(
         "go_dependencies": identity.go_dependencies,
         "status": state_status,
         "capture_status": target.capture_status,
-        "routing": { "status": identity.routing_status, "version": identity.version },
+        "routing": {
+            "status": if abi_mismatch.is_some() { "unsupported" } else { identity.routing_status.as_str() },
+            "version": identity.version,
+            "abi_mismatch_reason": abi_mismatch,
+        },
         "profile": identity.profile_key,
         "issues": issues,
         "execution_history": false,
@@ -155,11 +176,40 @@ pub fn analyze_go_with_progress(
         &mut blobs,
     );
     if let Some(meta) = &mod_meta {
+        let total_funcs = meta.functions.len();
+        let active_pcs: HashSet<u64> = goroutines
+            .iter()
+            .flat_map(|g| g.frames.iter().map(|f| f.pc))
+            .collect();
+        let truncated = total_funcs > 20_000;
+        let catalog_funcs: Vec<serde_json::Value> = if truncated {
+            meta.functions
+                .iter()
+                .filter(|f| {
+                    f.name.starts_with("main.")
+                        || f.name.contains("ExecSync")
+                        || f.name.contains("processUnaryRPC")
+                        || f.name.contains("http2Server")
+                        || active_pcs.iter().any(|&pc| pc >= f.entry && pc < f.end)
+                })
+                .take(5_000)
+                .map(|f| serde_json::json!({"name":f.name,"start":format!("{:#x}",f.entry),"end":format!("{:#x}",f.end)}))
+                .collect()
+        } else {
+            meta.functions
+                .iter()
+                .map(|f| serde_json::json!({"name":f.name,"start":format!("{:#x}",f.entry),"end":format!("{:#x}",f.end)}))
+                .collect()
+        };
         records.push(EvidenceRecordItem {
             record_id:format!("{prefix}:function_catalog"),target_id:target.target_id.clone(),input_id:core_input_id.clone(),
             kind:"go_function_catalog".into(),detail_file:None,json_pointer:None,
-            payload:serde_json::json!({"scope":"all recovered pclntab function boundaries; machine-code detail is scoped to main and observed stack functions",
-                "functions":meta.functions.iter().map(|f|serde_json::json!({"name":f.name,"start":format!("{:#x}",f.entry),"end":format!("{:#x}",f.end)})).collect::<Vec<_>>()})
+            payload:serde_json::json!({
+                "scope":"all recovered pclntab function boundaries; machine-code detail is scoped to main and observed stack functions",
+                "total_functions": total_funcs,
+                "truncated_catalog": truncated,
+                "functions": catalog_funcs,
+            })
         });
     }
 
@@ -225,21 +275,49 @@ pub fn analyze_go_with_progress(
     // Go runtime type catalog & recursive object recovery (structs, SwissMaps, channels, slices)
     let mut runtime_objects: Vec<RuntimeObjectRecord> = Vec::new();
     let stage = progress.start("go", "heap objects / types / values");
-    let go_recovery = if let Some(ref meta) = mod_meta {
-        let g_stacks: Vec<(u64, u64, u64, u64)> = goroutines
-            .iter()
-            .map(|g| {
-                let active_sp = g
-                    .frames
-                    .iter()
-                    .map(|f| f.sp)
-                    .filter(|&sp| sp >= g.stack_lo && sp < g.stack_hi)
-                    .min()
-                    .unwrap_or(g.stack_hi);
-                (g.goid, g.stack_lo, g.stack_hi, active_sp)
-            })
-            .collect();
-        crate::go_objects::recover_go_objects(core, meta.mod_va, is_go127, &g_stacks)
+    let go_recovery = if abi_mismatch.is_none() {
+        if let Some(cat) = type_catalog {
+            let stack_infos: Vec<GoGoroutineStackInfo> = goroutines
+                .iter()
+                .map(|g| {
+                    let active_sp = g
+                        .frames
+                        .iter()
+                        .map(|f| f.sp)
+                        .filter(|&sp| sp >= g.stack_lo && sp < g.stack_hi)
+                        .min()
+                        .unwrap_or(g.stack_hi);
+                    GoGoroutineStackInfo {
+                        goid: g.goid,
+                        g_addr: g.address,
+                        atomicstatus: g.atomicstatus,
+                        state_name: g.state_name.clone(),
+                        waitreason: g.waitreason_name.clone(),
+                        stack_lo: g.stack_lo,
+                        stack_hi: g.stack_hi,
+                        active_sp,
+                        frames: g
+                            .frames
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, f)| GoGoroutineFrameSummary {
+                                index: idx,
+                                pc: f.pc,
+                                sp: f.sp,
+                                fp: f.fp,
+                                func_name: f.func_name.clone(),
+                                stackmap_verified: f.stackmap_verified,
+                                gc_live_ptrs: f.gc_live_ptrs.clone(),
+                                gc_closure_ptrs: f.gc_closure_ptrs.clone(),
+                            })
+                            .collect(),
+                    }
+                })
+                .collect();
+            crate::go_objects::recover_go_objects_with_catalog(core, cat, &stack_infos)
+        } else {
+            crate::go_objects::GoObjectRecovery::default()
+        }
     } else {
         crate::go_objects::GoObjectRecovery::default()
     };
@@ -636,12 +714,41 @@ fn build_unsupported_go(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct GoGoroutineFrameSummary {
+    pub index: usize,
+    pub pc: u64,
+    pub sp: u64,
+    pub fp: u64,
+    pub func_name: Option<String>,
+    pub stackmap_verified: bool,
+    pub gc_live_ptrs: Vec<(u64, u64)>,
+    pub gc_closure_ptrs: Vec<(u64, u64)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GoGoroutineStackInfo {
+    pub goid: u64,
+    pub g_addr: u64,
+    pub atomicstatus: u32,
+    pub state_name: String,
+    pub waitreason: Option<String>,
+    pub stack_lo: u64,
+    pub stack_hi: u64,
+    pub active_sp: u64,
+    pub frames: Vec<GoGoroutineFrameSummary>,
+}
+
 struct GoFuncEntry {
     entry: u64,
     end: u64,
     name: String,
+    args_size: i32,
     pcsp_off: u32,
+    pcdata_stackmap_off: u32,
     flag: u8,
+    funcdata_args_va: Option<u64>,
+    funcdata_locals_va: Option<u64>,
 }
 
 struct GoModuleMeta {
@@ -649,6 +756,8 @@ struct GoModuleMeta {
     funcnames_base: u64,
     pctab_base: u64,
     text_base: u64,
+    etext: u64,
+    _gofunc: u64,
     data_start: u64,
     data_end: u64,
     bss_start: u64,
@@ -662,25 +771,41 @@ fn recover_go_moduledata(core: &ElfCore, is_go127: bool) -> Option<GoModuleMeta>
     let magic = [0xf1u8, 0xff, 0xff, 0xff, 0x00, 0x00, 0x01, 0x08];
     let mut header_va = None;
 
-    for m in &core.mappings {
-        if m.is_executable() || !m.is_readable() || m.path.starts_with('[') {
-            continue;
-        }
-        let clean = m.path.strip_suffix(" (deleted)").unwrap_or(&m.path);
-        if !main_clean.is_empty() && clean != main_clean {
-            continue;
-        }
-        let span = (m.end - m.start).min(16 << 20) as usize;
-        let Some(bytes) = core.read_virt(m.start, span) else {
-            continue;
-        };
-        if let Some(pos) = bytes.windows(8).position(|w| w == magic) {
-            let candidate = m.start + pos as u64;
-            let nfunc = core.read_u64(candidate + 8).unwrap_or(0) as i64;
-            if nfunc > 0 && nfunc < 500_000 {
-                header_va = Some(candidate);
+    for allow_exec in [false, true] {
+        for m in &core.mappings {
+            if !m.is_readable() || m.path.starts_with('[') {
+                continue;
+            }
+            if !allow_exec && m.is_executable() {
+                continue;
+            }
+            let clean = m.path.strip_suffix(" (deleted)").unwrap_or(&m.path);
+            if !main_clean.is_empty() && clean != main_clean {
+                continue;
+            }
+            let scan_end = m.end.min(m.start.saturating_add(384 << 20));
+            for (piece_va, bytes) in core.pieces(m.start, scan_end) {
+                let mut search_from = 0usize;
+                while let Some(pos) = bytes[search_from..].windows(8).position(|w| w == magic) {
+                    let rel = search_from + pos;
+                    let candidate = piece_va + rel as u64;
+                    let nfunc = core.read_u64(candidate + 8).unwrap_or(0) as i64;
+                    if nfunc > 0 && nfunc < 500_000 {
+                        header_va = Some(candidate);
+                        break;
+                    }
+                    search_from = rel + 4;
+                }
+                if header_va.is_some() {
+                    break;
+                }
+            }
+            if header_va.is_some() {
                 break;
             }
+        }
+        if header_va.is_some() {
+            break;
         }
     }
     let header_va = header_va?;
@@ -696,13 +821,23 @@ fn recover_go_moduledata(core: &ElfCore, is_go127: bool) -> Option<GoModuleMeta>
         if !m.is_writable() || !m.is_readable() {
             continue;
         }
-        let span = (m.end - m.start).min(8 << 20) as usize;
-        let Some(bytes) = core.read_virt(m.start, span) else {
-            continue;
-        };
-        for (i, chunk) in bytes.chunks_exact(8).enumerate() {
-            if chunk == needle {
-                mod_va = Some(m.start + (i as u64) * 8);
+        let scan_end = m.end.min(m.start.saturating_add(128 << 20));
+        for (piece_va, bytes) in core.pieces(m.start, scan_end) {
+            let mut off = 0usize;
+            while off + 8 <= bytes.len() {
+                if bytes[off..off + 8] == needle {
+                    let cand = piece_va + off as u64;
+                    let t = core.read_u64(cand + 176).unwrap_or(0);
+                    let et = core.read_u64(cand + 184).unwrap_or(0);
+                    let ty = core.read_u64(cand + 296).unwrap_or(0);
+                    if t != 0 && et > t && ty != 0 {
+                        mod_va = Some(cand);
+                        break;
+                    }
+                }
+                off += 8;
+            }
+            if mod_va.is_some() {
                 break;
             }
         }
@@ -711,9 +846,11 @@ fn recover_go_moduledata(core: &ElfCore, is_go127: bool) -> Option<GoModuleMeta>
         }
     }
     let mod_va = mod_va?;
-    let _ = is_go127;
     let text = core.read_u64(mod_va + 176)?;
     let etext = core.read_u64(mod_va + 184)?;
+    let gofunc = core
+        .read_u64(mod_va + if is_go127 { 344 } else { 320 })
+        .unwrap_or(0);
     let data_start = core.read_u64(mod_va + 208).unwrap_or(0);
     let data_end = core.read_u64(mod_va + 216).unwrap_or(0);
     let bss_start = core.read_u64(mod_va + 224).unwrap_or(0);
@@ -723,18 +860,62 @@ fn recover_go_moduledata(core: &ElfCore, is_go127: bool) -> Option<GoModuleMeta>
     let funcname_base = header_va + funcname_off;
     let pctab_base = header_va + pctab_off;
 
-    let ftab_raw = core.read_virt(pcln_base, (nfunc + 1) * 8)?;
-    let mut functions = Vec::with_capacity(nfunc.min(50_000));
-    for i in 0..nfunc.min(50_000) {
-        let entry_off = u32::from_le_bytes(ftab_raw[i * 8..i * 8 + 4].try_into().unwrap()) as u64;
-        let func_off =
-            u32::from_le_bytes(ftab_raw[i * 8 + 4..i * 8 + 8].try_into().unwrap()) as u64;
-        let next_entry_off =
-            u32::from_le_bytes(ftab_raw[(i + 1) * 8..(i + 1) * 8 + 4].try_into().unwrap()) as u64;
+    let cap_n = nfunc.min(400_000);
+    let ftab_contig = core.read_virt(pcln_base, (cap_n + 1) * 8);
+    let read_ftab_pair = |idx: usize| -> Option<(u64, u64)> {
+        if let Some(ref raw) = ftab_contig {
+            let off = idx * 8;
+            let entry_off = u32::from_le_bytes(raw[off..off + 4].try_into().ok()?) as u64;
+            let func_off = u32::from_le_bytes(raw[off + 4..off + 8].try_into().ok()?) as u64;
+            Some((entry_off, func_off))
+        } else {
+            let va = pcln_base + (idx as u64) * 8;
+            let entry_off = core.read_u32(va)? as u64;
+            let func_off = core.read_u32(va + 4)? as u64;
+            Some((entry_off, func_off))
+        }
+    };
+
+    let mut functions = Vec::with_capacity(cap_n);
+    for i in 0..cap_n {
+        let Some((entry_off, func_off)) = read_ftab_pair(i) else {
+            continue;
+        };
+        let next_entry_off = read_ftab_pair(i + 1)
+            .map(|(e, _)| e)
+            .unwrap_or_else(|| etext.saturating_sub(text));
         let fn_va = pcln_base + func_off;
-        let name_off = core.read_u32(fn_va + 4).unwrap_or(0) as u64;
-        let pcsp_off = core.read_u32(fn_va + 16).unwrap_or(0);
-        let flag = core.read_virt(fn_va + 41, 1).map(|b| b[0]).unwrap_or(0);
+        let Some(fhdr) = core.read_virt(fn_va, 44) else {
+            continue;
+        };
+        let name_off = u32::from_le_bytes(fhdr[4..8].try_into().unwrap()) as u64;
+        let args_size = i32::from_le_bytes(fhdr[8..12].try_into().unwrap());
+        let pcsp_off = u32::from_le_bytes(fhdr[16..20].try_into().unwrap());
+        let npcdata = u32::from_le_bytes(fhdr[28..32].try_into().unwrap());
+        let flag = fhdr[41];
+        let nfuncdata = fhdr[43];
+
+        let pcdata_stackmap_off = if npcdata > 1 && npcdata <= 32 {
+            core.read_u32(fn_va + 44 + 4).unwrap_or(0)
+        } else {
+            0
+        };
+        let funcdata_base_va = fn_va + 44 + (npcdata as u64) * 4;
+        let funcdata_args_va = if gofunc != 0 && nfuncdata > 0 && npcdata <= 32 {
+            core.read_u32(funcdata_base_va)
+                .filter(|&off| off != u32::MAX)
+                .map(|off| gofunc.saturating_add(off as u64))
+        } else {
+            None
+        };
+        let funcdata_locals_va = if gofunc != 0 && nfuncdata > 1 && npcdata <= 32 {
+            core.read_u32(funcdata_base_va + 4)
+                .filter(|&off| off != u32::MAX)
+                .map(|off| gofunc.saturating_add(off as u64))
+        } else {
+            None
+        };
+
         let name = core
             .read_cstring(funcname_base + name_off, 256)
             .unwrap_or_else(|| format!("go_sub_{:x}", text + entry_off));
@@ -745,8 +926,12 @@ fn recover_go_moduledata(core: &ElfCore, is_go127: bool) -> Option<GoModuleMeta>
                 entry,
                 end,
                 name,
+                args_size,
                 pcsp_off,
+                pcdata_stackmap_off,
                 flag,
+                funcdata_args_va,
+                funcdata_locals_va,
             });
         }
     }
@@ -756,6 +941,8 @@ fn recover_go_moduledata(core: &ElfCore, is_go127: bool) -> Option<GoModuleMeta>
         funcnames_base: funcname_base,
         pctab_base,
         text_base: text,
+        etext,
+        _gofunc: gofunc,
         data_start,
         data_end,
         bss_start,
@@ -791,7 +978,11 @@ fn reconstruct_go_code(
 struct GoFrame {
     pc: u64,
     sp: u64,
+    fp: u64,
     func_name: Option<String>,
+    stackmap_verified: bool,
+    gc_live_ptrs: Vec<(u64, u64)>,
+    gc_closure_ptrs: Vec<(u64, u64)>,
 }
 
 struct GoGoroutine {
@@ -825,7 +1016,26 @@ fn decode_pcdata_val(core: &ElfCore, pctab_base: u64, off: u32, target_delta: u6
     if off == 0 {
         return None;
     }
-    let raw = core.read_virt(pctab_base + off as u64, 1024)?;
+    let va = pctab_base.saturating_add(off as u64);
+    let owned_buf;
+    let raw: &[u8] = if let Some(b) = core.read_virt(va, 16_384) {
+        owned_buf = b;
+        &owned_buf
+    } else if let Some(b) = core.read_virt(va, 4096) {
+        owned_buf = b;
+        &owned_buf
+    } else {
+        let pieces = core.pieces(va, va.saturating_add(16_384));
+        if let Some((pva, sl)) = pieces.into_iter().next() {
+            if pva == va {
+                sl
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    };
     let mut idx = 0usize;
     let mut val: i32 = -1;
     let mut pc_off: u64 = 0;
@@ -858,12 +1068,12 @@ fn decode_pcdata_val(core: &ElfCore, pctab_base: u64, off: u32, target_delta: u6
     };
 
     while idx < raw.len() {
-        let delta_val = read_zig_varint(&raw, &mut idx)?;
+        let delta_val = read_zig_varint(raw, &mut idx)?;
         if delta_val == 0 && val != -1 {
             break;
         }
         val += delta_val;
-        let delta_pc = read_uvarint(&raw, &mut idx)?;
+        let delta_pc = read_uvarint(raw, &mut idx)?;
         pc_off += delta_pc;
         if target_delta < pc_off {
             return Some(val);
@@ -909,49 +1119,96 @@ fn recover_goroutines(core: &ElfCore, meta: &GoModuleMeta) -> Vec<GoGoroutine> {
         (meta.data_start, meta.data_end),
         (meta.bss_start, meta.bss_end),
     ] {
-        if start == 0 || end <= start || (end - start) > (4 << 20) {
+        if start == 0 || end <= start || (end - start) > (32 << 20) {
             continue;
         }
-        let Some(bytes) = core.read_virt(start, (end - start) as usize) else {
-            continue;
+        let mut found_allgs = false;
+        for (piece_va, bytes) in core.pieces(start, end) {
+            let _ = piece_va;
+            if bytes.len() < 24 {
+                continue;
+            }
+            let words: Vec<u64> = bytes
+                .chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            for i in 0..words.len().saturating_sub(2) {
+                let data = words[i];
+                let len = words[i + 1];
+                let cap = words[i + 2];
+                if data == 0 || data % 8 != 0 || len == 0 || len > cap || len > 100_000 {
+                    continue;
+                }
+                let Some(m) = core.find_mapping(data) else {
+                    continue;
+                };
+                if !m.is_writable() {
+                    continue;
+                }
+                // Validate first element looks like a real G pointer
+                let Some(g0) = core.read_u64(data) else {
+                    continue;
+                };
+                if validate_g_struct(core, g0).is_none() {
+                    continue;
+                }
+                for idx in 0..len.min(65_536) {
+                    if let Some(gp) = core.read_u64(data + idx * 8) {
+                        if gp != 0 && gp % 8 == 0 && seen.insert(gp) {
+                            g_ptrs.push(gp);
+                        }
+                    }
+                }
+                found_allgs = true;
+                break;
+            }
+            if found_allgs {
+                break;
+            }
+        }
+    }
+
+    let collect_stackmap_ptrs = |stkmap_va: u64,
+                                 map_idx: i32,
+                                 base_va: u64,
+                                 max_slots: usize,
+                                 out: &mut Vec<(u64, u64)>|
+     -> bool {
+        if map_idx < 0 || max_slots == 0 {
+            return false;
+        }
+        let Some(n) = core.read_u32(stkmap_va).map(|v| v as i32) else {
+            return false;
         };
-        if bytes.len() < 24 {
-            continue;
+        let Some(nbit) = core.read_u32(stkmap_va + 4).map(|v| v as i32) else {
+            return false;
+        };
+        if n <= 0 || map_idx >= n || !(0..=4096).contains(&nbit) {
+            return false;
         }
-        let words: Vec<u64> = bytes
-            .chunks_exact(8)
-            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        for i in 0..words.len().saturating_sub(2) {
-            let data = words[i];
-            let len = words[i + 1];
-            let cap = words[i + 2];
-            if data == 0 || data % 8 != 0 || len == 0 || len > cap || len > 50_000 {
-                continue;
-            }
-            let Some(m) = core.find_mapping(data) else {
-                continue;
-            };
-            if !m.is_writable() {
-                continue;
-            }
-            // Validate first 2 elements look like real G pointers
-            let Some(g0) = core.read_u64(data) else {
-                continue;
-            };
-            if validate_g_struct(core, g0).is_none() {
-                continue;
-            }
-            for idx in 0..len.min(4096) {
-                if let Some(gp) = core.read_u64(data + idx * 8) {
-                    if gp != 0 && gp % 8 == 0 && seen.insert(gp) {
-                        g_ptrs.push(gp);
+        if nbit == 0 {
+            return true;
+        }
+        let bits = (nbit as usize).min(max_slots);
+        let row_bytes = (nbit as usize).div_ceil(8);
+        let bitmap_va = stkmap_va
+            .saturating_add(8)
+            .saturating_add((map_idx as u64) * (row_bytes as u64));
+        let Some(bitmap) = core.read_virt(bitmap_va, bits.div_ceil(8)) else {
+            return false;
+        };
+        for b in 0..bits {
+            if (bitmap[b / 8] & (1u8 << (b % 8))) != 0 {
+                let slot_va = base_va.saturating_add((b as u64) * 8);
+                if let Some(val) = core.read_u64(slot_va) {
+                    if val >= 0x1_0000 && val % 8 == 0 {
+                        out.push((slot_va, val));
                     }
                 }
             }
-            break;
         }
-    }
+        true
+    };
 
     let mut out = Vec::new();
     for gp in g_ptrs {
@@ -996,25 +1253,112 @@ fn recover_goroutines(core: &ElfCore, meta: &GoModuleMeta) -> Vec<GoGoroutine> {
                 if lookup_pc >= f.end {
                     break;
                 }
+                let delta =
+                    decode_pcdata_val(core, meta.pctab_base, f.pcsp_off, lookup_pc - f.entry);
+                let fp = delta
+                    .filter(|&d| d >= 0)
+                    .map(|d| sp + d as u64 + 8)
+                    .filter(|&cand| cand > sp && cand <= g.stack_hi)
+                    .unwrap_or(0);
+
+                let mut gc_live_ptrs: Vec<(u64, u64)> = Vec::new();
+                let mut gc_closure_ptrs: Vec<(u64, u64)> = Vec::new();
+                let mut stackmap_verified = false;
+                if fp != 0 {
+                    let sm_pc = if pc == f.entry {
+                        0
+                    } else {
+                        pc.saturating_sub(1).max(f.entry) - f.entry
+                    };
+                    let stackid = if pc == f.entry {
+                        0
+                    } else {
+                        match decode_pcdata_val(core, meta.pctab_base, f.pcdata_stackmap_off, sm_pc)
+                        {
+                            Some(v) if v >= 0 => v,
+                            _ => 0,
+                        }
+                    };
+                    let mut varp = fp.saturating_sub(8);
+                    if varp > sp {
+                        varp = varp.saturating_sub(8);
+                    }
+                    if let Some(locals_va) = f.funcdata_locals_va {
+                        if varp > sp {
+                            if let Some(nbit) = core.read_u32(locals_va + 4).map(|v| v as i32) {
+                                if nbit > 0 && nbit <= 4096 {
+                                    let locals_bytes = (nbit as u64) * 8;
+                                    if locals_bytes <= varp - sp {
+                                        let locals_base = varp - locals_bytes;
+                                        if collect_stackmap_ptrs(
+                                            locals_va,
+                                            stackid,
+                                            locals_base,
+                                            nbit as usize,
+                                            &mut gc_live_ptrs,
+                                        ) {
+                                            stackmap_verified = true;
+                                        }
+                                    }
+                                } else if nbit == 0 {
+                                    stackmap_verified = true;
+                                }
+                            }
+                        }
+                    }
+                    if f.args_size > 0 {
+                        if let Some(args_va) = f.funcdata_args_va {
+                            let max_args_slots = ((f.args_size as usize).div_ceil(8)).min(64);
+                            if collect_stackmap_ptrs(
+                                args_va,
+                                stackid,
+                                fp,
+                                max_args_slots,
+                                &mut gc_live_ptrs,
+                            ) {
+                                stackmap_verified = true;
+                            }
+                        }
+                    }
+                    // 1-hop funcval closure inspection (e.g., open-coded defer closures on stack/heap)
+                    let mut seen_closures = HashSet::new();
+                    for &(_, ptr_val) in &gc_live_ptrs {
+                        if !seen_closures.insert(ptr_val) {
+                            continue;
+                        }
+                        let writable_or_stack = (ptr_val >= sp && ptr_val < g.stack_hi)
+                            || core
+                                .find_mapping(ptr_val)
+                                .is_some_and(|m| m.is_readable() && m.is_writable());
+                        if !writable_or_stack {
+                            continue;
+                        }
+                        if let Some(fn_word) = core.read_u64(ptr_val) {
+                            if fn_word >= meta.text_base && fn_word < meta.etext {
+                                for k in 1..=8u64 {
+                                    let cslot = ptr_val + k * 8;
+                                    if let Some(cval) = core.read_u64(cslot) {
+                                        if cval >= 0x1_0000 && cval % 8 == 0 {
+                                            gc_closure_ptrs.push((cslot, cval));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 frames.push(GoFrame {
                     pc,
                     sp,
+                    fp,
                     func_name: Some(f.name.clone()),
+                    stackmap_verified,
+                    gc_live_ptrs,
+                    gc_closure_ptrs,
                 });
-                if (f.flag & 1) != 0 {
-                    break; // TopFrame
-                }
-                let Some(delta) =
-                    decode_pcdata_val(core, meta.pctab_base, f.pcsp_off, lookup_pc - f.entry)
-                else {
-                    break;
-                };
-                if delta < 0 {
-                    break;
-                }
-                let fp = sp + delta as u64 + 8;
-                if fp <= sp || fp > g.stack_hi {
-                    break;
+                if (f.flag & 1) != 0 || fp == 0 {
+                    break; // TopFrame or missing pcsp
                 }
                 let Some(ret_pc) = core.read_u64(fp - 8) else {
                     break;
