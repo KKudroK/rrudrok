@@ -2561,6 +2561,17 @@ pub fn render_goroutines(v: &GoroutinesView, col: &Colorizer) {
     );
 }
 
+fn primary_rust_body(detail: &Value) -> Option<(&str, bool)> {
+    let record = detail.get("rust_like")?;
+    let payload = record.get("payload").unwrap_or(record);
+    if payload.get("primary").and_then(Value::as_bool) != Some(true)
+        || payload.get("language").and_then(Value::as_str) != Some("rust") {
+        return None;
+    }
+    Some((payload.get("text")?.as_str()?,
+        payload.get("status")?.get("complete")?.as_bool()?))
+}
+
 pub fn render_code(units: &[CodeUnitView], col: &Colorizer) {
     let rows: Vec<Vec<String>> = units
         .iter()
@@ -2584,6 +2595,16 @@ pub fn render_code(units: &[CodeUnitView], col: &Colorizer) {
         &rows,
         col,
     );
+    for unit in units {
+        if let Some((text, complete)) = unit.detail.as_ref().and_then(primary_rust_body) {
+            println!();
+            println!("{}  Rust source ({})", safe_text(&unit.name),
+                if complete { "modeled" } else { "partial" });
+            // Preserve source tokens when copying or redirecting the Rust body.
+            // The table renderer's hard wrapping can split identifiers mid-word.
+            for line in text.lines() { std::println!("{}", safe_text(line)); }
+        }
+    }
 }
 
 pub fn render_objects(objs: &[RuntimeObjectView], hidden_boilerplate: usize, col: &Colorizer) {
@@ -4154,6 +4175,16 @@ pub fn render_isolation_inspect(v: &Value, col: &Colorizer) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_primary_rust_source_is_rendered_as_a_body() {
+        use serde_json::json;
+        let c = json!({"pseudocode":{"text":"f() {}"}});
+        assert!(super::primary_rust_body(&c).is_none());
+        let old = json!({"rust_like":{"language":"rust","text":"fn f() {}","status":{"complete":true}}});
+        assert!(super::primary_rust_body(&old).is_none());
+        let current = json!({"rust_like":{"payload":{"primary":true,"language":"rust","text":"fn f() {}","status":{"complete":false}}}});
+        assert_eq!(super::primary_rust_body(&current),Some(("fn f() {}",false)));
+    }
     use super::*;
 
     #[test]

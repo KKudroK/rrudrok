@@ -52,6 +52,37 @@ fn open_initialized_v4_db(path: &std::path::Path) -> Connection {
 }
 
 #[test]
+fn code_query_loads_primary_rust_source_without_changing_native_or_go_details() {
+    let td=TestDir::new("rust_source_query");
+    let conn=open_initialized_v4_db(&td.path.join("analysis.db"));
+    conn.execute_batch("INSERT INTO analysis_runs VALUES ('run','0','1','complete','boot','node','6.8','{}',0,'summary.json');
+        INSERT INTO inputs(input_id,run_id,input_kind,file_path,sha256,size_bytes,capture_status)
+        VALUES ('core','run','core','core','unused',0,'complete');").unwrap();
+    let rust=json!({"text":"pub unsafe fn recovered() -> u64 { 7 }","primary":true,"language":"rust","status":{"complete":true}});
+    let native=json!({"text":"native_entry() { return 7; }"});
+    for (id,kind,payload) in [("rust_entry","rust_like",&rust),("native_entry","pseudocode",&native),("go_entry","pseudocode",&native)] {
+        let bytes=serde_json::to_vec(payload).unwrap();
+        fs::write(td.path.join(format!("{id}.json")),&bytes).unwrap();
+        conn.execute("INSERT INTO record_refs(record_id,kind,engine,target_id,path,byte_offset,byte_length,sha256)
+            VALUES (?1,?2,'runtime',?1,?3,0,?4,'unused')",params![id,kind,format!("{id}.json"),bytes.len() as i64]).unwrap();
+        conn.execute("INSERT INTO code_units(unit_id,engine,target_id,input_id,module_id,name,kind,record_id)
+            VALUES (?1,'runtime',?1,'core','main',?1,'function',?1)",params![id]).unwrap();
+        conn.execute("INSERT INTO code_representations(representation_id,unit_id,kind,producer,producer_version,status,record_id)
+            VALUES (?1,?1,?2,'test','1','complete',?1)",params![id,kind]).unwrap();
+    }
+    drop(conn);
+    let reader=AnalysisReader::open(&td.path).unwrap();
+    for id in ["rust_entry","native_entry","go_entry"] {
+        let rows=reader.code(&QueryFilter{query:Some(id.into()),..Default::default()}).unwrap();
+        assert_eq!(rows.len(),1);
+        if id=="rust_entry" {
+            assert_eq!(rows[0].detail.as_ref().unwrap()["rust_like"]["text"],rust["text"]);
+        } else { assert!(rows[0].detail.is_none()); }
+    }
+    assert!(reader.code(&QueryFilter::default()).unwrap().iter().all(|r|r.detail.is_none()));
+}
+
+#[test]
 fn typed_request_view_paginates_separately_from_plaintext_buffers() {
     let td = TestDir::new("typed_requests");
     let conn = open_initialized_v4_db(&td.path.join("analysis.db"));

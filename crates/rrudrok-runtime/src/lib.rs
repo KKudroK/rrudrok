@@ -9,6 +9,8 @@ pub mod heap_glibc;
 pub mod identify;
 pub mod native_rt;
 pub mod rust_rt;
+pub mod rust_scope;
+pub mod rust_view;
 pub mod tls_carve;
 
 use code_recon::{CodeReport, ReconstructedFunction};
@@ -188,7 +190,10 @@ pub fn analyze_elf_core_with_target(
         "go" => go_rt::analyze_go_with_progress(target, core, &identity, &progress),
         other => make_unsupported_managed(target, other, &identity),
     };
-    stage.finish(&res.status);
+    if identity.kind == "rust" && res.status == "unavailable" {
+        stage.finish(&res.status);
+        return res;
+    }
     if matches!(identity.kind.as_str(), "native" | "rust")
         || (identity.kind == "go" && res.status == "complete")
     {
@@ -199,6 +204,7 @@ pub fn analyze_elf_core_with_target(
         tls_stage.finish("complete");
     }
     res.core_scan = core_scan;
+    stage.finish(&res.status);
     res
 }
 
@@ -731,18 +737,18 @@ fn emit_one_function(
 ) {
     let unit_id = format!("{prefix}:function:{:x}", f.start);
     let source = format!("/functions/{idx}");
-    let pseudo_rendered = f
+    let pseudo_rendered = f.rust_view.as_ref().map(|v| v.complete).unwrap_or_else(|| f
         .pseudocode
         .as_ref()
         .map(|p| p.mode != "machine_listing")
-        .unwrap_or(false);
+        .unwrap_or(false));
     let status = if f.complete && pseudo_rendered {
         "complete"
     } else {
         "partial"
     };
 
-    let fn_payload = serde_json::json!({
+    let mut fn_payload = serde_json::json!({
         "function": {
             "name": f.name,
             "display_name": f.display_name,
@@ -764,6 +770,11 @@ fn emit_one_function(
         "execution_history": false,
         "original_source": false,
     });
+    if let Some(view) = &f.rust_view {
+        fn_payload["primary_representation"] = serde_json::json!("rust_like");
+        fn_payload["source_language"] = serde_json::json!("rust");
+        fn_payload["source_issues"] = serde_json::json!(view.issues);
+    }
     records.push(EvidenceRecordItem {
         record_id: unit_id.clone(),
         target_id: target.target_id.clone(),
@@ -866,6 +877,50 @@ fn emit_one_function(
             producer_version: producer_version.to_string(),
             status: status.to_string(),
             record_id: pid,
+        });
+    }
+
+    if let Some(ref view) = f.rust_view {
+        let id = format!("{unit_id}:rust_like:00000000");
+        records.push(EvidenceRecordItem {
+            record_id: id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            kind: "rust_like".to_string(),
+            detail_file: Some("code-reconstruction.json".to_string()),
+            json_pointer: Some(source.clone()),
+            payload: serde_json::json!({
+                "text": view.text,
+                "line_map": view.line_map,
+                "language": "rust",
+                "mode": view.mode,
+                "unknown_value_representation": if view.mode == "uncertainty_aware_rust" { Some("Option::None") } else { None },
+                "continuation_assumes_call_returns": view.mode == "uncertainty_aware_rust",
+                "primary": true,
+                "literals": f.literals,
+                "status": {"complete": view.complete, "issues": view.issues},
+                "modeled_instructions": view.modeled_instructions,
+                "call_effects": view.call_effects,
+                "total_instructions": view.total_instructions,
+                "original_source": false,
+                "original_types_recovered": false,
+                "generated_names": true,
+                "executable_source": false,
+                "compilation_verified": false,
+                "execution_history": false,
+                "model": if view.mode == "uncertainty_aware_rust" {
+                    "conditional_continuation_with_unknown_registers_flags_and_memory"
+                } else { "entry_gpr_values_to_exit_rax_and_memory_effects" },
+            }),
+        });
+        code_reps.push(CodeRepRecord {
+            representation_id: id.clone(),
+            unit_id: unit_id.clone(),
+            kind: "rust_like".to_string(),
+            producer: producer.to_string(),
+            producer_version: producer_version.to_string(),
+            status: if view.complete { "complete" } else { "partial" }.to_string(),
+            record_id: id,
         });
     }
 

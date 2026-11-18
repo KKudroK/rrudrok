@@ -1,9 +1,9 @@
 //! Rust runtime state recovery: std objects (String/Vec/dyn vtables), Tokio tasks, and artifacts.
 
-use crate::code_recon::{discover_eh_less_functions, enrich_rust_signatures, reconstruct_code};
-use crate::heap_glibc::{extract_printable_runs, recover_heap, HeapAllocation, HeapReport};
+use crate::code_recon::{discover_eh_less_functions, enrich_rust_signatures, reconstruct_code, reconstruct_code_scoped};
+use crate::heap_glibc::{extract_printable_runs, recover_rust_heap, HeapAllocation, HeapReport};
 use crate::identify::{
-    format_family_for_release, lookup_rust_profile, RuntimeIdentity, RustProfileData,
+    format_family_for_release, lookup_rust_profile_for_libc, RuntimeIdentity, RustProfileData,
 };
 use crate::native_rt::unwind_thread_full;
 use crate::{
@@ -14,6 +14,44 @@ use regex::bytes::Regex as BytesRegex;
 use rrudrok_core::elf_core::{ElfCore, PodTarget};
 use rrudrok_core::elf_image::ElfAnalysisContext;
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+fn input_validation_record(target: &PodTarget, core: &ElfCore) -> EvidenceRecordItem {
+    let observed_pid = core.prpsinfo.as_ref().map(|p| p.pid as i64);
+    let thread_ids: Vec<_> = core.prstatus.iter().map(|p| p.pid).collect();
+    let pid_status = match observed_pid {
+        Some(pid) if target.host_pid > 0 && pid == target.host_pid => "matched",
+        Some(_) if target.host_pid > 0 => "different_pid_namespace_or_input_mismatch",
+        _ => "not_verifiable",
+    };
+    let invalid_stacks = core.prstatus.iter().filter(|p| core.find_mapping(p.rsp).is_none()).count();
+    let coverage = core.coverage_summary();
+    let manifest_json = std::fs::read(&target.manifest_path).ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let process = manifest_json.as_ref().and_then(|v|v.get("processes")).and_then(|v|v.as_array())
+        .and_then(|ps| ps.iter().find(|p|p.pointer("/identity/pid").or_else(||p.get("pid")).and_then(|v|v.as_i64()) == Some(target.host_pid)));
+    let expected_threads: Option<Vec<i64>> = process.and_then(|p|p.pointer("/details/threads").or_else(||p.get("threads")))
+        .and_then(|v|v.as_array()).map(|ts|ts.iter().filter_map(|t|t.as_i64().or_else(||t.get("tid").or_else(||t.get("pid")).and_then(|v|v.as_i64()))).collect());
+    let thread_match = match expected_threads.as_ref() {
+        Some(expected) if !expected.is_empty() => {
+            let mut a=expected.clone();a.sort_unstable();a.dedup();
+            let mut b:Vec<_>=thread_ids.iter().map(|x|*x as i64).collect();b.sort_unstable();b.dedup();
+            if a==b {"matched"} else {"different_pid_namespace_or_thread_mismatch"}
+        }, _=>"not_verifiable_without_manifest_thread_ids"
+    };
+    let uncovered_mappings:Vec<_> = target.manifest_mappings.iter().filter(|m| {
+        !core.segments.iter().any(|s|s.p_vaddr <= m.start && s.p_vaddr.saturating_add(s.p_filesz) >= m.end)
+    }).map(|m|serde_json::json!({"start":m.start,"end":m.end})).collect();
+    EvidenceRecordItem {
+        record_id:format!("runtime:core:{}:input_validation",target.target_id),
+        target_id:target.target_id.clone(),input_id:format!("core:{}",target.target_id),
+        kind:"input_validation".into(),detail_file:None,json_pointer:None,
+        payload:serde_json::json!({"manifest_host_pid":target.host_pid,"core_pid":observed_pid,
+            "pid_status":pid_status,"thread_ids":thread_ids,"expected_thread_ids":expected_threads,"thread_list_match":thread_match,
+            "stack_pointers_outside_mappings":invalid_stacks,"declared_memory_bytes":coverage.0,
+            "captured_file_bytes":coverage.1,"partial_segments":coverage.2,
+            "manifest_mapping_ranges":target.manifest_mappings.len(),"manifest_ranges_not_fully_captured":uncovered_mappings,"exhaustive":false})
+    }
+}
 
 const TASK_STATE_BITS: &[(u64, &str)] = &[
     (1, "RUNNING"),
@@ -44,6 +82,10 @@ pub fn analyze_rust_with_progress(
     progress: &rrudrok_core::progress::Reporter,
 ) -> TargetAnalysisResult {
     let stage = progress.start("rust", "ELF images / symbols / function boundaries");
+    if let Err(error) = core.validate_x86_64_layout() {
+        stage.finish("unavailable");
+        return crate::make_unavailable_target(target, &error.to_string());
+    }
     let mut ctx = ElfAnalysisContext::build(core);
     discover_eh_less_functions(core, &mut ctx);
     stage.finish("complete");
@@ -51,15 +93,19 @@ pub fn analyze_rust_with_progress(
     let core_input_id = format!("core:{}", target.target_id);
     let mut issues: Vec<String> = Vec::new();
 
-    let profile_entry = lookup_rust_profile(
+    let profile_entry = lookup_rust_profile_for_libc(
         identity.rustc_release.as_deref(),
         identity.rustc_commit.as_deref(),
+        &identity.libc_family,
     );
     let profile: Option<&'static RustProfileData> = profile_entry.map(|(_, p)| p);
     if let Some(p) = profile {
         enrich_rust_signatures(&mut ctx, core, &p.signatures);
     } else {
-        issues.push("no exact rustc std layout profile found for this commit/release".to_string());
+        issues.push(
+            "no exact Rust target and release profile found; using common object offsets without version-specific function signatures"
+                .to_string(),
+        );
     }
 
     let stage = progress.start("rust", "thread stacks / saved CPU state");
@@ -87,15 +133,13 @@ pub fn analyze_rust_with_progress(
     }
 
     stage.finish("complete");
-    let stage = progress.start("rust", "functions / disassembly / pseudocode");
-    // 2. Machine code reconstruction with Rust (ptr, len) &str ABI handling.
-    let code = reconstruct_code(core, &ctx, true, &frame_seed_pcs);
-    issues.extend(code.issues.clone());
-
-    stage.finish("complete");
     let stage = progress.start("rust", "heap / typed objects");
     // 3. glibc heap census (plus note foreign allocator if present).
-    let mut heap = recover_heap(core);
+    let mut heap = recover_rust_heap(core);
+    if identity.libc_family == "musl" {
+        heap.allocations.clear();heap.free.clear();heap.unknown.clear();heap.status="unsupported".into();
+        heap.issues.push("musl allocation metadata decoder unavailable; glibc layout must not be applied".into());
+    }
     for m in &identity.markers {
         if let Some(alloc_name) = m.strip_prefix("alloc_") {
             heap.main_allocator = alloc_name.to_string();
@@ -117,6 +161,55 @@ pub fn analyze_rust_with_progress(
     let tasks = recover_tokio_tasks(core, &ctx, &heap, &fn_starts);
 
     stage.finish("complete");
+    let stage = progress.start("rust", "reference graph / selected function analysis");
+    let graph = crate::rust_scope::reference_graph(core, &heap, &ctx);
+    let mut seeds = frame_seed_pcs.clone();
+    for obj in &std_objects {
+        if let Some(vt_addr) = obj.extra.get("vtable").and_then(|v| v.as_str())
+            .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"),16).ok()) {
+            if let Some(vt) = vtables.iter().find(|v| v.address == vt_addr) {
+                seeds.extend(vt.methods.iter().copied());
+                if vt.drop != 0 { seeds.push(vt.drop); }
+            }
+        }
+    }
+    seeds.extend(tasks.iter().map(|t| t.poll_addr));
+    if let Some(roots) = graph["function_roots"].as_array() {
+        seeds.extend(roots.iter().filter_map(|v| v.as_u64()));
+    }
+    let full = std::env::var("RRUDROK_RUST_CODE_MODE").as_deref() == Ok("full");
+    if let Ok(addresses) = std::env::var("RRUDROK_RUST_FOCUS_PCS") {
+        for address in addresses.split(',') {
+            if let Ok(pc) = u64::from_str_radix(address.trim().trim_start_matches("0x"),16) { seeds.insert(0,pc); }
+        }
+    }
+    let mut selected = crate::rust_scope::selected_functions(&ctx, &seeds, 256);
+    let mut code = if full { reconstruct_code(core, &ctx, true, &frame_seed_pcs) }
+        else { reconstruct_code_scoped(core, &ctx, true, &seeds, Some(&selected)) };
+    if !full {
+        // One direct-call hop, with a fixed total bound. No recursive expansion.
+        let targets: Vec<_> = code.all_calls.iter().filter_map(|c| c.target.as_deref())
+            .filter_map(|s|u64::from_str_radix(s.trim_start_matches("0x"),16).ok()).collect();
+        let extra: HashSet<_> = crate::rust_scope::selected_functions(&ctx,&targets,512)
+            .difference(&selected).copied().collect();
+        let mut extra: Vec<_> = extra.into_iter().collect(); extra.sort_unstable();
+        extra.truncate(512usize.saturating_sub(selected.len()));
+        let extra: HashSet<_> = extra.into_iter().collect();
+        if !extra.is_empty() {
+            let expanded = reconstruct_code_scoped(core,&ctx,true,&targets,Some(&extra));
+            selected.extend(extra);
+            code.functions.extend(expanded.functions);code.all_calls.extend(expanded.all_calls);
+            code.issues.extend(expanded.issues);
+        }
+    }
+    if !full {
+        crate::rust_view::call_effects::augment(core, &ctx, &mut code, &frame_seed_pcs);
+    }
+    issues.extend(code.issues.clone());
+    let decoded: HashSet<_> = code.functions.iter().map(|f| f.start).collect();
+    let deferred = ctx.functions.iter().filter(|f| !decoded.contains(&f.0)).count();
+    if !full && deferred > 0 { issues.push(format!("focused code analysis: {deferred} function ranges deferred; full inventory retained")); }
+    stage.finish("complete");
     let stage = progress.start("rust", "values / evidence records");
     // 6. Rust artifacts (envp, URLs, endpoints, typed strings, live/freed heap strings).
     let artifacts = extract_rust_artifacts(core, &heap, &std_objects);
@@ -127,6 +220,19 @@ pub fn analyze_rust_with_progress(
     let mut code_reps = Vec::new();
     let mut blobs = Vec::new();
     let mut runtime_objects: Vec<RuntimeObjectRecord> = Vec::new();
+
+    for (kind, payload) in [
+        ("rust_reference_graph", graph),
+        ("rust_function_inventory", serde_json::json!({
+            "mode":if full {"full"} else {"focused"},"detailed_functions":code.functions.len(),
+            "deferred_ranges":deferred,"detailed_starts":code.functions.iter().map(|f|f.start).collect::<Vec<_>>(),"selection_limit":512,"direct_call_hops":1,"execution_history":false,"exhaustive":false,
+            "functions":ctx.functions.iter().map(|f| serde_json::json!({"start":f.0,"end":f.1,"name":f.2,"image":f.3})).collect::<Vec<_>>()
+        }))
+    ] {
+        records.push(EvidenceRecordItem { record_id:format!("{prefix}:{kind}"),
+            target_id:target.target_id.clone(),input_id:core_input_id.clone(),kind:kind.to_string(),
+            detail_file:None,json_pointer:None,payload });
+    }
 
     let mut seen_issues = HashSet::new();
     let unique_issues: Vec<String> = issues
@@ -188,6 +294,16 @@ pub fn analyze_rust_with_progress(
         &mut code_reps,
         &mut blobs,
     );
+    if !full {
+        for (start,end,name,path) in ctx.functions.iter().filter(|f|!decoded.contains(&f.0)) {
+            let id=format!("{prefix}:function:{start:x}");
+            records.push(EvidenceRecordItem{record_id:id.clone(),target_id:target.target_id.clone(),
+                input_id:core_input_id.clone(),kind:"rust_function_deferred".into(),detail_file:None,json_pointer:None,
+                payload:serde_json::json!({"start":start,"end":end,"name":name,"status":"deferred","reason":"outside_focused_selection"})});
+            code_units.push(crate::CodeUnitRecord{unit_id:id.clone(),target_id:target.target_id.clone(),input_id:core_input_id.clone(),
+                module_id:path.clone(),name:name.clone(),kind:"function".into(),record_id:id,start_addr:*start,end_addr:*end});
+        }
+    }
 
     let decoded_starts: HashSet<String> = code
         .functions
@@ -344,6 +460,7 @@ pub fn analyze_rust_with_progress(
             "state": task.state,
             "flags": task.flags,
             "references": task.references,
+            "allocation_size":task.allocation_size,
             "vtable": format!("{:#x}", task.vtable),
             "poll": {
                 "address": format!("{:#x}", task.poll_addr),
@@ -515,6 +632,7 @@ pub fn analyze_rust_with_progress(
     ];
     let _ = &mut capabilities;
 
+    records.push(input_validation_record(target, core));
     stage.finish(state_status);
     TargetAnalysisResult {
         target_id: target.target_id.clone(),
@@ -868,13 +986,13 @@ fn infer_rust_objects(
                                 out.push(StdObject {
                                     location,
                                     target: ptr,
-                                    type_name: "alloc::string::String".to_string(),
+                                    type_name: "String or Vec<u8> (printable bytes)".to_string(),
                                     kind: "string".to_string(),
                                     holder: holder.clone(),
                                     value: serde_json::json!(text),
                                     len,
                                     cap,
-                                    extra: serde_json::json!({ "element_size": 1 }),
+                                    extra: serde_json::json!({ "element_size": 1,"type_candidates":["alloc::string::String","alloc::vec::Vec<u8>"],"semantic_type_proven":false }),
                                 });
                             }
                             continue;
@@ -1028,6 +1146,8 @@ fn infer_rust_objects(
                             "slot": bi,
                             "address": format!("{entry_va:#x}"),
                             "strings": strings,
+                            "raw_hex":hex::encode(&ebytes),"semantic_key_value_types_proven":false,
+                            "raw_words_le":ebytes.chunks_exact(8).map(|w|u64::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>(),
                         }));
                     }
                 }
@@ -1174,7 +1294,7 @@ fn infer_rust_objects(
                                 location: block.address,
                                 target: inner.target,
                                 type_name:
-                                    "alloc::sync::Arc<std::sync::Mutex<alloc::string::String>>"
+                                    "Arc<Mutex<String or Vec<u8>>>"
                                         .to_string(),
                                 kind: "arc_mutex_string".to_string(),
                                 holder,
@@ -1197,13 +1317,13 @@ fn infer_rust_objects(
                     out.push(StdObject {
                         location: mutex_addr,
                         target: inner.target,
-                        type_name: "std::sync::Mutex<alloc::string::String>".to_string(),
+                        type_name: "Mutex<String or Vec<u8>>".to_string(),
                         kind: "mutex_string".to_string(),
                         holder,
                         value: inner.value.clone(),
                         len: inner.len,
                         cap: inner.cap,
-                        extra: serde_json::json!({}),
+                                    extra: serde_json::json!({}),
                     });
                 }
             }
@@ -1223,6 +1343,7 @@ struct TaskVtable {
 
 struct RecoveredTask {
     address: u64,
+    allocation_size: usize,
     task_id: Option<u64>,
     state: u64,
     flags: Vec<String>,
@@ -1354,6 +1475,7 @@ fn recover_tokio_tasks(
         let _ = (table.address, table.scheduler_offset);
         tasks.push(RecoveredTask {
             address: alloc.address,
+            allocation_size: alloc.size,
             task_id,
             state,
             flags,

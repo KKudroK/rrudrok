@@ -38,6 +38,92 @@ struct SegSpec<'a> {
     data: Vec<u8>,
 }
 
+#[test]
+fn rust_pointer_graph_keeps_interior_offsets_without_claiming_ownership() {
+    use rrudrok_runtime::heap_glibc::{HeapReport, HeapAllocation};
+    use rrudrok_core::elf_image::ElfAnalysisContext;
+    let td=TempDir::new("pointer_graph");
+    let mut words=vec![0u8;64];
+    words[0..8].copy_from_slice(&0x100020u64.to_le_bytes());
+    words[8..16].copy_from_slice(&0x200000u64.to_le_bytes());
+    words[16..24].copy_from_slice(&0x999999u64.to_le_bytes());
+    let bytes=build_synthetic_elf_core(&[SegSpec{vaddr:0x100000,flags:6,path:"[heap]",data:words}]);
+    let path=td.path.join("graph.core");fs::write(&path,bytes).unwrap();let core=ElfCore::open(&path).unwrap();
+    let heap=HeapReport {allocations:vec![HeapAllocation{address:0x100000,size:64,chunk:0xffff0,arena:"test".into(),state:"live".into()}],free:vec![],unknown:vec![],arenas:vec![],issues:vec![],status:"complete".into(),foreign_heap:false,main_allocator:"glibc".into()};
+    let mut ctx=ElfAnalysisContext::build(&core);ctx.functions.push((0x200000,0x200010,"test_fn".into(),"/test".into()));
+    let graph=rrudrok_runtime::rust_scope::reference_graph(&core,&heap,&ctx);
+    assert_eq!(graph["edges"].as_array().unwrap().len(),2);
+    assert_eq!(graph["edges"][0]["interior_offset"],32);
+    assert_eq!(graph["ownership_proven"],false);
+    assert_eq!(graph["function_roots"][0],0x200000u64);
+    let selected=rrudrok_runtime::rust_scope::selected_functions(&ctx,&[0x200004,0x999999],5);
+    assert_eq!(selected,std::collections::HashSet::from([0x200000]));
+}
+
+#[test]
+fn strict_elf_layout_is_required_only_for_rust_analysis() {
+    let dir = TempDir::new("strict_elf_layout");
+    for (name, data) in [
+        ("native", vec![0; 4096]),
+        ("rust", b"/rustc/051478957371ee0084a7c0913941d2a8c4757bb9/library/std/src/panicking.rs\0".to_vec()),
+    ] {
+        let mut bytes = build_synthetic_elf_core(&[
+            SegSpec { vaddr: 0x400000, flags: 5, path: "/app/sample_bin", data },
+            SegSpec { vaddr: 0x500000, flags: 6, path: "[heap]", data: vec![0; 64] },
+        ]);
+        bytes.truncate(bytes.len() - 8);
+        let target = make_target(&dir, &format!("{name}.core"), &bytes);
+        let core = ElfCore::open(&target.core_path).unwrap();
+        assert_eq!(identify_runtime(&core).kind, name);
+        assert!(core.validate_x86_64_layout().is_err());
+        let result = analyze_target(&target);
+        if name == "rust" {
+            assert_eq!(result.status, "unavailable");
+            assert!(result.runtime_issues[0].message.contains("truncated ELF segment"));
+        } else {
+            assert_eq!(result.runtime, "native");
+            assert_ne!(result.status, "unavailable");
+            assert!(result.records.iter().all(|record| record.kind != "input_validation"));
+        }
+    }
+}
+
+#[test]
+fn explicit_code_selection_includes_shared_library_function_without_stack_seed() {
+    use rrudrok_core::elf_image::ElfAnalysisContext;
+    let td=TempDir::new("shared_selected");
+    let bytes=build_synthetic_elf_core(&[
+        SegSpec{vaddr:0x400000,flags:5,path:"/app/main",data:vec![0xc3;16]},
+        SegSpec{vaddr:0x500000,flags:5,path:"/lib/test.so",data:vec![0xc3;16]}]);
+    let path=td.path.join("selected.core");fs::write(&path,bytes).unwrap();let core=ElfCore::open(&path).unwrap();
+    let mut ctx=ElfAnalysisContext::build(&core);
+    ctx.functions=vec![(0x400000,0x400001,"sub_400000".into(),"/app/main".into()),(0x500000,0x500001,"sub_500000".into(),"/lib/test.so".into())];
+    let selected=std::collections::HashSet::from([0x500000]);
+    let report=rrudrok_runtime::code_recon::reconstruct_code_scoped(&core,&ctx,true,&[],Some(&selected));
+    assert_eq!(report.functions.len(),1);assert_eq!(report.functions[0].start,0x500000);
+}
+
+#[test]
+fn input_audit_preserves_pid_namespace_uncertainty_and_thread_mismatch() {
+    let td=TempDir::new("input_audit");
+    let bytes=build_synthetic_elf_core(&[
+        SegSpec{vaddr:0x400000,flags:5,path:"/app/sample_bin",data:b"/rustc/051478957371ee0084a7c0913941d2a8c4757bb9/library/std/src/panicking.rs\0".to_vec()},
+        SegSpec{vaddr:0x100000,flags:6,path:"[heap]",data:vec![0;64]},
+    ]);
+    let target=make_target(&td,"input.core",&bytes);
+    let mut manifest:serde_json::Value=serde_json::from_slice(&fs::read(&target.manifest_path).unwrap()).unwrap();
+    manifest["processes"][0]["details"]["threads"]=json!([1234,1235]);
+    fs::write(&target.manifest_path,serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let mut core=ElfCore::open(&target.core_path).unwrap();
+    core.prpsinfo=Some(rrudrok_core::elf_core::PrPsInfo{pid:1,..Default::default()});
+    core.prstatus=vec![rrudrok_core::elf_core::PrStatus{pid:1,rsp:0x100010,..Default::default()}];
+    let result=rrudrok_runtime::analyze_elf_core_with_target(&target,&core,&rrudrok_core::progress::Reporter::default());
+    let audit=&result.records.iter().find(|r|r.kind=="input_validation").unwrap().payload;
+    assert_eq!(audit["pid_status"],"different_pid_namespace_or_input_mismatch");
+    assert_eq!(audit["thread_list_match"],"different_pid_namespace_or_thread_mismatch");
+    assert_eq!(audit["stack_pointers_outside_mappings"],0);
+}
+
 /// Build a minimal valid ELF64 ET_CORE image with PT_NOTE (NT_FILE) and PT_LOAD segments.
 fn build_synthetic_elf_core(segments: &[SegSpec<'_>]) -> Vec<u8> {
     const EHDR_SIZE: usize = 64;
@@ -272,6 +358,35 @@ fn glibc_tcache_safe_linking_decoding_recovers_freed_chunks() {
 }
 
 #[test]
+fn partial_runtime_status_is_reported_after_tls_scan() {
+    use rrudrok_core::progress::Reporter;
+    use std::sync::{Arc, Mutex};
+
+    let td = TempDir::new("runtime_progress");
+    let bytes = build_synthetic_elf_core(&[SegSpec {
+        vaddr: 0x400000,
+        flags: 5,
+        path: "/app/main",
+        data: vec![0xc3; 16],
+    }]);
+    let target = make_target(&td, "progress.core", &bytes);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&events);
+    let reporter = Reporter::new(move |event| recorded.lock().unwrap().push(event));
+
+    let result = rrudrok_runtime::analyze_target_with_progress(&target, &reporter);
+
+    assert_eq!(result.runtime, "native");
+    assert_eq!(result.status, "partial");
+    let events = events.lock().unwrap();
+    let target_end: Vec<_> = events.iter().rev().take(2).collect();
+    assert_eq!(target_end[0].stage, "native analysis");
+    assert_eq!(target_end[0].status, result.status);
+    assert_eq!(target_end[1].stage, "TLS key schedule / cipher state carving");
+    assert_eq!(target_end[1].status, "complete");
+}
+
+#[test]
 fn go_122_unsupported_gate_blocks_private_decoding() {
     let td = TempDir::new("go122");
     let mut main_data = vec![0u8; 0x1000];
@@ -308,6 +423,44 @@ fn go_122_unsupported_gate_blocks_private_decoding() {
             .map(|c| (&c.feature, &c.status))
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn rust_version_reads_captured_mapping_pieces_and_leaves_conflicts_unassigned() {
+    let td = TempDir::new("rust_version_evidence");
+    let first = 0x400000;
+    let second = first + 0x3000;
+    let evidence = b"/rustc/051478957371ee0084a7c0913941d2a8c4757bb9/library/std/src/panicking.rs\0";
+    let other = b"/rustc/3f5fd8dd41153bc5fdca9427e9e05be2c767ba23/library/core/src/option.rs\0";
+    let path = td.path.join("partial-rust.core");
+    let mut first_page = vec![0u8; 4096];
+    let split = 35;
+    first_page[4096 - split..].copy_from_slice(&evidence[..split]);
+
+    for (later_bytes, expected) in [
+        (vec![0u8; 4096], Some("1.80.0")),
+        (other.to_vec(), None),
+    ] {
+        let bytes = build_synthetic_elf_core(&[
+            SegSpec { vaddr: first, flags: 4, path: "/app/test", data: first_page.clone() },
+            SegSpec { vaddr: first + 4096, flags: 4, path: "/app/test", data: evidence[split..].to_vec() },
+            SegSpec { vaddr: second, flags: 4, path: "/app/test", data: later_bytes },
+        ]);
+        fs::write(&path, bytes).unwrap();
+        let mut core = ElfCore::open(&path).unwrap();
+        let mut mapping = core.mappings[0].clone();
+        mapping.end = core.mappings.last().unwrap().end;
+        core.mappings = vec![mapping];
+        assert!(core.read_virt(first, (second - first + 1) as usize).is_none());
+
+        let identity = identify_runtime(&core);
+        assert_eq!(identity.kind, "rust");
+        assert_eq!(identity.rustc_release.as_deref(), expected);
+        if expected.is_none() {
+            assert!(identity.profile_key.is_none());
+            assert!(identity.basis.iter().any(|reason| reason.contains("conflicting")));
+        }
+    }
 }
 
 #[test]
@@ -359,8 +512,8 @@ fn rust_runtime_identifies_and_recovers_heap_string_objects() {
     assert!(
         res.runtime_objects
             .iter()
-            .any(|o| o.type_name == "alloc::string::String"),
-        "expected alloc::string::String runtime_object, got {:?}",
+            .any(|o| o.type_name == "String or Vec<u8> (printable bytes)"),
+        "expected an ambiguous String/Vec runtime candidate, got {:?}",
         res.runtime_objects
             .iter()
             .map(|o| (&o.type_name, &o.object_kind))
@@ -373,6 +526,9 @@ fn rust_runtime_identifies_and_recovers_heap_string_objects() {
             .contains("rust-synthetic-secret-value-42")),
         "expected String record payload containing 'rust-synthetic-secret-value-42'"
     );
+    let string_record=res.records.iter().find(|r|r.payload.get("kind").and_then(|v|v.as_str())==Some("string")).unwrap();
+    assert_eq!(string_record.payload["semantic_type_proven"],false);
+    assert_eq!(string_record.payload["type_candidates"].as_array().unwrap().len(),2);
 }
 
 #[test]
@@ -884,6 +1040,14 @@ fn pseudocode_lifter_materializes_deep_straight_line_arithmetic_without_oom() {
 
     let report = rrudrok_runtime::code_recon::reconstruct_code(&core, &ctx, false, &[]);
     assert_eq!(report.functions.len(), 1);
+    assert!(report.functions[0].rust_view.is_none());
+    let rust_report = rrudrok_runtime::code_recon::reconstruct_code(&core, &ctx, true, &[]);
+    let rust_view = rust_report.functions[0].rust_view.as_ref().unwrap();
+    assert!(rust_report.functions[0].pseudocode.is_none(), "Rust must not emit a C body");
+    assert!(rust_view.complete);
+    assert_eq!(rust_view.total_instructions, 301);
+    assert!(rust_view.text.contains("pub unsafe fn reconstructed_"));
+    assert!(rust_view.text.len() < 200_000, "Rust output must remain linear in instructions");
     let pseudo = report.functions[0]
         .pseudocode
         .as_ref()
@@ -898,6 +1062,48 @@ fn pseudocode_lifter_materializes_deep_straight_line_arithmetic_without_oom() {
         "expected bounded pseudocode output, got {} bytes",
         pseudo.text.len()
     );
+}
+
+#[test]
+fn rust_source_selection_keeps_external_native_frames_in_the_existing_path() {
+    let td = TempDir::new("rust_native_scope");
+    let code = vec![0xb8,7,0,0,0,0xc3];
+    let bytes = build_synthetic_elf_core(&[
+        SegSpec {vaddr:0x400000,flags:5,path:"/app/rust_main",data:code.clone()},
+        SegSpec {vaddr:0x500000,flags:5,path:"/lib/libc.so.6",data:code.clone()},
+    ]);
+    let target=make_target(&td,"mixed.core",&bytes);
+    let core=ElfCore::open(&target.core_path).unwrap();
+    let mut ctx=rrudrok_core::elf_image::ElfAnalysisContext::build(&core);
+    ctx.functions=vec![
+        (0x400000,0x400006,"sub_400000".into(),"/app/rust_main".into()),
+        (0x500000,0x500006,"libc_frame".into(),"/lib/libc.so.6".into()),
+    ];
+    let native=rrudrok_runtime::code_recon::reconstruct_code(&core,&ctx,false,&[0x500000]);
+    let rust=rrudrok_runtime::code_recon::reconstruct_code(&core,&ctx,true,&[0x500000]);
+    assert_eq!(rust.functions.len(),2);
+    assert!(rust.functions[0].rust_view.is_some());
+    assert!(rust.functions[0].pseudocode.is_none());
+    assert!(rust.functions[1].rust_view.is_none());
+    assert_eq!(serde_json::to_value(&native.functions[1].pseudocode).unwrap(),
+               serde_json::to_value(&rust.functions[1].pseudocode).unwrap());
+
+    // A shared Rust function can have an already demangled frame display name.
+    ctx.symbols_by_addr.insert(0x500000, rrudrok_core::elf_image::SymbolInfo {
+        addr: 0x500000,
+        size: 6,
+        raw_name: "_ZN4demo3run17h0123456789abcdefE".into(),
+        name: "demo::run".into(),
+        image_path: "/lib/librust_plugin.so".into(),
+        is_plt: false,
+    });
+    let shared = rrudrok_runtime::code_recon::reconstruct_code(&core,&ctx,true,&[0x500000]);
+    assert!(shared.functions[1].rust_view.is_some());
+    assert!(shared.functions[1].pseudocode.is_none());
+    ctx.symbols_by_addr.get_mut(&0x500000).unwrap().is_plt = true;
+    let plt = rrudrok_runtime::code_recon::reconstruct_code(&core,&ctx,true,&[0x500000]);
+    assert!(plt.functions[1].rust_view.is_none());
+    assert!(plt.functions[1].pseudocode.is_some());
 }
 
 #[test]

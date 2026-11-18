@@ -1,15 +1,15 @@
 # rrudrok
 
-Pure-Rust Kubernetes kernel (`LiME` + `ISF`) and container runtime (`PodDump` ELF core + `manifest.json`) memory forensics analyzer.
+rrudrok은 Rust로 작성한 Kubernetes 메모리 포렌식 분석기입니다. KernelDump의 LiME 메모리와 ISF, PodDump의 ELF 코어와 manifest.json을 입력으로 사용합니다.
 
-`rrudrok` correlates kernel network/process/VFS state with user-space ELF core memory across single-node and multi-node captures, reconstructs evidence chains, tracks credential/JWT sightings, extracts plaintext HTTP/wire buffers, and surfaces file and executable-memory findings (`memfd` binaries, anonymous executable VMAs, writable container files).
+단일 노드와 다중 노드의 캡처에서 커널의 네트워크, 프로세스, VFS 상태를 사용자 공간 메모리와 대조합니다. 연결 근거와 자격 증명 발견 위치를 추적하고, 평문 HTTP와 프로토콜 버퍼를 추출합니다. memfd 실행 파일, 익명 실행 메모리, 쓰기 가능한 컨테이너 파일도 조사합니다.
 
-- CLI design principles, full option specification, runtime matrix, and timeline mechanics (Korean): [docs/cli_design_and_reference.md](docs/cli_design_and_reference.md)
-- Detailed Korean scenario comparison (`kubectl` / logs vs. `rrudrok v0.3.0`): [docs/SCENARIO_ANALYSIS.md](docs/SCENARIO_ANALYSIS.md)
+- [CLI 설계, 옵션 명세, 런타임 지원 범위와 타임라인](docs/cli_design_and_reference.md)
+- [kubectl 및 로그와 rrudrok v0.3.0의 시나리오별 비교](docs/SCENARIO_ANALYSIS.md)
 
 ## v0.8.0 빠른 시작
 
-Windows x64와 Linux x64 실행 파일을 [Releases](https://github.com/KKudroK/rrudrok/releases)에서 받습니다. 각 압축 파일의 SHA-256은 함께 제공하는 `.sha256` 파일과 `sha256sums.txt`로 확인할 수 있습니다.
+Windows x64와 Linux x64 실행 파일을 [릴리스](https://github.com/KKudroK/rrudrok/releases)에서 받습니다. 각 압축 파일의 SHA-256은 함께 제공하는 `.sha256` 파일과 `sha256sums.txt`로 확인할 수 있습니다.
 
 ```bash
 rrudrok init case.json
@@ -46,6 +46,40 @@ rrudrok show chains --detail
 프로세스 메모리의 HTTP 문자열은 그 자체로 특정 소켓을 증명하지 않습니다. 소유한 소켓의 큐에서 같은 바이트가 하나로 확인될 때만 연결합니다. 같은 식별자가 연결된 여러 파드에서 발견된 결과는 `multi_hop_correlation / MEDIUM`으로 표시하며, `AT`·`AND`는 전송 방향을 뜻하지 않습니다. 전체 원문과 연결 근거는 `--json`으로 확인할 수 있습니다.
 
 Go의 실제 요청 연결은 `show requests`로 봅니다. 현재 HTTP/1 서버 요청을 가리키는 객체 주소, 고루틴의 스택 참조, 커널 소켓 양쪽 주소, 상대 소켓을 가진 Pod UID를 대조합니다. 같은 문자열이나 같은 프로세스라는 이유만으로 요청을 연결하지 않습니다. 실제 Go 1.26.8 서비스의 검증 범위와 제외 조건은 [Go 요청 분석](docs/go_request_analysis.md)에 적었습니다.
+
+## Rust 런타임 분석
+
+PodDump에서 Rust 프로세스의 스택, 힙 객체, 함수 동작을 분석합니다. **Rust 1.80.0~1.100.0의 Linux x86-64 GNU 프로필 31개**를 내장하며, 캡처에 남은 rustc 커밋으로 버전을 식별합니다. 힙 해석은 glibc 기준입니다.
+
+### 실행
+
+같은 노드의 KernelDump, ISF, PodDump manifest와 ELF 코어를 준비합니다. 출력 디렉터리는 새 경로를 사용하고, 조회할 때는 1234:5678을 실제 대상 ID로 바꿉니다.
+
+    rrudrok analyze --kernel-dump ./kernel-dump --isf ./symbols.json --pod-manifest ./poddump/manifest.json --pod-core-dir ./poddump -o ./result
+    rrudrok show -o ./result --target-id 1234:5678 objects --detail
+    rrudrok show -o ./result --target-id 1234:5678 code main --detail --json
+
+### 분석 내용
+
+| 영역 | 결과 |
+| --- | --- |
+| 입력과 스택 | ELF와 manifest 검증, 레지스터와 CFI 기반 스택 복원 |
+| 힙과 객체 | glibc 청크, String, Vec, HashMap, dyn 객체와 Tokio task 후보 |
+| 참조와 아티팩트 | 포인터 참조 후보, HTTP 평문, 자격 증명, manifest의 파일과 소켓 정보 |
+| 함수 동작 | 스택과 객체에 연결된 함수를 우선 분석하고, 직접 호출의 결과 버퍼 쓰기와 읽기를 추적 |
+
+조회 인덱스는 **analysis.db**, 상세 레코드는 **records/details.jsonl**에 저장합니다. 객체와 참조는 후보이며, 함수 결과는 캡처된 명령을 해석한 내용입니다. 실제 반환값과 실행된 분기는 별도 근거가 필요합니다.
+
+### 검증 결과
+
+워크스페이스 테스트 **257개 통과**. 실제 Kubernetes PodDump 4개에서 자동 버전 식별, 프로필 선택, ripgrep main의 부분 해석과 호출 추적 결과가 기존 작업본과 일치했습니다.
+
+| Rust 버전 | main의 해석 명령 수 | 결과 버퍼를 추적한 호출 수 |
+| --- | ---: | ---: |
+| 1.80.0 | 206 / 256 | 2 |
+| 1.80.1 | 206 / 256 | 2 |
+| 1.89.0 | 919 / 1,175 | 1 |
+| 1.100.0 | 130 / 167 | 2 |
 
 ## 런타임 제어 소켓 추적
 
@@ -89,42 +123,46 @@ SA 토큰의 식별·발견 위치·소유 UID 불일치는 기존 자격 증명
 
 대상 ID와 세대 정보를 보존하지 않은 일반 자격 증명 위치는 `--target-id` 결과에서 제외하며, 필터를 생략하면 기존대로 조회됩니다.
 
-## Analysis capabilities
+## 주요 분석 기능
 
-- **Typed Go HTTP/1 server requests (`show requests`)**: Shows current and retained request objects, unique active-stack goroutine references, endpoint-checked kernel FDs and uniquely owned reverse-socket peer Pods. TLS, HTTP/2 and client request ownership remain unresolved.
-- **Cross-layer semantic evidence chains (`show chains`)**: Connects runtime state, open FDs, Linux `conntrack` DNAT (`Service VIP -> backend Pod IP`) and SNAT egress (masquerade NAT paired with TLS ClientHello SNI), 32-bit TCP sequence verification (`tcp_seq_check`), intra-Pod loopback/Unix links, unified `ControlTrace`+`session_buffers` CRI control/exec wire attribution (`cri_wire_confirmed` `HIGH` distinguishing unique `pod_mount_verified`/`host_cli` senders from `sender_ambiguous` and `request_consumed_or_unavailable`) plus single-capture `W1` host `containerd` Go server runtime attribution when CRI wire queues are empty (`server_runtime_inferred`: Tier 1 `tier1_residual_object_only` `LOW`, Tier 2 `tier2_active_server_call` distinguishing `host_kubelet`/`sender_unknown`/`sender_ambiguous`/`ambiguous_concurrent_exec`, and Tier 3 `tier3_inferred_exec_chain` `MEDIUM` via GC-stackmap + `mspan`-live request and `http2Server.activeStreams` -> `server_fd` -> unique `AF_UNIX` peer -> unique `containerd-shim` child), strict `containerd-shim` -> descendant (`memfd` Go child) execution lineage, 3-tier victim file attribution (`open_fd_or_inflight_syscall` / `closed_fd_runtime_object_ref` / `co_located_in_pod_actor_unproven`), dead/terminated peer RAM hints, and shared correlation IDs across single-node and multi-node clusters.
-- **Credential & ServiceAccount JWT lineage (`show secrets`)**: Recovers Kubernetes ServiceAccount JWT claims (`sa`, `pod`, `pod_uid`, `iss`, `exp`), flags `TOKEN_POD_UID_MISMATCH` when a JWT's `pod_uid` differs from its host Pod UID (`--mismatch-only`), and extracts environment variables (`core_environ`) plus heap/stack key-value copies (`core_rw_kv`, `core_rw_buffer`), deduplicating local sightings while tracking `CROSS_POD_SPREAD` / `CROSS_NODE_SPREAD` in full raw form (terminal control bytes escaped safely).
-- **Plaintext HTTP, TLS ClientHello, Multi-Runtime TLS decryption & CRI wire session recovery (`show sessions`)**: Extracts HTTP/1 request/response lines, TLS ClientHello SNI/ALPN metadata, best-effort 128-bit AEAD tag-verified TLS 1.2/1.3 decryption across Go `crypto/tls`, OpenSSL 3 (`C`/`C++`), `rustls`, and Linux `kTLS` (`--protocol tls`, `AES-128/256-GCM`, `ChaCha20-Poly1305`) over RX/TX, TCP retransmit (`tsorted_sent_queue`), freed SLAB `sk_buff`s, and `rawInput`/heap buffers, plus CRI `RuntimeService`/`ImageService` gRPC-HTTP/2 wire frames (`ExecSync`, `Exec`, `Attach`), hosts, socket FD peer metadata, and correlation tokens.
-- **File/memory findings, runtime sockets & identity checks (`show drift`)**: Surfaces `/memfd:...` fileless executables (`memfd_fileless`), `containerd-shim` child identity mismatches (`identity_mismatch` where `comm`/`cmdline` diverge from `exe`), exposed host runtime/kubelet socket mounts (`host_socket_mount`, recognizing containerd/CRI and k3s tmpfs paths while suppressing own-Pod kubelet mounts), anonymous executable VMAs (`modified_exec_vma`), `unlinked_artifact`, and `writable_container_artifact` entries. Performs hybrid ELF64 reconstruction combining kernel page-cache extents with clean non-writable (`!PF_W && PF_R`) `PodDump` VMAs while excluding COW writable (`rw-p`) segments, exposing explicit gap/function coverage (`byte_and_code_coverage`) and gating whole-file `sha256` strictly on zero missing bytes. Export assembled bytes with `--file-id <ID> --save-to <DIR>`; missing ranges remain explicit and are never zero-filled. Change since startup requires separate baseline evidence.
-- **Pod replica baseline comparison (`show diff`)**: Automatically compares Pod replicas sharing a derived workload stem against the cleanest baseline peer (`show diff`), or compares two explicit Pods (`show diff <BASELINE_POD> <TARGET_POD>`), across processes, drift findings, network endpoints, secrets, and Go runtime object fields.
-- **16-section Pod Case Dossier (`show pod <POD>`)**: Unifies sections `[01]`–`[16]` (`boundary`, `slab`, `tree`, `tty`, `runtime`, `net`, `vfs`, `gaps`, `chains`, `secrets`, `sessions`, `drift`, `control`, `share-host`, `host-access`, `api`) alongside 4-state pod lifecycle classification (`SANDBOX_ALIVE`, `OOM_KILL_CANDIDATE`, `RESTART_STAGED`, `POLICY_BOUNDARY_ONLY`).
-- **Go / Native / Rust runtime analysis, host CRI daemons & Schema compatibility**: Decodes Go `1.26`/`1.27` (`-buildmode=exe|pie`, `CGO_ENABLED=0|1`, `_func` GC stackmaps, `mspan` liveness, `go_value`, `goroutines`) across both PodDump cores and host CRI daemons (`--daemon-core` ELF cores or resident LiME daemon VMAs, recording `host_daemon_provenance` with `process_identity`, `capture_window`, and `vma_availability` metrics), Native/Rust (`C`/`C++`/`Rust`/`Tokio`: `rust_vec`, `rust_string`, `rust_hashmap`, `rust_tokio_task`, `rust_box_dyn`, `rust_arc_dyn`, `rust_ref_dyn`, `cpp_object_candidate`, `heap_block`), categorizes heap objects (`--category tls|crypto|http|config|...`), filters runtime stdlib boilerplate by default (`show objects --all` to inspect all), gates unsupported Go/runtime layouts (e.g., `CPython`, `Go 1.22`, mismatched `runtime.g` ABI) explicitly as `unsupported`, and writes `Schema v7` SQLite + JSONL packs while preserving read-only `Schema v2`/`v4`/`v5`/`v6` compatibility.
+| 영역 | 확인하는 내용 |
+| --- | --- |
+| Go HTTP/1 서버 요청 | show requests에서 현재 요청과 메모리에 남은 요청 객체를 확인합니다. 활성 스택의 고루틴 참조, 커널 FD의 양쪽 주소, 상대 소켓을 단독 소유한 Pod를 대조합니다. TLS, HTTP/2, 클라이언트 요청의 소유 관계는 확인 범위에 포함되지 않습니다. |
+| 커널과 런타임 증거 연결 | show chains에서 런타임 상태와 열린 FD를 conntrack DNAT의 Service VIP와 백엔드 Pod IP에 연결합니다. SNAT와 TLS ClientHello SNI, 32비트 TCP 시퀀스, Pod 내부 루프백과 UNIX 소켓도 대조합니다. 종료된 상대의 메모리 단서와 노드 간 상관관계 ID를 표시합니다. |
+| CRI 호출과 실행 계보 | ControlTrace와 session_buffers에서 CRI 요청과 전송 주체를 대조합니다. 전송 바이트가 없으면 containerd 런타임에서 남은 객체, 활성 호출, 실행 연결 순으로 근거를 확인합니다. 요청 객체에서 server_fd와 UNIX 상대 소켓을 거쳐 containerd-shim 자식에 연결하고, 파일 접근은 열린 FD, 닫힌 FD의 런타임 참조, 같은 Pod의 정황으로 구분합니다. |
+| 자격 증명과 ServiceAccount JWT | show secrets에서 JWT의 sa, pod, pod_uid, iss, exp와 환경변수 및 힙과 스택의 복사본을 확인합니다. 토큰과 보유 Pod의 UID 불일치, 여러 Pod나 노드에서 발견된 동일 자격 증명을 표시합니다. |
+| HTTP, TLS와 CRI 세션 | show sessions에서 HTTP/1 평문, TLS ClientHello의 SNI와 ALPN, CRI의 ExecSync, Exec, Attach 프레임을 조회합니다. Go crypto/tls, OpenSSL 3, rustls, Linux kTLS의 TLS 1.2와 1.3은 AES-128/256-GCM과 ChaCha20-Poly1305의 128비트 AEAD 인증 태그를 검증한 경우에 평문을 표시합니다. |
+| 파일과 실행 메모리 | show drift에서 memfd, containerd-shim 자식의 실행 파일과 프로세스 이름 불일치, 호스트 런타임 소켓, 익명 실행 VMA, 연결이 끊긴 파일, 쓰기 가능한 컨테이너 파일을 확인합니다. ELF64 복원은 페이지 캐시와 읽을 수 있는 비쓰기 PodDump VMA를 합칩니다. 누락 범위를 기록하고 전체 바이트가 확인된 파일에 SHA-256을 제공합니다. --file-id와 --save-to로 복원한 바이트를 내보냅니다. |
+| Pod 비교와 상세 보고서 | show diff는 같은 워크로드의 복제본 또는 지정한 두 Pod의 프로세스, 파일, 네트워크 주소, 자격 증명, Go 객체 필드를 비교합니다. show pod는 경계, 프로세스, 런타임, 소켓, 자격 증명 등 16개 영역을 모아 보여줍니다. |
+| 런타임과 결과 형식 | PodDump와 호스트 CRI 데몬에서 Go 1.26과 1.27의 실행 파일 및 PIE를 CGO 설정에 관계없이 대상으로 삼습니다. GC 스택맵과 mspan으로 객체와 고루틴을 조사합니다. C, C++, Rust, Tokio 객체 후보는 show objects로 조회합니다. 지원하지 않는 구조는 unsupported로 표시합니다. 결과는 스키마 v7의 SQLite와 JSONL로 저장하며 v2, v4, v5, v6 결과를 읽을 수 있습니다. |
 
-## Workspace Structure
+## 저장소 구성
 
-- `crates/rrudrok-core`: Dump ingestion (`LiME`, ELF cores, manifests), strict Kubernetes Pod UUID parsing, shared models for Schema v2/v4/v5 and control sockets
-- `crates/rrudrok-kernel`: Linux kernel `ISF` parsing, socket/`conntrack`/TCP sequence, `dcache`/page cache, `PTY/TTY`, `SLAB` dead-task & `VFS` residual extraction
-- `crates/rrudrok-runtime`: `Go` (`1.26`/`1.27`), `Native` (`C`/`C++`/`Rust`/`Tokio`) object & unwind recovery, boundary pseudocode lifting, and RW core credential/session scanning
-- `crates/rrudrok-storage`: `Schema v7` SQLite writer/reader (`Schema v2`/`v4`/`v5`/`v6` read-only compatible), cluster merger, `cross_layer` chains, secret `lineage`, `drift` builder, and page-cache extraction (`--save-to`)
-- `crates/rrudrok-cli`: CLI (`init`, `analyze`, `use`, `show`, `read-memory`) and terminal/JSON renderers
+| 경로 | 역할 |
+| --- | --- |
+| crates/rrudrok-core | LiME, ELF 코어, manifest 입력 처리, Kubernetes Pod UUID 검증, 공통 데이터 모델 |
+| crates/rrudrok-kernel | Linux 커널 ISF 해석과 소켓, conntrack, TCP 시퀀스, 페이지 캐시, PTY/TTY, SLAB, VFS 복원 |
+| crates/rrudrok-runtime | Go, C, C++, Rust, Tokio의 객체와 스택 분석, 함수 동작과 메모리 흔적 해석 |
+| crates/rrudrok-storage | SQLite와 JSONL 저장 및 조회, 노드 결과 병합, 증거 연결, 페이지 캐시 파일 추출 |
+| crates/rrudrok-cli | init, analyze, use, show, read-memory 명령과 터미널 및 JSON 출력 |
 
-## Build & Test
+## 빌드와 테스트
 
 ```bash
 cargo test --workspace --locked
 cargo build --release --locked
 ```
 
-The release binary is placed at `target/release/rrudrok` (or `target/release/rrudrok.exe` on Windows).
+빌드한 실행 파일은 Linux에서 target/release/rrudrok, Windows에서 target/release/rrudrok.exe에 생성됩니다.
 
-## Usage
+## 사용법
 
-### 1. Analyze single-node or multi-node dumps
+### 1. 단일 노드 또는 다중 노드 덤프 분석
 
-Passing `--kernel-dump` two or more times automatically switches `analyze` into multi-node cluster mode (with matching repeatable `--isf`, `--pod-manifest`, `--pod-core-dir` inputs):
+--kernel-dump를 두 번 이상 지정하면 다중 노드 분석을 실행합니다. --isf, --pod-manifest, --pod-core-dir도 노드별 입력에 맞춰 지정합니다.
 
 ```bash
-# Single node
+# 단일 노드
 rrudrok analyze \
   --kernel-dump <KERNEL_DUMP_DIR> \
   --isf <ISF_JSON_OR_XZ> \
@@ -132,7 +170,7 @@ rrudrok analyze \
   --pod-core-dir <POD_CORE_DIR> \
   --out <OUT_DIR>
 
-# Multi-node cluster (repeatable inputs)
+# 다중 노드
 rrudrok analyze \
   --kernel-dump <NODE1_KERNEL_DUMP> \
   --kernel-dump <NODE2_KERNEL_DUMP> \
@@ -144,18 +182,18 @@ rrudrok analyze \
   --out <OUT_DIR>
 ```
 
-Optional flags:
-- `--daemon-core <PATH>`: explicit `containerd`/shim ELF core dump for dead-pod metadata carving (repeatable)
-- `--control-socket-path <PATH>`: additional exact UNIX control socket pathname candidate (repeatable)
-- `--verify-hashes`: compute and verify input SHA-256 hashes
-- `--timeout <SECONDS>`: soft analysis timeout budget
+추가 옵션
+- **--daemon-core <경로>**는 종료된 Pod의 메타데이터를 찾을 containerd 또는 shim ELF 코어를 지정합니다. 여러 번 지정할 수 있습니다.
+- **--control-socket-path <경로>**는 추가로 검사할 UNIX 제어 소켓의 정확한 경로를 지정합니다. 여러 번 지정할 수 있습니다.
+- **--verify-hashes**는 입력 파일의 SHA-256을 계산하고 대조합니다.
+- **--timeout <초>**는 분석의 시간 예산을 초 단위로 지정합니다.
 
-### 2. Inspect analysis findings (`show`)
+### 2. 분석 결과 조회
 
-`rrudrok show --help` organizes subcommands into three investigation stages (`1. Overview & Diff`, `2. Key Findings`, `3. Drill-Down`, plus optional `Low-Level Kernel` views) without exposing internal storage plumbing:
+rrudrok show --help에서 개요와 비교, 주요 발견, 상세 조회, 커널 원자료 조회 명령을 확인할 수 있습니다.
 
 ```bash
-# Stage 1: Overview, replica comparison, and pod dossiers ([01]..[15])
+# 1단계. 전체 현황, 복제본 비교, Pod 상세 보고서
 rrudrok show --out <OUT_DIR>
 rrudrok show --out <OUT_DIR> nodes
 rrudrok show --out <OUT_DIR> pods
@@ -163,7 +201,7 @@ rrudrok show --out <OUT_DIR> diff [<BASELINE_POD> <TARGET_POD>] [--namespace <NS
 rrudrok show --out <OUT_DIR> pod <UID|NAME|NS/NAME> [--section 3,4,9,10,12,13,14,15]
 rrudrok show --out <OUT_DIR> pod --all [--section chains,secrets,control]
 
-# Stage 2: Key findings, cross-layer chains, and timeline
+# 2단계. 주요 발견, 증거 연결, 타임라인
 rrudrok show --out <OUT_DIR> drift [SELECTOR] [--kind <KIND>]
 rrudrok show --out <OUT_DIR> drift --file-id <FILE_ID> --save-to <EXTRACT_DIR>
 rrudrok show --out <OUT_DIR> secrets [QUERY] [--kind <KIND>] [--mismatch-only]
@@ -173,7 +211,7 @@ rrudrok show --out <OUT_DIR> requests [QUERY]
 rrudrok show --out <OUT_DIR> control-sockets
 rrudrok show --out <OUT_DIR> timeline [QUERY] [--kind <KIND>]
 
-# Stage 3: Drill-down & low-level kernel views
+# 3단계. 프로세스, 런타임과 커널 상세 조회
 rrudrok show --out <OUT_DIR> processes [--tree]
 rrudrok show --out <OUT_DIR> process <PID|TARGET_ID|COMM>
 rrudrok show --out <OUT_DIR> between
@@ -185,12 +223,12 @@ rrudrok show --out <OUT_DIR> objects [QUERY] [--category <CATEGORY>] [--all]
 rrudrok show --out <OUT_DIR> goroutines
 rrudrok show --out <OUT_DIR> code [QUERY]
 rrudrok show --out <OUT_DIR> find <QUERY>
-# Low-level kernel tables: fds, threads, vfs, slab, printk
+# 커널 원자료 조회는 fds, threads, vfs, slab, printk 사용
 ```
 
-Global `show` filters include `--node`, `--pod`, `--pid`, `--target-id`, `--limit`, `--offset`, `--all`, and `--detail`; top-level output controls are `--json`, `--quiet`, `--width`, and `--color <auto|always|never>`.
+공통 조회 옵션은 --node, --pod, --pid, --target-id, --limit, --offset, --all, --detail입니다. 출력은 --json, --quiet, --width, --color로 조정합니다.
 
-### 3. Direct raw memory inspection (`read-memory`)
+### 3. 메모리 바이트 직접 조회
 
 ```bash
 rrudrok read-memory \
@@ -201,22 +239,28 @@ rrudrok read-memory \
   --size <BYTES>
 ```
 
-## Observed Performance & Verification
+## 측정 성능과 검증
 
-Compared with the earlier Python analyzer (`v0.1.0` baseline measurements):
-- `native_lab_001`: `115.9s -> 8.4s` (**13.8x** faster)
-- `multi_node_attack` (3 nodes): `72.4s -> 7.3s` (**9.9x** faster)
-- `scenario_kforensics`: `330.4s -> 8.9s` (**37.1x** faster)
+이전 Python 분석기 v0.1.0과 비교한 실험입니다.
 
-With full `v0.3.0` cross-layer chain, secret lineage, session buffer, and drift analysis enabled:
-- `scenario_kforensics_20261107` (single node, `272,531` records): `29,719 ms` (`chains=20`, `secrets=6`, `sessions=28`, `drift_files=8`, `/memfd:stealth_loader.bin` `336 B` extracted)
-- `multi_node_attack_20261113` (3 nodes, `15` pods): `7,838 ms` (`chains=4`, `tcp_seq_check matched=true`, `secrets=3`, `sessions=11`, `drift_files=8`, `decoy-pod` excluded from chains)
-- `alert_triage_multinode_20261113` (3 nodes, `18` pods): `21,161 ms` (`chains=6`, `sessions=10` separating `dry-run` vs `live` `/export`, `drift_files=8`)
-- `native_lab_001` (`C`/`C++`/`Rust`/`Tokio`, `30,964` records): `9,841 ms` (`verify_results.py` `"passed": true`, `secrets=4`, `runtime_objects=112` + `55` stdlib filtered)
+| 실험 | Python | rrudrok | 속도 향상 |
+| --- | ---: | ---: | ---: |
+| native_lab_001 | 115.9초 | 8.4초 | 13.8배 |
+| multi_node_attack, 노드 3대 | 72.4초 | 7.3초 | 9.9배 |
+| scenario_kforensics | 330.4초 | 8.9초 | 37.1배 |
 
-## Analytical Boundaries
+v0.3.0에서 증거 연결, 자격 증명 추적, 세션, 파일과 실행 메모리 분석을 켠 결과입니다.
 
-- Multi-node kernel dumps are collected sequentially per node (`KERN_BOOT_NS` capture windows differ across nodes) rather than as an atomic cluster freeze.
-- Network flow correlation and shared string sightings report observed communication or memory co-occurrence; they do not by themselves prove compromise propagation, and `NO_CROSS_LINK` denotes no observed link within the captured scope rather than proven benignity.
-- Automatic TLS decryption (Go `crypto/tls`, OpenSSL 3, `rustls`, and Linux `kTLS` across `AES-128/256-GCM` & `ChaCha20-Poly1305`) operates best-effort on TLS ciphertext remaining in kernel socket queues (`sk_receive_queue`, `sk_write_queue`, ACK-pending `tsorted_sent_queue`, `out_of_order_queue`, `sk_backlog`), freed kernel SLAB `sk_buff` remnants (`skbuff_head_cache`), `tls.Conn.rawInput`, or userspace buffers at capture time, emitting plaintext only when the 128-bit AEAD authentication tag verifies. Traffic overwritten after capture or using cipher suites outside the verified set is not recoverable from RAM alone.
-- For complete scenario walkthroughs and CLI examples, see [docs/SCENARIO_ANALYSIS.md](docs/SCENARIO_ANALYSIS.md).
+| 실험 | 소요 시간 | 주요 결과 |
+| --- | ---: | --- |
+| scenario_kforensics_20261107 | 29,719 ms | 단일 노드, 레코드 272,531개, 연결 20개, 자격 증명 6개, 세션 28개, 파일 관측 8개, /memfd:stealth_loader.bin에서 336바이트 추출 |
+| multi_node_attack_20261113 | 7,838 ms | 노드 3대, Pod 15개, 연결 4개, TCP 시퀀스 일치, 자격 증명 3개, 세션 11개, 파일 관측 8개, decoy-pod는 연결에서 제외 |
+| alert_triage_multinode_20261113 | 21,161 ms | 노드 3대, Pod 18개, 연결 6개, 세션 10개, 파일 관측 8개, /export의 dry-run과 live 구분 |
+| native_lab_001 | 9,841 ms | C, C++, Rust, Tokio, 레코드 30,964개, 검증 스크립트 통과, 자격 증명 4개, 런타임 객체 112개, 표준 라이브러리 항목 55개 제외 |
+
+## 분석 범위와 한계
+
+- 여러 노드의 KernelDump는 노드별로 순차 수집하므로 KERN_BOOT_NS 수집 구간이 서로 다릅니다.
+- 네트워크 연결과 공통 문자열은 캡처에서 관찰한 근거입니다. 침해 확산을 판단하려면 추가 증거가 필요합니다. NO_CROSS_LINK는 수집 범위에서 연결을 발견하지 못했다는 뜻입니다.
+- TLS 복호화는 캡처에 남은 암호문을 대상으로 합니다. 커널 소켓 큐(sk_receive_queue, sk_write_queue, tsorted_sent_queue, out_of_order_queue, sk_backlog), 해제된 sk_buff, tls.Conn.rawInput과 사용자 공간 버퍼를 조사합니다. 지원하는 암호군의 128비트 AEAD 인증 태그를 검증했을 때 평문을 출력합니다. 덮어쓴 데이터나 지원 범위 밖 암호군의 트래픽은 메모리만으로 복구할 수 없습니다.
+- 전체 실험 절차와 명령 예시는 [시나리오별 분석](docs/SCENARIO_ANALYSIS.md)을 참고하세요.

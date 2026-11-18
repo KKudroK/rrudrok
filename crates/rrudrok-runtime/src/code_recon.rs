@@ -87,6 +87,7 @@ pub struct ReconstructedFunction {
     pub edges: Vec<CfgEdge>,
     pub calls: Vec<CallSite>,
     pub pseudocode: Option<PseudocodeOutput>,
+    pub rust_view: Option<crate::rust_view::RustView>,
     pub literals: Vec<LiteralRef>,
     pub gaps: Vec<serde_json::Value>,
     pub complete: bool,
@@ -258,6 +259,26 @@ pub fn enrich_rust_signatures(
     }
 }
 
+// A Rust process may contain libc/loader frames. Do not switch those modules'
+// output merely because the main executable was identified as Rust.
+fn rust_output_for_function(
+    rust_target: bool, main_image: &str, image: &str, name: &str,
+    ctx: &ElfAnalysisContext, start: u64,
+) -> bool {
+    if !rust_target || ctx.symbols_by_addr.get(&start).is_some_and(|s| s.is_plt) {
+        return false;
+    }
+    if !main_image.is_empty() && clean_image_path(image) == main_image {
+        return true;
+    }
+    // Frame lookup returns a display name; use the original symbol for language detection.
+    let name = ctx.symbols_by_addr.get(&start)
+        .map(|symbol| symbol.raw_name.as_str()).unwrap_or(name);
+    let rust_symbol = name.starts_with("_R")
+        || (name.starts_with("_ZN") && name.contains("17h") && name.ends_with('E'));
+    rust_symbol && rustc_demangle::try_demangle(name).is_ok()
+}
+
 pub fn reconstruct_code(
     core: &ElfCore,
     ctx: &ElfAnalysisContext,
@@ -395,6 +416,22 @@ pub fn reconstruct_code_scoped(
     }
 
     if let Some(selected) = selected_starts {
+        if rust_abi {
+            // Rust's explicit scope can include otherwise undiscovered shared-library ranges.
+            let mut present: HashSet<_> = worklist.iter().map(|f| f.0).collect();
+            for (start, end, name, path) in &ctx.functions {
+                if selected.contains(start) && end > start && present.insert(*start) {
+                    worklist.push((
+                        *start,
+                        *end,
+                        name.clone(),
+                        path.clone(),
+                        "selected_range".into(),
+                        if name.starts_with("sub_") { "eh_frame" } else { "dynsym" }.into(),
+                    ));
+                }
+            }
+        }
         worklist.retain(|f| selected.contains(&f.0));
     }
     worklist.truncate(MAX_DECODED_FUNCTIONS);
@@ -412,6 +449,7 @@ pub fn reconstruct_code_scoped(
                 boundary,
                 name_source,
                 rust_abi,
+                rust_output_for_function(rust_abi, main_base, img_path, raw_name, ctx, *start),
             )
         })
         .collect();
@@ -761,6 +799,7 @@ fn reconstruct_one(
     boundary: &str,
     name_source: &str,
     rust_abi: bool,
+    rust_source: bool,
 ) -> ReconstructedFunction {
     let span = ((end - start) as usize).min(MAX_FUNCTION_SPAN);
     let bytes_opt = core.read_virt(start, span);
@@ -893,6 +932,13 @@ fn reconstruct_one(
     let (blocks, edges, cfg_closed) = build_cfg(&raw_insns, start, end);
     let (pseudocode, calls, literals) = if raw_insns.is_empty() {
         (None, Vec::new(), Vec::new())
+    } else if rust_source {
+        if raw_insns.len() > MAX_PSEUDOCODE_INSTRUCTIONS {
+            (None, extract_basic_calls(&raw_insns, ctx, start), Vec::new())
+        } else {
+            // Retain call/literal evidence without producing a C-style source body.
+            lift_and_render(core, ctx, start, end, &display_name, &raw_insns, &blocks, rust_abi, false)
+        }
     } else if raw_insns.len() > MAX_PSEUDOCODE_INSTRUCTIONS {
         let lines: Vec<String> = std::iter::once(
             "// machine listing only: function is larger than the pseudocode budget".to_string(),
@@ -923,6 +969,7 @@ fn reconstruct_one(
             &raw_insns,
             &blocks,
             rust_abi,
+            true,
         )
     };
 
@@ -933,6 +980,12 @@ fn reconstruct_one(
         Vec::new()
     };
 
+    let rust_view = rust_source.then(|| crate::rust_view::render(
+        start,
+        end,
+        &raw_insns,
+        complete && raw_insns.last().is_some_and(|i| i.next_ip() == end),
+    ));
     ReconstructedFunction {
         start,
         end,
@@ -949,6 +1002,7 @@ fn reconstruct_one(
         edges,
         calls,
         pseudocode,
+        rust_view,
         literals,
         gaps,
         complete,
@@ -1405,6 +1459,7 @@ struct LiftState<'a> {
     fn_start: u64,
     fn_end: u64,
     rust_abi: bool,
+    emit_text: bool,
     env: BTreeMap<CanonReg, Expr>,
     assigned: BTreeSet<CanonReg>,
     flags: Option<(String, Expr, Expr)>,
@@ -1445,7 +1500,9 @@ impl<'a> LiftState<'a> {
     ) {
         self.assigned.insert(reg.clone());
         if val.literal.is_none() && val.text.len() > MAX_INLINE_EXPR_LEN {
-            body_lines.push((format!("{} = {};", reg.name(), val.text), vec![pc]));
+            if self.emit_text {
+                body_lines.push((format!("{} = {};", reg.name(), val.text), vec![pc]));
+            }
             self.env.insert(
                 reg.clone(),
                 Expr {
@@ -1661,7 +1718,7 @@ impl<'a> LiftState<'a> {
             CanonReg::R9,
         ];
         let args = self.format_args(&sysv);
-        let call_str = format!("{callee}({})", args.join(", "));
+        let call_str = self.emit_text.then(|| format!("{callee}({})", args.join(", ")));
         self.calls.push(CallSite {
             pc: format!("{pc:#x}"),
             caller: format!("{:#x}", self.fn_start),
@@ -1670,10 +1727,12 @@ impl<'a> LiftState<'a> {
             args,
             tail,
         });
-        if tail {
-            lines.push((format!("return {call_str};"), vec![pc]));
-        } else {
-            lines.push((format!("rax = {call_str};"), vec![pc]));
+        if let Some(call_str) = call_str {
+            if tail {
+                lines.push((format!("return {call_str};"), vec![pc]));
+            } else {
+                lines.push((format!("rax = {call_str};"), vec![pc]));
+            }
         }
         self.clear_caller_saved();
     }
@@ -1689,6 +1748,7 @@ fn lift_and_render(
     insns: &[Instruction],
     blocks: &[CfgBlock],
     rust_abi: bool,
+    emit_text: bool,
 ) -> (Option<PseudocodeOutput>, Vec<CallSite>, Vec<LiteralRef>) {
     let mut state = LiftState {
         core,
@@ -1696,6 +1756,7 @@ fn lift_and_render(
         fn_start,
         fn_end,
         rust_abi,
+        emit_text,
         env: BTreeMap::new(),
         assigned: BTreeSet::new(),
         flags: None,
@@ -1715,7 +1776,7 @@ fn lift_and_render(
     for (idx, insn) in insns.iter().enumerate() {
         let pc = insn.ip();
         if idx > 0 && block_starts.contains(&pc) {
-            body_lines.push((format!("loc_{pc:x}:"), vec![pc]));
+            if emit_text { body_lines.push((format!("loc_{pc:x}:"), vec![pc])); }
             state.env.clear();
             state.assigned.clear();
         }
@@ -1727,7 +1788,7 @@ fn lift_and_render(
             }
             FlowControl::Return => {
                 let rv = state.read_reg(CanonReg::Rax);
-                body_lines.push((format!("return {};", rv.text), vec![pc]));
+                if emit_text { body_lines.push((format!("return {};", rv.text), vec![pc])); }
                 continue;
             }
             FlowControl::UnconditionalBranch => {
@@ -1739,11 +1800,11 @@ fn lift_and_render(
                     if t < fn_start || t >= fn_end {
                         state.emit_call(insn, &mut body_lines, true);
                     } else {
-                        body_lines.push((format!("goto loc_{t:x};"), vec![pc]));
+                        if emit_text { body_lines.push((format!("goto loc_{t:x};"), vec![pc])); }
                     }
                 } else {
                     let e = state.eval_op(insn, 0, pc);
-                    body_lines.push((format!("goto *{};", e.text), vec![pc]));
+                    if emit_text { body_lines.push((format!("goto *{};", e.text), vec![pc])); }
                 }
                 continue;
             }
@@ -1754,12 +1815,12 @@ fn lift_and_render(
                     insn.op0_kind(),
                     OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
                 ) {
-                    body_lines.push((format!("if ({cond}) goto loc_{t:x};"), vec![pc]));
+                    if emit_text { body_lines.push((format!("if ({cond}) goto loc_{t:x};"), vec![pc])); }
                 }
                 continue;
             }
             FlowControl::Exception => {
-                body_lines.push((format!("trap(); // {:?}", insn.mnemonic()), vec![pc]));
+                if emit_text { body_lines.push((format!("trap(); // {:?}", insn.mnemonic()), vec![pc])); }
                 continue;
             }
             _ => {}
@@ -1777,10 +1838,10 @@ fn lift_and_render(
                 CanonReg::R9,
             ];
             let args = state.format_args(&sys_args);
-            body_lines.push((
+            if emit_text { body_lines.push((
                 format!("rax = syscall_{sname}({});", args.join(", ")),
                 vec![pc],
-            ));
+            )); }
             state.clear_caller_saved();
             continue;
         }
@@ -1826,9 +1887,9 @@ fn lift_and_render(
                     let (slot, addr_e) = state.eval_mem_addr(insn, pc);
                     let rhs = state.eval_op(insn, 1, pc);
                     if let Some(s) = slot {
-                        body_lines.push((format!("{s} = {};", rhs.text), vec![pc]));
+                        if emit_text { body_lines.push((format!("{s} = {};", rhs.text), vec![pc])); }
                     } else {
-                        body_lines.push((format!("*({}) = {};", addr_e.text, rhs.text), vec![pc]));
+                        if emit_text { body_lines.push((format!("*({}) = {};", addr_e.text, rhs.text), vec![pc])); }
                     }
                 }
             }
@@ -1917,6 +1978,9 @@ fn lift_and_render(
         }
     }
 
+    if !emit_text {
+        return (None, state.calls, state.literals);
+    }
     let mut lines = Vec::new();
     let mut line_map = Vec::new();
     lines.push(format!("{display_name}() {{"));

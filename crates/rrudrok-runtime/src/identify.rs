@@ -3,10 +3,12 @@
 use regex::bytes::Regex as BytesRegex;
 use rrudrok_core::elf_core::{ElfCore, MappingInfo};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{LazyLock, OnceLock};
 
 const RUST_PROFILES_JSON: &str = include_str!("../data/rust_profiles.json");
+const RUST_ADDITIONAL_PROFILES_JSON: &str = include_str!("../data/rust_profiles_additional.json");
 const GO_BUILDINFO_MAGIC: &[u8] = b"\xff Go buildinf:";
 const GO_SETTINGS_START: [u8; 16] = [
     0x30, 0x77, 0xaf, 0x0c, 0x92, 0x74, 0x08, 0x02, 0x41, 0xe1, 0xc1, 0x07, 0xe6, 0xd6, 0x18, 0xe6,
@@ -33,8 +35,19 @@ pub struct RustProfileData {
 fn rust_profiles() -> &'static BTreeMap<String, RustProfileData> {
     static PROFILES: OnceLock<BTreeMap<String, RustProfileData>> = OnceLock::new();
     PROFILES.get_or_init(|| {
-        serde_json::from_str::<BTreeMap<String, RustProfileData>>(RUST_PROFILES_JSON)
-            .unwrap_or_default()
+        let mut profiles = serde_json::from_str::<BTreeMap<String, RustProfileData>>(
+            RUST_PROFILES_JSON,
+        )
+        .expect("invalid embedded Rust profiles");
+        let additional = serde_json::from_str::<BTreeMap<String, RustProfileData>>(
+            RUST_ADDITIONAL_PROFILES_JSON,
+        )
+        .expect("invalid additional Rust profiles");
+        for (key, profile) in additional {
+            assert!(!profiles.contains_key(&key), "duplicate Rust profile: {key}");
+            profiles.insert(key, profile);
+        }
+        profiles
     })
 }
 
@@ -58,6 +71,20 @@ pub fn lookup_rust_profile(
         }
     }
     None
+}
+
+pub fn lookup_rust_profile_for_libc(
+    release: Option<&str>,
+    commit: Option<&str>,
+    libc_family: &str,
+) -> Option<(&'static String, &'static RustProfileData)> {
+    // Every embedded Rust profile currently describes x86_64-unknown-linux-gnu.
+    // A compiler release alone does not make that layout or signature profile
+    // applicable to a musl or otherwise unidentified executable.
+    if libc_family != "glibc" {
+        return None;
+    }
+    lookup_rust_profile(release, commit)
 }
 
 pub fn format_family_for_release(release: &str) -> &'static str {
@@ -161,7 +188,46 @@ pub fn identify_runtime(core: &ElfCore) -> RuntimeIdentity {
     let managed = detect_managed_runtime(core);
 
     // 3. Rust toolchain paths & runtime markers inside the main executable.
-    let rust_scan = scan_rust_evidence(core, &main_ranges);
+    let mut rust_scan = scan_rust_evidence(core, &main_ranges);
+    if rust_scan.toolchains.is_empty()
+        && rust_scan.markers.iter().filter(|m| !m.starts_with("alloc_")).count() < 2
+    {
+        // Independent standard-library code fingerprints establish a language candidate,
+        // never an exact compiler release. Optimized code may match several releases.
+        static INDEX: OnceLock<HashMap<String, BTreeSet<String>>> = OnceLock::new();
+        let index = INDEX.get_or_init(|| {
+            let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
+            for p in rust_profiles().values() {
+                for (sig, name) in &p.signatures {
+                    if name.starts_with("std::") || name.starts_with("core::") || name.starts_with("alloc::") {
+                        out.entry(sig.clone()).or_default().insert(name.clone());
+                    }
+                }
+            }
+            out
+        });
+        let mut ctx = rrudrok_core::elf_image::ElfAnalysisContext::build(core);
+        crate::code_recon::discover_eh_less_functions(core, &mut ctx);
+        let mut matched = BTreeSet::new();
+        for (start, end, _, path) in &ctx.functions {
+            if Some(path.strip_suffix(" (deleted)").unwrap_or(path))
+                != main_path.as_deref().map(|p| p.strip_suffix(" (deleted)").unwrap_or(p))
+                || end <= start || end - start > 65536
+            {
+                continue;
+            }
+            if let Some(bytes) = core.read_virt(*start, (end - start) as usize) {
+                if let Some(sig) = crate::code_recon::masked_function_signature(&bytes) {
+                    if index.contains_key(&sig) { matched.insert(sig); }
+                }
+            }
+            if matched.len() >= 8 { break; }
+        }
+        if matched.len() >= 8 {
+            rust_scan.markers.push("rust_std_code_fingerprint_candidate".into());
+            rust_scan.markers.push(format!("rust_independent_fingerprints_{}",matched.len()));
+        }
+    }
     let non_alloc_markers: Vec<String> = rust_scan
         .markers
         .iter()
@@ -177,10 +243,8 @@ pub fn identify_runtime(core: &ElfCore) -> RuntimeIdentity {
                 .as_ref()
                 .map(|r| format!(" (release {r})"))
                 .unwrap_or_default();
-            basis.push(format!(
-                "rustc source path, commit {short}{rel_txt}, seen {} times",
-                t.occurrences
-            ));
+            let origin = if t.source == "distro_path" { "distro Rust library path" } else { "rustc source path" };
+            basis.push(format!("{origin}, {short}{rel_txt}, seen {} times", t.occurrences));
         }
         if !non_alloc_markers.is_empty() {
             basis.push(format!(
@@ -193,9 +257,24 @@ pub fn identify_runtime(core: &ElfCore) -> RuntimeIdentity {
                     .join(", ")
             ));
         }
-        let primary_commit = rust_scan.toolchains.first().map(|t| t.commit_hash.clone());
-        let primary_release = rust_scan.toolchains.first().and_then(|t| t.release.clone());
-        let profile = lookup_rust_profile(primary_release.as_deref(), primary_commit.as_deref());
+        let commits: BTreeSet<_> = rust_scan.toolchains.iter()
+            .filter(|t| t.source == "rustc_path").map(|t| t.commit_hash.as_str()).collect();
+        let releases: BTreeSet<_> = rust_scan.toolchains.iter()
+            .filter_map(|t| t.release.as_deref()).collect();
+        let conflict = commits.len() > 1 || releases.len() > 1
+            || (commits.len() == 1 && rust_scan.toolchains.iter().any(|t|
+                t.source == "rustc_path" && t.release.is_none()) && !releases.is_empty());
+        let (primary_commit, primary_release) = if conflict {
+            basis.push("conflicting Rust toolchain paths in the captured image".to_string());
+            (None, None)
+        } else {
+            (commits.first().map(|s| (*s).to_string()), releases.first().map(|s| (*s).to_string()))
+        };
+        let profile = lookup_rust_profile_for_libc(
+            primary_release.as_deref(),
+            primary_commit.as_deref(),
+            &libc_family,
+        );
         let profile_key = profile.map(|(k, _)| k.clone());
         let resolved_release = primary_release.or_else(|| profile.map(|(_, p)| p.release.clone()));
         let version = resolved_release.as_ref().map(|r| format!("rustc-{r}"));
@@ -618,7 +697,7 @@ struct RustScan {
 
 fn scan_rust_evidence(core: &ElfCore, main_ranges: &[&MappingInfo]) -> RustScan {
     static RUSTC_RE: LazyLock<BytesRegex> =
-        LazyLock::new(|| BytesRegex::new(r"/rustc/([0-9a-f]{40})/").unwrap());
+        LazyLock::new(|| BytesRegex::new(r"/rustc/([0-9a-f]{40})/library/").unwrap());
     static DISTRO_RE: LazyLock<BytesRegex> = LazyLock::new(|| {
         BytesRegex::new(
             r"/rustc-(\d{1,3}\.\d{1,3}\.\d{1,3})((?:[+~][0-9A-Za-z.~+-]{1,64})?)/library/",
@@ -673,12 +752,24 @@ fn scan_rust_evidence(core: &ElfCore, main_ranges: &[&MappingInfo]) -> RustScan 
     let mut crate_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut markers = BTreeSet::new();
 
-    for m in main_ranges {
-        let span = (m.end - m.start).min(16 << 20);
-        let Some(data) = core.read_virt(m.start, span as usize) else {
-            continue;
-        };
-        for caps in re_rustc.captures_iter(&data) {
+    // A partly captured mapping can contain intact evidence in a later segment.
+    let captured = main_ranges.iter().flat_map(|m| {
+        let end = m.end.min(m.start.saturating_add(16 << 20));
+        let mut runs: Vec<(u64, Cow<'_, [u8]>)> = Vec::new();
+        for (start, piece) in core.pieces(m.start, end) {
+            let end = start + piece.len() as u64;
+            if let Some(previous) = runs.last_mut().filter(|r| r.0 == start) {
+                previous.1.to_mut().extend_from_slice(piece);
+                previous.0 = end;
+            } else {
+                runs.push((end, Cow::Borrowed(piece)));
+            }
+        }
+        runs
+    });
+    for (_, data) in captured {
+        let data = data.as_ref();
+        for caps in re_rustc.captures_iter(data) {
             if let Ok(commit) = std::str::from_utf8(&caps[1]) {
                 let rel = known_commits
                     .get(commit)
@@ -695,7 +786,7 @@ fn scan_rust_evidence(core: &ElfCore, main_ranges: &[&MappingInfo]) -> RustScan 
                 entry.1 += 1;
             }
         }
-        for caps in re_distro.captures_iter(&data) {
+        for caps in re_distro.captures_iter(data) {
             if let Ok(rel) = std::str::from_utf8(&caps[1]) {
                 let entry = tc_counts
                     .entry(format!("distro-{rel}"))
@@ -703,7 +794,7 @@ fn scan_rust_evidence(core: &ElfCore, main_ranges: &[&MappingInfo]) -> RustScan 
                 entry.1 += 1;
             }
         }
-        for caps in re_reg.captures_iter(&data) {
+        for caps in re_reg.captures_iter(data) {
             if let (Ok(name), Ok(ver)) =
                 (std::str::from_utf8(&caps[2]), std::str::from_utf8(&caps[3]))
             {
@@ -713,7 +804,7 @@ fn scan_rust_evidence(core: &ElfCore, main_ranges: &[&MappingInfo]) -> RustScan 
             }
         }
         for &(label, needle) in marker_needles {
-            if memmem(&data, needle).is_some() {
+            if memmem(data, needle).is_some() {
                 markers.insert(label.to_string());
             }
         }

@@ -2817,7 +2817,11 @@ impl AnalysisReader {
                                 let rk: String = rr.get(0)?;
                                 let st: String = rr.get(1)?;
                                 reps.push(format!("{rk}:{st}"));
-                                if filter.detail {
+                                // Selecting a Rust function opens its primary source body.
+                                // Other runtime representations retain their existing loading behavior.
+                                if filter.detail || (rk == "rust_like" && filter.query.is_some()
+                                    && out.len() >= filter.offset
+                                    && out.len().saturating_sub(filter.offset) < filter.effective_limit()) {
                                     if let (Ok(p), Ok(o), Ok(l)) = (
                                         rr.get::<_, String>(2),
                                         rr.get::<_, i64>(3),
