@@ -846,6 +846,18 @@ fn runtime_boilerplate_filter_distinguishes_stdlib_from_forensic_types() {
         "rust_hashmap",
         Some("hashbrown::raw::RawTable")
     ));
+    assert!(is_runtime_boilerplate_object(
+        "native_global",
+        Some("_nl_default_dirname")
+    ));
+    assert!(!is_runtime_boilerplate_object(
+        "native_global",
+        Some("main_rw_global")
+    ));
+    assert!(!is_runtime_boilerplate_object(
+        "native_global",
+        Some("g_c_banner")
+    ));
 }
 
 #[test]
@@ -1509,4 +1521,565 @@ fn query_filters_and_pod_replica_diff_work_end_to_end() {
         rrudrok_storage::diff::derive_workload_stem("victim-auth"),
         None
     );
+}
+
+#[allow(clippy::arc_with_non_send_sync)]
+#[test]
+fn go_bss_global_key_pipe_binding_and_overlayfs_aead_decryption() {
+    use rrudrok_core::capture::DumpCase;
+    use rrudrok_core::control_socket::ControlTrace;
+    use rrudrok_core::isf::Isf;
+    use rrudrok_core::isolation::IsolationSnapshot;
+    use rrudrok_core::linux::LinuxKernel;
+    use rrudrok_core::paging::PageTable;
+    use rrudrok_core::tls_crypto::seal_aes_gcm;
+    use rrudrok_kernel::carve::CapturePolicySummary;
+    use rrudrok_kernel::dcache::DcacheFileRecord;
+    use rrudrok_kernel::network::NetworkScanResult;
+    use rrudrok_kernel::page_cache::FileExtent;
+    use rrudrok_kernel::processes::{HostMountExposure, KernelFdRecord};
+    use rrudrok_kernel::slab::SlabScanResult;
+    use rrudrok_kernel::KernelAnalysisReport;
+    use rrudrok_runtime::{
+        CodeRepRecord, CodeUnitRecord, EvidenceRecordItem, RuntimeLinkRecord, RuntimeObjectRecord,
+        RuntimeRootRecord, TargetAnalysisResult,
+    };
+    use rrudrok_storage::{write_analysis_outputs, WriteParams};
+    use std::sync::Arc;
+
+    let td = TestDir::new("go_bss_overlayfs_aead");
+    let kdump_dir = td.path.join("kdump");
+    let out_dir = td.path.join("out");
+    fs::create_dir_all(&kdump_dir).unwrap();
+
+    let key: [u8; 32] = *b"rrudrok-v100-aes256-test-key-01!";
+    let key_hex = format!("0x{}", hex::encode(key));
+    let nonce = [0x24u8; 12];
+    let ct_tag = seal_aes_gcm(&key, &nonce, &[], b"SECRET_LOG_LINE_2026\n").unwrap();
+    let mut enc_blob = nonce.to_vec();
+    enc_blob.extend_from_slice(&ct_tag);
+
+    let mut phys_ram = enc_blob.clone();
+    phys_ram.resize(4096, 0);
+    let mut lime = vec![0u8; 32];
+    lime[0..4].copy_from_slice(&0x4c69_4d45u32.to_le_bytes());
+    lime.extend_from_slice(&phys_ram);
+    fs::write(kdump_dir.join("memory.lime"), &lime).unwrap();
+    let ram_len = phys_ram.len() as u64;
+    fs::write(
+        kdump_dir.join("ranges.jsonl"),
+        format!("{{\"physical_start\":0,\"bytes\":{ram_len},\"status\":\"selected\",\"file_offset\":0}}\n"),
+    )
+    .unwrap();
+    fs::write(
+        kdump_dir.join("manifest.json"),
+        serde_json::to_vec(&json!({
+            "schema": 2,
+            "tool": "kerneldump",
+            "artifact": "memory.lime",
+            "ram_ranges": [[0u64, ram_len]],
+            "source": {
+                "node": "n1",
+                "boot_id": "boot-aead",
+                "kernel_release": "6.8.0-test",
+                "page_offset_base": 0xffff_8880_0000_0000u64
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let isf_path = td.path.join("isf.json");
+    fs::write(
+        &isf_path,
+        r#"{"symbols":{},"user_types":{},"base_types":{},"enums":{}}"#,
+    )
+    .unwrap();
+
+    let case = Arc::new(DumpCase::open(&kdump_dir, false).unwrap());
+    let isf = Arc::new(Isf::load(&isf_path).unwrap());
+    let kernel = Arc::new(LinuxKernel {
+        case: Arc::clone(&case),
+        isf,
+        layer: PageTable::new(case, 0),
+        relocation: 0,
+        root_pgt_physical: 0,
+        banner_physical: 0,
+        direct_base: 0xffff_8880_0000_0000,
+        vmemmap_base: 0xffff_ea00_0000_0000,
+    });
+
+    let pod_uid = "aaaaaaaa-1111-2222-3333-444444444444".to_string();
+    let kp = ProcessRecord {
+        process_key: "400:9000".into(),
+        task_address: "0xffff888000010000".into(),
+        host_pid: 400,
+        host_tgid: 400,
+        ppid: 1,
+        comm: "aes_encryptor".into(),
+        starttime_ticks: 9000,
+        cgroup_path: Some(format!("/kubepods/pod{pod_uid}/ctr1234567890abcdef")),
+        pod_uid: Some(pod_uid.clone()),
+        container_id: Some("ctr1234567890abcdef".into()),
+        mm_address: 0xffff_8880_0002_0000,
+        mm_pgd_phys: None,
+        exe_path: Some("/usr/local/bin/aes_encryptor".into()),
+        exe_inode_addr: None,
+        exe_unlinked: false,
+        spoofed_comm: false,
+        argv: vec!["/usr/local/bin/aes_encryptor".into()],
+        environ: vec![],
+        uts_nodename: Some("encryptor-pod".into()),
+        netns_inum: Some(4026539000),
+        mntns_inum: Some(4026539001),
+        parent_comm: Some("containerd-shim".into()),
+        is_shim_exec_child: false,
+        delta_ticks_after_sandbox: None,
+        host_mounts: vec![HostMountExposure {
+            mountpoint: "/var/log".into(),
+            source_path: "/var/log".into(),
+            devname: Some("overlay".into()),
+            exposure_kind: "host_mount".into(),
+        }],
+    };
+    let pipe_fd = KernelFdRecord {
+        process_key: "400:9000".into(),
+        host_pid: 400,
+        fd: 7,
+        file_address: "0xffff888000030000".into(),
+        kind: "pipe".into(),
+        path: "pipe:[9001]".into(),
+        inode_address: Some("0xffff888000040000".into()),
+        inode_number: Some("9001".into()),
+        sk_address: None,
+        filesystem_magic: Some(0x5049_5045),
+        unlinked: Some(0),
+        superblock_address: None,
+        mapping_address: None,
+    };
+    let enc_dc = DcacheFileRecord {
+        file_id: "dcache:1".into(),
+        path: "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/12/fs/var/log/secret.enc".into(),
+        fs_type: "overlayfs".into(),
+        inode_address: "0xffff888000050000".into(),
+        inode_number: "5001".into(),
+        size_bytes: enc_blob.len() as i64,
+        cached_pages: 1,
+        cached_bytes: enc_blob.len() as i64,
+        unlinked: 0,
+        status: "cached".into(),
+        extents: vec![FileExtent {
+            file_offset: 0,
+            phys_addr: 0,
+            length: enc_blob.len() as u64,
+        }],
+        issues: vec![],
+    };
+
+    let kernel_report = KernelAnalysisReport {
+        kernel,
+        node_name: "n1".into(),
+        boot_id: "boot-aead".into(),
+        kernel_release: "6.8.0-test".into(),
+        capture_policy: "targeted".into(),
+        policy_summary: CapturePolicySummary::default(),
+        root_pgt_physical: 0,
+        kaslr_slide: 0,
+        processes: vec![kp],
+        fds: vec![pipe_fd],
+        threads: vec![],
+        thread_activities: vec![],
+        syscall_buffers: vec![],
+        vmas: vec![],
+        code_anomalies: vec![],
+        dcache_files: vec![enc_dc],
+        network: NetworkScanResult::default(),
+        control_trace: ControlTrace::default(),
+        slab: SlabScanResult::default(),
+        tty_buffers: vec![],
+        printk_events: vec![],
+        carved_artifacts: vec![],
+        isolation: IsolationSnapshot::default(),
+        scan_warnings: vec![],
+    };
+
+    let manifest_path = td.path.join("pod_manifest.json");
+    fs::write(&manifest_path, b"{}").unwrap();
+    let core_path = td.path.join("core.400.9000");
+    fs::write(&core_path, b"CORE_PLACEHOLDER").unwrap();
+    let pod_target = rrudrok_core::elf_core::PodTarget {
+        target_id: "400:9000".into(),
+        host_pid: 400,
+        starttime_ticks: 9000,
+        pod_uid: Some(pod_uid.clone()),
+        pod_name: Some("encryptor-pod".into()),
+        pod_namespace: Some("default".into()),
+        container_id: Some("ctr1234567890abcdef".into()),
+        container_name: Some("aes-encryptor".into()),
+        cgroup: None,
+        executable: Some("/usr/local/bin/aes_encryptor".into()),
+        args: vec!["/usr/local/bin/aes_encryptor".into()],
+        capture_status: "complete".into(),
+        core_sha256: Some("0000".into()),
+        begin_ns: None,
+        end_ns: None,
+        core_path,
+        manifest_path: manifest_path.clone(),
+        manifest_mappings: vec![],
+    };
+    let manifest = PodManifestLoaded {
+        manifest_path,
+        manifest_sha256: "0000".into(),
+        schema: Some(2),
+        node: Some("n1".into()),
+        boot_id: Some("boot-aead".into()),
+        pod_uid: Some(pod_uid.clone()),
+        pod_name: Some("encryptor-pod".into()),
+        pod_namespace: Some("default".into()),
+        begin_ns: None,
+        end_ns: None,
+        status: Some("complete".into()),
+        targets: vec![pod_target.clone()],
+        warnings: vec![],
+    };
+
+    let rt = TargetAnalysisResult {
+        target_id: "400:9000".into(),
+        engine: "runtime".into(),
+        runtime: "go".into(),
+        version: Some("go1.26.2".into()),
+        status: "complete".into(),
+        records: vec![
+            EvidenceRecordItem {
+                record_id: "obj:enc".into(),
+                target_id: "400:9000".into(),
+                input_id: "core:400:9000".into(),
+                kind: "runtime_object".into(),
+                detail_file: None,
+                json_pointer: None,
+                payload: json!({
+                    "type_name": "main.EncryptionState",
+                    "fields": {
+                        "Key": key_hex,
+                        "HoldReader": { "file": { "pfd": { "Sysfd": 7 }, "name": "pipe:[9001]" } }
+                    }
+                }),
+            },
+            EvidenceRecordItem {
+                record_id: "obj:file7".into(),
+                target_id: "400:9000".into(),
+                input_id: "core:400:9000".into(),
+                kind: "runtime_object".into(),
+                detail_file: None,
+                json_pointer: None,
+                payload: json!({
+                    "type_name": "*os.File",
+                    "fields": {
+                        "file": { "fields": { "pfd": { "fields": { "Sysfd": 7 } }, "name": "pipe:[9001]" } }
+                    }
+                }),
+            },
+            EvidenceRecordItem {
+                record_id: "cu:1:meta".into(),
+                target_id: "400:9000".into(),
+                input_id: "core:400:9000".into(),
+                kind: "code_unit".into(),
+                detail_file: None,
+                json_pointer: None,
+                payload: json!({
+                    "function": {
+                        "source_file": "main.go",
+                        "source_line": 42,
+                        "dialect": "go",
+                        "pseudocode": "func main.encryptLogs() {\n    gcm.Seal(...)\n}"
+                    }
+                }),
+            },
+        ],
+        observations: vec![],
+        code_units: vec![CodeUnitRecord {
+            unit_id: "cu:1".into(),
+            target_id: "400:9000".into(),
+            input_id: "core:400:9000".into(),
+            module_id: "main".into(),
+            name: "main.encryptLogs".into(),
+            kind: "function".into(),
+            record_id: "cu:1:meta".into(),
+            start_addr: 0x490000,
+            end_addr: 0x490100,
+        }],
+        code_reps: vec![CodeRepRecord {
+            representation_id: "rep:1".into(),
+            unit_id: "cu:1".into(),
+            kind: "pseudocode".into(),
+            producer: "rrudrok-runtime".into(),
+            producer_version: "1.0.0".into(),
+            status: "complete".into(),
+            record_id: "cu:1:meta".into(),
+        }],
+        blobs: vec![],
+        runtime_objects: vec![
+            RuntimeObjectRecord {
+                object_id: "obj:enc".into(),
+                target_id: "400:9000".into(),
+                input_id: "core:400:9000".into(),
+                address: Some(0x00c0_0010_0000),
+                type_name: "main.EncryptionState".into(),
+                object_kind: "go_value".into(),
+                status: "complete".into(),
+            },
+            RuntimeObjectRecord {
+                object_id: "obj:file7".into(),
+                target_id: "400:9000".into(),
+                input_id: "core:400:9000".into(),
+                address: Some(0x00c0_0010_0100),
+                type_name: "*os.File".into(),
+                object_kind: "go_value".into(),
+                status: "complete".into(),
+            },
+        ],
+        goroutines: vec![],
+        capabilities: vec![],
+        runtime_issues: vec![],
+        core_scan: None,
+        runtime_roots: vec![RuntimeRootRecord {
+            root_id: "root:bss:1".into(),
+            target_id: "400:9000".into(),
+            input_id: "core:400:9000".into(),
+            kind: "global_bss".into(),
+            root_name: Some("main.heldState".into()),
+            goroutine_address: None,
+            frame_index: None,
+            slot_address: 0x501000,
+            value_address: Some(0x00c0_0010_0000),
+            func_name: None,
+            raw_pc: None,
+            argp: None,
+            frame_identity: None,
+            status: "resolved".into(),
+            target_object_id: Some("obj:enc".into()),
+            basis: "dwarf_bss_symbol".into(),
+        }],
+        runtime_links: vec![RuntimeLinkRecord {
+            link_id: "link:holdreader:1".into(),
+            target_id: "400:9000".into(),
+            input_id: "core:400:9000".into(),
+            source_id: "obj:enc".into(),
+            dst_id: "obj:file7".into(),
+            relationship: "field_ptr".into(),
+            member_name: Some("HoldReader".into()),
+            element_index: None,
+            status: "resolved".into(),
+            record_id: None,
+            basis: "struct_field_pointer".into(),
+        }],
+    };
+
+    write_analysis_outputs(&WriteParams {
+        out_dir: &out_dir,
+        run_id: "run-aead-v8",
+        kernel_report: &kernel_report,
+        isf_path: &isf_path,
+        pod_manifests: &[manifest],
+        pod_targets: &[pod_target],
+        pod_core_dirs: &[],
+        runtime_results: &[rt],
+        verify_hashes: false,
+        started_at: "2026-11-18T00:00:00Z",
+        finished_at: "2026-11-18T00:00:05Z",
+    })
+    .unwrap();
+
+    let reader = AnalysisReader::open(&out_dir).unwrap();
+    let secrets = reader.secrets(&QueryFilter::default()).unwrap();
+    let sym = secrets
+        .iter()
+        .find(|s| s.secret_kind == "symmetric_key")
+        .expect("symmetric_key in secret_lineage");
+    assert_eq!(sym.raw_value.as_deref(), Some(key_hex.as_str()));
+
+    let objs = reader
+        .objects(&QueryFilter {
+            all: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let enc_obj = objs
+        .iter()
+        .find(|o| o.object_id == "obj:enc")
+        .expect("obj:enc present");
+    assert!(enc_obj
+        .roots
+        .iter()
+        .any(|r| r["symbol_name"].as_str() == Some("main.heldState")
+            && r["section_name"].as_str() == Some(".bss")));
+    let file_obj = objs
+        .iter()
+        .find(|o| o.object_id == "obj:file7")
+        .expect("obj:file7 present");
+    assert!(file_obj
+        .resource_bindings
+        .iter()
+        .any(|b| b["fd_number"].as_i64() == Some(7)));
+
+    let units = reader.code(&QueryFilter::default()).unwrap();
+    assert_eq!(units[0].dialect.as_deref(), Some("go"));
+    assert_eq!(units[0].source_file.as_deref(), Some("main.go"));
+    assert_eq!(units[0].source_line, Some(42));
+
+    let drifts = reader.drift(&QueryFilter::default()).unwrap();
+    let enc_drift = drifts
+        .iter()
+        .find(|d| d.path == "/var/log/secret.enc")
+        .expect("OverlayFS stripped /var/log/secret.enc drift row");
+    assert_eq!(enc_drift.decrypted_status.as_deref(), Some("tag_verified"));
+    assert!(enc_drift
+        .decrypted_preview_utf8
+        .as_deref()
+        .unwrap_or("")
+        .contains("SECRET_LOG_LINE_2026"));
+
+    let chains = reader.chains(&QueryFilter::default()).unwrap();
+    assert!(chains.iter().any(|c| c.chain_kind == "workload_file_impact"
+        && c.data_artifacts.iter().any(|p| p == "/var/log/secret.enc")));
+}
+
+#[test]
+fn cluster_peer_key_cross_node_aead_decryption() {
+    use rrudrok_core::tls_crypto::seal_aes_gcm;
+    use rrudrok_storage::correlate_existing_node_dirs;
+    use rrudrok_storage::writer::{SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8};
+
+    let td = TestDir::new("cluster_peer_aead");
+    let n1_dir = td.path.join("nodes/node-a");
+    let n2_dir = td.path.join("nodes/node-b");
+    let cluster_dir = td.path.join("cluster_out");
+    for d in [
+        &n1_dir.join("records"),
+        &n2_dir.join("records"),
+        &cluster_dir.join("details"),
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let seed_v8 = |dir: &PathBuf, node: &str, slug: &str| -> Connection {
+        let c = open_initialized_v4_db(&dir.join("analysis.db"));
+        for s in [SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8] {
+            c.execute_batch(s).unwrap();
+        }
+        c.execute(
+            "INSERT INTO analysis_runs VALUES (?1, '2026-11-18T00:00:00Z', '2026-11-18T00:00:01Z', 'complete', 'boot', ?2, '6.8', '{}', 1, 'details/result.json')",
+            params![format!("run-{slug}"), node],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO capture_nodes(node_id, node_name, boot_id, kernel_release, capture_started_utc, capture_policy, atomic, poddump_count, sub_output_dir)
+             VALUES (?1, ?2, 'boot', '6.8', '2026-11-18T00:00:00Z', 'targeted', 0, 1, '.')",
+            params![slug, node],
+        ).unwrap();
+        c
+    };
+
+    let key: [u8; 32] = *b"rrudrok-v100-xnode-aead-key-002!";
+    let key_hex = format!("0x{}", hex::encode(key));
+    let nonce = [0x99u8; 12];
+    let ct_tag = seal_aes_gcm(&key, &nonce, &[], b"CROSS_NODE_SECRET_PAYLOAD").unwrap();
+    let mut frame = nonce.to_vec();
+    frame.extend_from_slice(&ct_tag);
+    let frame_hex = format!("0x{}", hex::encode(&frame));
+
+    // Node A holds TransferState.Key and sends to Node B
+    {
+        let c = seed_v8(&n1_dir, "node-a", "node-a");
+        c.execute(
+            "INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, pod_ip, state, sandbox_status, live_proc_count, dead_slab_count, target_dump_count, confidence, basis_json)
+             VALUES ('node-a', 'uid-send-a', 'sender-pod', 'default', '10.244.1.10', 'target', 'SANDBOX_ALIVE', 1, 0, 1, 'HIGH', '{}')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO processes(process_key, target_id, task_address, host_pid, host_tgid, ppid, comm, starttime_ticks, pod_name, pod_namespace, pod_uid, match_status, runtime_family, detail_file, json_pointer, node_name)
+             VALUES ('pk:10', '10:1', '0xffff1', 10, 10, 1, 'sender', 1, 'sender-pod', 'default', 'uid-send-a', 'matched', 'go', 'd.json', '/p/0', 'node-a')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO kernel_sockets(sock_address, netns_inum, family, protocol, state, src_ip, src_port, dst_ip, dst_port, owner_pids_json, detail_file, json_pointer)
+             VALUES ('0xska', 1001, 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.1.10', 45000, '10.244.2.20', 18443, '[10]', 's.json', '/0')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO secret_lineage(secret_id, secret_kind, key_or_label, sha256_prefix, raw_value, origin_node, origin_pod_uid, origin_pod_name, origin_source, sighting_count, cross_pod_spread, cross_node_spread)
+             VALUES ('sec:aead:1', 'symmetric_key', 'main.TransferState.Key', '00112233', ?1, 'node-a', 'uid-send-a', 'sender-pod', 'runtime_root_object', 1, 0, 0)",
+            params![key_hex],
+        ).unwrap();
+    }
+
+    // Node B holds ReceiveState.Frame in runtime_objects with no local key
+    {
+        let c = seed_v8(&n2_dir, "node-b", "node-b");
+        c.execute(
+            "INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, pod_ip, state, sandbox_status, live_proc_count, dead_slab_count, target_dump_count, confidence, basis_json)
+             VALUES ('node-b', 'uid-recv-b', 'receiver-pod', 'default', '10.244.2.20', 'target', 'SANDBOX_ALIVE', 1, 0, 1, 'HIGH', '{}')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO processes(process_key, target_id, task_address, host_pid, host_tgid, ppid, comm, starttime_ticks, pod_name, pod_namespace, pod_uid, match_status, runtime_family, detail_file, json_pointer, node_name)
+             VALUES ('pk:20', '20:1', '0xffff2', 20, 20, 1, 'receiver', 1, 'receiver-pod', 'default', 'uid-recv-b', 'matched', 'go', 'd.json', '/p/0', 'node-b')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO kernel_sockets(sock_address, netns_inum, family, protocol, state, src_ip, src_port, dst_ip, dst_port, owner_pids_json, detail_file, json_pointer)
+             VALUES ('0xskb', 2002, 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.2.20', 18443, '10.244.1.10', 45000, '[20]', 's.json', '/0')",
+            [],
+        ).unwrap();
+        let line = serde_json::to_vec(&json!({
+            "type_name": "main.ReceiveState",
+            "fields": { "Frame": frame_hex }
+        }))
+        .unwrap();
+        fs::write(n2_dir.join("records/details.jsonl"), &line).unwrap();
+        c.execute(
+            "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, capture_status)
+             VALUES ('core:20:1', 'run-node-b', 'poddump_core', 'core.20', 'deadbeef', 1024, 'complete')",
+            [],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO record_refs(record_id, kind, engine, target_id, input_id, path, byte_offset, byte_length, sha256, source_file, source_pointer, schema_version)
+             VALUES ('obj:recv', 'runtime_object', 'runtime', '20:1', 'core:20:1', 'records/details.jsonl', 0, ?1, 'deadbeef', 'records/details.jsonl', '/0', 8)",
+            params![line.len() as i64],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO runtime_objects(object_id, engine, target_id, input_id, address, type_name, object_kind, status, record_id)
+             VALUES ('obj:recv', 'runtime', '20:1', 'core:20:1', X'000000c000200000', 'main.ReceiveState', 'go_value', 'complete', 'obj:recv')",
+            [],
+        ).unwrap();
+    }
+
+    correlate_existing_node_dirs(
+        &cluster_dir,
+        &[("node-a".into(), n1_dir), ("node-b".into(), n2_dir)],
+    )
+    .unwrap();
+
+    let reader = AnalysisReader::open(&cluster_dir).unwrap();
+    let _ = reader.summary().unwrap();
+    let sess = reader
+        .sessions(&QueryFilter {
+            protocol: Some("aead".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let hit = sess
+        .iter()
+        .find(|s| s.source_kind == "aead_cross_node_frame")
+        .expect("aead_cross_node_frame decrypted via peer key");
+    assert_eq!(hit.pod_uid.as_deref(), Some("uid-recv-b"));
+    assert_eq!(hit.basis.as_ref().unwrap()["tag_verified"], json!(true));
+    assert_eq!(
+        hit.basis.as_ref().unwrap()["cross_node_peer_key"],
+        json!(true)
+    );
+    assert!(hit
+        .preview_utf8
+        .as_deref()
+        .unwrap_or("")
+        .contains("CROSS_NODE_SECRET_PAYLOAD"));
 }

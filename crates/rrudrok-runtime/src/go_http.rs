@@ -46,14 +46,19 @@ fn resolve(core: &ElfCore, cat: &TypeCatalog, mut c: Cursor) -> Option<Cursor> {
                     return None;
                 };
                 let t = cat.types.get(&concrete)?;
-                // Non-pointer direct interfaces are not network/crypto pointer objects.
-                if t.kind != KIND_PTR {
+                if t.kind == KIND_PTR {
+                    c = Cursor {
+                        addr: core.read_u64(c.addr + 8)?,
+                        typ: t.elem,
+                    };
+                } else if t.kind == KIND_STRUCT && !t.direct_iface() {
+                    c = Cursor {
+                        addr: core.read_u64(c.addr + 8)?,
+                        typ: concrete,
+                    };
+                } else {
                     return None;
                 }
-                c = Cursor {
-                    addr: core.read_u64(c.addr + 8)?,
-                    typ: t.elem,
-                };
             }
             _ => return (c.addr != 0 && core.find_mapping(c.addr)?.is_readable()).then_some(c),
         }
@@ -409,6 +414,50 @@ fn read_bytes_reader_unread(core: &ElfCore, cat: &TypeCatalog, rdr_cur: Cursor) 
     core.read_virt(slice_va, avail)
 }
 
+fn read_bytes_reader_consumed(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    rdr_cur: Cursor,
+) -> Option<Vec<u8>> {
+    let resolved = resolve(core, cat, rdr_cur)?;
+    let slice_f = field(core, cat, resolved, "s")?;
+    if cat.types.get(&slice_f.typ)?.kind != KIND_SLICE {
+        return None;
+    }
+    let ptr = core.read_u64(slice_f.addr)?;
+    let len = core.read_u64(slice_f.addr + 8)?;
+    let idx = field(core, cat, resolved, "i")
+        .and_then(|f| core.read_u64(f.addr))
+        .unwrap_or(0);
+    if ptr == 0 || idx == 0 || idx > len || len > 262_144 {
+        return None;
+    }
+    let take = (idx as usize).min(65_536);
+    core.read_virt(ptr, take)
+}
+
+fn read_bytes_buffer_consumed(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    buf_cur: Cursor,
+) -> Option<Vec<u8>> {
+    let resolved = resolve(core, cat, buf_cur)?;
+    let slice_f = field(core, cat, resolved, "buf")?;
+    if cat.types.get(&slice_f.typ)?.kind != KIND_SLICE {
+        return None;
+    }
+    let ptr = core.read_u64(slice_f.addr)?;
+    let cap = core.read_u64(slice_f.addr + 16)?;
+    let off = field(core, cat, resolved, "off")
+        .and_then(|f| core.read_u64(f.addr))
+        .unwrap_or(0);
+    if ptr == 0 || off == 0 || off > cap || cap > 262_144 {
+        return None;
+    }
+    let take = (off as usize).min(65_536);
+    core.read_virt(ptr, take)
+}
+
 struct ConnDetails {
     conn_kind: String,
     fd: Option<u64>,
@@ -564,15 +613,20 @@ fn decode_http_headers(core: &ElfCore, cat: &TypeCatalog, req: Cursor) -> Map<St
             continue;
         };
         let val = entry.get("value").cloned().unwrap_or(Value::Null);
-        let first_str = match &val {
-            Value::Array(arr) => arr.first().and_then(|v| v.as_str()).map(|s| s.to_string()),
-            Value::String(s) => Some(s.clone()),
+        let joined = match &val {
+            Value::Array(arr) => {
+                let parts: Vec<&str> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                (!parts.is_empty()).then(|| parts.join(", "))
+            }
+            Value::String(s) if !s.is_empty() => Some(s.clone()),
             _ => None,
         };
-        if let Some(sv) = first_str {
-            if !sv.is_empty() {
-                out.insert(k.to_string(), json!(sv));
-            }
+        if let Some(sv) = joined {
+            out.insert(k.to_string(), json!(sv));
         }
     }
     out
@@ -1072,13 +1126,19 @@ fn recover_tls_sessions(
             .and_then(|hc| extract_half_conn_state(core, cat, hc, vers, cipher_suite));
         let raw_input = field(core, cat, resolved, "rawInput")
             .and_then(|b| read_bytes_buffer_unread(core, cat, b));
+        let raw_input_consumed = field(core, cat, resolved, "rawInput")
+            .and_then(|b| read_bytes_buffer_consumed(core, cat, b));
         let unread_input = field(core, cat, resolved, "input")
             .and_then(|r| read_bytes_reader_unread(core, cat, r));
+        let consumed_input = field(core, cat, resolved, "input")
+            .and_then(|r| read_bytes_reader_consumed(core, cat, r));
 
         if in_state.is_none()
             && out_state.is_none()
             && raw_input.is_none()
+            && raw_input_consumed.is_none()
             && unread_input.is_none()
+            && consumed_input.is_none()
         {
             continue;
         }
@@ -1117,8 +1177,14 @@ fn recover_tls_sessions(
         if let Some(raw) = raw_input {
             rec["raw_input_hex"] = Value::String(hex::encode(raw));
         }
+        if let Some(rawc) = raw_input_consumed {
+            rec["raw_input_consumed_hex"] = Value::String(hex::encode(rawc));
+        }
         if let Some(inp) = unread_input {
             rec["unread_input_hex"] = Value::String(hex::encode(inp));
+        }
+        if let Some(cinp) = consumed_input {
+            rec["consumed_input_hex"] = Value::String(hex::encode(cinp));
         }
         out.push(rec);
     }
@@ -2053,7 +2119,13 @@ fn recover_cri_objects_with_goroutines(
                 continue;
             }
             for slot_idx in 0..sp.nelems as usize {
-                if probed_slots >= 25_000 {
+                if probed_slots >= 100_000 {
+                    out.push(json!({
+                        "record_kind": "diagnostic",
+                        "cri_method_kind": "ExecSyncScanCap",
+                        "probed_slots": probed_slots,
+                        "basis": "heapBitsInSpan <=512B residual ExecSyncRequest slot budget reached (100000 slots)",
+                    }));
                     break 'span_scan;
                 }
                 probed_slots += 1;

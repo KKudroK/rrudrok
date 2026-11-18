@@ -239,6 +239,12 @@ pub fn is_secret_key_name(key: &str) -> bool {
         "DB_PASS",
         "BEARER",
         "COOKIE",
+        "ENCRYPTION_KEY",
+        "MASTER_KEY",
+        "AES_KEY",
+        "CIPHER_KEY",
+        "HMAC_KEY",
+        "SIGNING_KEY",
     ]
     .iter()
     .any(|pat| upper.contains(pat))
@@ -532,7 +538,7 @@ pub fn scan_elf_core_generic(core: &ElfCore) -> CoreGenericScan {
     let kv_re =
         BytesRegex::new(r"(?-u)([A-Za-z][A-Za-z0-9_]{2,64})(=|: )([^\x00\r\n]{4,240})").unwrap();
     let http_req_re = BytesRegex::new(
-        r"(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS) /[^\s\x00%]{1,512} HTTP/1\.[01]\r?\n",
+        r"(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS) /[^\s\x00]{1,512} HTTP/1\.[01]\r?\n",
     )
     .unwrap();
     let http_resp_re =

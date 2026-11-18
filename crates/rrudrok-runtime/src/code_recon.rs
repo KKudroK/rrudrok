@@ -70,6 +70,33 @@ pub struct PseudocodeOutput {
     pub issues: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RuntimeDialect {
+    NativeC,
+    NativeCpp,
+    Rust,
+    Go,
+}
+
+impl RuntimeDialect {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NativeC => "c",
+            Self::NativeCpp => "c++",
+            Self::Rust => "rust",
+            Self::Go => "go",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GoCodeContext {
+    pub types_by_addr: HashMap<u64, (String, String)>,
+    pub globals_by_addr: HashMap<u64, String>,
+    pub struct_fields: HashMap<String, Vec<(u64, String, String)>>,
+    pub func_source_locs: HashMap<u64, (String, u32)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ReconstructedFunction {
     pub start: u64,
@@ -79,6 +106,9 @@ pub struct ReconstructedFunction {
     pub name_source: String,
     pub module: Option<String>,
     pub module_path: Option<String>,
+    pub source_file: Option<String>,
+    pub source_line: Option<u32>,
+    pub dialect: Option<String>,
     pub boundary: String,
     pub reasons: Vec<String>,
     pub instructions: Vec<DecodedInsn>,
@@ -254,6 +284,7 @@ pub fn enrich_rust_signatures(
                 name,
                 image_path: path,
                 is_plt: false,
+                is_func: true,
             });
     }
 }
@@ -264,13 +295,34 @@ pub fn reconstruct_code(
     rust_abi: bool,
     extra_seed_pcs: &[u64],
 ) -> CodeReport {
-    reconstruct_code_scoped(core, ctx, rust_abi, extra_seed_pcs, None)
+    let dialect = if rust_abi {
+        RuntimeDialect::Rust
+    } else {
+        RuntimeDialect::NativeC
+    };
+    reconstruct_code_with_dialect(core, ctx, dialect, None, extra_seed_pcs, None)
 }
 
 pub fn reconstruct_code_scoped(
     core: &ElfCore,
     ctx: &ElfAnalysisContext,
     rust_abi: bool,
+    extra_seed_pcs: &[u64],
+    selected_starts: Option<&HashSet<u64>>,
+) -> CodeReport {
+    let dialect = if rust_abi {
+        RuntimeDialect::Rust
+    } else {
+        RuntimeDialect::NativeC
+    };
+    reconstruct_code_with_dialect(core, ctx, dialect, None, extra_seed_pcs, selected_starts)
+}
+
+pub fn reconstruct_code_with_dialect(
+    core: &ElfCore,
+    ctx: &ElfAnalysisContext,
+    dialect: RuntimeDialect,
+    go_ctx: Option<&GoCodeContext>,
     extra_seed_pcs: &[u64],
     selected_starts: Option<&HashSet<u64>>,
 ) -> CodeReport {
@@ -291,7 +343,7 @@ pub fn reconstruct_code_scoped(
             seen_starts.insert(start);
             let name_source = if raw_name.starts_with("sub_") {
                 "eh_frame"
-            } else if rust_abi
+            } else if dialect == RuntimeDialect::Rust
                 && ctx
                     .symbols_by_addr
                     .get(&start)
@@ -369,6 +421,8 @@ pub fn reconstruct_code_scoped(
             symbols_by_addr: ctx.symbols_by_addr.clone(),
             got_slots: ctx.got_slots.clone(),
             functions: ctx.functions.clone(),
+            object_symbols: ctx.object_symbols.clone(),
+            dwarf_index: ctx.dwarf_index.clone(),
         };
         discover_eh_less_functions(core, &mut fallback_ctx);
         for &(fs, fe, ref raw_name, ref img_path) in &fallback_ctx.functions {
@@ -411,7 +465,8 @@ pub fn reconstruct_code_scoped(
                 img_path,
                 boundary,
                 name_source,
-                rust_abi,
+                dialect,
+                go_ctx,
             )
         })
         .collect();
@@ -482,10 +537,14 @@ pub fn discover_eh_less_functions(core: &ElfCore, ctx: &mut ElfAnalysisContext) 
         let existing_in_seg = ctx
             .functions
             .iter()
-            .filter(|&&(fs, _, _, _)| fs >= seg_start && fs < seg_end)
+            .filter(|&&(fs, _, _, _)| {
+                fs >= seg_start
+                    && fs < seg_end
+                    && !ctx.symbols_by_addr.get(&fs).is_some_and(|s| s.is_plt)
+            })
             .count();
-        // Binaries/libs with `.eh_frame` FDEs or dense symbol tables already have >= 8 entries.
-        if existing_in_seg >= 8 {
+        // Binaries/libs with `.eh_frame` FDEs or dense symbol tables already have >= 32 real entries.
+        if existing_in_seg >= 32 {
             continue;
         }
         let seg_clean = clean_image_path(&seg_path);
@@ -654,6 +713,133 @@ pub fn discover_eh_less_functions(core: &ElfCore, ctx: &mut ElfAnalysisContext) 
     }
 }
 
+/// Discover unnamed RIP-relative references from the main executable's `.text` into its own
+/// writable data/bss ranges (excluding GOT slots, `.dynamic`, known ELF object symbols, zero slots,
+/// and 8-byte self-pointers such as `__dso_handle`).
+pub fn discover_main_rw_global_refs(core: &ElfCore, ctx: &ElfAnalysisContext) -> Vec<(u64, usize)> {
+    let main_path = core.main_image_path().unwrap_or("");
+    let main_clean = clean_image_path(main_path);
+    let main_img = ctx
+        .images
+        .iter()
+        .find(|img| !main_clean.is_empty() && clean_image_path(&img.path) == main_clean)
+        .or_else(|| ctx.images.iter().find(|img| !img.path.contains(".so")));
+    let Some(main_img) = main_img else {
+        return Vec::new();
+    };
+
+    let mut rw_ranges: Vec<(u64, u64)> = main_img
+        .load_ranges
+        .iter()
+        .filter(|&&(_, _, fl)| (fl & 2) != 0 && (fl & 1) == 0)
+        .map(|&(s, e, _)| (s, e))
+        .collect();
+    rw_ranges.sort_by_key(|&(s, _)| s);
+    if rw_ranges.is_empty() {
+        return Vec::new();
+    }
+
+    let dyn_range = main_img.dynamic_va.map(|d| {
+        let mut end = d.saturating_add(16);
+        for i in 0..512u64 {
+            let entry = d.saturating_add(i * 16);
+            end = entry.saturating_add(16);
+            if core.read_u64(entry).unwrap_or(0) == 0 {
+                break;
+            }
+        }
+        (d, end)
+    });
+
+    let mut vas: BTreeSet<u64> = BTreeSet::new();
+    let mut scan_chunk = |chunk_va: u64, bytes: &[u8]| {
+        let mut decoder = Decoder::with_ip(64, bytes, chunk_va, DecoderOptions::NONE);
+        let mut insn = Instruction::default();
+        while decoder.can_decode() {
+            decoder.decode_out(&mut insn);
+            if !insn.is_invalid() && insn.is_ip_rel_memory_operand() {
+                let va = insn.ip_rel_memory_address();
+                if rw_ranges.iter().any(|&(s, e)| va >= s && va < e)
+                    && !ctx.got_slots.contains_key(&va)
+                    && !dyn_range.is_some_and(|(ds, de)| va >= ds && va < de)
+                    && !ctx.object_symbols.iter().any(|sym| {
+                        !sym.is_tls
+                            && va >= sym.addr
+                            && va < sym.addr.saturating_add(sym.size.max(8))
+                    })
+                {
+                    vas.insert(va);
+                }
+            }
+        }
+    };
+
+    let mut remaining = 16usize * 1024 * 1024;
+    let chunk_sz: u64 = 256 << 10;
+    for &(xs, xe, fl) in &main_img.load_ranges {
+        if (fl & 1) == 0 || xe <= xs || remaining == 0 {
+            continue;
+        }
+        let scan_end = xs.saturating_add(xe.saturating_sub(xs).min(remaining as u64));
+        remaining = remaining.saturating_sub(scan_end.saturating_sub(xs) as usize);
+        let mut cursor = xs;
+        while cursor < scan_end {
+            let cur_len = scan_end.saturating_sub(cursor).min(chunk_sz) as usize;
+            if let Some(bytes) = core.read_virt(cursor, cur_len) {
+                scan_chunk(cursor, &bytes);
+                cursor += cur_len as u64;
+            } else {
+                let page_end = (cursor + chunk_sz).min(scan_end);
+                while cursor < page_end {
+                    let plen = page_end.saturating_sub(cursor).min(4096) as usize;
+                    if let Some(pbytes) = core.read_virt(cursor, plen) {
+                        scan_chunk(cursor, &pbytes);
+                    }
+                    cursor += plen as u64;
+                }
+            }
+        }
+    }
+
+    let sorted: Vec<u64> = vas.into_iter().collect();
+    let mut cands: Vec<(bool, u64, usize)> = Vec::new();
+    for (idx, &va) in sorted.iter().enumerate() {
+        let Some(&(rs, re)) = rw_ranges.iter().find(|&&(s, e)| va >= s && va < e) else {
+            continue;
+        };
+        let next_va = sorted
+            .get(idx + 1)
+            .copied()
+            .filter(|&n| n < re)
+            .unwrap_or(re);
+        let max_avail = re.saturating_sub(va).min(256) as usize;
+        if max_avail < 8 {
+            continue;
+        }
+        let span_len = (next_va.saturating_sub(va) as usize)
+            .clamp(8, 256)
+            .min(max_avail);
+        let Some(bytes) = core.read_virt(va, span_len) else {
+            continue;
+        };
+        if bytes.iter().all(|&b| b == 0) {
+            continue;
+        }
+        if bytes.len() >= 8 && u64::from_le_bytes(bytes[0..8].try_into().unwrap()) == va {
+            continue;
+        }
+        let in_dyn_rw = dyn_range.is_some_and(|(ds, _)| ds >= rs && ds < re);
+        cands.push((in_dyn_rw, va, bytes.len()));
+    }
+    // Prioritize writable .data/.bss segments before GNU_RELRO segments that host .dynamic.
+    cands.sort_by_key(|&(in_dyn, va, _)| (in_dyn, va));
+    cands
+        .into_iter()
+        .take(256)
+        .map(|(_, va, len)| (va, len))
+        .collect()
+}
+
 fn looks_like_x64_prologue(probe: &[u8], ip: u64) -> bool {
     if probe.len() < 4
         || probe.starts_with(&[0x00, 0x00])
@@ -662,8 +848,10 @@ fn looks_like_x64_prologue(probe: &[u8], ip: u64) -> bool {
     {
         return false;
     }
-    // `endbr64`, `push rbp; mov rbp, rsp`, `sub rsp, imm`, or callee-saved `push`.
-    if probe.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa]) || probe.starts_with(&[0x55, 0x48, 0x89, 0xe5])
+    // `endbr64`, `push rbp; mov rbp, rsp`, Go `cmp rsp, [r14+0x10]`, `sub rsp, imm`, or callee-saved `push`.
+    if probe.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa])
+        || probe.starts_with(&[0x55, 0x48, 0x89, 0xe5])
+        || probe.starts_with(&[0x49, 0x3b, 0x66, 0x10])
     {
         return true;
     }
@@ -760,7 +948,8 @@ fn reconstruct_one(
     img_path: &str,
     boundary: &str,
     name_source: &str,
-    rust_abi: bool,
+    dialect: RuntimeDialect,
+    go_ctx: Option<&GoCodeContext>,
 ) -> ReconstructedFunction {
     let span = ((end - start) as usize).min(MAX_FUNCTION_SPAN);
     let bytes_opt = core.read_virt(start, span);
@@ -890,6 +1079,17 @@ fn reconstruct_one(
         }
     }
 
+    let dwarf_loc = ctx.resolve_source_loc(start);
+    let go_loc = go_ctx.and_then(|g| {
+        g.func_source_locs
+            .get(&start)
+            .map(|(f, l)| (f.as_str(), *l))
+    });
+    let (source_file, source_line) = match go_loc.or(dwarf_loc) {
+        Some((f, l)) => (Some(f.to_string()), Some(l)),
+        None => (None, None),
+    };
+
     let (blocks, edges, cfg_closed) = build_cfg(&raw_insns, start, end);
     let (pseudocode, calls, literals) = if raw_insns.is_empty() {
         (None, Vec::new(), Vec::new())
@@ -922,7 +1122,9 @@ fn reconstruct_one(
             &display_name,
             &raw_insns,
             &blocks,
-            rust_abi,
+            dialect,
+            go_ctx,
+            source_file.as_deref().zip(source_line),
         )
     };
 
@@ -941,6 +1143,9 @@ fn reconstruct_one(
         name_source: name_source.to_string(),
         module: module_name,
         module_path: (!img_path.is_empty()).then(|| img_path.to_string()),
+        source_file,
+        source_line,
+        dialect: Some(dialect.as_str().to_string()),
         boundary: boundary.to_string(),
         reasons: Vec::new(),
         instructions: decoded,
@@ -1176,49 +1381,6 @@ fn extract_basic_calls(
 
 // ---- SysV x86-64 / Rust Expression Lifter ----
 
-#[derive(Debug, Clone)]
-struct Expr {
-    text: String,
-    value: Option<i64>,
-    literal: Option<String>,
-    prec: u8,
-}
-
-impl Expr {
-    fn imm(v: i64) -> Self {
-        let text = if (-9..=9).contains(&v) {
-            v.to_string()
-        } else if v >= 0 {
-            format!("{v:#x}")
-        } else {
-            format!("-{:#x}", v.wrapping_neg())
-        };
-        Self {
-            text,
-            value: Some(v),
-            literal: None,
-            prec: 0,
-        }
-    }
-
-    fn atom(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            value: None,
-            literal: None,
-            prec: 0,
-        }
-    }
-
-    fn paren(&self, level: u8) -> String {
-        if self.prec > level {
-            format!("({})", self.text)
-        } else {
-            self.text.clone()
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum CanonReg {
     Rax,
@@ -1379,24 +1541,86 @@ fn read_rodata_literal(core: &ElfCore, addr: u64) -> Option<(bool, String)> {
     let slice = core.read_virt(addr, 512)?;
     if let Some(nul) = slice.iter().position(|&b| b == 0) {
         let prefix = &slice[..nul];
-        if !prefix.is_empty()
-            && prefix
-                .iter()
-                .all(|&b| (0x20..=0x7e).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'))
-        {
-            return Some((true, String::from_utf8_lossy(prefix).to_string()));
+        if !prefix.is_empty() {
+            if let Ok(s) = std::str::from_utf8(prefix) {
+                if !s
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                {
+                    return Some((true, s.to_string()));
+                }
+            }
         }
     }
-    // Fallback for unterminated Rust concatenated UTF-8 literals.
-    let printable_len = slice
-        .iter()
-        .take_while(|&&b| (0x20..=0x7e).contains(&b) || matches!(b, b'\n' | b'\t'))
-        .count();
-    if printable_len >= 4 {
-        let text = String::from_utf8_lossy(&slice[..printable_len.min(256)]).to_string();
-        return Some((false, text));
+    // Fallback for unterminated Go/Rust concatenated UTF-8 literals.
+    let valid_end = match std::str::from_utf8(&slice) {
+        Ok(s) => s.len(),
+        Err(e) => e.valid_up_to(),
+    };
+    if valid_end >= 4 {
+        if let Ok(valid_str) = std::str::from_utf8(&slice[..valid_end]) {
+            let mut take = 0usize;
+            let mut chars = 0usize;
+            for ch in valid_str.chars() {
+                if !ch.is_control() || matches!(ch, '\n' | '\t') {
+                    take += ch.len_utf8();
+                    chars += 1;
+                } else {
+                    break;
+                }
+            }
+            if chars >= 4 {
+                return Some((false, valid_str[..take.min(256)].to_string()));
+            }
+        }
     }
     None
+}
+
+#[derive(Debug, Clone)]
+struct Expr {
+    text: String,
+    value: Option<i64>,
+    literal: Option<String>,
+    go_type: Option<String>,
+    prec: u8,
+}
+
+impl Expr {
+    fn imm(v: i64) -> Self {
+        let text = if (-9..=9).contains(&v) {
+            v.to_string()
+        } else if v >= 0 {
+            format!("{v:#x}")
+        } else {
+            format!("-{:#x}", v.wrapping_neg())
+        };
+        Self {
+            text,
+            value: Some(v),
+            literal: None,
+            go_type: None,
+            prec: 0,
+        }
+    }
+
+    fn atom(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            value: None,
+            literal: None,
+            go_type: None,
+            prec: 0,
+        }
+    }
+
+    fn paren(&self, level: u8) -> String {
+        if self.prec > level {
+            format!("({})", self.text)
+        } else {
+            self.text.clone()
+        }
+    }
 }
 
 struct LiftState<'a> {
@@ -1404,9 +1628,12 @@ struct LiftState<'a> {
     ctx: &'a ElfAnalysisContext,
     fn_start: u64,
     fn_end: u64,
-    rust_abi: bool,
+    dialect: RuntimeDialect,
+    go_ctx: Option<&'a GoCodeContext>,
     env: BTreeMap<CanonReg, Expr>,
+    reg_go_types: BTreeMap<CanonReg, String>,
     assigned: BTreeSet<CanonReg>,
+    declared_vars: BTreeSet<String>,
     flags: Option<(String, Expr, Expr)>,
     literals: Vec<LiteralRef>,
     calls: Vec<CallSite>,
@@ -1416,6 +1643,27 @@ struct LiftState<'a> {
 }
 
 impl<'a> LiftState<'a> {
+    fn semi(&self) -> &'static str {
+        if self.dialect == RuntimeDialect::Go {
+            ""
+        } else {
+            ";"
+        }
+    }
+
+    fn bind_prefix(&mut self, lhs: &str) -> (&'static str, &'static str) {
+        if self.dialect == RuntimeDialect::Rust && self.declared_vars.insert(lhs.to_string()) {
+            ("let mut ", "=")
+        } else if self.dialect == RuntimeDialect::Go
+            && (lhs.starts_with("local_") || lhs.starts_with("v"))
+            && self.declared_vars.insert(lhs.to_string())
+        {
+            ("", ":=")
+        } else {
+            ("", "=")
+        }
+    }
+
     fn slot_name(&mut self, rsp_off: i64) -> String {
         if let Some(name) = self.slot_names.get(&rsp_off) {
             return name.clone();
@@ -1444,14 +1692,21 @@ impl<'a> LiftState<'a> {
         body_lines: &mut Vec<(String, Vec<u64>)>,
     ) {
         self.assigned.insert(reg.clone());
+        if let Some(ref gt) = val.go_type {
+            self.reg_go_types.insert(reg.clone(), gt.clone());
+        } else {
+            self.reg_go_types.remove(&reg);
+        }
         if val.literal.is_none() && val.text.len() > MAX_INLINE_EXPR_LEN {
-            body_lines.push((format!("{} = {};", reg.name(), val.text), vec![pc]));
+            let s = self.semi();
+            body_lines.push((format!("{} = {}{s}", reg.name(), val.text), vec![pc]));
             self.env.insert(
                 reg.clone(),
                 Expr {
                     text: reg.name().to_string(),
                     value: val.value,
                     literal: None,
+                    go_type: val.go_type,
                     prec: 0,
                 },
             );
@@ -1460,22 +1715,65 @@ impl<'a> LiftState<'a> {
         }
     }
 
+    fn flush_assigned(&mut self, pc: u64, body_lines: &mut Vec<(String, Vec<u64>)>) {
+        let dirty: Vec<CanonReg> = self.assigned.iter().cloned().collect();
+        let s = self.semi();
+        for reg in dirty {
+            if let Some(val) = self.env.get(&reg).cloned() {
+                if val.text != reg.name() && val.literal.is_none() {
+                    body_lines.push((format!("{} = {}{s}", reg.name(), val.text), vec![pc]));
+                    self.env.insert(
+                        reg.clone(),
+                        Expr {
+                            text: reg.name().to_string(),
+                            value: val.value,
+                            literal: None,
+                            go_type: val.go_type,
+                            prec: 0,
+                        },
+                    );
+                }
+            }
+        }
+        self.assigned.clear();
+    }
+
     fn clear_caller_saved(&mut self) {
-        for r in [
-            CanonReg::Rax,
-            CanonReg::Rcx,
-            CanonReg::Rdx,
-            CanonReg::Rsi,
-            CanonReg::Rdi,
-            CanonReg::R8,
-            CanonReg::R9,
-            CanonReg::R10,
-            CanonReg::R11,
-        ] {
-            self.env.remove(&r);
+        let volatile: &[CanonReg] = if self.dialect == RuntimeDialect::Go {
+            &[
+                CanonReg::Rax,
+                CanonReg::Rbx,
+                CanonReg::Rcx,
+                CanonReg::Rdx,
+                CanonReg::Rsi,
+                CanonReg::Rdi,
+                CanonReg::R8,
+                CanonReg::R9,
+                CanonReg::R10,
+                CanonReg::R11,
+                CanonReg::R12,
+                CanonReg::R13,
+                CanonReg::R15,
+            ]
+        } else {
+            &[
+                CanonReg::Rax,
+                CanonReg::Rcx,
+                CanonReg::Rdx,
+                CanonReg::Rsi,
+                CanonReg::Rdi,
+                CanonReg::R8,
+                CanonReg::R9,
+                CanonReg::R10,
+                CanonReg::R11,
+            ]
+        };
+        for r in volatile {
+            self.env.remove(r);
+            self.reg_go_types.remove(r);
+            self.assigned.remove(r);
         }
         self.flags = None;
-        self.assigned.clear();
     }
 
     fn eval_mem_addr(&mut self, insn: &Instruction, pc: u64) -> (Option<String>, Expr) {
@@ -1486,6 +1784,25 @@ impl<'a> LiftState<'a> {
 
         if base == Register::RIP {
             let va = insn.memory_displacement64();
+            if let Some(gctx) = self.go_ctx {
+                if let Some((tname, _kind)) = gctx.types_by_addr.get(&va) {
+                    let mut e = Expr::atom(format!("&type:{tname}"));
+                    e.value = Some(va as i64);
+                    e.go_type = Some(tname.clone());
+                    return (Some(format!("type:{tname}")), e);
+                }
+                if let Some(gname) = gctx.globals_by_addr.get(&va) {
+                    return (Some(gname.clone()), Expr::atom(format!("&{gname}")));
+                }
+            }
+            if let Some((dsym, doff)) = self.ctx.resolve_data_symbol(va) {
+                let name = if doff == 0 {
+                    dsym.name.clone()
+                } else {
+                    format!("{}+{doff:#x}", dsym.name)
+                };
+                return (Some(name.clone()), Expr::atom(format!("&{name}")));
+            }
             if let Some(sym) = self.ctx.resolve_call_target(va) {
                 let clean = clean_symbol_display(&sym);
                 return (Some(clean.clone()), Expr::atom(format!("&{clean}")));
@@ -1501,7 +1818,7 @@ impl<'a> LiftState<'a> {
                 let quoted = serde_json::to_string(&text).unwrap_or_else(|_| format!("{va:#x}"));
                 let mut e = Expr::atom(quoted);
                 e.value = Some(va as i64);
-                if !is_c || self.rust_abi {
+                if !is_c || matches!(self.dialect, RuntimeDialect::Rust | RuntimeDialect::Go) {
                     e.literal = Some(text);
                 }
                 return (None, e);
@@ -1526,6 +1843,28 @@ impl<'a> LiftState<'a> {
             }
         }
 
+        // Go struct field name lookup when base register holds a known allocated Go struct type
+        if let (RuntimeDialect::Go, Some(gctx), Register::None) = (self.dialect, self.go_ctx, index)
+        {
+            if disp >= 0 {
+                if let Some((breg, _, _)) = CanonReg::from_iced(base) {
+                    if let Some(tname) = self.reg_go_types.get(&breg).cloned() {
+                        if let Some(fields) = gctx.struct_fields.get(&tname) {
+                            if let Some((_, fname, ftype)) =
+                                fields.iter().find(|&&(off, _, _)| off == disp as u64)
+                            {
+                                let base_e = self.read_reg(breg);
+                                let field_expr_text = format!("{}.{fname}", base_e.text);
+                                let mut fe = Expr::atom(format!("&{field_expr_text}"));
+                                fe.go_type = Some(ftype.trim_start_matches('*').to_string());
+                                return (Some(field_expr_text), fe);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut expr = if let Some((breg, _, _)) = CanonReg::from_iced(base) {
             Some(self.read_reg(breg))
         } else {
@@ -1538,6 +1877,7 @@ impl<'a> LiftState<'a> {
                     text: format!("{} * {scale}", idx_e.paren(2)),
                     value: None,
                     literal: None,
+                    go_type: None,
                     prec: 2,
                 };
             }
@@ -1546,6 +1886,7 @@ impl<'a> LiftState<'a> {
                     text: format!("{} + {}", b.paren(3), idx_e.paren(3)),
                     value: None,
                     literal: None,
+                    go_type: None,
                     prec: 3,
                 },
                 None => idx_e,
@@ -1566,6 +1907,7 @@ impl<'a> LiftState<'a> {
                         text: format!("{} {op} {d_txt}", b.paren(3)),
                         value: b.value.map(|v| v.wrapping_add(disp)),
                         literal: None,
+                        go_type: None,
                         prec: 3,
                     },
                 )
@@ -1597,12 +1939,19 @@ impl<'a> LiftState<'a> {
             OpKind::Memory => {
                 let (named, addr_e) = self.eval_mem_addr(insn, pc);
                 if let Some(slot) = named {
-                    Expr::atom(slot)
+                    Expr {
+                        text: slot,
+                        value: addr_e.value,
+                        literal: addr_e.literal,
+                        go_type: addr_e.go_type,
+                        prec: 0,
+                    }
                 } else {
                     Expr {
                         text: format!("*({})", addr_e.text),
                         value: None,
                         literal: None,
+                        go_type: None,
                         prec: 1,
                     }
                 }
@@ -1611,7 +1960,7 @@ impl<'a> LiftState<'a> {
         }
     }
 
-    fn format_args(&self, reg_order: &[CanonReg]) -> Vec<String> {
+    fn format_args(&self, reg_order: &[CanonReg]) -> Vec<(String, Option<String>)> {
         let mut count = 0usize;
         for (idx, r) in reg_order.iter().enumerate() {
             if self.assigned.contains(r) {
@@ -1623,17 +1972,22 @@ impl<'a> LiftState<'a> {
             .map(|r| self.read_reg(r.clone()))
             .collect();
         let mut out = Vec::with_capacity(exprs.len());
-        for (i, e) in exprs.iter().enumerate() {
+        let mut i = 0usize;
+        while i < exprs.len() {
+            let e = &exprs[i];
             if let Some(ref lit) = e.literal {
                 if let Some(len) = exprs.get(i + 1).and_then(|n| n.value) {
                     if len > 0 && (len as usize) <= lit.len() {
                         let sub = &lit[..len as usize];
-                        out.push(serde_json::to_string(sub).unwrap_or_else(|_| e.text.clone()));
+                        let q = serde_json::to_string(sub).unwrap_or_else(|_| e.text.clone());
+                        out.push((q, None));
+                        i += 2;
                         continue;
                     }
                 }
             }
-            out.push(e.text.clone());
+            out.push((e.text.clone(), e.go_type.clone()));
+            i += 1;
         }
         out
     }
@@ -1652,31 +2006,193 @@ impl<'a> LiftState<'a> {
             format!("(*{})", e.text)
         };
 
-        let sysv = [
-            CanonReg::Rdi,
-            CanonReg::Rsi,
-            CanonReg::Rdx,
-            CanonReg::Rcx,
-            CanonReg::R8,
-            CanonReg::R9,
-        ];
-        let args = self.format_args(&sysv);
-        let call_str = format!("{callee}({})", args.join(", "));
+        let reg_order: &[CanonReg] = if self.dialect == RuntimeDialect::Go {
+            &[
+                CanonReg::Rax,
+                CanonReg::Rbx,
+                CanonReg::Rcx,
+                CanonReg::Rdi,
+                CanonReg::Rsi,
+                CanonReg::R8,
+                CanonReg::R9,
+                CanonReg::R10,
+                CanonReg::R11,
+            ]
+        } else {
+            &[
+                CanonReg::Rdi,
+                CanonReg::Rsi,
+                CanonReg::Rdx,
+                CanonReg::Rcx,
+                CanonReg::R8,
+                CanonReg::R9,
+            ]
+        };
+        let rich_args = self.format_args(reg_order);
+        let arg_texts: Vec<String> = rich_args.iter().map(|(t, _)| t.clone()).collect();
+        let arg_go_types: Vec<Option<String>> =
+            rich_args.iter().map(|(_, gt)| gt.clone()).collect();
+
+        let s = self.semi();
+        let mut new_rax_type: Option<String> = None;
+
+        let stmt = if self.dialect == RuntimeDialect::Go {
+            match callee.as_str() {
+                "runtime.newobject" => {
+                    let t = arg_go_types
+                        .first()
+                        .and_then(|o| o.clone())
+                        .or_else(|| {
+                            arg_texts.first().map(|a| {
+                                a.trim_start_matches("type:")
+                                    .trim_start_matches("&type:")
+                                    .to_string()
+                            })
+                        })
+                        .unwrap_or_else(|| "any".to_string());
+                    new_rax_type = Some(t.clone());
+                    if tail {
+                        format!("return &{t}{{}}")
+                    } else {
+                        format!("rax = &{t}{{}}")
+                    }
+                }
+                "runtime.makeslice" => {
+                    let t = arg_go_types
+                        .first()
+                        .and_then(|o| o.clone())
+                        .unwrap_or_else(|| "byte".to_string());
+                    let rest = if arg_texts.len() > 1 {
+                        arg_texts[1..].join(", ")
+                    } else {
+                        "0".to_string()
+                    };
+                    if tail {
+                        format!("return make([]{t}, {rest})")
+                    } else {
+                        format!("rax = make([]{t}, {rest})")
+                    }
+                }
+                c if c.starts_with("runtime.makemap") => {
+                    let t = arg_go_types
+                        .first()
+                        .and_then(|o| o.clone())
+                        .unwrap_or_else(|| "map[any]any".to_string());
+                    if tail {
+                        format!("return make({t})")
+                    } else {
+                        format!("rax = make({t})")
+                    }
+                }
+                "runtime.makechan" => {
+                    let t = arg_go_types
+                        .first()
+                        .and_then(|o| o.clone())
+                        .unwrap_or_else(|| "chan any".to_string());
+                    let sz = arg_texts.get(1).cloned().unwrap_or_else(|| "0".to_string());
+                    if tail {
+                        format!("return make({t}, {sz})")
+                    } else {
+                        format!("rax = make({t}, {sz})")
+                    }
+                }
+                "runtime.newproc" => {
+                    let fn_arg = arg_texts
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "func()".to_string());
+                    format!("go {fn_arg}()")
+                }
+                c if c.starts_with("runtime.deferproc") => {
+                    let fn_arg = arg_texts
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "func()".to_string());
+                    format!("defer {fn_arg}()")
+                }
+                "runtime.chansend1" => {
+                    let ch = arg_texts
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "ch".to_string());
+                    let v = arg_texts
+                        .get(1)
+                        .cloned()
+                        .unwrap_or_else(|| "val".to_string());
+                    format!("{ch} <- {v}")
+                }
+                c if c.starts_with("runtime.chanrecv") => {
+                    let ch = arg_texts
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "ch".to_string());
+                    if tail {
+                        format!("return <-{ch}")
+                    } else {
+                        format!("rax = <-{ch}")
+                    }
+                }
+                "runtime.gopanic" => format!("panic({})", arg_texts.join(", ")),
+                _ => {
+                    let call_str = format!("{callee}({})", arg_texts.join(", "));
+                    if tail {
+                        format!("return {call_str}")
+                    } else {
+                        format!("rax = {call_str}")
+                    }
+                }
+            }
+        } else if self.dialect == RuntimeDialect::Rust
+            && (callee.contains("panicking::panic") || callee.contains("begin_panic"))
+        {
+            format!("panic!({});", arg_texts.join(", "))
+        } else {
+            let call_str = format!("{callee}({})", arg_texts.join(", "));
+            if tail {
+                format!("return {call_str}{s}")
+            } else {
+                format!("rax = {call_str}{s}")
+            }
+        };
+
         self.calls.push(CallSite {
             pc: format!("{pc:#x}"),
             caller: format!("{:#x}", self.fn_start),
             target: target_hex,
             target_name,
-            args,
+            args: arg_texts,
             tail,
         });
-        if tail {
-            lines.push((format!("return {call_str};"), vec![pc]));
-        } else {
-            lines.push((format!("rax = {call_str};"), vec![pc]));
-        }
+        lines.push((stmt, vec![pc]));
         self.clear_caller_saved();
+        if let Some(gt) = new_rax_type {
+            self.reg_go_types.insert(CanonReg::Rax, gt);
+        }
     }
+}
+
+#[derive(Debug, Clone)]
+enum BlockTerm {
+    Return(String),
+    CondBranch {
+        cond: String,
+        inv_cond: String,
+        true_target: u64,
+        false_target: Option<u64>,
+    },
+    UncondJump(u64),
+    TailCall,
+    IndirectJump(String),
+    Fallthrough(Option<u64>),
+    Trap,
+}
+
+#[derive(Debug, Clone)]
+struct LiftedBlock {
+    start: u64,
+    stmts: Vec<(String, Vec<u64>)>,
+    term: BlockTerm,
+    elided: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1688,16 +2204,182 @@ fn lift_and_render(
     display_name: &str,
     insns: &[Instruction],
     blocks: &[CfgBlock],
-    rust_abi: bool,
+    dialect: RuntimeDialect,
+    go_ctx: Option<&GoCodeContext>,
+    source_loc: Option<(&str, u32)>,
 ) -> (Option<PseudocodeOutput>, Vec<CallSite>, Vec<LiteralRef>) {
+    let mut b_starts: Vec<u64> = blocks
+        .iter()
+        .filter_map(|b| u64::from_str_radix(b.start.trim_start_matches("0x"), 16).ok())
+        .collect();
+    if b_starts.is_empty() && !insns.is_empty() {
+        b_starts.push(insns[0].ip());
+    }
+    let block_idx_by_start: HashMap<u64, usize> =
+        b_starts.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+
+    // Partition raw instructions into block slices
+    let mut block_insns: Vec<Vec<&Instruction>> = vec![Vec::new(); b_starts.len()];
+    for insn in insns {
+        let pos = b_starts.partition_point(|&s| s <= insn.ip());
+        if pos > 0 {
+            block_insns[pos - 1].push(insn);
+        }
+    }
+
+    // BFS propagation of initial RSP delta per block across CFG edges
+    let mut block_rsp_entry: Vec<Option<i64>> = vec![None; b_starts.len()];
+    let mut block_preds: Vec<Vec<usize>> = vec![Vec::new(); b_starts.len()];
+    if !b_starts.is_empty() {
+        let mut q = std::collections::VecDeque::new();
+        block_rsp_entry[0] = Some(0);
+        q.push_back(0usize);
+        while let Some(bi) = q.pop_front() {
+            let mut cur_rsp = block_rsp_entry[bi].unwrap_or(0);
+            for insn in &block_insns[bi] {
+                match insn.mnemonic() {
+                    Mnemonic::Push => cur_rsp -= 8,
+                    Mnemonic::Pop => cur_rsp += 8,
+                    Mnemonic::Sub
+                        if insn.op0_kind() == OpKind::Register
+                            && insn.op0_register() == Register::RSP =>
+                    {
+                        if matches!(
+                            insn.op1_kind(),
+                            OpKind::Immediate8
+                                | OpKind::Immediate16
+                                | OpKind::Immediate32
+                                | OpKind::Immediate8to16
+                                | OpKind::Immediate8to32
+                                | OpKind::Immediate8to64
+                                | OpKind::Immediate32to64
+                        ) {
+                            let v = match insn.op1_kind() {
+                                OpKind::Immediate8to64 => insn.immediate8to64(),
+                                OpKind::Immediate32to64 => insn.immediate32to64(),
+                                OpKind::Immediate32 => insn.immediate32() as i32 as i64,
+                                _ => insn.immediate8() as i64,
+                            };
+                            cur_rsp -= v;
+                        }
+                    }
+                    Mnemonic::Add
+                        if insn.op0_kind() == OpKind::Register
+                            && insn.op0_register() == Register::RSP =>
+                    {
+                        if matches!(
+                            insn.op1_kind(),
+                            OpKind::Immediate8
+                                | OpKind::Immediate16
+                                | OpKind::Immediate32
+                                | OpKind::Immediate8to16
+                                | OpKind::Immediate8to32
+                                | OpKind::Immediate8to64
+                                | OpKind::Immediate32to64
+                        ) {
+                            let v = match insn.op1_kind() {
+                                OpKind::Immediate8to64 => insn.immediate8to64(),
+                                OpKind::Immediate32to64 => insn.immediate32to64(),
+                                OpKind::Immediate32 => insn.immediate32() as i32 as i64,
+                                _ => insn.immediate8() as i64,
+                            };
+                            cur_rsp += v;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let last = block_insns[bi].last().copied();
+            let mut succs = Vec::new();
+            if let Some(last) = last {
+                match last.flow_control() {
+                    FlowControl::ConditionalBranch => {
+                        if let Some(&ti) = block_idx_by_start.get(&last.near_branch_target()) {
+                            succs.push(ti);
+                        }
+                        if bi + 1 < b_starts.len() {
+                            succs.push(bi + 1);
+                        }
+                    }
+                    FlowControl::UnconditionalBranch => {
+                        let t = last.near_branch_target();
+                        if t >= fn_start && t < fn_end {
+                            if let Some(&ti) = block_idx_by_start.get(&t) {
+                                succs.push(ti);
+                            }
+                        }
+                    }
+                    FlowControl::Return | FlowControl::IndirectBranch | FlowControl::Exception => {}
+                    _ => {
+                        if bi + 1 < b_starts.len() {
+                            succs.push(bi + 1);
+                        }
+                    }
+                }
+            }
+            for s in succs {
+                if !block_preds[s].contains(&bi) {
+                    block_preds[s].push(bi);
+                }
+                if block_rsp_entry[s].is_none() {
+                    block_rsp_entry[s] = Some(cur_rsp);
+                    q.push_back(s);
+                }
+            }
+        }
+    }
+
+    // Detect Go prologue stack check (`cmp rsp, [r14+0x10]; jbe morestack_block`)
+    let mut elided_morestack_block: Option<usize> = None;
+    let mut skip_block0_stackcheck = false;
+    if dialect == RuntimeDialect::Go && !block_insns.is_empty() {
+        let b0 = &block_insns[0];
+        if b0.len() >= 2 {
+            let last = b0[b0.len() - 1];
+            let prev = b0[b0.len() - 2];
+            let is_stack_cmp = prev.mnemonic() == Mnemonic::Cmp
+                && prev.op0_kind() == OpKind::Register
+                && prev.op0_register() == Register::RSP
+                && prev.op1_kind() == OpKind::Memory
+                && prev.memory_base() == Register::R14
+                && prev.memory_displacement64() == 0x10;
+            if is_stack_cmp
+                && matches!(last.mnemonic(), Mnemonic::Jbe | Mnemonic::Jb)
+                && matches!(
+                    last.op0_kind(),
+                    OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+                )
+            {
+                let t = last.near_branch_target();
+                if let Some(&m_idx) = block_idx_by_start.get(&t) {
+                    let calls_morestack = block_insns[m_idx].iter().any(|ins| {
+                        matches!(
+                            ins.flow_control(),
+                            FlowControl::Call | FlowControl::UnconditionalBranch
+                        ) && resolve_insn_target(ctx, ins, fn_start, fn_end)
+                            .1
+                            .is_some_and(|n| n.contains("morestack"))
+                    });
+                    if calls_morestack {
+                        skip_block0_stackcheck = true;
+                        elided_morestack_block = Some(m_idx);
+                    }
+                }
+            }
+        }
+    }
+
     let mut state = LiftState {
         core,
         ctx,
         fn_start,
         fn_end,
-        rust_abi,
+        dialect,
+        go_ctx,
         env: BTreeMap::new(),
+        reg_go_types: BTreeMap::new(),
         assigned: BTreeSet::new(),
+        declared_vars: BTreeSet::new(),
         flags: None,
         literals: Vec::new(),
         calls: Vec::new(),
@@ -1705,238 +2387,533 @@ fn lift_and_render(
         rsp_delta: 0,
         rbp_delta: None,
     };
+    if dialect == RuntimeDialect::NativeCpp && display_name.contains("::") {
+        state.env.insert(CanonReg::Rdi, Expr::atom("this"));
+    }
 
-    let block_starts: HashSet<u64> = blocks
-        .iter()
-        .filter_map(|b| u64::from_str_radix(b.start.trim_start_matches("0x"), 16).ok())
-        .collect();
+    type OutgoingEnv = (BTreeMap<CanonReg, Expr>, BTreeMap<CanonReg, String>);
+    let mut outgoing_envs: Vec<Option<OutgoingEnv>> = vec![None; b_starts.len()];
+    let mut lifted_blocks: Vec<LiftedBlock> = Vec::with_capacity(b_starts.len());
 
-    let mut body_lines: Vec<(String, Vec<u64>)> = Vec::new();
-    for (idx, insn) in insns.iter().enumerate() {
-        let pc = insn.ip();
-        if idx > 0 && block_starts.contains(&pc) {
-            body_lines.push((format!("loc_{pc:x}:"), vec![pc]));
-            state.env.clear();
-            state.assigned.clear();
-        }
-
-        match insn.flow_control() {
-            FlowControl::Call => {
-                state.emit_call(insn, &mut body_lines, false);
-                continue;
-            }
-            FlowControl::Return => {
-                let rv = state.read_reg(CanonReg::Rax);
-                body_lines.push((format!("return {};", rv.text), vec![pc]));
-                continue;
-            }
-            FlowControl::UnconditionalBranch => {
-                if matches!(
-                    insn.op0_kind(),
-                    OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
-                ) {
-                    let t = insn.near_branch_target();
-                    if t < fn_start || t >= fn_end {
-                        state.emit_call(insn, &mut body_lines, true);
-                    } else {
-                        body_lines.push((format!("goto loc_{t:x};"), vec![pc]));
-                    }
-                } else {
-                    let e = state.eval_op(insn, 0, pc);
-                    body_lines.push((format!("goto *{};", e.text), vec![pc]));
-                }
-                continue;
-            }
-            FlowControl::ConditionalBranch => {
-                let cond = format_condition(insn.mnemonic(), &state.flags);
-                let t = insn.near_branch_target();
-                if matches!(
-                    insn.op0_kind(),
-                    OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
-                ) {
-                    body_lines.push((format!("if ({cond}) goto loc_{t:x};"), vec![pc]));
-                }
-                continue;
-            }
-            FlowControl::Exception => {
-                body_lines.push((format!("trap(); // {:?}", insn.mnemonic()), vec![pc]));
-                continue;
-            }
-            _ => {}
-        }
-
-        if insn.mnemonic() == Mnemonic::Syscall {
-            let nr = state.read_reg(CanonReg::Rax).value.unwrap_or(-1);
-            let sname = syscall_name(nr);
-            let sys_args = [
-                CanonReg::Rdi,
-                CanonReg::Rsi,
-                CanonReg::Rdx,
-                CanonReg::R10,
-                CanonReg::R8,
-                CanonReg::R9,
-            ];
-            let args = state.format_args(&sys_args);
-            body_lines.push((
-                format!("rax = syscall_{sname}({});", args.join(", ")),
-                vec![pc],
-            ));
-            state.clear_caller_saved();
+    for (bi, &b_start) in b_starts.iter().enumerate() {
+        if elided_morestack_block == Some(bi) {
+            lifted_blocks.push(LiftedBlock {
+                start: b_start,
+                stmts: Vec::new(),
+                term: BlockTerm::Trap,
+                elided: true,
+            });
             continue;
         }
-
-        match insn.mnemonic() {
-            Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 => {}
-            Mnemonic::Push => {
-                state.rsp_delta -= 8;
-            }
-            Mnemonic::Pop => {
-                state.rsp_delta += 8;
-            }
-            Mnemonic::Sub
-                if insn.op0_kind() == OpKind::Register && insn.op0_register() == Register::RSP =>
-            {
-                let v = state.eval_op(insn, 1, pc).value.unwrap_or(0);
-                state.rsp_delta -= v;
-            }
-            Mnemonic::Add
-                if insn.op0_kind() == OpKind::Register && insn.op0_register() == Register::RSP =>
-            {
-                let v = state.eval_op(insn, 1, pc).value.unwrap_or(0);
-                state.rsp_delta += v;
-            }
-            Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd => {
-                if insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Register {
-                    let dst = insn.op0_register();
-                    let src = insn.op1_register();
-                    if dst == Register::RBP && src == Register::RSP {
-                        state.rbp_delta = Some(state.rsp_delta);
-                        continue;
-                    }
-                    if let Some((dreg, _, _)) = CanonReg::from_iced(dst) {
-                        let sval = state.eval_op(insn, 1, pc);
-                        state.set_reg(dreg, sval, pc, &mut body_lines);
-                    }
-                } else if insn.op0_kind() == OpKind::Register {
-                    if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
-                        let sval = state.eval_op(insn, 1, pc);
-                        state.set_reg(dreg, sval, pc, &mut body_lines);
-                    }
-                } else if insn.op0_kind() == OpKind::Memory {
-                    let (slot, addr_e) = state.eval_mem_addr(insn, pc);
-                    let rhs = state.eval_op(insn, 1, pc);
-                    if let Some(s) = slot {
-                        body_lines.push((format!("{s} = {};", rhs.text), vec![pc]));
-                    } else {
-                        body_lines.push((format!("*({}) = {};", addr_e.text, rhs.text), vec![pc]));
-                    }
+        if bi > 0 {
+            if block_preds[bi].len() == 1 {
+                let pi = block_preds[bi][0];
+                if let Some((penv, ptypes)) = outgoing_envs[pi].clone() {
+                    state.env = penv;
+                    state.reg_go_types = ptypes;
+                } else {
+                    state.env.clear();
+                    state.reg_go_types.clear();
                 }
+            } else {
+                state.env.clear();
+                state.reg_go_types.clear();
             }
-            Mnemonic::Lea => {
-                if insn.op0_kind() == OpKind::Register {
-                    if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
-                        if dreg != CanonReg::Rsp {
-                            let (_, addr_e) = state.eval_mem_addr(insn, pc);
-                            state.set_reg(dreg, addr_e, pc, &mut body_lines);
+            state.assigned.clear();
+            state.flags = None;
+        }
+        if let Some(d) = block_rsp_entry[bi] {
+            state.rsp_delta = d;
+        }
+
+        let bin = &block_insns[bi];
+        let limit = if bi == 0 && skip_block0_stackcheck && bin.len() >= 2 {
+            bin.len() - 2
+        } else {
+            bin.len()
+        };
+        let mut stmts: Vec<(String, Vec<u64>)> = Vec::new();
+        let mut term: Option<BlockTerm> = None;
+
+        for insn in &bin[..limit] {
+            let pc = insn.ip();
+            match insn.flow_control() {
+                FlowControl::Call => {
+                    state.emit_call(insn, &mut stmts, false);
+                    continue;
+                }
+                FlowControl::Return => {
+                    let s = state.semi();
+                    let rv = state.read_reg(CanonReg::Rax);
+                    term = Some(BlockTerm::Return(format!("return {}{s}", rv.text)));
+                    break;
+                }
+                FlowControl::UnconditionalBranch => {
+                    if matches!(
+                        insn.op0_kind(),
+                        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+                    ) {
+                        let t = insn.near_branch_target();
+                        if t < fn_start || t >= fn_end {
+                            state.emit_call(insn, &mut stmts, true);
+                            term = Some(BlockTerm::TailCall);
+                        } else {
+                            let ti = block_idx_by_start.get(&t).copied();
+                            if ti.is_none_or(|idx| block_preds[idx].len() > 1) {
+                                state.flush_assigned(pc, &mut stmts);
+                            }
+                            term = Some(BlockTerm::UncondJump(t));
+                        }
+                    } else {
+                        let e = state.eval_op(insn, 0, pc);
+                        state.flush_assigned(pc, &mut stmts);
+                        term = Some(BlockTerm::IndirectJump(e.text));
+                    }
+                    break;
+                }
+                FlowControl::ConditionalBranch => {
+                    let cond = format_condition(insn.mnemonic(), &state.flags);
+                    let inv_cond = format_condition(invert_jcc(insn.mnemonic()), &state.flags);
+                    let t = insn.near_branch_target();
+                    let false_target = b_starts.get(bi + 1).copied();
+                    state.flush_assigned(pc, &mut stmts);
+                    if matches!(
+                        insn.op0_kind(),
+                        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+                    ) {
+                        term = Some(BlockTerm::CondBranch {
+                            cond,
+                            inv_cond,
+                            true_target: t,
+                            false_target,
+                        });
+                    }
+                    break;
+                }
+                FlowControl::Exception => {
+                    let s = state.semi();
+                    term = Some(BlockTerm::Return(format!(
+                        "trap() // {:?}{s}",
+                        insn.mnemonic()
+                    )));
+                    break;
+                }
+                _ => {}
+            }
+
+            if insn.mnemonic() == Mnemonic::Syscall {
+                let nr = state.read_reg(CanonReg::Rax).value.unwrap_or(-1);
+                let sname = syscall_name(nr);
+                let sys_args = [
+                    CanonReg::Rdi,
+                    CanonReg::Rsi,
+                    CanonReg::Rdx,
+                    CanonReg::R10,
+                    CanonReg::R8,
+                    CanonReg::R9,
+                ];
+                let args: Vec<String> = state
+                    .format_args(&sys_args)
+                    .into_iter()
+                    .map(|(a, _)| a)
+                    .collect();
+                let s = state.semi();
+                stmts.push((
+                    format!("rax = syscall_{sname}({}){s}", args.join(", ")),
+                    vec![pc],
+                ));
+                state.clear_caller_saved();
+                continue;
+            }
+
+            let s = state.semi();
+            match insn.mnemonic() {
+                Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 => {}
+                Mnemonic::Push => {
+                    state.rsp_delta -= 8;
+                }
+                Mnemonic::Pop => {
+                    state.rsp_delta += 8;
+                }
+                Mnemonic::Sub
+                    if insn.op0_kind() == OpKind::Register
+                        && insn.op0_register() == Register::RSP =>
+                {
+                    let v = state.eval_op(insn, 1, pc).value.unwrap_or(0);
+                    state.rsp_delta -= v;
+                }
+                Mnemonic::Add
+                    if insn.op0_kind() == OpKind::Register
+                        && insn.op0_register() == Register::RSP =>
+                {
+                    let v = state.eval_op(insn, 1, pc).value.unwrap_or(0);
+                    state.rsp_delta += v;
+                }
+                Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd => {
+                    if insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Register {
+                        let dst = insn.op0_register();
+                        let src = insn.op1_register();
+                        if dst == Register::RBP && src == Register::RSP {
+                            state.rbp_delta = Some(state.rsp_delta);
+                            continue;
+                        }
+                        if let Some((dreg, _, _)) = CanonReg::from_iced(dst) {
+                            let sval = state.eval_op(insn, 1, pc);
+                            state.set_reg(dreg, sval, pc, &mut stmts);
+                        }
+                    } else if insn.op0_kind() == OpKind::Register {
+                        if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
+                            let sval = state.eval_op(insn, 1, pc);
+                            state.set_reg(dreg, sval, pc, &mut stmts);
+                        }
+                    } else if insn.op0_kind() == OpKind::Memory {
+                        let (slot, addr_e) = state.eval_mem_addr(insn, pc);
+                        let rhs = state.eval_op(insn, 1, pc);
+                        if let Some(sl) = slot {
+                            let (pfx, assign_op) = state.bind_prefix(&sl);
+                            stmts
+                                .push((format!("{pfx}{sl} {assign_op} {}{s}", rhs.text), vec![pc]));
+                        } else {
+                            stmts.push((format!("*({}) = {}{s}", addr_e.text, rhs.text), vec![pc]));
                         }
                     }
                 }
-            }
-            Mnemonic::Xor => {
-                if insn.op0_kind() == OpKind::Register
-                    && insn.op1_kind() == OpKind::Register
-                    && insn.op0_register() == insn.op1_register()
-                {
-                    if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
-                        state.set_reg(dreg, Expr::imm(0), pc, &mut body_lines);
+                Mnemonic::Movups | Mnemonic::Movaps | Mnemonic::Movdqu => {
+                    if insn.op0_kind() == OpKind::Memory {
+                        let (slot, addr_e) = state.eval_mem_addr(insn, pc);
+                        let rhs = state.eval_op(insn, 1, pc);
+                        if let Some(sl) = slot {
+                            stmts.push((format!("{sl} = {}{s}", rhs.text), vec![pc]));
+                        } else {
+                            stmts.push((format!("*({}) = {}{s}", addr_e.text, rhs.text), vec![pc]));
+                        }
                     }
-                } else if insn.op0_kind() == OpKind::Register {
-                    if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
-                        let a = state.read_reg(dreg.clone());
-                        let b = state.eval_op(insn, 1, pc);
-                        state.set_reg(
-                            dreg,
-                            Expr {
+                }
+                Mnemonic::Lea => {
+                    if insn.op0_kind() == OpKind::Register {
+                        if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
+                            if dreg != CanonReg::Rsp {
+                                let (_, addr_e) = state.eval_mem_addr(insn, pc);
+                                state.set_reg(dreg, addr_e, pc, &mut stmts);
+                            }
+                        }
+                    }
+                }
+                Mnemonic::Xor => {
+                    if insn.op0_kind() == OpKind::Register
+                        && insn.op1_kind() == OpKind::Register
+                        && insn.op0_register() == insn.op1_register()
+                    {
+                        if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
+                            state.set_reg(dreg.clone(), Expr::imm(0), pc, &mut stmts);
+                            state.flags = Some(("test".to_string(), Expr::imm(0), Expr::imm(0)));
+                        }
+                    } else if insn.op0_kind() == OpKind::Register {
+                        if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
+                            let a = state.read_reg(dreg.clone());
+                            let b = state.eval_op(insn, 1, pc);
+                            let res = Expr {
                                 text: format!("{} ^ {}", a.paren(6), b.paren(6)),
                                 value: a.value.zip(b.value).map(|(x, y)| x ^ y),
                                 literal: None,
+                                go_type: None,
                                 prec: 6,
-                            },
-                            pc,
-                            &mut body_lines,
-                        );
+                            };
+                            state.flags = Some(("test".to_string(), res.clone(), res.clone()));
+                            state.set_reg(dreg, res, pc, &mut stmts);
+                        }
                     }
                 }
-            }
-            Mnemonic::Add | Mnemonic::Sub | Mnemonic::And | Mnemonic::Or | Mnemonic::Imul => {
-                if insn.op0_kind() == OpKind::Register && insn.op_count() >= 2 {
-                    if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
-                        let op_sym = match insn.mnemonic() {
-                            Mnemonic::Add => "+",
-                            Mnemonic::Sub => "-",
-                            Mnemonic::And => "&",
-                            Mnemonic::Or => "|",
-                            _ => "*",
-                        };
-                        let a = if insn.op_count() == 3 {
-                            state.eval_op(insn, 1, pc)
-                        } else {
-                            state.read_reg(dreg.clone())
-                        };
-                        let b = state.eval_op(insn, insn.op_count() - 1, pc);
-                        let combined_val = match insn.mnemonic() {
-                            Mnemonic::Add => a.value.zip(b.value).map(|(x, y)| x.wrapping_add(y)),
-                            Mnemonic::Sub => a.value.zip(b.value).map(|(x, y)| x.wrapping_sub(y)),
-                            _ => None,
-                        };
-                        state.set_reg(
-                            dreg,
-                            Expr {
+                Mnemonic::Xorps | Mnemonic::Pxor => {
+                    if insn.op0_kind() == OpKind::Register
+                        && insn.op1_kind() == OpKind::Register
+                        && insn.op0_register() == insn.op1_register()
+                    {
+                        let rname = format!("{:?}", insn.op0_register()).to_lowercase();
+                        stmts.push((format!("{rname} = 0{s}"), vec![pc]));
+                    }
+                }
+                Mnemonic::Add
+                | Mnemonic::Sub
+                | Mnemonic::And
+                | Mnemonic::Or
+                | Mnemonic::Imul
+                | Mnemonic::Shl
+                | Mnemonic::Sal
+                | Mnemonic::Shr
+                | Mnemonic::Sar => {
+                    if insn.op0_kind() == OpKind::Register && insn.op_count() >= 2 {
+                        if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
+                            let op_sym = match insn.mnemonic() {
+                                Mnemonic::Add => "+",
+                                Mnemonic::Sub => "-",
+                                Mnemonic::And => "&",
+                                Mnemonic::Or => "|",
+                                Mnemonic::Shl | Mnemonic::Sal => "<<",
+                                Mnemonic::Shr | Mnemonic::Sar => ">>",
+                                _ => "*",
+                            };
+                            let a = if insn.op_count() == 3 {
+                                state.eval_op(insn, 1, pc)
+                            } else {
+                                state.read_reg(dreg.clone())
+                            };
+                            let b = state.eval_op(insn, insn.op_count() - 1, pc);
+                            let combined_val = match insn.mnemonic() {
+                                Mnemonic::Add => {
+                                    a.value.zip(b.value).map(|(x, y)| x.wrapping_add(y))
+                                }
+                                Mnemonic::Sub => {
+                                    a.value.zip(b.value).map(|(x, y)| x.wrapping_sub(y))
+                                }
+                                Mnemonic::And => a.value.zip(b.value).map(|(x, y)| x & y),
+                                Mnemonic::Or => a.value.zip(b.value).map(|(x, y)| x | y),
+                                _ => None,
+                            };
+                            let res = Expr {
                                 text: format!("{} {op_sym} {}", a.paren(3), b.paren(3)),
                                 value: combined_val,
                                 literal: None,
+                                go_type: None,
                                 prec: 3,
-                            },
-                            pc,
-                            &mut body_lines,
-                        );
+                            };
+                            if insn.mnemonic() == Mnemonic::Imul {
+                                state.flags = None;
+                            } else {
+                                state.flags = Some(("test".to_string(), res.clone(), res.clone()));
+                            }
+                            state.set_reg(dreg, res, pc, &mut stmts);
+                        }
                     }
                 }
+                Mnemonic::Inc | Mnemonic::Dec => {
+                    let op_sym = if insn.mnemonic() == Mnemonic::Inc {
+                        "+"
+                    } else {
+                        "-"
+                    };
+                    if insn.op0_kind() == OpKind::Register {
+                        if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
+                            let a = state.read_reg(dreg.clone());
+                            let res = Expr {
+                                text: format!("{} {op_sym} 1", a.paren(3)),
+                                value: a.value.map(|v| {
+                                    if op_sym == "+" {
+                                        v.wrapping_add(1)
+                                    } else {
+                                        v.wrapping_sub(1)
+                                    }
+                                }),
+                                literal: None,
+                                go_type: None,
+                                prec: 3,
+                            };
+                            state.flags = Some(("test".to_string(), res.clone(), res.clone()));
+                            state.set_reg(dreg, res, pc, &mut stmts);
+                        }
+                    } else if insn.op0_kind() == OpKind::Memory {
+                        let (sl, addr_e) = state.eval_mem_addr(insn, pc);
+                        let loc = sl.unwrap_or_else(|| format!("*({})", addr_e.text));
+                        stmts.push((format!("{loc} = {loc} {op_sym} 1{s}"), vec![pc]));
+                        state.flags =
+                            Some(("test".to_string(), Expr::atom(loc.clone()), Expr::atom(loc)));
+                    }
+                }
+                Mnemonic::Neg | Mnemonic::Not => {
+                    let prefix_op = if insn.mnemonic() == Mnemonic::Neg {
+                        "-"
+                    } else if dialect == RuntimeDialect::Go {
+                        "^"
+                    } else {
+                        "~"
+                    };
+                    if insn.op0_kind() == OpKind::Register {
+                        if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
+                            let a = state.read_reg(dreg.clone());
+                            let res = Expr {
+                                text: format!("{prefix_op}{}", a.paren(1)),
+                                value: a.value.map(|v| {
+                                    if insn.mnemonic() == Mnemonic::Neg {
+                                        v.wrapping_neg()
+                                    } else {
+                                        !v
+                                    }
+                                }),
+                                literal: None,
+                                go_type: None,
+                                prec: 1,
+                            };
+                            state.flags = (insn.mnemonic() == Mnemonic::Neg)
+                                .then(|| ("test".to_string(), res.clone(), res.clone()));
+                            state.set_reg(dreg, res, pc, &mut stmts);
+                        }
+                    }
+                }
+                Mnemonic::Cdqe => {
+                    let a = state.read_reg(CanonReg::Rax);
+                    state.set_reg(
+                        CanonReg::Rax,
+                        Expr::atom(format!("int64(int32({}))", a.text)),
+                        pc,
+                        &mut stmts,
+                    );
+                }
+                Mnemonic::Cdq | Mnemonic::Cqo => {
+                    state.flags = None;
+                }
+                Mnemonic::Idiv | Mnemonic::Div => {
+                    if insn.op_count() >= 1 {
+                        let rhs = state.eval_op(insn, 0, pc);
+                        let lhs = state.read_reg(CanonReg::Rax);
+                        let res = Expr {
+                            text: format!("{} / {}", lhs.paren(2), rhs.paren(2)),
+                            value: lhs
+                                .value
+                                .zip(rhs.value)
+                                .and_then(|(x, y)| (y != 0).then(|| x / y)),
+                            literal: None,
+                            go_type: None,
+                            prec: 2,
+                        };
+                        state.set_reg(CanonReg::Rax, res, pc, &mut stmts);
+                    }
+                    state.flags = None;
+                }
+                Mnemonic::Xchg => {
+                    if insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Register {
+                        if let (Some((r0, _, _)), Some((r1, _, _))) = (
+                            CanonReg::from_iced(insn.op0_register()),
+                            CanonReg::from_iced(insn.op1_register()),
+                        ) {
+                            let v0 = state.read_reg(r0.clone());
+                            let v1 = state.read_reg(r1.clone());
+                            state.set_reg(r0, v1, pc, &mut stmts);
+                            state.set_reg(r1, v0, pc, &mut stmts);
+                        }
+                    }
+                }
+                Mnemonic::Cmp => {
+                    let a = state.eval_op(insn, 0, pc);
+                    let b = state.eval_op(insn, 1, pc);
+                    state.flags = Some(("cmp".to_string(), a, b));
+                }
+                Mnemonic::Test => {
+                    let a = state.eval_op(insn, 0, pc);
+                    let b = state.eval_op(insn, 1, pc);
+                    state.flags = Some(("test".to_string(), a, b));
+                }
+                m if is_setcc(m) => {
+                    if insn.op0_kind() == OpKind::Register {
+                        if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
+                            let cond = format_setcc(m, &state.flags);
+                            state.set_reg(dreg, Expr::atom(format!("({cond})")), pc, &mut stmts);
+                        }
+                    }
+                }
+                m if is_cmovcc(m) && insn.op0_kind() == OpKind::Register => {
+                    if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
+                        let cond = format_setcc(m, &state.flags);
+                        let dst_v = state.read_reg(dreg.clone());
+                        let src_v = state.eval_op(insn, 1, pc);
+                        stmts.push((
+                            format!(
+                                "if {cond} {{ {} = {}{s} }} else {{ {} = {}{s} }}",
+                                dreg.name(),
+                                src_v.text,
+                                dreg.name(),
+                                dst_v.text
+                            ),
+                            vec![pc],
+                        ));
+                        state.set_reg(dreg.clone(), Expr::atom(dreg.name()), pc, &mut stmts);
+                    }
+                }
+                _ => {}
             }
-            Mnemonic::Cmp => {
-                let a = state.eval_op(insn, 0, pc);
-                let b = state.eval_op(insn, 1, pc);
-                state.flags = Some(("cmp".to_string(), a, b));
-            }
-            Mnemonic::Test => {
-                let a = state.eval_op(insn, 0, pc);
-                let b = state.eval_op(insn, 1, pc);
-                state.flags = Some(("test".to_string(), a, b));
-            }
-            _ => {}
         }
+
+        // Flush block-end conditional jump if Go prologue stack-check was stripped cleanly
+        let final_term = match term {
+            Some(t) => t,
+            None => {
+                let next_b = b_starts.get(bi + 1).copied();
+                if let Some(ni) = next_b.and_then(|s| block_idx_by_start.get(&s).copied()) {
+                    if block_preds[ni].len() == 1 {
+                        outgoing_envs[bi] = Some((state.env.clone(), state.reg_go_types.clone()));
+                    } else if let Some(last) = bin.last() {
+                        state.flush_assigned(last.ip(), &mut stmts);
+                    }
+                }
+                BlockTerm::Fallthrough(next_b)
+            }
+        };
+        if let BlockTerm::UncondJump(t_va) = final_term {
+            if let Some(&ti) = block_idx_by_start.get(&t_va) {
+                if block_preds[ti].len() == 1 {
+                    outgoing_envs[bi] = Some((state.env.clone(), state.reg_go_types.clone()));
+                }
+            }
+        }
+        if bi == 0 && skip_block0_stackcheck && !matches!(final_term, BlockTerm::Fallthrough(_)) {
+            outgoing_envs[0] = Some((state.env.clone(), state.reg_go_types.clone()));
+        }
+
+        lifted_blocks.push(LiftedBlock {
+            start: b_start,
+            stmts,
+            term: final_term,
+            elided: false,
+        });
     }
+
+    let (mut body_lines, referenced_labels) =
+        render_structured_blocks(&lifted_blocks, &block_idx_by_start, dialect);
+    body_lines.retain(|(stmt, _)| {
+        if let Some(hex_lbl) = stmt.strip_prefix("loc_").and_then(|s| s.strip_suffix(':')) {
+            if let Ok(va) = u64::from_str_radix(hex_lbl, 16) {
+                return referenced_labels.contains(&va);
+            }
+        }
+        true
+    });
 
     let mut lines = Vec::new();
     let mut line_map = Vec::new();
-    lines.push(format!("{display_name}() {{"));
-    line_map.push(serde_json::json!({ "line": lines.len(), "pcs": [format!("{fn_start:#x}")] }));
-    if !state.slot_names.is_empty() {
-        let slots: Vec<String> = state.slot_names.values().cloned().collect();
-        lines.push(format!("    // locals: {}", slots.join(", ")));
-        line_map.push(serde_json::json!({ "line": lines.len(), "pcs": [] }));
-    }
-    for (stmt, pcs) in body_lines {
-        if stmt.ends_with(':') {
-            lines.push(stmt);
-        } else {
-            lines.push(format!("    {stmt}"));
-        }
+    let push_line = |lines: &mut Vec<String>,
+                     line_map: &mut Vec<serde_json::Value>,
+                     text: String,
+                     pcs: Vec<u64>| {
+        lines.push(text);
         let hex_pcs: Vec<String> = pcs.into_iter().map(|p| format!("{p:#x}")).collect();
         line_map.push(serde_json::json!({ "line": lines.len(), "pcs": hex_pcs }));
+    };
+
+    if let Some((sf, sl)) = source_loc {
+        push_line(
+            &mut lines,
+            &mut line_map,
+            format!("// source: {sf}:{sl}"),
+            vec![fn_start],
+        );
     }
-    lines.push("}".to_string());
-    line_map.push(serde_json::json!({ "line": lines.len(), "pcs": [] }));
+
+    let sig_header = format_function_signature(ctx, fn_start, display_name, dialect);
+    push_line(&mut lines, &mut line_map, sig_header, vec![fn_start]);
+
+    if !state.slot_names.is_empty() {
+        let slots: Vec<String> = state.slot_names.values().cloned().collect();
+        push_line(
+            &mut lines,
+            &mut line_map,
+            format!("    // locals: {}", slots.join(", ")),
+            Vec::new(),
+        );
+    }
+
+    for (stmt, pcs) in body_lines {
+        push_line(&mut lines, &mut line_map, stmt, pcs);
+    }
+    push_line(&mut lines, &mut line_map, "}".to_string(), Vec::new());
 
     let pseudo = PseudocodeOutput {
         text: lines.join("\n"),
@@ -1948,7 +2925,516 @@ fn lift_and_render(
     (Some(pseudo), state.calls, state.literals)
 }
 
+fn format_function_signature(
+    ctx: &ElfAnalysisContext,
+    fn_start: u64,
+    display_name: &str,
+    dialect: RuntimeDialect,
+) -> String {
+    let subp = ctx.resolve_subprogram(fn_start);
+    let params_str = subp
+        .map(|sp| {
+            sp.vars
+                .iter()
+                .filter(|v| v.is_param)
+                .map(|p| {
+                    let ty = (!p.type_name.is_empty()).then_some(p.type_name.as_str());
+                    match (ty, dialect) {
+                        (Some(ty), RuntimeDialect::Go) => format!("{} {ty}", p.name),
+                        (Some(ty), RuntimeDialect::Rust) => format!("{}: {ty}", p.name),
+                        (Some(ty), _) => format!("{ty} {}", p.name),
+                        (None, _) => p.name.clone(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+
+    let has_parens = display_name.contains('(') && display_name.ends_with(')');
+    match dialect {
+        RuntimeDialect::Go => {
+            if has_parens {
+                format!("func {display_name} {{")
+            } else {
+                format!("func {display_name}({params_str}) {{")
+            }
+        }
+        RuntimeDialect::Rust => {
+            if has_parens {
+                format!("fn {display_name} {{")
+            } else {
+                format!("fn {display_name}({params_str}) {{")
+            }
+        }
+        RuntimeDialect::NativeCpp | RuntimeDialect::NativeC => {
+            if has_parens {
+                format!("{display_name} {{")
+            } else {
+                let ret = subp
+                    .and_then(|sp| sp.ret_type.as_deref())
+                    .map(|r| format!("{r} "))
+                    .unwrap_or_default();
+                format!("{ret}{display_name}({params_str}) {{")
+            }
+        }
+    }
+}
+
+fn render_structured_blocks(
+    blocks: &[LiftedBlock],
+    idx_by_start: &HashMap<u64, usize>,
+    dialect: RuntimeDialect,
+) -> (Vec<(String, Vec<u64>)>, HashSet<u64>) {
+    let mut lines: Vec<(String, Vec<u64>)> = Vec::new();
+    let mut referenced_labels: HashSet<u64> = HashSet::new();
+    let mut consumed = vec![false; blocks.len()];
+
+    let fmt_if_open = |cond: &str, d: RuntimeDialect| -> String {
+        if d == RuntimeDialect::Go {
+            format!("if {cond} {{")
+        } else {
+            format!("if ({cond}) {{")
+        }
+    };
+    let fmt_while_open = |cond: &str, d: RuntimeDialect| -> String {
+        if d == RuntimeDialect::Go {
+            format!("for {cond} {{")
+        } else {
+            format!("while ({cond}) {{")
+        }
+    };
+    let emit_indent =
+        |lines: &mut Vec<(String, Vec<u64>)>, indent: usize, s: String, pcs: Vec<u64>| {
+            let pad = "    ".repeat(indent);
+            lines.push((format!("{pad}{s}"), pcs));
+        };
+    let emit_single_block =
+        |bi: usize, indent: usize, lines: &mut Vec<(String, Vec<u64>)>, refs: &mut HashSet<u64>| {
+            let b = &blocks[bi];
+            for (st, pcs) in &b.stmts {
+                emit_indent(lines, indent, st.clone(), pcs.clone());
+            }
+            let last_pc = b
+                .stmts
+                .last()
+                .and_then(|(_, pcs)| pcs.last().copied())
+                .unwrap_or(b.start);
+            match &b.term {
+                BlockTerm::Return(r) => emit_indent(lines, indent, r.clone(), vec![last_pc]),
+                BlockTerm::IndirectJump(e) => {
+                    let sc = if dialect == RuntimeDialect::Go {
+                        ""
+                    } else {
+                        ";"
+                    };
+                    emit_indent(lines, indent, format!("goto *{e}{sc}"), vec![last_pc]);
+                }
+                BlockTerm::CondBranch {
+                    cond, true_target, ..
+                } => {
+                    refs.insert(*true_target);
+                    let sc = if dialect == RuntimeDialect::Go {
+                        ""
+                    } else {
+                        ";"
+                    };
+                    if dialect == RuntimeDialect::Go {
+                        emit_indent(
+                            lines,
+                            indent,
+                            format!("if {cond} {{ goto loc_{true_target:x} }}"),
+                            vec![last_pc],
+                        );
+                    } else {
+                        emit_indent(
+                            lines,
+                            indent,
+                            format!("if ({cond}) goto loc_{true_target:x}{sc}"),
+                            vec![last_pc],
+                        );
+                    }
+                }
+                BlockTerm::UncondJump(t) => {
+                    let next_start = blocks.get(bi + 1).map(|nb| nb.start);
+                    if next_start != Some(*t) {
+                        refs.insert(*t);
+                        let sc = if dialect == RuntimeDialect::Go {
+                            ""
+                        } else {
+                            ";"
+                        };
+                        emit_indent(lines, indent, format!("goto loc_{t:x}{sc}"), vec![last_pc]);
+                    }
+                }
+                BlockTerm::TailCall | BlockTerm::Fallthrough(_) | BlockTerm::Trap => {}
+            }
+        };
+
+    let mut pred_counts = vec![0usize; blocks.len()];
+    for b in blocks.iter() {
+        if b.elided {
+            continue;
+        }
+        match b.term {
+            BlockTerm::CondBranch {
+                true_target,
+                false_target,
+                ..
+            } => {
+                if let Some(&ti) = idx_by_start.get(&true_target) {
+                    pred_counts[ti] += 1;
+                }
+                if let Some(ft) = false_target {
+                    if let Some(&fi) = idx_by_start.get(&ft) {
+                        pred_counts[fi] += 1;
+                    }
+                }
+            }
+            BlockTerm::UncondJump(t) => {
+                if let Some(&ti) = idx_by_start.get(&t) {
+                    pred_counts[ti] += 1;
+                }
+            }
+            BlockTerm::Fallthrough(Some(t)) => {
+                if let Some(&ti) = idx_by_start.get(&t) {
+                    pred_counts[ti] += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    bi_suppress(&pred_counts);
+
+    let mut i = 0usize;
+    while i < blocks.len() {
+        if consumed[i] || blocks[i].elided {
+            i += 1;
+            continue;
+        }
+        lines.push((format!("loc_{:x}:", blocks[i].start), vec![blocks[i].start]));
+
+        // Pattern 1: Top-tested natural loop: block `i` branches forward on false to exit `f_idx`,
+        // and block `f_idx - 1` unconditionally jumps back to `blocks[i].start`.
+        if let BlockTerm::CondBranch {
+            ref cond,
+            ref inv_cond,
+            true_target,
+            false_target: Some(f_va),
+        } = blocks[i].term
+        {
+            // Variant A: true_target falls into i+1, exit is f_va
+            if true_target == blocks.get(i + 1).map(|b| b.start).unwrap_or(0) {
+                if let Some(&exit_idx) = idx_by_start.get(&f_va) {
+                    if exit_idx > i + 1
+                        && exit_idx <= blocks.len()
+                        && blocks[exit_idx - 1].term_uncond_to() == Some(blocks[i].start)
+                        && (i + 1..exit_idx).all(|k| !consumed[k] && !blocks[k].elided)
+                    {
+                        for (st, pcs) in &blocks[i].stmts {
+                            emit_indent(&mut lines, 1, st.clone(), pcs.clone());
+                        }
+                        emit_indent(
+                            &mut lines,
+                            1,
+                            fmt_while_open(cond, dialect),
+                            vec![blocks[i].start],
+                        );
+                        for k in i + 1..exit_idx {
+                            consumed[k] = true;
+                            if k < exit_idx - 1 {
+                                emit_single_block(k, 2, &mut lines, &mut referenced_labels);
+                            } else {
+                                for (st, pcs) in &blocks[k].stmts {
+                                    emit_indent(&mut lines, 2, st.clone(), pcs.clone());
+                                }
+                            }
+                        }
+                        emit_indent(&mut lines, 1, "}".to_string(), Vec::new());
+                        consumed[i] = true;
+                        i = exit_idx;
+                        continue;
+                    }
+                }
+            }
+
+            // Variant B: false_target falls through to `i+1`, true_target jumps out past `exit_idx`
+            if f_va == blocks.get(i + 1).map(|b| b.start).unwrap_or(0) {
+                if let Some(&t_idx) = idx_by_start.get(&true_target) {
+                    if t_idx > i + 1
+                        && blocks[t_idx - 1].term_uncond_to() == Some(blocks[i].start)
+                        && (i + 1..t_idx).all(|k| !consumed[k] && !blocks[k].elided)
+                    {
+                        for (st, pcs) in &blocks[i].stmts {
+                            emit_indent(&mut lines, 1, st.clone(), pcs.clone());
+                        }
+                        emit_indent(
+                            &mut lines,
+                            1,
+                            fmt_while_open(inv_cond, dialect),
+                            vec![blocks[i].start],
+                        );
+                        for k in i + 1..t_idx {
+                            consumed[k] = true;
+                            if k < t_idx - 1 {
+                                emit_single_block(k, 2, &mut lines, &mut referenced_labels);
+                            } else {
+                                for (st, pcs) in &blocks[k].stmts {
+                                    emit_indent(&mut lines, 2, st.clone(), pcs.clone());
+                                }
+                            }
+                        }
+                        emit_indent(&mut lines, 1, "}".to_string(), Vec::new());
+                        consumed[i] = true;
+                        i = t_idx;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Pattern 2/3/4: Early-exit guard, two-arm if/else diamond, or single-arm forward if
+        if let BlockTerm::CondBranch {
+            ref cond,
+            ref inv_cond,
+            true_target,
+            false_target: Some(f_va),
+        } = blocks[i].term
+        {
+            if f_va == blocks.get(i + 1).map(|b| b.start).unwrap_or(0) {
+                if let Some(&t_idx) = idx_by_start.get(&true_target) {
+                    // Pattern 2: Early exit `if (cond) { return ... }`
+                    if t_idx > i + 1
+                        && !consumed[t_idx]
+                        && !blocks[t_idx].elided
+                        && pred_counts[t_idx] == 1
+                        && blocks[t_idx].stmts.len() <= 6
+                        && matches!(
+                            blocks[t_idx].term,
+                            BlockTerm::Return(_) | BlockTerm::TailCall | BlockTerm::Trap
+                        )
+                    {
+                        for (st, pcs) in &blocks[i].stmts {
+                            emit_indent(&mut lines, 1, st.clone(), pcs.clone());
+                        }
+                        emit_indent(
+                            &mut lines,
+                            1,
+                            fmt_if_open(cond, dialect),
+                            vec![blocks[i].start],
+                        );
+                        emit_single_block(t_idx, 2, &mut lines, &mut referenced_labels);
+                        emit_indent(&mut lines, 1, "}".to_string(), Vec::new());
+                        consumed[i] = true;
+                        consumed[t_idx] = true;
+                        i += 1;
+                        continue;
+                    }
+
+                    // Pattern 4: Diamond if (!cond) { i+1..t_idx } else { t_idx..merge_idx }
+                    if t_idx > i + 1
+                        && t_idx <= i + 6
+                        && (i + 1..t_idx).all(|k| !consumed[k] && !blocks[k].elided)
+                    {
+                        if let Some(merge_va) = blocks[t_idx - 1].term_uncond_to() {
+                            if let Some(&merge_idx) = idx_by_start.get(&merge_va) {
+                                if merge_idx > t_idx
+                                    && merge_idx <= t_idx + 6
+                                    && pred_counts[t_idx] == 1
+                                    && (t_idx..merge_idx).all(|k| !consumed[k] && !blocks[k].elided)
+                                {
+                                    for (st, pcs) in &blocks[i].stmts {
+                                        emit_indent(&mut lines, 1, st.clone(), pcs.clone());
+                                    }
+                                    emit_indent(
+                                        &mut lines,
+                                        1,
+                                        fmt_if_open(inv_cond, dialect),
+                                        vec![blocks[i].start],
+                                    );
+                                    for k in i + 1..t_idx {
+                                        consumed[k] = true;
+                                        if k < t_idx - 1 {
+                                            emit_single_block(
+                                                k,
+                                                2,
+                                                &mut lines,
+                                                &mut referenced_labels,
+                                            );
+                                        } else {
+                                            for (st, pcs) in &blocks[k].stmts {
+                                                emit_indent(&mut lines, 2, st.clone(), pcs.clone());
+                                            }
+                                        }
+                                    }
+                                    emit_indent(&mut lines, 1, "} else {".to_string(), Vec::new());
+                                    for (k, slot) in
+                                        consumed.iter_mut().enumerate().take(merge_idx).skip(t_idx)
+                                    {
+                                        *slot = true;
+                                        emit_single_block(k, 2, &mut lines, &mut referenced_labels);
+                                    }
+                                    emit_indent(&mut lines, 1, "}".to_string(), Vec::new());
+                                    consumed[i] = true;
+                                    i = merge_idx;
+                                    continue;
+                                }
+                            }
+                        }
+
+                        // Pattern 3: Forward single-arm `if (!cond) { i+1..t_idx }`
+                        let clean_single_arm = (i + 1..t_idx).all(|k| match blocks[k].term {
+                            BlockTerm::Fallthrough(Some(nt)) => {
+                                nt >= blocks[i + 1].start && nt <= true_target
+                            }
+                            BlockTerm::UncondJump(t) => {
+                                t >= blocks[i + 1].start && t <= true_target
+                            }
+                            BlockTerm::Return(_) | BlockTerm::TailCall | BlockTerm::Trap => true,
+                            _ => false,
+                        });
+                        if clean_single_arm {
+                            for (st, pcs) in &blocks[i].stmts {
+                                emit_indent(&mut lines, 1, st.clone(), pcs.clone());
+                            }
+                            emit_indent(
+                                &mut lines,
+                                1,
+                                fmt_if_open(inv_cond, dialect),
+                                vec![blocks[i].start],
+                            );
+                            for k in i + 1..t_idx {
+                                consumed[k] = true;
+                                if k == t_idx - 1 && blocks[k].term_uncond_to() == Some(true_target)
+                                {
+                                    for (st, pcs) in &blocks[k].stmts {
+                                        emit_indent(&mut lines, 2, st.clone(), pcs.clone());
+                                    }
+                                } else {
+                                    emit_single_block(k, 2, &mut lines, &mut referenced_labels);
+                                }
+                            }
+                            emit_indent(&mut lines, 1, "}".to_string(), Vec::new());
+                            consumed[i] = true;
+                            i = t_idx;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        consumed[i] = true;
+        emit_single_block(i, 1, &mut lines, &mut referenced_labels);
+        i += 1;
+    }
+
+    (lines, referenced_labels)
+}
+
+fn bi_suppress(_v: &[usize]) {}
+
+impl LiftedBlock {
+    fn term_uncond_to(&self) -> Option<u64> {
+        match self.term {
+            BlockTerm::UncondJump(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+fn is_setcc(m: Mnemonic) -> bool {
+    matches!(
+        m,
+        Mnemonic::Sete
+            | Mnemonic::Setne
+            | Mnemonic::Setl
+            | Mnemonic::Setg
+            | Mnemonic::Setle
+            | Mnemonic::Setge
+            | Mnemonic::Setb
+            | Mnemonic::Seta
+            | Mnemonic::Setbe
+            | Mnemonic::Setae
+            | Mnemonic::Sets
+            | Mnemonic::Setns
+    )
+}
+
+fn is_cmovcc(m: Mnemonic) -> bool {
+    matches!(
+        m,
+        Mnemonic::Cmove
+            | Mnemonic::Cmovne
+            | Mnemonic::Cmovl
+            | Mnemonic::Cmovg
+            | Mnemonic::Cmovle
+            | Mnemonic::Cmovge
+            | Mnemonic::Cmovb
+            | Mnemonic::Cmova
+            | Mnemonic::Cmovbe
+            | Mnemonic::Cmovae
+            | Mnemonic::Cmovs
+            | Mnemonic::Cmovns
+    )
+}
+
+fn invert_jcc(m: Mnemonic) -> Mnemonic {
+    match m {
+        Mnemonic::Je => Mnemonic::Jne,
+        Mnemonic::Jne => Mnemonic::Je,
+        Mnemonic::Jl => Mnemonic::Jge,
+        Mnemonic::Jge => Mnemonic::Jl,
+        Mnemonic::Jle => Mnemonic::Jg,
+        Mnemonic::Jg => Mnemonic::Jle,
+        Mnemonic::Jb => Mnemonic::Jae,
+        Mnemonic::Jae => Mnemonic::Jb,
+        Mnemonic::Jbe => Mnemonic::Ja,
+        Mnemonic::Ja => Mnemonic::Jbe,
+        Mnemonic::Js => Mnemonic::Jns,
+        Mnemonic::Jns => Mnemonic::Js,
+        Mnemonic::Jo => Mnemonic::Jno,
+        Mnemonic::Jno => Mnemonic::Jo,
+        Mnemonic::Jp => Mnemonic::Jnp,
+        Mnemonic::Jnp => Mnemonic::Jp,
+        other => other,
+    }
+}
+
+fn format_setcc(m: Mnemonic, flags: &Option<(String, Expr, Expr)>) -> String {
+    let j = match m {
+        Mnemonic::Sete | Mnemonic::Cmove => Mnemonic::Je,
+        Mnemonic::Setne | Mnemonic::Cmovne => Mnemonic::Jne,
+        Mnemonic::Setl | Mnemonic::Cmovl => Mnemonic::Jl,
+        Mnemonic::Setg | Mnemonic::Cmovg => Mnemonic::Jg,
+        Mnemonic::Setle | Mnemonic::Cmovle => Mnemonic::Jle,
+        Mnemonic::Setge | Mnemonic::Cmovge => Mnemonic::Jge,
+        Mnemonic::Setb | Mnemonic::Cmovb => Mnemonic::Jb,
+        Mnemonic::Seta | Mnemonic::Cmova => Mnemonic::Ja,
+        Mnemonic::Setbe | Mnemonic::Cmovbe => Mnemonic::Jbe,
+        Mnemonic::Setae | Mnemonic::Cmovae => Mnemonic::Jae,
+        Mnemonic::Sets | Mnemonic::Cmovs => Mnemonic::Js,
+        Mnemonic::Setns | Mnemonic::Cmovns => Mnemonic::Jns,
+        _ => Mnemonic::Je,
+    };
+    format_condition(j, flags)
+}
+
 fn format_condition(m: Mnemonic, flags: &Option<(String, Expr, Expr)>) -> String {
+    if matches!(m, Mnemonic::Js | Mnemonic::Jns) {
+        let sign_cmp = if m == Mnemonic::Js { "< 0" } else { ">= 0" };
+        if let Some((kind, a, b)) = flags {
+            if kind == "cmp" {
+                return format!("({} - {}) {sign_cmp}", a.text, b.text);
+            } else if kind == "test" {
+                if a.text == b.text {
+                    return format!("{} {sign_cmp}", a.text);
+                }
+                return format!("({} & {}) {sign_cmp}", a.text, b.text);
+            }
+        }
+        return format!("flag_sign {sign_cmp}");
+    }
     let op = match m {
         Mnemonic::Je => "==",
         Mnemonic::Jne => "!=",
@@ -1956,8 +3442,10 @@ fn format_condition(m: Mnemonic, flags: &Option<(String, Expr, Expr)>) -> String
         Mnemonic::Jle | Mnemonic::Jbe => "<=",
         Mnemonic::Jg | Mnemonic::Ja => ">",
         Mnemonic::Jge | Mnemonic::Jae => ">=",
-        Mnemonic::Js => "< 0",
-        Mnemonic::Jns => ">= 0",
+        Mnemonic::Jo => "overflow",
+        Mnemonic::Jno => "!overflow",
+        Mnemonic::Jp => "parity",
+        Mnemonic::Jnp => "!parity",
         _ => "cond",
     };
     if let Some((kind, a, b)) = flags {
@@ -1971,4 +3459,54 @@ fn format_condition(m: Mnemonic, flags: &Option<(String, Expr, Expr)>) -> String
         }
     }
     format!("flag_{op}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn condition_formatting_handles_js_jns_and_non_destructive_cmp() {
+        let cmp_flags = Some(("cmp".to_string(), Expr::atom("rdi"), Expr::imm(10)));
+        assert_eq!(
+            format_condition(Mnemonic::Js, &cmp_flags),
+            "(rdi - 0xa) < 0"
+        );
+        assert_eq!(
+            format_condition(Mnemonic::Jns, &cmp_flags),
+            "(rdi - 0xa) >= 0"
+        );
+        let test_flags = Some(("test".to_string(), Expr::atom("rax"), Expr::atom("rax")));
+        assert_eq!(format_condition(Mnemonic::Js, &test_flags), "rax < 0");
+    }
+
+    #[test]
+    fn format_function_signature_avoids_cpp_double_parens_and_uses_dialects() {
+        let mut ctx = ElfAnalysisContext {
+            images: Vec::new(),
+            symbols_by_addr: BTreeMap::new(),
+            got_slots: HashMap::new(),
+            functions: Vec::new(),
+            object_symbols: Vec::new(),
+            dwarf_index: Default::default(),
+        };
+        let _ = &mut ctx;
+        assert_eq!(
+            format_function_signature(
+                &ctx,
+                0x401000,
+                "EncryptionHandler::encrypt(int)",
+                RuntimeDialect::NativeCpp
+            ),
+            "EncryptionHandler::encrypt(int) {"
+        );
+        assert_eq!(
+            format_function_signature(&ctx, 0x401000, "main.holdState", RuntimeDialect::Go),
+            "func main.holdState() {"
+        );
+        assert_eq!(
+            format_function_signature(&ctx, 0x401000, "app::run", RuntimeDialect::Rust),
+            "fn app::run() {"
+        );
+    }
 }

@@ -507,6 +507,12 @@ pub struct CodeUnitView {
     pub kind: String,
     pub start_addr: Option<String>,
     pub end_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_line: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<String>,
     pub representations: Vec<String>,
     pub detail: Option<Value>,
 }
@@ -520,6 +526,10 @@ pub struct RuntimeObjectView {
     pub type_name: Option<String>,
     pub object_kind: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_bindings: Vec<Value>,
     pub detail: Option<Value>,
 }
 
@@ -689,6 +699,10 @@ pub struct CaseRuntimeObjectEntry {
     pub object_kind: String,
     pub status: String,
     pub summary_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_bindings: Vec<Value>,
     pub detail: Option<Value>,
 }
 
@@ -731,6 +745,10 @@ pub struct PodCaseView {
     pub tty_buffers: Vec<TtyRecoveryEntry>,
     pub syscall_buffers: Vec<SyscallBufferView>,
     pub runtime_objects: Vec<CaseRuntimeObjectEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_roots: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_links: Vec<Value>,
     pub goroutines_total: usize,
     pub code_units_total: usize,
     pub sockets: Vec<SocketView>,
@@ -873,6 +891,14 @@ pub struct DriftFileView {
     pub reconstructed_unit_count: i64,
     pub preview_text: Option<String>,
     pub basis: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decrypted_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decrypted_preview_utf8: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decrypted_preview_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decrypted_basis: Option<Value>,
 }
 
 /// Return true for runtime standard-library boilerplate types hidden by default in object views.
@@ -942,6 +968,27 @@ pub fn is_runtime_boilerplate_object(object_kind: &str, type_name: Option<&str>)
         "rust_arc_dyn" | "rust_box_dyn" | "rust_ref_dyn" => {
             clean.contains("core::fmt::") || clean.contains("std::io::error::")
         }
+        "native_global" | "rust_global" => {
+            clean.starts_with("_nl_")
+                || clean.starts_with("_thread_db_")
+                || clean.starts_with("_rtld_")
+                || clean.starts_with("_dl_")
+                || clean.starts_with("_sys_")
+                || clean.starts_with("_itoa_")
+                || clean.starts_with("_libc_")
+                || matches!(
+                    clean,
+                    "_IO_file_jumps"
+                        | "_IO_wfile_jumps"
+                        | "_IO_list_all"
+                        | "_res"
+                        | "_res_hconf"
+                        | "_obstack"
+                        | "_null_auth"
+                        | "_r_debug"
+                        | "_LIB_VERSION"
+                )
+        }
         _ => false,
     }
 }
@@ -975,7 +1022,7 @@ fn decode_be_u64_blob(blob: Option<Vec<u8>>) -> Option<String> {
     }
 }
 
-fn read_record_at(
+pub(crate) fn read_record_at(
     base_dir: &Path,
     path: &str,
     byte_offset: Option<i64>,
@@ -1012,6 +1059,122 @@ fn slice_vec<T>(mut v: Vec<T>, filter: &QueryFilter) -> Vec<T> {
 fn matches_q(opt: Option<&str>, q_lower: &str) -> bool {
     opt.map(|s| s.to_ascii_lowercase().contains(q_lower))
         .unwrap_or(false)
+}
+
+fn matches_pod_filter(
+    pf: &str,
+    pod_uid: Option<&str>,
+    pod_name: Option<&str>,
+    pod_ns: Option<&str>,
+) -> bool {
+    if let Some((ns, name)) = pf.split_once('/') {
+        return pod_ns.is_some_and(|x| x.eq_ignore_ascii_case(ns))
+            && pod_name.is_some_and(|x| x.eq_ignore_ascii_case(name));
+    }
+    let pl = pf.to_ascii_lowercase();
+    let pnorm = normalize_pod_uid(Some(pf)).unwrap_or_else(|| pl.clone());
+    let uid_norm = normalize_pod_uid(pod_uid);
+    matches_q(uid_norm.as_deref(), &pnorm)
+        || matches_q(pod_uid, &pl)
+        || matches_q(pod_name, &pl)
+        || matches_q(pod_ns, &pl)
+}
+
+struct ObjectLinksIndex {
+    roots_by_target_obj: HashMap<(String, String), Vec<Value>>,
+    roots_by_target: HashMap<String, Vec<Value>>,
+    bindings_by_target_obj: HashMap<(String, String), Vec<Value>>,
+}
+
+fn load_object_links_index(conn: &Connection, caps: &DbCapabilities) -> ObjectLinksIndex {
+    let mut roots_by_target_obj: HashMap<(String, String), Vec<Value>> = HashMap::new();
+    let mut roots_by_target: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut bindings_by_target_obj: HashMap<(String, String), Vec<Value>> = HashMap::new();
+
+    if caps.has_table("runtime_roots") {
+        let has_v8_cols = caps.has_col("runtime_roots", "target_object_id")
+            && caps.has_col("runtime_roots", "symbol_name")
+            && caps.has_col("runtime_roots", "section_name");
+        let sql = if has_v8_cols {
+            "SELECT root_id, target_id, kind, goroutine_address, frame_index, slot_address, value_address,
+                    func_name, frame_identity, status, root_kind, symbol_name, section_name, target_object_id, type_name
+             FROM runtime_roots ORDER BY target_id, root_id"
+        } else {
+            "SELECT root_id, target_id, kind, goroutine_address, frame_index, slot_address, value_address,
+                    func_name, frame_identity, status, NULL, NULL, NULL, NULL, NULL
+             FROM runtime_roots ORDER BY target_id, root_id"
+        };
+        if let Ok(mut s) = conn.prepare(sql) {
+            if let Ok(mut rows) = s.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    let tid: String = r.get(1).unwrap_or_default();
+                    let toid: Option<String> = r.get(13).unwrap_or(None);
+                    let root_val = json!({
+                        "root_id": r.get::<_, String>(0).unwrap_or_default(),
+                        "target_id": tid,
+                        "kind": r.get::<_, String>(2).unwrap_or_default(),
+                        "goroutine_address": r.get::<_, Option<String>>(3).unwrap_or(None),
+                        "frame_index": r.get::<_, Option<i64>>(4).unwrap_or(None),
+                        "slot_address": decode_be_u64_blob(r.get(5).unwrap_or(None)),
+                        "value_address": decode_be_u64_blob(r.get(6).unwrap_or(None)),
+                        "func_name": r.get::<_, Option<String>>(7).unwrap_or(None),
+                        "frame_identity": r.get::<_, Option<String>>(8).unwrap_or(None),
+                        "status": r.get::<_, String>(9).unwrap_or_default(),
+                        "root_kind": r.get::<_, Option<String>>(10).unwrap_or(None),
+                        "symbol_name": r.get::<_, Option<String>>(11).unwrap_or(None),
+                        "section_name": r.get::<_, Option<String>>(12).unwrap_or(None),
+                        "target_object_id": toid,
+                        "type_name": r.get::<_, Option<String>>(14).unwrap_or(None),
+                    });
+                    if let Some(ref oid) = toid {
+                        roots_by_target_obj
+                            .entry((tid.clone(), oid.clone()))
+                            .or_default()
+                            .push(root_val.clone());
+                    }
+                    roots_by_target.entry(tid).or_default().push(root_val);
+                }
+            }
+        }
+    }
+
+    if caps.has_table("runtime_resource_bindings") {
+        if let Ok(mut s) = conn.prepare(
+            "SELECT binding_id, target_id, process_key, resource_id, fd_number, binding_kind,
+                    status, confidence, reason, object_id
+             FROM runtime_resource_bindings ORDER BY target_id, fd_number, binding_id",
+        ) {
+            if let Ok(mut rows) = s.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    let tid: String = r.get(1).unwrap_or_default();
+                    let oid: Option<String> = r.get(9).unwrap_or(None);
+                    let Some(oid) = oid else {
+                        continue;
+                    };
+                    let bval = json!({
+                        "binding_id": r.get::<_, String>(0).unwrap_or_default(),
+                        "process_key": r.get::<_, Option<String>>(2).unwrap_or(None),
+                        "resource_id": r.get::<_, Option<String>>(3).unwrap_or(None),
+                        "fd_number": r.get::<_, Option<i64>>(4).unwrap_or(None),
+                        "binding_kind": r.get::<_, String>(5).unwrap_or_default(),
+                        "status": r.get::<_, String>(6).unwrap_or_default(),
+                        "confidence": r.get::<_, String>(7).unwrap_or_default(),
+                        "reason": r.get::<_, Option<String>>(8).unwrap_or(None),
+                    });
+                    bindings_by_target_obj
+                        .entry((tid, oid))
+                        .or_default()
+                        .push(bval);
+                }
+            }
+        }
+    }
+
+    ObjectLinksIndex {
+        roots_by_target_obj,
+        roots_by_target,
+        bindings_by_target_obj,
+    }
 }
 
 impl AnalysisReader {
@@ -1534,11 +1697,13 @@ impl AnalysisReader {
             out.retain(|p| p.node_name.to_ascii_lowercase().contains(&nl));
         }
         if let Some(ref pf) = filter.pod {
-            let pl = pf.to_ascii_lowercase();
             out.retain(|p| {
-                p.pod_uid.to_ascii_lowercase().contains(&pl)
-                    || matches_q(p.pod_name.as_deref(), &pl)
-                    || matches_q(p.pod_namespace.as_deref(), &pl)
+                matches_pod_filter(
+                    pf,
+                    Some(&p.pod_uid),
+                    p.pod_name.as_deref(),
+                    p.pod_namespace.as_deref(),
+                )
             });
         }
         Ok(slice_vec(out, filter))
@@ -1705,12 +1870,18 @@ impl AnalysisReader {
             });
         }
         if let Some(ref pf) = filter.pod {
-            let pl = pf.to_ascii_lowercase();
             relations.retain(|r| {
-                matches_q(r.src_pod_uid.as_deref(), &pl)
-                    || matches_q(r.src_pod_name.as_deref(), &pl)
-                    || matches_q(r.dst_pod_uid.as_deref(), &pl)
-                    || matches_q(r.dst_pod_name.as_deref(), &pl)
+                matches_pod_filter(
+                    pf,
+                    r.src_pod_uid.as_deref(),
+                    r.src_pod_name.as_deref(),
+                    None,
+                ) || matches_pod_filter(
+                    pf,
+                    r.dst_pod_uid.as_deref(),
+                    r.dst_pod_name.as_deref(),
+                    None,
+                )
             });
         }
 
@@ -1783,17 +1954,13 @@ impl AnalysisReader {
             out.retain(|p| p.node_name.to_ascii_lowercase().contains(&nl));
         }
         if let Some(ref pf) = filter.pod {
-            let pl = pf.to_ascii_lowercase();
             out.retain(|p| {
-                matches_q(p.pod_uid.as_deref(), &pl)
-                    || matches_q(p.pod_name.as_deref(), &pl)
-                    || (filter.target_id.is_some()
-                        && p.pod_namespace
-                            .as_deref()
-                            .zip(p.pod_name.as_deref())
-                            .is_some_and(|(ns, name)| {
-                                format!("{ns}/{name}").eq_ignore_ascii_case(pf)
-                            }))
+                matches_pod_filter(
+                    pf,
+                    p.pod_uid.as_deref(),
+                    p.pod_name.as_deref(),
+                    p.pod_namespace.as_deref(),
+                )
             });
         }
         out.sort_by_key(|p| (p.target_id.is_none(), p.node_name.clone(), p.host_pid));
@@ -2023,9 +2190,9 @@ impl AnalysisReader {
                 .is_none_or(|pf| proto_opt.is_some_and(|p| p.eq_ignore_ascii_case(pf)))
         };
 
+        let def_node = self.default_node_name();
         let scopes: Vec<(&str, &Connection, &DbCapabilities)> = if self.sub_nodes.is_empty() {
-            let n = Box::leak(self.default_node_name().into_boxed_str());
-            vec![(n, &self.conn, &self.caps)]
+            vec![(def_node.as_str(), &self.conn, &self.caps)]
         } else {
             self.sub_nodes
                 .iter()
@@ -2391,10 +2558,18 @@ impl AnalysisReader {
         while let Some(r) = rows.next()? {
             let fid: String = r.get(0)?;
             let path = safe_text(&r.get::<_, String>(1)?);
-            let node_name = fid
-                .split_once(':')
-                .map(|(s, _)| s.to_string())
-                .unwrap_or_else(|| def_node.clone());
+            let node_name = if self.sub_nodes.is_empty() {
+                def_node.clone()
+            } else {
+                fid.split_once(':')
+                    .and_then(|(s, _)| {
+                        self.sub_nodes
+                            .iter()
+                            .find(|n| n.node_id == s || n.node_name == s)
+                            .map(|n| n.node_name.clone())
+                    })
+                    .unwrap_or_else(|| def_node.clone())
+            };
             if let Some(ref nf) = filter.node {
                 if !node_name
                     .to_ascii_lowercase()
@@ -2633,8 +2808,64 @@ impl AnalysisReader {
         let target_pairs = self.target_filter_pairs(filter)?;
         let mut goroutines = Vec::new();
         let def_node = self.default_node_name();
-        if self.caps.has_table("goroutines") {
-            let mut s = self.conn.prepare(
+        let scopes: Vec<(&str, &Path, &Connection, &DbCapabilities)> = if self.sub_nodes.is_empty()
+        {
+            vec![(def_node.as_str(), &self.out_dir, &self.conn, &self.caps)]
+        } else {
+            let mut v: Vec<(&str, &Path, &Connection, &DbCapabilities)> = self
+                .sub_nodes
+                .iter()
+                .map(|s| (s.node_name.as_str(), s.dir.as_path(), &s.conn, &s.caps))
+                .collect();
+            if v.is_empty() {
+                v.push((def_node.as_str(), &self.out_dir, &self.conn, &self.caps));
+            }
+            v
+        };
+        let mut seen_rows: HashSet<(String, String, String)> = HashSet::new();
+
+        for (node_name_scope, base_dir, conn, caps) in scopes {
+            if !caps.has_table("goroutines") {
+                continue;
+            }
+            let mut frames_by_key: HashMap<(String, String), Value> = HashMap::new();
+            let mut legacy_by_target: HashMap<String, Value> = HashMap::new();
+            if filter.detail && caps.has_table("record_refs") {
+                if let Ok(mut fs) = conn.prepare(
+                    "SELECT target_id, kind, path, byte_offset, byte_length
+                     FROM record_refs
+                     WHERE target_id IS NOT NULL AND kind IN ('frames', 'goroutine')",
+                ) {
+                    if let Ok(mut frows) = fs.query([]) {
+                        while let Ok(Some(fr)) = frows.next() {
+                            let ftid: String = fr.get(0).unwrap_or_default();
+                            let fkind: String = fr.get(1).unwrap_or_default();
+                            let Ok(fp) = fr.get::<_, String>(2) else {
+                                continue;
+                            };
+                            let Ok(fo) = fr.get::<_, i64>(3) else {
+                                continue;
+                            };
+                            let Ok(fl) = fr.get::<_, i64>(4) else {
+                                continue;
+                            };
+                            if let Some(val) = read_record_at(base_dir, &fp, Some(fo), Some(fl)) {
+                                if let Some(vgoid) = val.get("goid").and_then(|v| {
+                                    v.as_str()
+                                        .map(str::to_string)
+                                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                                }) {
+                                    frames_by_key.entry((ftid, vgoid)).or_insert(val);
+                                } else if fkind == "goroutine" {
+                                    legacy_by_target.entry(ftid).or_insert(val);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut s = conn.prepare(
                 "SELECT target_id, goid, g_address, status_label, waitreason, top_func_name, top_pc, frame_count, detail_file, json_pointer FROM goroutines ORDER BY target_id, CAST(goid AS INTEGER)",
             )?;
             let mut rows = s.query([])?;
@@ -2645,10 +2876,10 @@ impl AnalysisReader {
                     .and_then(|(s, _)| {
                         self.sub_nodes
                             .iter()
-                            .find(|sn| sn.node_id == s)
+                            .find(|sn| sn.node_id == s || sn.node_name == s)
                             .map(|sn| sn.node_name.clone())
                     })
-                    .unwrap_or_else(|| def_node.clone());
+                    .unwrap_or_else(|| node_name_scope.to_string());
                 if let Some(ref nf) = filter.node {
                     if !node_name
                         .to_ascii_lowercase()
@@ -2657,37 +2888,52 @@ impl AnalysisReader {
                         continue;
                     }
                 }
+                let qualified_tid = self.source_target_id(base_dir, &tid);
                 if target
                     .as_ref()
-                    .is_some_and(|t| !t.matches_target(&node_name, Some(&tid)))
+                    .is_some_and(|t| !t.matches_target(&node_name, Some(&qualified_tid)))
                 {
                     continue;
                 }
-                if !self.matches_target_pair(target_pairs.as_deref(), &node_name, &tid) {
+                if !self.matches_target_pair(target_pairs.as_deref(), &node_name, &qualified_tid) {
                     continue;
                 }
                 let goid: String = r.get(1)?;
-                let df: String = r.get(8)?;
-                let mut detail = None;
-                if filter.detail {
-                    if let Ok((p, o, l)) = self.conn.query_row(
-                        "SELECT path, byte_offset, byte_length FROM record_refs WHERE target_id = ?1 AND kind = 'goroutine' LIMIT 1",
-                        params![tid],
-                        |rr| Ok((rr.get::<_, String>(0)?, rr.get::<_, i64>(1)?, rr.get::<_, i64>(2)?)),
-                    ) {
-                        detail = read_record_at(&self.out_dir, &p, Some(o), Some(l));
-                    } else if df.ends_with(".jsonl") {
-                        detail = None;
+                let g_addr: Option<String> = r.get(2)?;
+                let st_lbl: Option<String> = r.get(3)?;
+                let wreason: Option<String> = r.get(4)?;
+                let top_fn = r.get::<_, Option<String>>(5)?.map(|f| safe_text(&f));
+                if let Some(ref q) = filter.query {
+                    let ql = q.to_ascii_lowercase();
+                    if !goid.to_ascii_lowercase().contains(&ql)
+                        && !matches_q(top_fn.as_deref(), &ql)
+                        && !matches_q(wreason.as_deref(), &ql)
+                        && !matches_q(st_lbl.as_deref(), &ql)
+                        && !matches_q(g_addr.as_deref(), &ql)
+                    {
+                        continue;
                     }
+                }
+                let _df: String = r.get(8)?;
+                let detail = if filter.detail {
+                    frames_by_key
+                        .get(&(tid.clone(), goid.clone()))
+                        .cloned()
+                        .or_else(|| legacy_by_target.get(&tid).cloned())
+                } else {
+                    None
+                };
+                if !seen_rows.insert((node_name.clone(), tid.clone(), goid.clone())) {
+                    continue;
                 }
                 goroutines.push(GoroutineView {
                     node_name,
                     target_id: tid,
                     goid,
-                    g_address: r.get(2)?,
-                    status_label: r.get(3)?,
-                    waitreason: r.get(4)?,
-                    top_func_name: r.get::<_, Option<String>>(5)?.map(|f| safe_text(&f)),
+                    g_address: g_addr,
+                    status_label: st_lbl,
+                    waitreason: wreason,
+                    top_func_name: top_fn,
                     top_pc: r.get(6)?,
                     frame_count: r.get(7)?,
                     detail,
@@ -2774,12 +3020,58 @@ impl AnalysisReader {
                     continue;
                 }
             }
-            let mut s = conn.prepare(
-                "SELECT cu.unit_id, cu.target_id, cu.module_id, cu.name, cu.kind, cr.start_addr, cr.end_addr
+            type RepEntry = (String, String, Option<(String, i64, i64)>);
+            let mut reps_by_uid: HashMap<String, Vec<RepEntry>> = HashMap::new();
+            if caps.has_table("code_representations") {
+                let join_rec = caps.has_table("record_refs");
+                let rsql = if join_rec {
+                    "SELECT cr.unit_id, cr.kind, cr.status, rr.path, rr.byte_offset, rr.byte_length
+                     FROM code_representations cr
+                     LEFT JOIN record_refs rr ON rr.record_id = cr.record_id"
+                } else {
+                    "SELECT cr.unit_id, cr.kind, cr.status, NULL, NULL, NULL
+                     FROM code_representations cr"
+                };
+                if let Ok(mut rs) = conn.prepare(rsql) {
+                    if let Ok(mut rrows) = rs.query([]) {
+                        while let Ok(Some(rr)) = rrows.next() {
+                            let ruid: String = rr.get(0).unwrap_or_default();
+                            let rk: String = rr.get(1).unwrap_or_default();
+                            let st: String = rr.get(2).unwrap_or_default();
+                            let loc = if filter.detail {
+                                match (
+                                    rr.get::<_, Option<String>>(3),
+                                    rr.get::<_, Option<i64>>(4),
+                                    rr.get::<_, Option<i64>>(5),
+                                ) {
+                                    (Ok(Some(p)), Ok(Some(o)), Ok(Some(l))) => Some((p, o, l)),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            reps_by_uid.entry(ruid).or_default().push((rk, st, loc));
+                        }
+                    }
+                }
+            }
+            let has_cu_meta = caps.has_col("code_units", "dialect")
+                && caps.has_col("code_units", "source_file")
+                && caps.has_col("code_units", "source_line");
+            let cu_sql = if has_cu_meta {
+                "SELECT cu.unit_id, cu.target_id, cu.module_id, cu.name, cu.kind, cr.start_addr, cr.end_addr,
+                        cu.source_file, cu.source_line, cu.dialect
                  FROM code_units cu
                  LEFT JOIN code_ranges cr ON cr.unit_id = cu.unit_id
-                 ORDER BY cu.target_id, cu.unit_id",
-            )?;
+                 ORDER BY cu.target_id, cu.unit_id"
+            } else {
+                "SELECT cu.unit_id, cu.target_id, cu.module_id, cu.name, cu.kind, cr.start_addr, cr.end_addr,
+                        NULL, NULL, NULL
+                 FROM code_units cu
+                 LEFT JOIN code_ranges cr ON cr.unit_id = cu.unit_id
+                 ORDER BY cu.target_id, cu.unit_id"
+            };
+            let mut s = conn.prepare(cu_sql)?;
             let mut rows = s.query([])?;
             while let Some(r) = rows.next()? {
                 let uid: String = r.get(0)?;
@@ -2795,46 +3087,35 @@ impl AnalysisReader {
                     continue;
                 }
                 let name = safe_text(&r.get::<_, String>(3)?);
+                let source_file: Option<String> = r.get(7)?;
+                let source_line: Option<i64> = r.get(8)?;
+                let dialect: Option<String> = r.get(9)?;
                 if let Some(ref q) = filter.query {
-                    if !name.to_ascii_lowercase().contains(&q.to_ascii_lowercase())
-                        && !uid.to_ascii_lowercase().contains(&q.to_ascii_lowercase())
+                    let ql = q.to_ascii_lowercase();
+                    if !name.to_ascii_lowercase().contains(&ql)
+                        && !uid.to_ascii_lowercase().contains(&ql)
+                        && !matches_q(source_file.as_deref(), &ql)
+                        && !matches_q(dialect.as_deref(), &ql)
                     {
                         continue;
                     }
                 }
                 let mut reps = Vec::new();
                 let mut detail = None;
-                if caps.has_table("code_representations") {
-                    if let Ok(mut rs) = conn.prepare(
-                        "SELECT cr.kind, cr.status, rr.path, rr.byte_offset, rr.byte_length
-                         FROM code_representations cr
-                         LEFT JOIN record_refs rr ON rr.record_id = cr.record_id
-                         WHERE cr.unit_id = ?1",
-                    ) {
-                        if let Ok(mut rrows) = rs.query(params![uid]) {
-                            let mut det_map = serde_json::Map::new();
-                            while let Ok(Some(rr)) = rrows.next() {
-                                let rk: String = rr.get(0)?;
-                                let st: String = rr.get(1)?;
-                                reps.push(format!("{rk}:{st}"));
-                                if filter.detail {
-                                    if let (Ok(p), Ok(o), Ok(l)) = (
-                                        rr.get::<_, String>(2),
-                                        rr.get::<_, i64>(3),
-                                        rr.get::<_, i64>(4),
-                                    ) {
-                                        if let Some(val) =
-                                            read_record_at(base_dir, &p, Some(o), Some(l))
-                                        {
-                                            det_map.insert(rk, val);
-                                        }
-                                    }
+                if let Some(rep_list) = reps_by_uid.get(&uid) {
+                    let mut det_map = serde_json::Map::new();
+                    for (rk, st, loc) in rep_list {
+                        reps.push(format!("{rk}:{st}"));
+                        if filter.detail {
+                            if let Some((p, o, l)) = loc {
+                                if let Some(val) = read_record_at(base_dir, p, Some(*o), Some(*l)) {
+                                    det_map.insert(rk.clone(), val);
                                 }
                             }
-                            if !det_map.is_empty() {
-                                detail = Some(Value::Object(det_map));
-                            }
                         }
+                    }
+                    if !det_map.is_empty() {
+                        detail = Some(Value::Object(det_map));
                     }
                 }
 
@@ -2847,6 +3128,9 @@ impl AnalysisReader {
                     kind: r.get(4)?,
                     start_addr: decode_be_u64_blob(r.get(5)?),
                     end_addr: decode_be_u64_blob(r.get(6)?),
+                    source_file,
+                    source_line,
+                    dialect,
                     representations: reps,
                     detail,
                 });
@@ -2882,6 +3166,7 @@ impl AnalysisReader {
                     continue;
                 }
             }
+            let obj_links = load_object_links_index(conn, caps);
             let mut s = conn.prepare(
                 "SELECT ro.object_id, ro.target_id, ro.address, ro.type_name, ro.object_kind, ro.status, rr.path, rr.byte_offset, rr.byte_length
                  FROM runtime_objects ro
@@ -2890,6 +3175,7 @@ impl AnalysisReader {
             )?;
             let mut rows = s.query([])?;
             while let Some(r) = rows.next()? {
+                let oid: String = r.get(0)?;
                 let tid: String = r.get(1)?;
                 let qualified_tid = self.source_target_id(base_dir, &tid);
                 if !self.matches_target_pair(target_pairs.as_deref(), node_name, &qualified_tid) {
@@ -2910,10 +3196,27 @@ impl AnalysisReader {
                 {
                     continue;
                 }
+                let roots = obj_links
+                    .roots_by_target_obj
+                    .get(&(tid.clone(), oid.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                let resource_bindings = obj_links
+                    .bindings_by_target_obj
+                    .get(&(tid.clone(), oid.clone()))
+                    .cloned()
+                    .unwrap_or_default();
                 if let Some(ref q) = filter.query {
                     let ql = q.to_ascii_lowercase();
+                    let root_hit = roots.iter().any(|rv| {
+                        matches_q(rv.get("symbol_name").and_then(Value::as_str), &ql)
+                            || matches_q(rv.get("kind").and_then(Value::as_str), &ql)
+                            || matches_q(rv.get("func_name").and_then(Value::as_str), &ql)
+                    });
                     if !matches_q(tname.as_deref(), &ql)
                         && !okind.to_ascii_lowercase().contains(&ql)
+                        && !oid.to_ascii_lowercase().contains(&ql)
+                        && !root_hit
                     {
                         continue;
                     }
@@ -2940,12 +3243,14 @@ impl AnalysisReader {
                 }
                 out.push(RuntimeObjectView {
                     node_name: node_name.to_string(),
-                    object_id: r.get(0)?,
+                    object_id: oid,
                     target_id: tid,
                     address: decode_be_u64_blob(r.get(2)?),
                     type_name: tname,
                     object_kind: okind,
                     status: r.get(5)?,
+                    roots,
+                    resource_bindings,
                     detail,
                 });
             }
@@ -3239,10 +3544,20 @@ impl AnalysisReader {
     }
 
     pub fn secrets(&self, filter: &QueryFilter) -> Result<Vec<SecretLineageView>> {
-        // Legacy sightings do not retain a generation-qualified target identity.
-        if self.resolve_target_filter(filter)?.is_some() {
-            return Ok(Vec::new());
-        }
+        let target = self.resolve_target_filter(filter)?;
+        let target_procs: Option<Vec<ProcessView>> =
+            if target.is_some() || filter.target_id.is_some() {
+                Some(self.processes(&QueryFilter {
+                    all: true,
+                    target_id: filter.target_id.clone(),
+                    node: filter.node.clone(),
+                    pod: filter.pod.clone(),
+                    pid: filter.pid,
+                    ..Default::default()
+                })?)
+            } else {
+                None
+            };
         if !self.caps.has_table("secret_lineage") {
             return Ok(Vec::new());
         }
@@ -3365,8 +3680,18 @@ impl AnalysisReader {
             let sightings = sightings_by_secret.remove(&secret_id).unwrap_or_default();
 
             if !canonical_scoped {
-                if filter.target_id.is_some() {
-                    continue;
+                if let Some(ref tps) = target_procs {
+                    let hit = tps.iter().any(|p| {
+                        let puid = normalize_pod_uid(p.pod_uid.as_deref());
+                        sightings.iter().any(|sg| {
+                            sg.node_name == p.node_name
+                                && (sg.host_pid == Some(p.host_pid)
+                                    || (sg.pod_uid.is_some() && sg.pod_uid == puid))
+                        }) || (puid.is_some() && origin_pod_uid == puid)
+                    });
+                    if !hit {
+                        continue;
+                    }
                 }
                 if let Some(ref nf) = filter.node {
                     let nl = nf.to_ascii_lowercase();
@@ -3683,21 +4008,40 @@ impl AnalysisReader {
         if !self.caps.has_table("container_drift_files") {
             return Ok(Vec::new());
         }
+        let has_dec = self
+            .caps
+            .has_col("container_drift_files", "decrypted_status")
+            && self
+                .caps
+                .has_col("container_drift_files", "decrypted_preview_utf8")
+            && self
+                .caps
+                .has_col("container_drift_files", "decrypted_preview_hex")
+            && self
+                .caps
+                .has_col("container_drift_files", "decrypted_basis_json");
+        let dec_cols = if has_dec {
+            "decrypted_status, decrypted_preview_utf8, decrypted_preview_hex, decrypted_basis_json"
+        } else {
+            "NULL, NULL, NULL, NULL"
+        };
         let mut out = Vec::new();
-        let mut stmt = self.conn.prepare(
+        let sql = format!(
             "SELECT drift_id, node_name, pod_uid, pod_name, pod_namespace, container_id, host_pid,
                     comm, drift_kind, backing_source, path, file_id, inode_address, unlinked,
                     is_executable, elf_classification, size_bytes, recovered_bytes, sha256,
-                    reconstructed_unit_count, preview_text, basis_json
+                    reconstructed_unit_count, preview_text, basis_json, {dec_cols}
              FROM container_drift_files
-             ORDER BY is_executable DESC, reconstructed_unit_count DESC, node_name, path, drift_id",
-        )?;
+             ORDER BY is_executable DESC, reconstructed_unit_count DESC, node_name, path, drift_id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let drift_id: String = r.get(0)?;
             let node_name: String = r.get(1)?;
             let pod_uid = normalize_pod_uid(r.get::<_, Option<String>>(2)?.as_deref());
             let pod_name: Option<String> = r.get(3)?;
+            let pod_namespace: Option<String> = r.get(4)?;
             let host_pid: Option<i64> = r.get(6)?;
             if let Some(ref nf) = filter.node {
                 if !node_name
@@ -3708,9 +4052,12 @@ impl AnalysisReader {
                 }
             }
             if let Some(ref pf) = filter.pod {
-                let pl = pf.to_ascii_lowercase();
-                let pnorm = normalize_pod_uid(Some(pf)).unwrap_or_else(|| pl.clone());
-                if !matches_q(pod_uid.as_deref(), &pnorm) && !matches_q(pod_name.as_deref(), &pl) {
+                if !matches_pod_filter(
+                    pf,
+                    pod_uid.as_deref(),
+                    pod_name.as_deref(),
+                    pod_namespace.as_deref(),
+                ) {
                     continue;
                 }
             }
@@ -3736,6 +4083,13 @@ impl AnalysisReader {
                 .get::<_, Option<String>>(21)?
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let decrypted_status: Option<String> = r.get(22)?;
+            let decrypted_preview_utf8 = r.get::<_, Option<String>>(23)?.map(|s| safe_text(&s));
+            let decrypted_preview_hex: Option<String> = r.get(24)?;
+            let decrypted_basis = r
+                .get::<_, Option<String>>(25)?
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
             if let Some(ref q) = filter.query {
                 let ql = q.to_ascii_lowercase();
                 let hit = drift_id.to_ascii_lowercase().contains(&ql)
@@ -3747,7 +4101,9 @@ impl AnalysisReader {
                     || matches_q(pod_name.as_deref(), &ql)
                     || matches_q(elf_classification.as_deref(), &ql)
                     || matches_q(sha256.as_deref(), &ql)
-                    || matches_q(preview_text.as_deref(), &ql);
+                    || matches_q(preview_text.as_deref(), &ql)
+                    || matches_q(decrypted_status.as_deref(), &ql)
+                    || matches_q(decrypted_preview_utf8.as_deref(), &ql);
                 if !hit {
                     continue;
                 }
@@ -3757,7 +4113,7 @@ impl AnalysisReader {
                 node_name,
                 pod_uid,
                 pod_name,
-                pod_namespace: r.get(4)?,
+                pod_namespace,
                 container_id: r.get(5)?,
                 host_pid,
                 comm,
@@ -3775,6 +4131,10 @@ impl AnalysisReader {
                 reconstructed_unit_count: r.get(19)?,
                 preview_text,
                 basis,
+                decrypted_status,
+                decrypted_preview_utf8,
+                decrypted_preview_hex,
+                decrypted_basis,
             });
         }
         Ok(slice_vec(out, filter))
@@ -4246,19 +4606,45 @@ impl AnalysisReader {
             {
                 continue;
             }
-            let node_name = tid
-                .as_deref()
-                .and_then(|t| t.split_once(':').map(|(s, _)| s))
-                .filter(|s| !s.is_empty() && !s.chars().all(|c| c.is_ascii_digit()))
-                .map(str::to_string)
-                .unwrap_or_else(|| def_node.clone());
+            let node_name = if self.sub_nodes.is_empty() {
+                def_node.clone()
+            } else {
+                tid.as_deref()
+                    .and_then(|t| t.split_once(':').map(|(s, _)| s))
+                    .filter(|s| !s.is_empty() && !s.chars().all(|c| c.is_ascii_digit()))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| def_node.clone())
+            };
+            if let Some(ref nf) = filter.node {
+                if !node_name
+                    .to_ascii_lowercase()
+                    .contains(&nf.to_ascii_lowercase())
+                {
+                    continue;
+                }
+            }
+            let engine_name: String = r.get(0)?;
+            let severity: String = r.get(1)?;
+            let code: String = r.get(2)?;
+            let message = safe_text(&r.get::<_, String>(4)?);
+            if let Some(ref q) = filter.query {
+                let ql = q.to_ascii_lowercase();
+                if !engine_name.to_ascii_lowercase().contains(&ql)
+                    && !severity.to_ascii_lowercase().contains(&ql)
+                    && !code.to_ascii_lowercase().contains(&ql)
+                    && !message.to_ascii_lowercase().contains(&ql)
+                    && !matches_q(tid.as_deref(), &ql)
+                {
+                    continue;
+                }
+            }
             out.push(DiagnosticView {
                 node_name,
-                engine_name: r.get(0)?,
-                severity: r.get(1)?,
-                code: r.get(2)?,
+                engine_name,
+                severity,
+                code,
                 target_id: tid,
-                message: safe_text(&r.get::<_, String>(4)?),
+                message,
             });
         }
         Ok(slice_vec(out, filter))
@@ -4441,9 +4827,6 @@ impl AnalysisReader {
         if target.starts_with("control:") {
             return self.inspect_control(target);
         }
-        if let Ok(v) = self.raw_pointer(target) {
-            return Ok(v);
-        }
         if let Ok(pd) = self.pod_detail(target) {
             return Ok(serde_json::to_value(pd)?);
         }
@@ -4481,24 +4864,39 @@ impl AnalysisReader {
                 }));
             }
         }
-        // Check unit_id or object_id across code/objects
+        let mut exact_units = self.code(&QueryFilter {
+            all: true,
+            detail: true,
+            query: Some(target.to_string()),
+            ..Default::default()
+        })?;
+        exact_units.retain(|u| u.unit_id == target);
+        if !exact_units.is_empty() {
+            return Ok(serde_json::to_value(exact_units)?);
+        }
+        let mut exact_objs = self.objects(&QueryFilter {
+            all: true,
+            detail: true,
+            query: Some(target.to_string()),
+            ..Default::default()
+        })?;
+        exact_objs.retain(|o| o.object_id == target);
+        if !exact_objs.is_empty() {
+            return Ok(serde_json::to_value(exact_objs)?);
+        }
+        if let Ok(v) = self.raw_pointer(target) {
+            return Ok(v);
+        }
+        // Fallback: function name match across code units
         let mut units = self.code(&QueryFilter {
             all: true,
             detail: true,
+            query: Some(target.to_string()),
             ..Default::default()
         })?;
-        units.retain(|u| u.unit_id == target || u.name == target);
+        units.retain(|u| u.name == target);
         if !units.is_empty() {
             return Ok(serde_json::to_value(units)?);
-        }
-        let mut objs = self.objects(&QueryFilter {
-            all: true,
-            detail: true,
-            ..Default::default()
-        })?;
-        objs.retain(|o| o.object_id == target);
-        if !objs.is_empty() {
-            return Ok(serde_json::to_value(objs)?);
         }
         // Check file_id line
         if self.caps.has_table("kernel_files_dcache") {
@@ -4875,6 +5273,40 @@ impl AnalysisReader {
         }
 
         // [05] Runtime decoded state (Go `go_value`, Rust `HashMap`/`dyn`/`Tokio`, C/C++)
+        let obj_links = load_object_links_index(conn, caps);
+        let mut runtime_roots = Vec::new();
+        for t in pod_tids.keys() {
+            if let Some(rs) = obj_links.roots_by_target.get(t) {
+                runtime_roots.extend(rs.iter().cloned());
+            }
+        }
+        let mut evidence_links = Vec::new();
+        if caps.has_table("evidence_links") && (!pod_tids.is_empty() || !pod_pkeys.is_empty()) {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT link_id, engine, source_id, target_id, relationship, status
+                 FROM evidence_links ORDER BY source_id, link_id",
+            ) {
+                if let Ok(mut rows) = stmt.query([]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        let sid: String = r.get(2).unwrap_or_default();
+                        let tgt: String = r.get(3).unwrap_or_default();
+                        if pod_tids.contains_key(&sid)
+                            || pod_pkeys.contains(&sid)
+                            || pod_tids.contains_key(&tgt)
+                        {
+                            evidence_links.push(json!({
+                                "link_id": r.get::<_, String>(0).unwrap_or_default(),
+                                "engine": r.get::<_, String>(1).unwrap_or_default(),
+                                "source_id": sid,
+                                "target_id": tgt,
+                                "relationship": r.get::<_, String>(4).unwrap_or_default(),
+                                "status": r.get::<_, String>(5).unwrap_or_default(),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
         let mut runtime_objects = Vec::new();
         let mut filtered_boilerplate_objects = 0usize;
         if caps.has_table("runtime_objects") && !pod_tids.is_empty() {
@@ -4891,6 +5323,7 @@ impl AnalysisReader {
             if let Ok(mut stmt) = conn.prepare(sql) {
                 if let Ok(mut rows) = stmt.query([]) {
                     while let Ok(Some(r)) = rows.next() {
+                        let oid: String = r.get(0).unwrap_or_default();
                         let tid: String = r.get(1).unwrap_or_default();
                         let Some((pcomm, prt_family)) = pod_tids.get(&tid) else {
                             continue;
@@ -4918,16 +5351,28 @@ impl AnalysisReader {
                             tname.as_deref(),
                             detail.as_ref(),
                         );
+                        let roots = obj_links
+                            .roots_by_target_obj
+                            .get(&(tid.clone(), oid.clone()))
+                            .cloned()
+                            .unwrap_or_default();
+                        let resource_bindings = obj_links
+                            .bindings_by_target_obj
+                            .get(&(tid.clone(), oid.clone()))
+                            .cloned()
+                            .unwrap_or_default();
                         runtime_objects.push(CaseRuntimeObjectEntry {
                             target_id: tid,
                             comm: Some(pcomm.clone()),
                             runtime_family: prt_family.clone(),
-                            object_id: r.get(0).unwrap_or_default(),
+                            object_id: oid,
                             address: decode_be_u64_blob(r.get(2).unwrap_or(None)),
                             type_name: tname,
                             object_kind: okind,
                             status: r.get(5).unwrap_or_default(),
                             summary_text,
+                            roots,
+                            resource_bindings,
                             detail,
                         });
                     }
@@ -5168,6 +5613,8 @@ impl AnalysisReader {
             tty_buffers,
             syscall_buffers,
             runtime_objects,
+            runtime_roots,
+            evidence_links,
             goroutines_total,
             code_units_total,
             sockets,

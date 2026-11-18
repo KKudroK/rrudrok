@@ -147,6 +147,7 @@ fn empty_report(kernel: Arc<LinuxKernel>) -> KernelAnalysisReport {
         slab: SlabScanResult::default(),
         tty_buffers: Vec::new(),
         carved_artifacts: Vec::new(),
+        scan_warnings: Vec::new(),
     }
 }
 
@@ -192,16 +193,7 @@ fn empty_go_runtime(target_id: &str) -> TargetAnalysisResult {
         runtime: "go".into(),
         version: Some("go1.26.8".into()),
         status: "complete".into(),
-        records: Vec::new(),
-        observations: Vec::new(),
-        code_units: Vec::new(),
-        code_reps: Vec::new(),
-        blobs: Vec::new(),
-        runtime_objects: Vec::new(),
-        goroutines: Vec::new(),
-        capabilities: Vec::new(),
-        runtime_issues: Vec::new(),
-        core_scan: None,
+        ..Default::default()
     }
 }
 

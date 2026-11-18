@@ -208,7 +208,7 @@ pub fn scan_tty_buffers(
         (drv_off, ops_off, drv_ops_off, drv_type_off)
     {
         let mut scanned_bytes = 0u64;
-        let max_scan_bytes = 384 * 1024 * 1024u64;
+        let max_scan_bytes = 64u64 * 1024 * 1024 * 1024;
         for r in &kernel.case.ranges {
             if r.status != RangeStatus::Selected || scanned_bytes >= max_scan_bytes {
                 continue;
@@ -494,6 +494,28 @@ pub fn scan_tty_buffers(
         }
     }
 
+    // Propagate peer attribution bidirectionally across valid reciprocal PTY links (ptm <-> pts)
+    for rec in &mut out {
+        if rec.reciprocal_link_valid && rec.pod_uid.is_none() {
+            if let Some(link_va) = rec
+                .link_address
+                .as_deref()
+                .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+            {
+                if let Some(peer) = tty_map.get(&link_va) {
+                    if peer.pod_uid.is_some() {
+                        rec.pod_uid = peer.pod_uid.clone();
+                        rec.container_id = peer.container_id.clone();
+                    }
+                    if rec.host_pid.is_none() {
+                        rec.host_pid = peer.host_pid;
+                        rec.comm = peer.comm.clone();
+                    }
+                }
+            }
+        }
+    }
+
     out
 }
 
@@ -664,12 +686,11 @@ fn read_tty_port_flips(kernel: &LinuxKernel, port_va: u64) -> Vec<(&'static str,
             } else {
                 kernel.layer.read_u32(ptr + fo).unwrap_or(1)
             };
-            let has_flags = if flags_size == 1 {
-                flags != 0
-            } else {
-                flags == 0
-            };
-            let cap = if has_flags { sz } else { sz.saturating_mul(2) };
+            if flags_size != 1 && (flags & !1) != 0 {
+                break;
+            }
+            let is_normal = (flags & 1) != 0;
+            let cap = if is_normal { sz } else { sz.saturating_mul(2) };
             if sz <= 1048576 && used > 0 && used <= cap {
                 if let Ok(bytes) = kernel.layer.read(ptr + doff, (used as usize).min(65536)) {
                     combined.extend_from_slice(&bytes);
@@ -690,5 +711,6 @@ fn read_tty_port_flips(kernel: &LinuxKernel, port_va: u64) -> Vec<(&'static str,
             out.push((mode, combined));
         }
     }
+
     out
 }

@@ -1,7 +1,7 @@
 use crate::page_cache::{recover_file_bytes, FileExtent, XArrayHelper};
 use crate::processes::{is_kvaddr, resolve_dentry_path};
 use crate::slab::VfsResidualRecord;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rrudrok_core::linux::LinuxKernel;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -41,24 +41,30 @@ pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
     let s_list_off = kernel
         .isf
         .field_offset("super_block", "s_list")
-        .unwrap_or(0);
+        .context("Missing ISF offset super_block.s_list")?;
     let s_inodes_off = kernel
         .isf
         .field_offset("super_block", "s_inodes")
-        .unwrap_or(0);
+        .context("Missing ISF offset super_block.s_inodes")?;
     let s_type_off = kernel.isf.field_offset("super_block", "s_type");
     let fst_name_off = kernel
         .isf
         .field_offset("file_system_type", "name")
         .unwrap_or(0);
 
-    let i_sb_list_off = kernel.isf.field_offset("inode", "i_sb_list").unwrap_or(0);
+    let i_sb_list_off = kernel
+        .isf
+        .field_offset("inode", "i_sb_list")
+        .context("Missing ISF offset inode.i_sb_list")?;
     let i_ino_off = kernel.isf.field_offset("inode", "i_ino").unwrap_or(0);
     let i_mode_off = kernel.isf.field_offset("inode", "i_mode");
     let i_nlink_off = kernel.isf.field_offset("inode", "i_nlink");
     let i_size_off = kernel.isf.field_offset("inode", "i_size").unwrap_or(0);
     let i_mapping_off = kernel.isf.field_offset("inode", "i_mapping").unwrap_or(0);
-    let i_dentry_off = kernel.isf.field_offset("inode", "i_dentry").unwrap_or(0);
+    let i_dentry_off = kernel
+        .isf
+        .field_offset("inode", "i_dentry")
+        .context("Missing ISF offset inode.i_dentry")?;
     let d_alias_off = kernel
         .isf
         .nested_offset("dentry", "d_u.d_alias")
@@ -112,7 +118,7 @@ pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
                 let i_mode = i_mode_off
                     .and_then(|o| kernel.layer.read_u16(inode_va + o).ok())
                     .unwrap_or(0);
-                let is_reg = (i_mode & 0o170000) == 0o100000 || i_mode == 0;
+                let is_reg = (i_mode & 0o170000) == 0o100000;
                 if !is_reg {
                     cur_ino_list = match kernel.layer.read_u64(cur_ino_list) {
                         Ok(v) if is_kvaddr(v) => v,

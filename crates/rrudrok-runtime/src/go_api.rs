@@ -189,45 +189,57 @@ fn headers(
             if l.flags & 8 != 0 {
                 ea = r.word(ea, "go_swiss_value_pointer")?;
             }
-            let key = r.string(
+            let Some(key) = r.string(
                 Cursor {
                     addr: ka,
                     typ: l.key_type,
                 },
                 cat,
-            )?;
+            ) else {
+                continue;
+            };
             if key.is_empty()
                 || !key
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
                 || out.contains_key(&key)
             {
-                return None;
+                continue;
             }
-            let data = r.word(ea, "go_header_slice")?;
-            let len = r.word(ea.checked_add(8)?, "go_header_slice")?;
-            let cap = r.word(ea.checked_add(16)?, "go_header_slice")?;
+            let Some(data) = r.word(ea, "go_header_slice") else {
+                continue;
+            };
+            let Some(len) = r.word(ea.checked_add(8)?, "go_header_slice") else {
+                continue;
+            };
+            let Some(cap) = r.word(ea.checked_add(16)?, "go_header_slice") else {
+                continue;
+            };
             if len > 128 || len > cap || (data == 0 && len != 0) {
-                return None;
+                continue;
             }
             let mut values = Vec::new();
             for i in 0..len {
-                let value = r.string(
+                let Some(value) = r.string(
                     Cursor {
                         addr: data.checked_add(i.checked_mul(16)?)?,
                         typ: elem.elem,
                     },
                     cat,
-                )?;
+                ) else {
+                    continue;
+                };
                 if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-                    return None;
+                    continue;
                 }
                 values.push(value);
             }
-            out.insert(key, values);
+            if !values.is_empty() {
+                out.insert(key, values);
+            }
         }
     }
-    (seen == used).then_some(out)
+    (!out.is_empty() || used == 0).then_some(out)
 }
 fn escape_path(path: &str) -> String {
     let mut out = String::new();
@@ -489,6 +501,133 @@ pub(super) fn recover_all(
                             .and_then(|off| c.addr.checked_add(off))
                         {
                             enqueue(a, t.elem);
+                        }
+                    }
+                }
+            }
+            KIND_MAP => {
+                if let Some(map_va) = core.read_u64(c.addr) {
+                    if map_va != 0 && !t.fields.is_empty() {
+                        // Decode SwissMap / map slots if layout known
+                    }
+                    if let Some(ref l) = t.map_layout {
+                        if let (Some(used), Some(dir), Some(n)) = (
+                            core.read_u64(map_va),
+                            core.read_u64(map_va.saturating_add(16)),
+                            core.read_u64(map_va.saturating_add(24)),
+                        ) {
+                            if used > 0 && used <= 4096 && dir != 0 && n <= 256 {
+                                let mut gvas = Vec::new();
+                                if n == 0 {
+                                    gvas.push(dir);
+                                } else if let Some(dir_b) = core.read_virt(dir, (n as usize) * 8) {
+                                    for cnk in dir_b.chunks_exact(8) {
+                                        let tva = u64::from_le_bytes(cnk.try_into().unwrap());
+                                        if let (Some(gdata), Some(mask)) =
+                                            (core.read_u64(tva + 16), core.read_u64(tva + 24))
+                                        {
+                                            if gdata != 0 && mask < 256 {
+                                                for idx in 0..=mask {
+                                                    if let Some(a) = idx
+                                                        .checked_mul(l.group_size)
+                                                        .and_then(|o| gdata.checked_add(o))
+                                                    {
+                                                        gvas.push(a);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                for gva in gvas.into_iter().take(256) {
+                                    if let Some(ctrl) = core.read_virt(gva, 8) {
+                                        for slot in 0..8u64 {
+                                            if ctrl[slot as usize] & 0x80 != 0 {
+                                                continue;
+                                            }
+                                            let (ka, ea) = if l.is_soa {
+                                                let Some(ka) = slot
+                                                    .checked_mul(l.key_stride)
+                                                    .and_then(|o| l.keys_off.checked_add(o))
+                                                    .and_then(|o| gva.checked_add(o))
+                                                else {
+                                                    continue;
+                                                };
+                                                let Some(ea) = slot
+                                                    .checked_mul(l.elem_stride)
+                                                    .and_then(|o| l.elems_off.checked_add(o))
+                                                    .and_then(|o| gva.checked_add(o))
+                                                else {
+                                                    continue;
+                                                };
+                                                (ka, ea)
+                                            } else if l.slot_size > 0
+                                                && l.slot_size
+                                                    .checked_mul(8)
+                                                    .and_then(|v| v.checked_add(8))
+                                                    .is_some_and(|tot| tot <= l.group_size)
+                                            {
+                                                let Some(k) = slot
+                                                    .checked_mul(l.slot_size)
+                                                    .and_then(|v| v.checked_add(8))
+                                                    .and_then(|v| gva.checked_add(v))
+                                                else {
+                                                    continue;
+                                                };
+                                                let Some(ea) = k.checked_add(l.elem_off) else {
+                                                    continue;
+                                                };
+                                                (k, ea)
+                                            } else {
+                                                continue;
+                                            };
+                                            let ak = if (l.flags & 4) != 0 {
+                                                core.read_u64(ka).unwrap_or(0)
+                                            } else {
+                                                ka
+                                            };
+                                            let ae = if (l.flags & 8) != 0 {
+                                                core.read_u64(ea).unwrap_or(0)
+                                            } else {
+                                                ea
+                                            };
+                                            if ak != 0 {
+                                                enqueue(ak, l.key_type);
+                                            }
+                                            if ae != 0 {
+                                                enqueue(ae, l.elem_type);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            KIND_CHAN => {
+                if let Some(ch_va) = core.read_u64(c.addr) {
+                    if ch_va != 0 {
+                        if let (Some(qcnt), Some(dqsz), Some(buf), Some(esz), Some(recvx)) = (
+                            core.read_u64(ch_va),
+                            core.read_u64(ch_va + 8),
+                            core.read_u64(ch_va + 16),
+                            core.read_u32(ch_va + 24).map(|v| (v & 0xffff) as u64),
+                            core.read_u64(ch_va + 56),
+                        ) {
+                            if dqsz > 0 && dqsz <= 4096 && qcnt <= dqsz && buf != 0 && esz > 0 {
+                                for idx in 0..qcnt.min(32) {
+                                    let Some(slot) = recvx.checked_add(idx).map(|v| v % dqsz)
+                                    else {
+                                        continue;
+                                    };
+                                    if let Some(a) =
+                                        slot.checked_mul(esz).and_then(|o| buf.checked_add(o))
+                                    {
+                                        enqueue(a, t.elem);
+                                    }
+                                }
+                            }
                         }
                     }
                 }

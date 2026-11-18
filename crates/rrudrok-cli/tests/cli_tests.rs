@@ -1006,3 +1006,449 @@ fn host_sharing_combines_filtered_results_with_independent_pagination() {
     assert_eq!(all["sharing"]["tasks"].as_array().unwrap().len(), 2);
     assert_eq!(all["access"]["accesses"].as_array().unwrap().len(), 3);
 }
+
+#[test]
+fn v100_views_render_code_objects_aead_goroutines_and_node_read_mem() {
+    use rrudrok_storage::writer::{
+        SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
+    };
+    use rusqlite::params;
+    use serde_json::{json, Value};
+
+    let td = tempfile::tempdir().unwrap();
+    let out_dir = td.path().join("single");
+    fs::create_dir_all(out_dir.join("records")).unwrap();
+
+    let rec_path = out_dir.join("records/details.jsonl");
+    let mut rec_bytes = Vec::new();
+    let mut push_rec = |conn: &rusqlite::Connection,
+                        rec_id: &str,
+                        kind: &str,
+                        engine: &str,
+                        target_id: &str,
+                        val: &Value| {
+        let off = rec_bytes.len() as i64;
+        let line = serde_json::to_vec(val).unwrap();
+        let len = line.len() as i64;
+        rec_bytes.extend_from_slice(&line);
+        rec_bytes.push(b'\n');
+        conn.execute(
+            "INSERT INTO record_refs(record_id, kind, engine, target_id, input_id, path, byte_offset, byte_length, sha256, source_file, source_pointer, schema_version)
+             VALUES (?1, ?2, ?3, ?4, 'core:a', 'records/details.jsonl', ?5, ?6, 'deadbeef', 'records/details.jsonl', '/0', 8)",
+            params![rec_id, kind, engine, target_id, off, len],
+        )
+        .unwrap();
+    };
+
+    let conn = rusqlite::Connection::open(out_dir.join("analysis.db")).unwrap();
+    for s in [
+        SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
+    ] {
+        conn.execute_batch(s).unwrap();
+    }
+    conn.execute(
+        "INSERT INTO analysis_runs(run_id, started_at, ended_at, overall_status, boot_id, node_name, kernel_release, translation_json, post_analysis_hash_verified, summary_json_path)
+         VALUES ('run-v100', '2026-11-18T00:00:00Z', '2026-11-18T00:00:02Z', 'complete', 'boot-v100', 'node-a', '6.8.0', '{}', 0, 'details/result.json')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO capture_nodes(node_id, node_name, boot_id, kernel_release, capture_started_utc, capture_finished_utc, capture_policy, atomic, poddump_count, sub_output_dir)
+         VALUES ('node-a', 'node-a', 'boot-v100', '6.8.0', '2026-11-18T00:00:00Z', '2026-11-18T00:00:01Z', 'standard', 0, 1, NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, capture_status)
+         VALUES ('core:a', 'run-v100', 'poddump_core', '/tmp/enc.core', '', 100, 'complete')",
+        [],
+    )
+    .unwrap();
+
+    let pod_uid = "11111111-1111-1111-1111-111111111111";
+    conn.execute(
+        "INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, pod_ip, state, netns_inum, confidence, basis_json)
+         VALUES ('node-a', ?1, 'enc-pod', 'default', '10.42.0.20', 'active', 4026532010, 'HIGH', '{}')",
+        params![pod_uid],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO processes(process_key, target_id, host_pid, ppid, comm, pod_name, pod_namespace, pod_uid, match_status, runtime_family, runtime_version, detail_file, json_pointer, node_name, runtime_kind)
+         VALUES ('300:100', 'target:300', 300, 1, 'aes_encryptor', 'enc-pod', 'default', ?1, 'matched', 'go', 'go1.26.8', 'details/summary.json', '/p/0', 'node-a', 'go')",
+        params![pod_uid],
+    )
+    .unwrap();
+
+    // 1. Code unit + representations (pseudocode, control_flow, disassembly) with dialect & DWARF/line metadata.
+    let unit_id = "unit:main.holdState";
+    push_rec(
+        &conn,
+        unit_id,
+        "function",
+        "code",
+        "target:300",
+        &json!({"function": {"name": "main.holdState", "source_file": "/app/main.go", "source_line": 42, "dialect": "go"}}),
+    );
+    push_rec(
+        &conn,
+        "rec:code:pseudo",
+        "pseudocode",
+        "code",
+        "target:300",
+        &json!({
+            "mode": "go_abi_register",
+            "status": {"complete": true, "issues": []},
+            "text": "func main.holdState(state *main.EncryptionState) {\n  _ = state.HoldReader.Read(buf[:])\n}",
+            "literals": [{"address": "0x4a1000", "text": "AES-256-GCM"}],
+        }),
+    );
+    push_rec(
+        &conn,
+        "rec:code:cfg",
+        "control_flow",
+        "code",
+        "target:300",
+        &json!({
+            "blocks": [{"id": 0}],
+            "edges": [{"from": 0, "to": 1}],
+            "calls": [{"call_site": "0x401020", "target_name": "os.(*File).Read"}],
+            "cfg_closed": true,
+        }),
+    );
+    push_rec(
+        &conn,
+        "rec:code:dis",
+        "disassembly",
+        "code",
+        "target:300",
+        &json!({"text": "0x401000: mov rax, rdi\n0x401003: ret"}),
+    );
+    conn.execute(
+        "INSERT INTO code_units(unit_id, engine, target_id, input_id, module_id, name, kind, record_id, source_file, source_line, dialect)
+         VALUES (?1, 'go', 'target:300', 'core:a', 'main', 'main.holdState', 'function', ?1, '/app/main.go', 42, 'go')",
+        params![unit_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO code_ranges(unit_id, ordinal, address_space, start_addr, end_addr)
+         VALUES (?1, 0, 'process_virtual', ?2, ?3)",
+        params![
+            unit_id,
+            0x401000u64.to_be_bytes().as_slice(),
+            0x401080u64.to_be_bytes().as_slice()
+        ],
+    )
+    .unwrap();
+    for (rid, rkind, rec_id) in [
+        ("rep:pseudo", "pseudocode", "rec:code:pseudo"),
+        ("rep:cfg", "control_flow", "rec:code:cfg"),
+        ("rep:dis", "disassembly", "rec:code:dis"),
+    ] {
+        conn.execute(
+            "INSERT INTO code_representations(representation_id, unit_id, kind, producer, producer_version, status, record_id)
+             VALUES (?1, ?2, ?3, 'rrudrok', '1.0.0', 'complete', ?4)",
+            params![rid, unit_id, rkind, rec_id],
+        )
+        .unwrap();
+    }
+
+    // 2. Global .bss runtime_object + runtime_roots + runtime_resource_bindings.
+    push_rec(
+        &conn,
+        "obj:held:1",
+        "go_object",
+        "go",
+        "target:300",
+        &json!({
+            "address": "0xc0000b0000",
+            "type_name": "*main.EncryptionState",
+            "category": "crypto",
+            "semantic_summary": "AES-256-GCM encryption state retained in global main.heldState",
+            "fields": {"Algorithm": "AES-256-GCM", "FilesEncrypted": 4}
+        }),
+    );
+    push_rec(
+        &conn,
+        "rec:root:bss",
+        "go_root",
+        "go",
+        "target:300",
+        &json!({"symbol_name": "main.heldState", "section_name": ".bss"}),
+    );
+    push_rec(
+        &conn,
+        "rec:bind:pipe",
+        "runtime_resource_binding",
+        "storage",
+        "target:300",
+        &json!({"fd": 5, "kind": "go_os_file_pipe"}),
+    );
+    conn.execute(
+        "INSERT INTO runtime_objects(object_id, engine, target_id, input_id, address, type_name, object_kind, status, record_id)
+         VALUES ('obj:held:1', 'go', 'target:300', 'core:a', ?1, '*main.EncryptionState', 'go_value', 'observed', 'obj:held:1')",
+        params![0xc0000b0000u64.to_be_bytes().as_slice()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO runtime_roots(root_id, engine, target_id, input_id, kind, slot_address, value_address, func_name, status, record_id, root_kind, symbol_name, section_name, target_object_id, type_name)
+         VALUES ('root:bss:1', 'go', 'target:300', 'core:a', 'go_global', ?1, ?2, 'main.heldState', 'resolved', 'rec:root:bss', 'go_global_var', 'main.heldState', '.bss', 'obj:held:1', '*main.EncryptionState')",
+        params![
+            0x560100u64.to_be_bytes().as_slice(),
+            0xc0000b0000u64.to_be_bytes().as_slice()
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO runtime_resource_bindings(binding_id, engine, target_id, process_key, resource_id, fd_number, binding_kind, status, confidence, reason, object_id, record_id)
+         VALUES ('bind:pipe:1', 'go', 'target:300', '300:100', NULL, 5, 'go_os_file_pipe', 'matched', 'HIGH', 'EncryptionState.HoldReader->Sysfd', 'obj:held:1', 'rec:bind:pipe')",
+        [],
+    )
+    .unwrap();
+
+    // 3. Container drift file with tag-verified AEAD decryption.
+    let dbasis = json!({
+        "cipher": "AES-256-GCM",
+        "layout": "nonce12+ct+tag16",
+        "nonce_hex": "00112233445566778899aabb",
+        "key_label": "go_global:main.heldState.Key",
+        "key_sha256_prefix": "a1b2c3d4e5f6",
+        "key_owner_pod_uid": pod_uid,
+    });
+    conn.execute(
+        "INSERT INTO container_drift_files(drift_id, node_name, pod_uid, pod_name, pod_namespace, host_pid, comm, drift_kind, backing_source, path, unlinked, is_executable, decrypted_status, decrypted_preview_utf8, decrypted_preview_hex, decrypted_basis_json)
+         VALUES ('drift:enc:1', 'node-a', ?1, 'enc-pod', 'default', 300, 'aes_encryptor', 'writable_container_artifact', 'kernel_page_cache', '/var/log/auth.log.enc', 0, 0, 'tag_verified', 'recovered-log-line', '7265636f7665726564', ?2)",
+        params![pod_uid, dbasis.to_string()],
+    )
+    .unwrap();
+
+    // 4. AEAD session buffer + cross_node_peer_key.
+    let sbasis = json!({
+        "tag_verified": true,
+        "cipher": "AES-256-GCM",
+        "layout": "nonce12+ct+tag16",
+        "nonce_hex": "aabbccddeeff001122334455",
+        "key_label": "go_global:main.activeSend.Key",
+        "key_sha256_prefix": "fedcba987654",
+        "key_owner_pod_uid": "22222222-2222-2222-2222-222222222222",
+        "cross_node_peer_key": true,
+        "frame_source": "ReceiveState.Frame",
+    });
+    conn.execute(
+        "INSERT INTO session_buffers(session_id, node_name, pod_uid, pod_name, pod_namespace, process_key, target_id, host_pid, comm, protocol, direction, source_kind, fd, sock_address, local_endpoint, remote_endpoint, byte_length, preview_utf8, preview_hex, basis_json)
+         VALUES ('sess:aead:1', 'node-a', ?1, 'enc-pod', 'default', '300:100', 'target:300', 300, 'aes_encryptor', 'aead', 'cross_node', 'aead_runtime_frame', 6, '0xffff888012340000', '10.42.0.20:5000', '10.42.1.30:5001', 17, 'cross-node-secret', '63726f7373', ?2)",
+        params![pod_uid, sbasis.to_string()],
+    )
+    .unwrap();
+
+    // 5. Goroutine for query filtering.
+    conn.execute(
+        "INSERT INTO goroutines(target_id, goid, g_address, status_label, waitreason, top_func_name, top_pc, frame_count, detail_file, json_pointer)
+         VALUES ('target:300', '1', '0xc0000061c0', 'Gwaiting', 'pipe read', 'main.holdState', '0x401000', 1, 'runtime-state.json', '/goroutines/0')",
+        [],
+    )
+    .unwrap();
+
+    fs::write(&rec_path, &rec_bytes).unwrap();
+    drop(conn);
+
+    let run = |args: &[&str]| -> String {
+        let o = Command::new(bin())
+            .arg("--color")
+            .arg("never")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "cmd {args:?} failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let out_s = out_dir.to_str().unwrap();
+
+    // Verify show code --detail & inspect <unit_id>
+    let code_text = run(&["show", "-o", out_s, "code", "--detail"]);
+    assert!(code_text.contains("DIALECT"), "{code_text}");
+    assert!(code_text.contains("SOURCE"), "{code_text}");
+    assert!(code_text.contains("/app/main.go:42"), "{code_text}");
+    assert!(code_text.contains("[PSEUDOCODE]"), "{code_text}");
+    assert!(code_text.contains("[CONTROL FLOW]"), "{code_text}");
+    assert!(code_text.contains("[DISASSEMBLY]"), "{code_text}");
+
+    for target in [unit_id, "main.holdState"] {
+        let inspect_text = run(&["inspect", "-o", out_s, target]);
+        assert!(inspect_text.contains("CODE UNIT"), "{inspect_text}");
+        assert!(inspect_text.contains("[PSEUDOCODE]"), "{inspect_text}");
+        assert!(inspect_text.contains("[CONTROL FLOW]"), "{inspect_text}");
+        assert!(inspect_text.contains("[DISASSEMBLY]"), "{inspect_text}");
+    }
+    let inspect_json: Value =
+        serde_json::from_str(&run(&["--json", "inspect", "-o", out_s, unit_id])).unwrap();
+    assert_eq!(inspect_json.as_array().unwrap().len(), 1);
+    assert_eq!(inspect_json[0]["dialect"], "go");
+
+    let obj_inspect_json: Value =
+        serde_json::from_str(&run(&["--json", "inspect", "-o", out_s, "obj:held:1"])).unwrap();
+    let obj_arr = obj_inspect_json.as_array().unwrap();
+    assert_eq!(obj_arr.len(), 1);
+    assert!(
+        !obj_arr[0]["roots"].as_array().unwrap().is_empty(),
+        "{obj_inspect_json}"
+    );
+    assert!(
+        !obj_arr[0]["resource_bindings"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{obj_inspect_json}"
+    );
+
+    // Verify show objects --detail renders ROOT_AND_BINDING + ROOT + BINDING
+    let obj_text = run(&["show", "-o", out_s, "objects", "--detail"]);
+    assert!(obj_text.contains("ROOT_AND_BINDING"), "{obj_text}");
+    assert!(
+        obj_text.contains("global:main.heldState (.bss)"),
+        "{obj_text}"
+    );
+    assert!(obj_text.contains("fd=5"), "{obj_text}");
+    assert!(obj_text.contains("ROOT "), "{obj_text}");
+    assert!(obj_text.contains("BINDING "), "{obj_text}");
+
+    // Verify show drift (brief + --detail) renders AEAD DECRYPT + DECRYPTED FILE DATA
+    for drift_args in [
+        vec!["show", "-o", out_s, "drift"],
+        vec!["show", "-o", out_s, "drift", "--detail"],
+    ] {
+        let drift_text = run(&drift_args);
+        assert!(drift_text.contains("AEAD DECRYPT"), "{drift_text}");
+        assert!(
+            drift_text.contains("tag=VERIFIED (128-bit)"),
+            "{drift_text}"
+        );
+        assert!(drift_text.contains("DECRYPTED FILE DATA"), "{drift_text}");
+        assert!(drift_text.contains("recovered-log-line"), "{drift_text}");
+    }
+
+    // Verify show sessions --protocol aead
+    let sess_text = run(&["show", "-o", out_s, "sessions", "--protocol", "aead"]);
+    assert!(sess_text.contains("sock=0xffff888012340000"), "{sess_text}");
+    assert!(sess_text.contains("AEAD DECRYPT"), "{sess_text}");
+    assert!(sess_text.contains("KEY SCOPE"), "{sess_text}");
+    assert!(sess_text.contains("cross_node=true"), "{sess_text}");
+    assert!(sess_text.contains("DECRYPTED AEAD DATA"), "{sess_text}");
+    assert!(sess_text.contains("cross-node-secret"), "{sess_text}");
+
+    // Verify show goroutines <query>
+    let go_text = run(&["show", "-o", out_s, "goroutines", "holdState"]);
+    assert!(go_text.contains("QUERY"), "{go_text}");
+    assert!(go_text.contains("main.holdState"), "{go_text}");
+
+    // 6. Multi-node read-memory --node resolution & unknown node error.
+    let cluster_dir = td.path().join("cluster");
+    let node_a_dir = cluster_dir.join("nodes/node-a");
+    let node_b_dir = cluster_dir.join("nodes/node-b");
+    fs::create_dir_all(&node_a_dir).unwrap();
+    fs::create_dir_all(&node_b_dir).unwrap();
+    for (sub_dir, name, input_path) in [
+        (
+            &node_a_dir,
+            "node-a",
+            cluster_dir.join("marker_node_a.lime"),
+        ),
+        (
+            &node_b_dir,
+            "node-b",
+            cluster_dir.join("marker_node_b.lime"),
+        ),
+    ] {
+        let c = rusqlite::Connection::open(sub_dir.join("analysis.db")).unwrap();
+        for s in [
+            SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
+        ] {
+            c.execute_batch(s).unwrap();
+        }
+        c.execute(
+            "INSERT INTO analysis_runs(run_id, started_at, ended_at, overall_status, boot_id, node_name, kernel_release, translation_json, post_analysis_hash_verified, summary_json_path)
+             VALUES (?1, '2026-11-18T00:00:00Z', '2026-11-18T00:00:01Z', 'complete', 'boot', ?2, '6.8.0', '{}', 0, 'summary.json')",
+            params![format!("run-{name}"), name],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, capture_status)
+             VALUES (?1, ?2, 'kernel_lime', ?3, '', 0, 'complete')",
+            params![
+                format!("lime:{name}"),
+                format!("run-{name}"),
+                input_path.to_str().unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    let croot = rusqlite::Connection::open(cluster_dir.join("analysis.db")).unwrap();
+    for s in [
+        SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
+    ] {
+        croot.execute_batch(s).unwrap();
+    }
+    croot
+        .execute(
+            "INSERT INTO capture_nodes(node_id, node_name, boot_id, kernel_release, capture_started_utc, capture_finished_utc, capture_policy, atomic, poddump_count, sub_output_dir)
+             VALUES ('node-a', 'node-a', 'b1', '6.8.0', '2026-11-18T00:00:00Z', '2026-11-18T00:00:01Z', 'standard', 0, 0, 'nodes/node-a'),
+                    ('node-b', 'node-b', 'b2', '6.8.0', '2026-11-18T00:00:00Z', '2026-11-18T00:00:01Z', 'standard', 0, 0, 'nodes/node-b')",
+            [],
+        )
+        .unwrap();
+    drop(croot);
+
+    let cluster_s = cluster_dir.to_str().unwrap();
+    let missing_out = Command::new(bin())
+        .args([
+            "read-memory",
+            "-o",
+            cluster_s,
+            "--node",
+            "missing-node",
+            "--input-id",
+            "lime:node-a",
+            "--space",
+            "physical",
+            "--address",
+            "0x1000",
+            "--size",
+            "16",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_out.status.success());
+    let missing_err = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        missing_err.contains("missing-node") && missing_err.contains("not found in cluster"),
+        "{missing_err}"
+    );
+
+    let node_a_out = Command::new(bin())
+        .args([
+            "read-memory",
+            "-o",
+            cluster_s,
+            "--node",
+            "node-a",
+            "--input-id",
+            "lime:node-a",
+            "--space",
+            "physical",
+            "--address",
+            "0x1000",
+            "--size",
+            "16",
+        ])
+        .output()
+        .unwrap();
+    assert!(!node_a_out.status.success());
+    let node_a_err = String::from_utf8_lossy(&node_a_out.stderr);
+    assert!(
+        node_a_err.contains("marker_node_a.lime"),
+        "expected read-memory --node node-a to route to node-a DB input, got: {node_a_err}"
+    );
+}

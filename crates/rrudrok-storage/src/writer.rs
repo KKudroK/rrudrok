@@ -23,6 +23,7 @@ use crate::pod_inventory::{derive_intra_node_relations, populate_pod_inventory_a
 
 pub const SCHEMA_V1: &str = include_str!("../sql/schema.sql");
 pub const SCHEMA_V2: &str = include_str!("../sql/schema_v2.sql");
+pub const SCHEMA_V8: &str = include_str!("../sql/schema_v8.sql");
 pub const SCHEMA_V7: &str = include_str!("../sql/schema_v7.sql");
 pub const SCHEMA_V6: &str = include_str!("../sql/schema_v6.sql");
 pub const SCHEMA_V5: &str = include_str!("../sql/schema_v5.sql");
@@ -244,6 +245,7 @@ pub fn write_analysis_outputs_with_progress(
     conn.execute_batch(SCHEMA_V5)?;
     conn.execute_batch(SCHEMA_V6)?;
     conn.execute_batch(SCHEMA_V7)?;
+    conn.execute_batch(SCHEMA_V8)?;
 
     let case = &p.kernel_report.kernel.case;
     let node_name = if p.kernel_report.node_name.is_empty() {
@@ -334,11 +336,12 @@ pub fn write_analysis_outputs_with_progress(
     } else {
         "complete"
     };
-    let kernel_status = if p.kernel_report.processes.is_empty() {
-        "partial"
-    } else {
-        "complete"
-    };
+    let kernel_status =
+        if p.kernel_report.processes.is_empty() || !p.kernel_report.scan_warnings.is_empty() {
+            "partial"
+        } else {
+            "complete"
+        };
 
     let mut manifest_warnings: Vec<String> = Vec::new();
     for m in p.pod_manifests {
@@ -570,6 +573,7 @@ pub fn write_analysis_outputs_with_progress(
     }
 
     // 3. `engine_runs`
+    let kernel_warning_count = p.kernel_report.scan_warnings.len() as i64;
     tx.execute(
         "INSERT INTO engine_runs(engine_name, run_id, status, started_at, ended_at, error_count, warning_count, detail_manifest_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -580,7 +584,7 @@ pub fn write_analysis_outputs_with_progress(
             p.started_at,
             p.finished_at,
             0i64,
-            0i64,
+            kernel_warning_count,
             Option::<String>::None,
         ],
     )?;
@@ -1173,11 +1177,22 @@ pub fn write_analysis_outputs_with_progress(
                 detail_file, json_pointer
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
         )?;
-        // Aggregate SocketQueuePayloadRecord per sock_address
-        let mut payload_agg: HashMap<&str, (i64, Vec<String>)> = HashMap::new();
+        // Aggregate SocketQueuePayloadRecord per sock_address preserving raw bytes in hex
+        let mut payload_agg: HashMap<&str, (i64, Vec<String>, Vec<u8>)> = HashMap::new();
         for sp in &p.kernel_report.network.socket_payloads {
             let entry = payload_agg.entry(sp.sock_address.as_str()).or_default();
             entry.0 += sp.bytes_len;
+            if entry.2.len() < 4096 {
+                if !sp.raw_bytes.is_empty() {
+                    let take = sp.raw_bytes.len().min(4096 - entry.2.len());
+                    entry.2.extend_from_slice(&sp.raw_bytes[..take]);
+                } else if let Some(ref ph) = sp.payload_hex {
+                    if let Ok(raw) = hex::decode(ph) {
+                        let take = raw.len().min(4096 - entry.2.len());
+                        entry.2.extend_from_slice(&raw[..take]);
+                    }
+                }
+            }
             if let Some(ref line) = sp.http_start_line {
                 if !line.trim().is_empty() && entry.1.len() < 4 {
                     entry.1.push(line.clone());
@@ -1210,14 +1225,18 @@ pub fn write_analysis_outputs_with_progress(
         for (i, st) in p.kernel_report.network.socket_states.iter().enumerate() {
             let (rec_bytes, p_status, p_utf8, p_hex) =
                 match payload_agg.get(st.sock_address.as_str()) {
-                    Some((total, parts)) => {
+                    Some((total, parts, raw_bytes)) => {
                         let joined = parts.join(" | ");
                         let utf8 = if joined.is_empty() {
                             None
                         } else {
                             Some(joined)
                         };
-                        let hex_s = utf8.as_ref().map(|s| hex::encode(s.as_bytes()));
+                        let hex_s = if !raw_bytes.is_empty() {
+                            Some(hex::encode(raw_bytes))
+                        } else {
+                            utf8.as_ref().map(|s| hex::encode(s.as_bytes()))
+                        };
                         (*total, "recovered", utf8, hex_s)
                     }
                     None => (0i64, "not_captured", None, None),
@@ -1453,8 +1472,15 @@ pub fn write_analysis_outputs_with_progress(
                     .get(&(b.process_key.clone(), fd))
                     .map(String::as_str)
             });
-            let recovered_bytes = b.preview_text.len() as i64;
-            let preview_hex = hex::encode(b.preview_text.as_bytes());
+            let recovered_bytes = b
+                .raw_hex
+                .as_ref()
+                .map(|h| (h.len() / 2) as i64)
+                .unwrap_or_else(|| b.preview_text.len() as i64);
+            let preview_hex = b
+                .raw_hex
+                .clone()
+                .unwrap_or_else(|| hex::encode(b.preview_text.as_bytes()));
             stmt_buf.execute(params![
                 b.process_key,
                 b.tid,
@@ -1922,8 +1948,8 @@ pub fn write_analysis_outputs_with_progress(
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
         let mut stmt_cu = tx.prepare(
-            "INSERT OR REPLACE INTO code_units(unit_id, engine, target_id, input_id, module_id, name, kind, record_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT OR REPLACE INTO code_units(unit_id, engine, target_id, input_id, module_id, name, kind, record_id, source_file, source_line, dialect)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
         let mut stmt_cr = tx.prepare(
             "INSERT OR REPLACE INTO code_ranges(unit_id, ordinal, address_space, start_addr, end_addr)
@@ -1937,6 +1963,18 @@ pub fn write_analysis_outputs_with_progress(
         let mut stmt_obj = tx.prepare(
             "INSERT OR REPLACE INTO runtime_objects(
                 object_id, engine, target_id, input_id, address, type_name, object_kind, status, record_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        let mut stmt_root = tx.prepare(
+            "INSERT OR REPLACE INTO runtime_roots(
+                root_id, engine, target_id, input_id, kind, goroutine_address, frame_index,
+                slot_address, value_address, func_name, raw_pc, argp, frame_identity, status, record_id,
+                root_kind, symbol_name, section_name, target_object_id, type_name, detail_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+        )?;
+        let mut stmt_rlink = tx.prepare(
+            "INSERT OR REPLACE INTO evidence_links(
+                link_id, engine, source_id, target_id, relationship, status, record_id, member_name, element_index
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         let mut stmt_go = tx.prepare(
@@ -1959,6 +1997,17 @@ pub fn write_analysis_outputs_with_progress(
                 "pipeline",
                 "warning",
                 "poddump_manifest",
+                Option::<String>::None,
+                Option::<String>::None,
+                msg,
+                Option::<String>::None,
+            ])?;
+        }
+        for msg in &p.kernel_report.scan_warnings {
+            stmt_diag.execute(params![
+                "kernel",
+                "warning",
+                "kernel_scan_warning",
                 Option::<String>::None,
                 Option::<String>::None,
                 msg,
@@ -2053,6 +2102,20 @@ pub fn write_analysis_outputs_with_progress(
                     } else {
                         core_input_id.as_str()
                     };
+                let fn_meta = rt
+                    .records
+                    .iter()
+                    .find(|r| r.record_id == cu.record_id)
+                    .and_then(|r| r.payload.get("function"));
+                let source_file = fn_meta
+                    .and_then(|f| f.get("source_file"))
+                    .and_then(|v| v.as_str());
+                let source_line = fn_meta
+                    .and_then(|f| f.get("source_line"))
+                    .and_then(|v| v.as_i64());
+                let dialect = fn_meta
+                    .and_then(|f| f.get("dialect"))
+                    .and_then(|v| v.as_str());
                 stmt_cu.execute(params![
                     cu.unit_id,
                     "runtime",
@@ -2062,6 +2125,9 @@ pub fn write_analysis_outputs_with_progress(
                     cu.name,
                     cu.kind,
                     rec_ref,
+                    source_file,
+                    source_line,
+                    dialect,
                 ])?;
                 let end_addr = cu.end_addr.max(cu.start_addr);
                 stmt_cr.execute(params![
@@ -2162,6 +2228,135 @@ pub fn write_analysis_outputs_with_progress(
                 ])?;
             }
 
+            for root in &rt.runtime_roots {
+                let r_rec_id = if inserted_records.contains(&root.root_id) {
+                    root.root_id.clone()
+                } else {
+                    let root_val = json!({
+                        "root_id": root.root_id,
+                        "kind": root.kind,
+                        "root_name": root.root_name,
+                        "func_name": root.func_name,
+                        "slot_address": norm_hex(root.slot_address),
+                        "value_address": root.value_address.map(norm_hex),
+                        "target_object_id": root.target_object_id,
+                        "status": root.status,
+                        "basis": root.basis,
+                    });
+                    let (off, len, rsha) = details_pack.append_value(&root_val)?;
+                    record_count += 1;
+                    stmt_rref.execute(params![
+                        root.root_id,
+                        "runtime_root",
+                        rt.engine,
+                        root.target_id,
+                        Some(core_input_id.clone()),
+                        off as i64,
+                        len as i64,
+                        rsha,
+                        format!("/roots/{}", root.root_id),
+                    ])?;
+                    inserted_records.insert(root.root_id.clone());
+                    root.root_id.clone()
+                };
+                let root_input =
+                    if !root.input_id.is_empty() && inserted_input_ids.contains(&root.input_id) {
+                        root.input_id.as_str()
+                    } else {
+                        core_input_id.as_str()
+                    };
+                let slot_bytes = root.slot_address.to_be_bytes();
+                let val_bytes = root.value_address.map(|v| v.to_be_bytes());
+                let pc_bytes = root.raw_pc.map(|v| v.to_be_bytes());
+                let argp_bytes = root.argp.map(|v| v.to_be_bytes());
+                let sym_name = root.root_name.as_deref();
+                let sec_name = if root.basis.contains("bss") {
+                    Some(".bss")
+                } else if root.basis.contains("data") {
+                    Some(".data")
+                } else if root.kind.contains("stack") {
+                    Some("[stack]")
+                } else {
+                    None
+                };
+                let obj_ty = root.target_object_id.as_ref().and_then(|oid| {
+                    rt.runtime_objects
+                        .iter()
+                        .find(|o| &o.object_id == oid)
+                        .map(|o| o.type_name.as_str())
+                });
+                let detail_json = serde_json::to_string(root).ok();
+                stmt_root.execute(params![
+                    root.root_id,
+                    rt.engine,
+                    root.target_id,
+                    root_input,
+                    root.kind,
+                    root.goroutine_address,
+                    root.frame_index,
+                    slot_bytes.as_slice(),
+                    val_bytes.as_ref().map(|b| b.as_slice()),
+                    root.func_name,
+                    pc_bytes.as_ref().map(|b| b.as_slice()),
+                    argp_bytes.as_ref().map(|b| b.as_slice()),
+                    root.frame_identity,
+                    root.status,
+                    r_rec_id,
+                    root.kind,
+                    sym_name,
+                    sec_name,
+                    root.target_object_id,
+                    obj_ty,
+                    detail_json,
+                ])?;
+            }
+
+            for link in &rt.runtime_links {
+                let l_rec_id = match link.record_id {
+                    Some(ref rid) if inserted_records.contains(rid) => rid.clone(),
+                    _ => {
+                        let synth_id = format!("rlink:{}", link.link_id);
+                        if !inserted_records.contains(&synth_id) {
+                            let lval = json!({
+                                "link_id": link.link_id,
+                                "source_id": link.source_id,
+                                "dst_id": link.dst_id,
+                                "relationship": link.relationship,
+                                "member_name": link.member_name,
+                                "element_index": link.element_index,
+                                "basis": link.basis,
+                            });
+                            let (off, len, rsha) = details_pack.append_value(&lval)?;
+                            record_count += 1;
+                            stmt_rref.execute(params![
+                                synth_id,
+                                "runtime_link",
+                                rt.engine,
+                                link.target_id,
+                                Some(core_input_id.clone()),
+                                off as i64,
+                                len as i64,
+                                rsha,
+                                format!("/links/{}", link.link_id),
+                            ])?;
+                            inserted_records.insert(synth_id.clone());
+                        }
+                        synth_id
+                    }
+                };
+                stmt_rlink.execute(params![
+                    link.link_id,
+                    rt.engine,
+                    link.source_id,
+                    link.dst_id,
+                    link.relationship,
+                    link.status,
+                    l_rec_id,
+                    link.member_name,
+                    link.element_index,
+                ])?;
+            }
+
             for iss in &rt.runtime_issues {
                 stmt_diag.execute(params![
                     "runtime",
@@ -2230,6 +2425,12 @@ pub fn write_analysis_outputs_with_progress(
         &mut inserted_records,
     )?;
     record_count += crate::credentials::populate_credentials(&tx, p)?;
+    crate::cross_layer::populate_symmetric_aead_decryption(
+        &tx,
+        &node_name,
+        p.kernel_report,
+        p.runtime_results,
+    )?;
     let control_summary = crate::control_socket::persist_control_trace(
         &tx,
         &p.kernel_report.control_trace,
@@ -2293,7 +2494,7 @@ pub fn write_analysis_outputs_with_progress(
         }));
     }
     let manifest_val = json!({
-        "storage_version": 7,
+        "storage_version": 8,
         "packs": packs,
         "record_count": record_count,
     });

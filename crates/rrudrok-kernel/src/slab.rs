@@ -143,7 +143,15 @@ pub fn scan_slab_with_live_skbs(
         .type_size("slab")
         .or_else(|| kernel.isf.type_size("page"))
         .unwrap_or(64);
-    let slab_cache_off = kernel.isf.field_offset("slab", "slab_cache").unwrap_or(8) as usize;
+    let slab_cache_off = kernel
+        .isf
+        .field_offset("slab", "slab_cache")
+        .or_else(|| kernel.isf.field_offset("page", "slab_cache"))
+        .unwrap_or(if kernel.isf.type_size("slab").is_none() {
+            24
+        } else {
+            8
+        }) as usize;
     let slab_oo_off = kernel.isf.nested_offset("kmem_cache", "oo.x");
     let page_compound_head_off = kernel
         .isf

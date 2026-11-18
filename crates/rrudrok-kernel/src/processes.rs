@@ -74,6 +74,8 @@ pub struct KernelSyscallBufferRecord {
     pub requested_bytes: i64,
     pub preview_text: String,
     pub data_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,6 +157,7 @@ pub fn scan_processes(
     let mm_env_start_off = kernel.isf.field_offset("mm_struct", "env_start");
     let mm_env_end_off = kernel.isf.field_offset("mm_struct", "env_end");
     let mm_exe_file_off = kernel.isf.field_offset("mm_struct", "exe_file");
+    let f_path_off = kernel.isf.field_offset("file", "f_path");
     let f_path_dentry_off = kernel.isf.nested_offset("file", "f_path.dentry");
     let f_path_mnt_off = kernel.isf.nested_offset("file", "f_path.mnt");
     let f_inode_off = kernel.isf.field_offset("file", "f_inode");
@@ -196,6 +199,14 @@ pub fn scan_processes(
         }
 
         if pid > 0 && pid == tgid {
+            collect_live_thread_addrs(
+                kernel,
+                cur,
+                signal_off,
+                sig_thread_head_off,
+                thread_group_off,
+                &mut live_task_addrs,
+            );
             let ppid = real_parent_off
                 .and_then(|o| kernel.layer.read_u64(cur + o).ok())
                 .filter(|&p| is_kvaddr(p))
@@ -251,12 +262,13 @@ pub fn scan_processes(
                 if let Some(exe_off) = mm_exe_file_off {
                     if let Ok(exe_file_va) = kernel.layer.read_u64(mm_address + exe_off) {
                         if is_kvaddr(exe_file_va) {
-                            let dentry_va = f_path_dentry_off
-                                .and_then(|o| kernel.layer.read_u64(exe_file_va + o).ok())
-                                .filter(|&v| is_kvaddr(v));
-                            let mnt_va = f_path_mnt_off
-                                .and_then(|o| kernel.layer.read_u64(exe_file_va + o).ok())
-                                .filter(|&v| is_kvaddr(v));
+                            let (dentry_va, mnt_va) = resolve_file_dentry_and_mnt(
+                                kernel,
+                                exe_file_va,
+                                f_path_off,
+                                f_path_dentry_off,
+                                f_path_mnt_off,
+                            );
                             if let Some(dv) = dentry_va {
                                 let p = resolve_dentry_path(kernel, dv, mnt_va);
                                 if !p.is_empty() {
@@ -609,6 +621,78 @@ pub fn read_kernfs_path(kernel: &LinuxKernel, mut kn_va: u64) -> Option<String> 
     Some(format!("/{}", parts.join("/")))
 }
 
+fn resolve_file_dentry_and_mnt(
+    kernel: &LinuxKernel,
+    file_va: u64,
+    f_path_off: Option<u64>,
+    f_path_dentry_off: Option<u64>,
+    f_path_mnt_off: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    let base = crate::file_path::mapped_path_address(kernel, file_va)
+        .map(|(pa, _)| pa)
+        .ok();
+    let (dentry_off, mnt_off) = match (base, f_path_off, f_path_dentry_off, f_path_mnt_off) {
+        (Some(path_va), Some(po), Some(doff), Some(moff)) if doff >= po && moff >= po => {
+            return (
+                kernel
+                    .layer
+                    .read_u64(path_va + (doff - po))
+                    .ok()
+                    .filter(|&v| is_kvaddr(v)),
+                kernel
+                    .layer
+                    .read_u64(path_va + (moff - po))
+                    .ok()
+                    .filter(|&v| is_kvaddr(v)),
+            );
+        }
+        _ => (f_path_dentry_off, f_path_mnt_off),
+    };
+    (
+        dentry_off
+            .and_then(|o| kernel.layer.read_u64(file_va + o).ok())
+            .filter(|&v| is_kvaddr(v)),
+        mnt_off
+            .and_then(|o| kernel.layer.read_u64(file_va + o).ok())
+            .filter(|&v| is_kvaddr(v)),
+    )
+}
+
+fn collect_live_thread_addrs(
+    kernel: &LinuxKernel,
+    leader_va: u64,
+    signal_off: Option<u64>,
+    sig_thread_head_off: Option<u64>,
+    thread_group_off: Option<u64>,
+    live_task_addrs: &mut HashSet<u64>,
+) {
+    let (Some(so), Some(tho), Some(tg_off)) = (signal_off, sig_thread_head_off, thread_group_off)
+    else {
+        return;
+    };
+    let Ok(sig_va) = kernel.layer.read_u64(leader_va + so) else {
+        return;
+    };
+    if !is_kvaddr(sig_va) {
+        return;
+    }
+    let sig_head = sig_va + tho;
+    let mut cur = leader_va;
+    for _ in 0..1024 {
+        let Ok(next_tg) = kernel.layer.read_u64(cur + tg_off) else {
+            break;
+        };
+        if !is_kvaddr(next_tg) || next_tg == sig_head {
+            break;
+        }
+        let next_task = next_tg.wrapping_sub(tg_off);
+        if !is_kvaddr(next_task) || !live_task_addrs.insert(next_task) {
+            break;
+        }
+        cur = next_task;
+    }
+}
+
 pub(crate) fn collect_process_fds(
     kernel: &LinuxKernel,
     process_key: &str,
@@ -640,6 +724,7 @@ pub(crate) fn collect_process_fds(
         Err(_) => return,
     };
 
+    let f_path_off = kernel.isf.field_offset("file", "f_path");
     let f_path_dentry_off = kernel.isf.nested_offset("file", "f_path.dentry");
     let f_path_mnt_off = kernel.isf.nested_offset("file", "f_path.mnt");
     let f_inode_off = kernel.isf.field_offset("file", "f_inode");
@@ -653,12 +738,13 @@ pub(crate) fn collect_process_fds(
         if !is_kvaddr(file_va) {
             continue;
         }
-        let dentry_va = f_path_dentry_off
-            .and_then(|o| kernel.layer.read_u64(file_va + o).ok())
-            .filter(|&v| is_kvaddr(v));
-        let mnt_va = f_path_mnt_off
-            .and_then(|o| kernel.layer.read_u64(file_va + o).ok())
-            .filter(|&v| is_kvaddr(v));
+        let (dentry_va, mnt_va) = resolve_file_dentry_and_mnt(
+            kernel,
+            file_va,
+            f_path_off,
+            f_path_dentry_off,
+            f_path_mnt_off,
+        );
 
         let path = if let Some(d_va) = dentry_va {
             if let Some(cached) = dentry_cache.get(&d_va) {
@@ -1122,6 +1208,7 @@ fn push_syscall_buf(
     }
     let preview: String = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]).into_owned();
     let digest = hex::encode(Sha256::digest(bytes));
+    let raw_hex = Some(hex::encode(&bytes[..bytes.len().min(4096)]));
     out.push(KernelSyscallBufferRecord {
         process_key: process_key.to_string(),
         tid,
@@ -1131,6 +1218,7 @@ fn push_syscall_buf(
         requested_bytes,
         preview_text: preview,
         data_sha256: digest,
+        raw_hex,
     });
 }
 
@@ -1241,7 +1329,7 @@ fn collect_pipe_buffers(
     let page_struct_size = kernel.isf.type_size("page").unwrap_or(64).max(64);
     let mask = (1u64 << 57) - 1;
 
-    let mut seen_pipes = HashSet::new();
+    let mut pipe_cache: HashMap<u64, (Vec<u8>, Vec<u8>)> = HashMap::new();
     for fd_rec in proc_fds {
         if fd_rec.kind != "pipe" {
             continue;
@@ -1253,51 +1341,61 @@ fn collect_pipe_buffers(
         let Ok(pipe_va) = kernel.layer.read_u64(file_va + f_priv_off) else {
             continue;
         };
-        if !is_kvaddr(pipe_va) || !seen_pipes.insert(pipe_va) {
+        if !is_kvaddr(pipe_va) {
             continue;
         }
-        let head = kernel.layer.read_u32(pipe_va + head_off).unwrap_or(0);
-        let tail = kernel.layer.read_u32(pipe_va + tail_off).unwrap_or(0);
-        let ring_size = kernel.layer.read_u32(pipe_va + rsz_off).unwrap_or(0);
-        let bufs_va = kernel.layer.read_u64(pipe_va + bufs_off).unwrap_or(0);
-        if ring_size == 0 || !ring_size.is_power_of_two() || ring_size > 256 || !is_kvaddr(bufs_va)
-        {
-            continue;
-        }
-
-        let mut unread = Vec::new();
-        let mut residual = Vec::new();
-        let used_slots = head.wrapping_sub(tail).min(ring_size);
-
-        for slot in 0..ring_size {
-            let pb_va = bufs_va + (slot as u64) * pbuf_size;
-            let page_va = kernel.layer.read_u64(pb_va + pb_page_off).unwrap_or(0);
-            let off = kernel.layer.read_u32(pb_va + pb_off_off).unwrap_or(0);
-            let len = kernel.layer.read_u32(pb_va + pb_len_off).unwrap_or(0);
-            if !is_kvaddr(page_va) || len == 0 || off.saturating_add(len) > 4096 {
+        let (unread, residual) = if let Some(cached) = pipe_cache.get(&pipe_va) {
+            cached.clone()
+        } else {
+            let head = kernel.layer.read_u32(pipe_va + head_off).unwrap_or(0);
+            let tail = kernel.layer.read_u32(pipe_va + tail_off).unwrap_or(0);
+            let ring_size = kernel.layer.read_u32(pipe_va + rsz_off).unwrap_or(0);
+            let bufs_va = kernel.layer.read_u64(pipe_va + bufs_off).unwrap_or(0);
+            if ring_size == 0
+                || !ring_size.is_power_of_two()
+                || ring_size > 256
+                || !is_kvaddr(bufs_va)
+            {
+                pipe_cache.insert(pipe_va, (Vec::new(), Vec::new()));
                 continue;
             }
-            let Some(delta) = (page_va & mask).checked_sub(kernel.vmemmap_base & mask) else {
-                continue;
-            };
-            if delta % page_struct_size != 0 {
-                continue;
-            }
-            let phys = (delta / page_struct_size) * 4096 + off as u64;
-            let Some(slice) = kernel.case.slice_physical(phys, len as usize) else {
-                continue;
-            };
-            let dist_from_tail = slot.wrapping_sub(tail) & (ring_size - 1);
-            if dist_from_tail < used_slots {
-                if unread.len() < 4096 {
-                    let take = slice.len().min(4096 - unread.len());
-                    unread.extend_from_slice(&slice[..take]);
+
+            let mut unread = Vec::new();
+            let mut residual = Vec::new();
+            let used_slots = head.wrapping_sub(tail).min(ring_size);
+
+            for step in 0..ring_size {
+                let slot = tail.wrapping_add(step) & (ring_size - 1);
+                let pb_va = bufs_va + (slot as u64) * pbuf_size;
+                let page_va = kernel.layer.read_u64(pb_va + pb_page_off).unwrap_or(0);
+                let off = kernel.layer.read_u32(pb_va + pb_off_off).unwrap_or(0);
+                let len = kernel.layer.read_u32(pb_va + pb_len_off).unwrap_or(0);
+                if !is_kvaddr(page_va) || len == 0 || off.saturating_add(len) > 4096 {
+                    continue;
                 }
-            } else if residual.len() < 4096 {
-                let take = slice.len().min(4096 - residual.len());
-                residual.extend_from_slice(&slice[..take]);
+                let Some(delta) = (page_va & mask).checked_sub(kernel.vmemmap_base & mask) else {
+                    continue;
+                };
+                if delta % page_struct_size != 0 {
+                    continue;
+                }
+                let phys = (delta / page_struct_size) * 4096 + off as u64;
+                let Some(slice) = kernel.case.slice_physical(phys, len as usize) else {
+                    continue;
+                };
+                if step < used_slots {
+                    if unread.len() < 4096 {
+                        let take = slice.len().min(4096 - unread.len());
+                        unread.extend_from_slice(&slice[..take]);
+                    }
+                } else if residual.len() < 4096 {
+                    let take = slice.len().min(4096 - residual.len());
+                    residual.extend_from_slice(&slice[..take]);
+                }
             }
-        }
+            pipe_cache.insert(pipe_va, (unread.clone(), residual.clone()));
+            (unread, residual)
+        };
 
         if !unread.is_empty() {
             push_syscall_buf(

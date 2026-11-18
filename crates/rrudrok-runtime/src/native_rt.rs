@@ -1,12 +1,12 @@
 //! Native (C / C++) runtime state, stack unwinding, glibc heap/RTTI recovery, and artifacts.
 
-use crate::code_recon::{discover_eh_less_functions, reconstruct_code, CodeReport};
+use crate::code_recon::{discover_eh_less_functions, CodeReport};
 use crate::heap_glibc::{extract_printable_runs, recover_heap, HeapReport};
 use crate::identify::RuntimeIdentity;
 use crate::{
     make_code_records, make_identity_observation, syscalls_name, CapturedBlobRecord, CodeRepRecord,
-    CodeUnitRecord, EvidenceRecordItem, RuntimeObjectRecord, TargetAnalysisResult,
-    TargetObservationRecord,
+    CodeUnitRecord, EvidenceRecordItem, RuntimeLinkRecord, RuntimeObjectRecord, RuntimeRootRecord,
+    TargetAnalysisResult, TargetObservationRecord,
 };
 use rayon::prelude::*;
 use regex::bytes::Regex as BytesRegex;
@@ -85,7 +85,24 @@ pub fn analyze_native_with_progress(
     stage.finish("complete");
     let stage = progress.start("native", "functions / disassembly / pseudocode");
     // 2. Machine code reconstruction (disassembly, CFG, pseudocode, byte blobs).
-    let code = reconstruct_code(core, &ctx, false, &frame_seed_pcs);
+    let is_cpp = identity.language_hint.contains("cpp")
+        || ctx
+            .symbols_by_addr
+            .values()
+            .any(|s| s.raw_name.starts_with("_Z"));
+    let dialect = if is_cpp {
+        crate::code_recon::RuntimeDialect::NativeCpp
+    } else {
+        crate::code_recon::RuntimeDialect::NativeC
+    };
+    let code = crate::code_recon::reconstruct_code_with_dialect(
+        core,
+        &ctx,
+        dialect,
+        None,
+        &frame_seed_pcs,
+        None,
+    );
     issues.extend(code.issues.clone());
 
     stage.finish("complete");
@@ -335,8 +352,15 @@ fn build_native_result(
 
     // C++ object candidates + types observations
     let mut type_counts: BTreeMap<String, (&CppObjectCandidate, usize)> = BTreeMap::new();
+    let mut cpp_obj_by_addr: HashMap<u64, String> = HashMap::new();
     for (idx, item) in cpp_objects.iter().enumerate() {
         let obj_id = format!("{prefix}:object:cpp:{:x}", item.slot_va);
+        cpp_obj_by_addr
+            .entry(item.slot_va)
+            .or_insert_with(|| obj_id.clone());
+        if let Some(aa) = item.allocation_address {
+            cpp_obj_by_addr.entry(aa).or_insert_with(|| obj_id.clone());
+        }
         let alloc_ref = item
             .allocation_address
             .and_then(|a| heap.find(a))
@@ -392,7 +416,7 @@ fn build_native_result(
             input_id: core_input_id.to_string(),
             address: Some(item.slot_va),
             type_name: item.type_name.clone(),
-            object_kind: "cpp_object_candidate".to_string(),
+            object_kind: "cpp_vtable_instance".to_string(),
             status: "candidate".to_string(),
         });
         let entry = type_counts
@@ -428,6 +452,267 @@ fn build_native_result(
             record_id: rec_id,
             status: "available".to_string(),
         });
+    }
+
+    // Collect named data/TLS globals + glibc FILE* handles -> runtime_objects / runtime_roots / runtime_links
+    let mut runtime_roots: Vec<RuntimeRootRecord> = Vec::new();
+    let mut runtime_links: Vec<RuntimeLinkRecord> = Vec::new();
+    let main_clean = _core
+        .main_image_path()
+        .map(|p| p.strip_suffix(" (deleted)").unwrap_or(p))
+        .unwrap_or("");
+    let mut sorted_obj_syms: Vec<_> = ctx
+        .object_symbols
+        .iter()
+        .filter(|s| {
+            !s.is_tls
+                && s.addr != 0
+                && !s.name.starts_with("__")
+                && !s.name.starts_with("_ZTV")
+                && !s.name.starts_with("_ZTI")
+        })
+        .collect();
+    sorted_obj_syms.sort_by_key(|s| {
+        let clean = s
+            .image_path
+            .strip_suffix(" (deleted)")
+            .unwrap_or(&s.image_path);
+        let is_main = !main_clean.is_empty() && clean == main_clean;
+        (!is_main, s.addr)
+    });
+    for (g_idx, sym) in sorted_obj_syms.into_iter().take(400).enumerate() {
+        let read_sz = (sym.size as usize).clamp(8, 256);
+        let Some(gbytes) = _core.read_virt(sym.addr, read_sz) else {
+            continue;
+        };
+        let ptr_target = (gbytes.len() >= 8)
+            .then(|| u64::from_le_bytes(gbytes[0..8].try_into().unwrap()))
+            .filter(|&w| w >= 0x1_0000 && _core.find_mapping(w).is_some_and(|m| m.is_readable()));
+        if let Some(pt) = ptr_target {
+            if let Some(cpp_obj_id) = cpp_obj_by_addr.get(&pt) {
+                runtime_roots.push(RuntimeRootRecord {
+                    root_id: format!("{prefix}:root:global_cpp:{g_idx}"),
+                    target_id: target.target_id.clone(),
+                    input_id: core_input_id.to_string(),
+                    kind: "global_var".to_string(),
+                    root_name: Some(sym.name.clone()),
+                    goroutine_address: None,
+                    frame_index: None,
+                    slot_address: sym.addr,
+                    value_address: Some(pt),
+                    func_name: None,
+                    raw_pc: None,
+                    argp: None,
+                    frame_identity: None,
+                    status: "confirmed".to_string(),
+                    target_object_id: Some(cpp_obj_id.clone()),
+                    basis: "main_rw_global_pointer".to_string(),
+                });
+            }
+        }
+        let stdio_fd = ptr_target.and_then(|pt| {
+            let fbytes = _core.read_virt(pt, 128)?;
+            let flags = u32::from_le_bytes(fbytes[0..4].try_into().ok()?);
+            let fileno = i32::from_le_bytes(fbytes[112..116].try_into().ok()?);
+            ((flags & 0xffff_0000) == 0xfbad_0000 && (0..1024).contains(&fileno))
+                .then_some((pt, fileno))
+        });
+        let dwarf_ty = ctx
+            .dwarf_index
+            .as_ref()
+            .and_then(|di| di.globals.iter().find(|dg| dg.name == sym.name))
+            .and_then(|dg| (!dg.type_name.is_empty()).then(|| dg.type_name.clone()));
+        let obj_id = format!("{prefix}:object:global:{g_idx}:{:x}", sym.addr);
+        let root_id = format!("{prefix}:root:global:{g_idx}");
+        let (kind_label, payload_val) = if let Some((fp_va, fd)) = stdio_fd {
+            (
+                "native_stdio_file",
+                serde_json::json!({
+                    "name": sym.name,
+                    "slot_va": format!("{:#x}", sym.addr),
+                    "file_ptr": format!("{fp_va:#x}"),
+                    "Sysfd": fd,
+                    "type_name": dwarf_ty.clone().unwrap_or_else(|| "FILE*".to_string()),
+                    "holder": format!("global:{}", sym.name),
+                    "basis": "elf_symtab_object+_IO_FILE",
+                }),
+            )
+        } else {
+            let str_preview = ptr_target
+                .and_then(|pt| read_ascii_at(_core, pt, 256))
+                .or_else(|| read_ascii_at(_core, sym.addr, read_sz));
+            (
+                "native_global",
+                serde_json::json!({
+                    "name": sym.name,
+                    "slot_va": format!("{:#x}", sym.addr),
+                    "size": sym.size,
+                    "target_va": ptr_target.map(|p| format!("{p:#x}")),
+                    "type_name": dwarf_ty.clone().unwrap_or_else(|| format!("global[{}]", sym.size)),
+                    "holder": format!("global:{}", sym.name),
+                    "value": str_preview.map(serde_json::Value::String).unwrap_or_else(|| serde_json::json!(format!("0x{}", hex::encode(&gbytes[..gbytes.len().min(64)])))),
+                    "basis": "elf_symtab_object",
+                }),
+            )
+        };
+        records.push(EvidenceRecordItem {
+            record_id: obj_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            kind: "runtime_object".to_string(),
+            detail_file: Some("runtime-state.json".to_string()),
+            json_pointer: Some(format!("/globals/{g_idx}")),
+            payload: payload_val,
+        });
+        runtime_objects.push(RuntimeObjectRecord {
+            object_id: obj_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            address: Some(sym.addr),
+            type_name: dwarf_ty.unwrap_or_else(|| sym.name.clone()),
+            object_kind: kind_label.to_string(),
+            status: "observed".to_string(),
+        });
+        runtime_roots.push(RuntimeRootRecord {
+            root_id: root_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            kind: "global_var".to_string(),
+            root_name: Some(sym.name.clone()),
+            goroutine_address: None,
+            frame_index: None,
+            slot_address: sym.addr,
+            value_address: ptr_target,
+            func_name: None,
+            raw_pc: None,
+            argp: None,
+            frame_identity: None,
+            status: "confirmed".to_string(),
+            target_object_id: Some(obj_id.clone()),
+            basis: "elf_symtab_stt_object".to_string(),
+        });
+        if let Some(pt) = ptr_target {
+            runtime_links.push(RuntimeLinkRecord {
+                link_id: format!("{prefix}:link:global:{g_idx}"),
+                target_id: target.target_id.clone(),
+                input_id: core_input_id.to_string(),
+                source_id: root_id,
+                dst_id: obj_id,
+                relationship: "points_to".to_string(),
+                member_name: Some(sym.name.clone()),
+                element_index: None,
+                status: "observed".to_string(),
+                record_id: Some(format!("{pt:#x}")),
+                basis: "elf_symtab_pointer".to_string(),
+            });
+        }
+    }
+
+    // Unnamed RIP-relative RW globals inside the main binary (.data/.bss)
+    for (rw_idx, (va, span_len)) in crate::code_recon::discover_main_rw_global_refs(_core, ctx)
+        .into_iter()
+        .enumerate()
+    {
+        let Some(gbytes) = _core.read_virt(va, span_len) else {
+            continue;
+        };
+        let ptr_target = (gbytes.len() >= 8)
+            .then(|| u64::from_le_bytes(gbytes[0..8].try_into().unwrap()))
+            .filter(|&w| w >= 0x1_0000 && _core.find_mapping(w).is_some_and(|m| m.is_readable()));
+        let name = format!("rw_global@{va:#x}");
+        if let Some(pt) = ptr_target {
+            if let Some(cpp_obj_id) = cpp_obj_by_addr.get(&pt) {
+                runtime_roots.push(RuntimeRootRecord {
+                    root_id: format!("{prefix}:root:rw_cpp:{rw_idx}"),
+                    target_id: target.target_id.clone(),
+                    input_id: core_input_id.to_string(),
+                    kind: "global_var".to_string(),
+                    root_name: Some(name.clone()),
+                    goroutine_address: None,
+                    frame_index: None,
+                    slot_address: va,
+                    value_address: Some(pt),
+                    func_name: None,
+                    raw_pc: None,
+                    argp: None,
+                    frame_identity: None,
+                    status: "confirmed".to_string(),
+                    target_object_id: Some(cpp_obj_id.clone()),
+                    basis: "main_rw_global_pointer".to_string(),
+                });
+            }
+        }
+        let str_preview = ptr_target
+            .and_then(|pt| read_ascii_at(_core, pt, 256))
+            .or_else(|| read_ascii_at(_core, va, span_len));
+        let raw_hex = format!("0x{}", hex::encode(&gbytes[..gbytes.len().min(64)]));
+        let val_json = str_preview
+            .map(serde_json::Value::String)
+            .unwrap_or_else(|| serde_json::json!(raw_hex));
+        let obj_id = format!("{prefix}:object:rw_global:{rw_idx}:{va:x}");
+        let root_id = format!("{prefix}:root:rw_global:{rw_idx}");
+        let payload = serde_json::json!({
+            "name": name,
+            "slot_va": format!("{va:#x}"),
+            "size": span_len,
+            "target_va": ptr_target.map(|p| format!("{p:#x}")),
+            "type_name": "main_rw_global",
+            "holder": format!("global:{name}"),
+            "value": val_json,
+            "raw_hex": raw_hex,
+            "basis": "main_rip_rel_rw_global",
+        });
+        records.push(EvidenceRecordItem {
+            record_id: obj_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            kind: "runtime_object".to_string(),
+            detail_file: Some("runtime-state.json".to_string()),
+            json_pointer: Some(format!("/rw_globals/{rw_idx}")),
+            payload,
+        });
+        runtime_objects.push(RuntimeObjectRecord {
+            object_id: obj_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            address: Some(va),
+            type_name: "main_rw_global".to_string(),
+            object_kind: "native_global".to_string(),
+            status: "observed".to_string(),
+        });
+        runtime_roots.push(RuntimeRootRecord {
+            root_id: root_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            kind: "global_var".to_string(),
+            root_name: Some(name.clone()),
+            goroutine_address: None,
+            frame_index: None,
+            slot_address: va,
+            value_address: ptr_target,
+            func_name: None,
+            raw_pc: None,
+            argp: None,
+            frame_identity: None,
+            status: "confirmed".to_string(),
+            target_object_id: Some(obj_id.clone()),
+            basis: "main_rip_rel_rw_global".to_string(),
+        });
+        if let Some(pt) = ptr_target {
+            runtime_links.push(RuntimeLinkRecord {
+                link_id: format!("{prefix}:link:rw_global:{rw_idx}"),
+                target_id: target.target_id.clone(),
+                input_id: core_input_id.to_string(),
+                source_id: root_id,
+                dst_id: obj_id,
+                relationship: "points_to".to_string(),
+                member_name: Some(name),
+                element_index: None,
+                status: "observed".to_string(),
+                record_id: Some(format!("{pt:#x}")),
+                basis: "main_rip_rel_rw_global_pointer".to_string(),
+            });
+        }
     }
 
     // Native stack initial argv vector + artifacts & relations
@@ -488,7 +773,7 @@ fn build_native_result(
         .iter()
         .filter_map(|t| t.get("frames").and_then(|v| v.as_array()).map(|a| a.len()))
         .sum();
-    let obj_count = cpp_objects.len() + emitted_heap;
+    let obj_count = runtime_objects.len();
     let obj_status = if heap.foreign_heap && obj_count == 0 {
         "unsupported"
     } else {
@@ -535,6 +820,8 @@ fn build_native_result(
             &unique_issues,
         ),
         core_scan: None,
+        runtime_roots,
+        runtime_links,
     }
 }
 
@@ -650,7 +937,7 @@ pub fn unwind_thread_full(
 
     let _ = (DWARF_RA, DWARF_RSP);
     let syscall_args = if syscall.is_some() {
-        vec![pr.rdi, pr.rsi, pr.rdx]
+        vec![pr.rdi, pr.rsi, pr.rdx, pr.r10, pr.r8, pr.r9]
     } else {
         Vec::new()
     };
@@ -675,6 +962,7 @@ fn scan_stack_return(core: &ElfCore, ctx: &ElfAnalysisContext, sp: u64) -> Optio
     let data = core
         .read_virt(sp, 4096)
         .or_else(|| core.read_virt(sp, 512))?;
+    let mut fallback: Option<(u64, u64)> = None;
     for chunk in data.chunks_exact(8).enumerate() {
         let slot = sp + (chunk.0 as u64) * 8;
         let word = u64::from_le_bytes(chunk.1.try_into().unwrap());
@@ -687,11 +975,12 @@ fn scan_stack_return(core: &ElfCore, ctx: &ElfAnalysisContext, sp: u64) -> Optio
         if !m.is_executable() {
             continue;
         }
-        if ctx
+        let has_eh = ctx
             .find_eh_table(word - 1)
             .and_then(|t| t.lookup(core, word - 1))
-            .is_none()
-        {
+            .is_some();
+        let has_fn = ctx.resolve_address(word - 1).is_some();
+        if !has_eh && !has_fn {
             continue;
         }
         if let Some(before) = core.read_virt(word.saturating_sub(7), 7) {
@@ -701,11 +990,15 @@ fn scan_stack_return(core: &ElfCore, ctx: &ElfAnalysisContext, sp: u64) -> Optio
                 || (before[1] == 0xFF && (before[2] & 0x38) == 0x10)
                 || (before[0] == 0xFF && (before[1] & 0x38) == 0x10);
             if is_call {
-                return Some((slot, word));
+                if has_eh {
+                    return Some((slot, word));
+                } else if fallback.is_none() {
+                    fallback = Some((slot, word));
+                }
             }
         }
     }
-    None
+    fallback
 }
 
 // ---- C++ Itanium RTTI & Vptr Object Discovery ----

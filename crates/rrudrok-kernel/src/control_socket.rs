@@ -434,9 +434,14 @@ pub fn scan_control_queues(
                         if nonlin > 0 {
                             let mut position = linear;
                             let shared = base.checked_add(end);
+                            let frag_type = if isf.type_size("skb_frag_t").is_some() {
+                                "skb_frag_t"
+                            } else {
+                                "bio_vec"
+                            };
                             let layout = (
                                 isf.field_offset("skb_shared_info", "frags"),
-                                isf.type_size("skb_frag_t"),
+                                isf.type_size(frag_type),
                                 isf.type_size("page"),
                                 page_bases,
                             );
@@ -460,11 +465,17 @@ pub fn scan_control_queues(
                                                 .and_then(|delta| a.checked_add(delta))
                                         });
                                         let frag = fa.and_then(|fa| {
-                                            Some((
-                                                m.field(fa, "skb_frag_t", "bv_page", 8)?,
-                                                m.field(fa, "skb_frag_t", "bv_offset", 4)?,
-                                                m.field(fa, "skb_frag_t", "bv_len", 4)?,
-                                            ))
+                                            let p = m
+                                                .field(fa, frag_type, "bv_page", 8)
+                                                .or_else(|| m.field(fa, frag_type, "page", 8))?;
+                                            let o =
+                                                m.field(fa, frag_type, "bv_offset", 4).or_else(
+                                                    || m.field(fa, frag_type, "page_offset", 4),
+                                                )?;
+                                            let l = m
+                                                .field(fa, frag_type, "bv_len", 4)
+                                                .or_else(|| m.field(fa, frag_type, "size", 4))?;
+                                            Some((p, o, l))
                                         });
                                         let Some((page, offset, n)) = frag else {
                                             e.reasons.push("capture_gap".into());
@@ -547,6 +558,7 @@ pub fn scan_control_queue_evidence(
     let bases = kernel
         .symbol_va("vmemmap_base")
         .and_then(|a| kernel.layer.read_u64(a).ok())
+        .or_else(|| (kernel.vmemmap_base != 0).then_some(kernel.vmemmap_base))
         .map(|v| (kernel.direct_base, v));
     scan_control_queues(&kernel.isf, connections, options, bases, |a, n| {
         kernel.layer.read(a, n).ok()

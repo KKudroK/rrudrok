@@ -101,6 +101,8 @@ pub struct SocketQueuePayloadRecord {
     /// Preserved raw queue bytes (up to 64 KiB) for cross-layer cryptographic inspection; omitted from JSON summary.
     #[serde(skip)]
     pub raw_bytes: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -294,11 +296,12 @@ pub fn scan_network(kernel: &LinuxKernel, fds: &[KernelFdRecord]) -> Result<Netw
             .and_then(|o| kernel.layer.read_u16(sk_va + o).ok())
             .unwrap_or(6);
         let inet_proto = match proto_num {
-            17 => "UDP",
-            262 => "TCP",
-            _ => "TCP",
-        }
-        .to_string();
+            0 | 6 | 262 => "TCP".to_string(),
+            17 => "UDP".to_string(),
+            1 => "ICMP".to_string(),
+            58 => "ICMPv6".to_string(),
+            other => format!("IP#{other}"),
+        };
 
         let (src_ip, src_port, dst_ip, dst_port, protocol) = if family_num == 2 {
             let sport = kernel.layer.read_u16(sk_va + skc_num_off).unwrap_or(0) as i64;
@@ -490,6 +493,14 @@ pub fn scan_network(kernel: &LinuxKernel, fds: &[KernelFdRecord]) -> Result<Netw
                 .and_then(|o| kernel.layer.read_u32(sk_va + o).ok())
                 .unwrap_or(0) as i64;
 
+            let seq_delta = |hi: i64, lo: i64| -> i64 {
+                let d = (hi as u32).wrapping_sub(lo as u32);
+                if d < (1u32 << 31) {
+                    d as i64
+                } else {
+                    0
+                }
+            };
             socket_states.push(KernelSocketStateRecord {
                 sock_address: sock_addr_str,
                 file_address: file_addr.clone(),
@@ -500,9 +511,9 @@ pub fn scan_network(kernel: &LinuxKernel, fds: &[KernelFdRecord]) -> Result<Netw
                 src_port,
                 dst_ip,
                 dst_port,
-                receive_unread_bytes: (rcv_nxt - copied_seq).max(0),
-                send_not_sent_bytes: (write_seq - snd_nxt).max(0),
-                send_unacknowledged_bytes: (snd_nxt - snd_una).max(0),
+                receive_unread_bytes: seq_delta(rcv_nxt, copied_seq),
+                send_not_sent_bytes: seq_delta(write_seq, snd_nxt),
+                send_unacknowledged_bytes: seq_delta(snd_nxt, snd_una),
                 copied_seq,
                 rcv_nxt,
                 write_seq,
@@ -1357,6 +1368,7 @@ fn push_skb_payload_record(
         cri_service_hint,
         cri_messages,
         raw_bytes: payload[..payload.len().min(65_536)].to_vec(),
+        payload_hex: Some(hex::encode(&payload[..payload.len().min(4096)])),
     });
 }
 

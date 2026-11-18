@@ -2,7 +2,10 @@
 //! structs, slices, strings, and interfaces from `eface`/`iface`/`hchan` stack, global, and heap roots).
 
 use crate::go_rt::GoGoroutineStackInfo;
+use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 use rrudrok_core::elf_core::ElfCore;
+use rrudrok_core::elf_image::ElfAnalysisContext;
+use rrudrok_core::tls_crypto::scan_aes_key_schedules;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -66,10 +69,41 @@ pub struct GoDecodedObject {
     pub elem_count: Option<usize>,
 }
 
+#[derive(Debug, Clone)]
+pub struct GoRecoveredRoot {
+    pub kind: String,
+    pub root_name: Option<String>,
+    pub goroutine_address: Option<String>,
+    pub frame_index: Option<i64>,
+    pub slot_address: u64,
+    pub value_address: Option<u64>,
+    pub func_name: Option<String>,
+    pub raw_pc: Option<u64>,
+    pub argp: Option<u64>,
+    pub frame_identity: Option<String>,
+    pub status: String,
+    pub basis: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct GoRecoveredLink {
+    pub source_id: String,
+    pub source_object_addr: Option<u64>,
+    pub dst_id: String,
+    pub dst_object_addr: Option<u64>,
+    pub relationship: String,
+    pub member_name: Option<String>,
+    pub element_index: Option<i64>,
+    pub status: String,
+    pub basis: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GoObjectRecovery {
     pub types: Vec<GoTypeSummary>,
     pub objects: Vec<GoDecodedObject>,
+    pub roots: Vec<GoRecoveredRoot>,
+    pub links: Vec<GoRecoveredLink>,
     pub total_catalog_types: usize,
     pub http_requests: Vec<Value>,
     pub http_clients: Vec<Value>,
@@ -490,6 +524,31 @@ fn parse_abi_type(
         _ => {}
     }
 
+    if (tflag & TFLAG_UNCOMMON) != 0
+        && !name.contains('.')
+        && !name.starts_with('*')
+        && !name.starts_with('[')
+        && !matches!(
+            kind,
+            KIND_PTR | KIND_SLICE | KIND_ARRAY | KIND_MAP | KIND_CHAN | KIND_FUNC
+        )
+    {
+        let base_sz: u64 = match kind {
+            KIND_STRUCT | KIND_INTERFACE => 80,
+            _ => 48,
+        };
+        if let Some(pkg_off) = read_i32(core, addr + base_sz) {
+            if pkg_off > 0 {
+                if let Some(pkg) = read_abi_name(core, types_base.saturating_add(pkg_off as u64)) {
+                    let short = pkg.rsplit('/').next().unwrap_or(&pkg);
+                    if !short.is_empty() && !name.starts_with(&format!("{short}.")) {
+                        name = format!("{short}.{name}");
+                    }
+                }
+            }
+        }
+    }
+
     Some((
         AbiTypeInfo {
             addr,
@@ -549,6 +608,42 @@ pub(crate) fn build_type_catalog_pub(
     is_go127: bool,
 ) -> Option<TypeCatalog> {
     build_type_catalog(core, mod_va, is_go127)
+}
+
+pub(crate) fn build_go_code_context(
+    cat: Option<&TypeCatalog>,
+    ctx: &ElfAnalysisContext,
+) -> crate::code_recon::GoCodeContext {
+    let mut gctx = crate::code_recon::GoCodeContext::default();
+    for sym in &ctx.object_symbols {
+        if sym.addr != 0 && !sym.name.is_empty() {
+            gctx.globals_by_addr
+                .entry(sym.addr)
+                .or_insert_with(|| sym.name.clone());
+        }
+    }
+    if let Some(c) = cat {
+        for (&tva, ty) in &c.types {
+            gctx.types_by_addr
+                .insert(tva, (ty.name.clone(), kind_name(ty.kind).to_string()));
+            if ty.kind == KIND_STRUCT && !ty.fields.is_empty() {
+                let fields: Vec<(u64, String, String)> = ty
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        let fty = c
+                            .types
+                            .get(&f.typ)
+                            .map(|t| t.name.clone())
+                            .unwrap_or_else(|| "any".to_string());
+                        (f.offset, f.name.clone(), fty)
+                    })
+                    .collect();
+                gctx.struct_fields.insert(ty.name.clone(), fields);
+            }
+        }
+    }
+    gctx
 }
 
 pub(crate) fn verify_runtime_private_abi(cat: &TypeCatalog) -> Option<String> {
@@ -700,6 +795,17 @@ fn build_type_catalog(core: &ElfCore, mod_va: u64, is_go127: bool) -> Option<Typ
         }
     }
 
+    // 2b. BFS drain of initial typelinks/itablinks BEFORE deciding whether linear walk is needed.
+    drain_type_queue(
+        core,
+        types_base,
+        types_hi,
+        is_go127,
+        &mut queue,
+        &mut seen_q,
+        &mut catalog,
+    );
+
     // 3. Go 1.27+ contiguous descriptor walk over [types + 8 .. types + typedesclen) + static itabs.
     if is_go127 || catalog.types.is_empty() {
         let walk_end = types_base.saturating_add(catalog.secs.typedesclen.min(64 << 20));
@@ -804,6 +910,28 @@ fn build_type_catalog(core: &ElfCore, mod_va: u64, is_go127: bool) -> Option<Typ
     }
 
     // 5. BFS transitive closure across struct fields, map keys/elems, slices, pointers, chans.
+    drain_type_queue(
+        core,
+        types_base,
+        types_hi,
+        is_go127,
+        &mut queue,
+        &mut seen_q,
+        &mut catalog,
+    );
+
+    Some(catalog)
+}
+
+fn drain_type_queue(
+    core: &ElfCore,
+    types_base: u64,
+    types_hi: u64,
+    is_go127: bool,
+    queue: &mut VecDeque<u64>,
+    seen_q: &mut HashSet<u64>,
+    catalog: &mut TypeCatalog,
+) {
     while let Some(ty_va) = queue.pop_front() {
         if catalog.types.len() >= 300_000 {
             break;
@@ -814,12 +942,10 @@ fn build_type_catalog(core: &ElfCore, mod_va: u64, is_go127: bool) -> Option<Typ
         if let Some((info, deps)) = parse_abi_type(core, types_base, ty_va, is_go127) {
             catalog.types.insert(ty_va, info);
             for d in deps {
-                enqueue_type_va(d, types_base, types_hi, &mut seen_q, &mut queue);
+                enqueue_type_va(d, types_base, types_hi, seen_q, queue);
             }
         }
     }
-
-    Some(catalog)
 }
 
 fn read_go_string(core: &ElfCore, addr: u64) -> Option<String> {
@@ -958,6 +1084,8 @@ fn decode_go_value(
                             return json!(s);
                         }
                     }
+                    visited.path.remove(&(type_va, addr));
+                    return json!(format!("0x{}", hex::encode(&raw)));
                 }
             }
             let esz = elem_ty.size.max(1);
@@ -979,9 +1107,21 @@ fn decode_go_value(
             json!(items)
         }
         KIND_ARRAY => {
+            if let Some(elem_ty) = cat.types.get(&ty.elem) {
+                if elem_ty.kind == KIND_UINT8
+                    && elem_ty.size == 1
+                    && ty.array_len > 0
+                    && ty.array_len <= 4096
+                {
+                    if let Some(raw) = core.read_virt(addr, ty.array_len as usize) {
+                        visited.path.remove(&(type_va, addr));
+                        return json!(format!("0x{}", hex::encode(&raw)));
+                    }
+                }
+            }
             let esz = cat.types.get(&ty.elem).map(|t| t.size).unwrap_or(8).max(1);
             let mut items = Vec::new();
-            for idx in 0..ty.array_len.min(16) {
+            for idx in 0..ty.array_len.min(64) {
                 items.push(decode_go_value(
                     core,
                     cat,
@@ -1275,10 +1415,46 @@ fn build_semantic_summary(type_name: &str, kind: &str, val: &Value) -> Option<St
                         ));
                     }
                 }
-                if type_name.ends_with("os.file") || type_name.ends_with("os.File") {
+                if type_name.ends_with("os.File") {
+                    let file_obj = obj
+                        .get("file")
+                        .and_then(|v| v.as_object())
+                        .or_else(|| obj.get("File").and_then(|v| v.as_object()));
+                    if let Some(fobj) = file_obj {
+                        let name = fobj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let sysfd = fobj
+                            .get("pfd")
+                            .and_then(|p| p.get("Sysfd"))
+                            .and_then(|v| v.as_i64());
+                        if sysfd.is_some() || !name.is_empty() {
+                            return Some(format!(
+                                "os.File{}{}",
+                                sysfd.map(|fd| format!(" Sysfd={fd}")).unwrap_or_default(),
+                                if name.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" name=\"{name}\"")
+                                }
+                            ));
+                        }
+                    }
+                }
+                if type_name.ends_with("os.file") {
                     let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                    if !name.is_empty() {
-                        return Some(format!("name=\"{name}\""));
+                    let sysfd = obj
+                        .get("pfd")
+                        .and_then(|p| p.get("Sysfd"))
+                        .and_then(|v| v.as_i64());
+                    if sysfd.is_some() || !name.is_empty() {
+                        return Some(format!(
+                            "os.file{}{}",
+                            sysfd.map(|fd| format!(" Sysfd={fd}")).unwrap_or_default(),
+                            if name.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" name=\"{name}\"")
+                            }
+                        ));
                     }
                 }
                 if type_name.ends_with("tls.Conn") {
@@ -1585,6 +1761,8 @@ struct MspanSlotSeed {
 struct MspanDiscovery {
     span_ranges: Vec<(u64, u64)>,
     seeds: Vec<MspanSlotSeed>,
+    small_slots: Vec<(u64, u64, u64)>, // (span_va, slot_addr, elemsize)
+    noscan_aes_slots: Vec<(u64, u64, u64)>, // (span_va, slot_addr, elemsize)
     malloc_header_addrs: HashSet<u64>,
     live_index: LiveHeapIndex,
 }
@@ -1651,6 +1829,8 @@ fn discover_mspan_typed_slots(core: &ElfCore, cat: &TypeCatalog) -> MspanDiscove
     let mut discovery = MspanDiscovery {
         span_ranges: Vec::new(),
         seeds: Vec::new(),
+        small_slots: Vec::new(),
+        noscan_aes_slots: Vec::new(),
         malloc_header_addrs: HashSet::new(),
         live_index: LiveHeapIndex::empty(),
     };
@@ -1747,10 +1927,41 @@ fn discover_mspan_typed_slots(core: &ElfCore, cat: &TypeCatalog) -> MspanDiscove
                             large_type: ms.large_type,
                         });
 
-                        if (ms.spanclass & 1) != 0 || ms.elemsize <= 8 {
+                        let cls = ms.spanclass >> 1;
+                        let noscan = (ms.spanclass & 1) != 0;
+                        if noscan {
+                            if ms.elemsize >= 240
+                                && ms.elemsize <= 768
+                                && discovery.noscan_aes_slots.len() < 20_000
+                            {
+                                for slot_idx in 0..ms.nelems as usize {
+                                    let bit_set = alloc_bitmap
+                                        .as_ref()
+                                        .and_then(|bm| {
+                                            bm.get(slot_idx / 8)
+                                                .map(|b| (b & (1 << (slot_idx % 8))) != 0)
+                                        })
+                                        .unwrap_or(false);
+                                    if slot_idx >= ms.freeindex as usize && !bit_set {
+                                        continue;
+                                    }
+                                    let slot_addr =
+                                        ms.start.saturating_add((slot_idx as u64) * ms.elemsize);
+                                    discovery.noscan_aes_slots.push((
+                                        ms.span_va,
+                                        slot_addr,
+                                        ms.elemsize,
+                                    ));
+                                    if discovery.noscan_aes_slots.len() >= 20_000 {
+                                        break;
+                                    }
+                                }
+                            }
                             continue;
                         }
-                        let cls = ms.spanclass >> 1;
+                        if ms.elemsize <= 8 {
+                            continue;
+                        }
 
                         for slot_idx in 0..ms.nelems as usize {
                             let bit_set = alloc_bitmap
@@ -1765,18 +1976,39 @@ fn discover_mspan_typed_slots(core: &ElfCore, cat: &TypeCatalog) -> MspanDiscove
                             }
                             let slot_addr =
                                 ms.start.saturating_add((slot_idx as u64) * ms.elemsize);
-                            let (type_va, payload_addr, payload_cap, is_malloc_hdr) = if cls != 0 {
-                                let Some(tv) = core.read_u64(slot_addr) else {
-                                    continue;
-                                };
-                                (tv, slot_addr + 8, ms.elemsize - 8, true)
-                            } else {
+                            let (type_va, payload_addr, payload_cap, is_malloc_hdr) = if cls == 0 {
                                 (
                                     ms.large_type,
                                     slot_addr,
                                     ms.limit.saturating_sub(slot_addr),
                                     false,
                                 )
+                            } else if ms.elemsize > 512 {
+                                let Some(tv) = core.read_u64(slot_addr) else {
+                                    continue;
+                                };
+                                (tv, slot_addr + 8, ms.elemsize - 8, true)
+                            } else {
+                                // Go 1.22-1.27 small spans (<=512B) use heapBitsInSpan (NO mallocHeader).
+                                // Only match inline *abi.Type if word 0 genuinely points to a sized type <= elemsize - 8.
+                                let w0 = core.read_u64(slot_addr).unwrap_or(0);
+                                let synthetic_hdr = w0 >= types_base
+                                    && w0 < types_hi
+                                    && cat.types.get(&w0).is_some_and(|ty| {
+                                        ty.size > 0 && ty.size <= ms.elemsize - 8
+                                    });
+                                if synthetic_hdr {
+                                    (w0, slot_addr + 8, ms.elemsize - 8, true)
+                                } else {
+                                    if discovery.small_slots.len() < 100_000 {
+                                        discovery.small_slots.push((
+                                            ms.span_va,
+                                            slot_addr,
+                                            ms.elemsize,
+                                        ));
+                                    }
+                                    continue;
+                                }
                             };
 
                             if type_va < types_base || type_va >= types_hi {
@@ -1924,16 +2156,503 @@ fn push_chan_object(
     });
 }
 
+const GO_SMALL_SIZE_CLASSES: &[u64] = &[
+    8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 288, 320, 352,
+    384, 416, 448, 480, 512,
+];
+
+fn go_size_class(sz: u64) -> u64 {
+    if sz == 0 {
+        return 0;
+    }
+    for &c in GO_SMALL_SIZE_CLASSES {
+        if sz <= c {
+            return c;
+        }
+    }
+    sz.div_ceil(16) * 16
+}
+
+fn is_interesting_child_promotion_type(name: &str) -> bool {
+    name.ends_with("os.File")
+        || name.ends_with("os.file")
+        || name == "internal/poll.FD"
+        || name.ends_with("net.TCPConn")
+        || name.ends_with("net.UnixConn")
+        || name.ends_with("net.UDPConn")
+        || name.ends_with("net.netFD")
+        || name.ends_with("tls.Conn")
+        || name.ends_with("tls.halfConn")
+        || name.contains("aes.")
+        || name.contains("cipher.")
+        || name.contains("hmac.")
+}
+
+struct StaticGoTypeInfo {
+    global_ptr_types: HashMap<u64, u64>,
+    known_alloc_types: HashSet<u64>,
+    global_names: HashMap<u64, String>,
+    dwarf_global_types: HashMap<u64, String>,
+}
+
+fn infer_go_static_types(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    ctx: &ElfAnalysisContext,
+    types_base: u64,
+    types_hi: u64,
+) -> StaticGoTypeInfo {
+    let mut info = StaticGoTypeInfo {
+        global_ptr_types: HashMap::new(),
+        known_alloc_types: HashSet::new(),
+        global_names: HashMap::new(),
+        dwarf_global_types: HashMap::new(),
+    };
+
+    for sym in &ctx.object_symbols {
+        if sym.addr != 0 && !sym.name.is_empty() {
+            info.global_names
+                .entry(sym.addr)
+                .or_insert_with(|| sym.name.clone());
+        }
+    }
+    let name_to_sym_addr: HashMap<&str, u64> = ctx
+        .object_symbols
+        .iter()
+        .filter(|s| s.addr != 0)
+        .map(|s| (s.name.as_str(), s.addr))
+        .collect();
+
+    let writable_spans = [
+        (cat.secs.data_start, cat.secs.data_end),
+        (cat.secs.bss_start, cat.secs.bss_end),
+        (cat.secs.noptrdata_start, cat.secs.noptrdata_end),
+        (cat.secs.noptrbss_start, cat.secs.noptrbss_end),
+    ];
+    let in_mod_writable = |addr: u64| -> bool {
+        writable_spans
+            .iter()
+            .any(|&(s, e)| s != 0 && e > s && addr >= s && addr < e)
+    };
+    let in_ptr_writable = |addr: u64| -> bool {
+        (cat.secs.data_start != 0 && addr >= cat.secs.data_start && addr < cat.secs.data_end)
+            || (cat.secs.bss_start != 0 && addr >= cat.secs.bss_start && addr < cat.secs.bss_end)
+    };
+
+    for dg in ctx
+        .dwarf_index
+        .as_ref()
+        .into_iter()
+        .flat_map(|di| di.globals.iter())
+    {
+        if dg.name.is_empty() {
+            continue;
+        }
+        let va = if dg.addr != 0 && in_mod_writable(dg.addr) {
+            dg.addr
+        } else if let Some(&sa) = name_to_sym_addr.get(dg.name.as_str()) {
+            sa
+        } else {
+            continue;
+        };
+        info.global_names
+            .entry(va)
+            .or_insert_with(|| dg.name.clone());
+        if !dg.type_name.is_empty() {
+            let tname = &dg.type_name;
+            info.dwarf_global_types.insert(va, tname.clone());
+        }
+    }
+
+    let mut alloc_fns: HashSet<u64> = HashSet::new();
+    let mut wb_fns: HashSet<u64> = HashSet::new();
+    for (start, _end, name, _) in &ctx.functions {
+        if name == "runtime.newobject"
+            || name == "runtime.makeslice"
+            || name == "runtime.makemap"
+            || name == "runtime.makemap_small"
+            || name == "runtime.makechan"
+        {
+            alloc_fns.insert(*start);
+        } else if name.starts_with("runtime.gcWriteBarrier") {
+            wb_fns.insert(*start);
+        }
+    }
+    if alloc_fns.is_empty() {
+        return info;
+    }
+
+    #[derive(Clone, Copy)]
+    enum RegTag {
+        None,
+        TypePtr(u64),
+        AllocObj(u64),
+        GlobalSlot(u64),
+    }
+
+    fn reg_idx(r: Register) -> Option<usize> {
+        match r {
+            Register::RAX | Register::EAX => Some(0),
+            Register::RCX | Register::ECX => Some(1),
+            Register::RDX | Register::EDX => Some(2),
+            Register::RBX | Register::EBX => Some(3),
+            Register::RBP => Some(5),
+            Register::RSI | Register::ESI => Some(6),
+            Register::RDI | Register::EDI => Some(7),
+            Register::R8 | Register::R8D => Some(8),
+            Register::R9 | Register::R9D => Some(9),
+            Register::R10 | Register::R10D => Some(10),
+            Register::R11 | Register::R11D => Some(11),
+            Register::R12 | Register::R12D => Some(12),
+            Register::R13 | Register::R13D => Some(13),
+            Register::R15 | Register::R15D => Some(15),
+            _ => None,
+        }
+    }
+
+    let mut candidate_funcs: Vec<(bool, u64, u64)> = ctx
+        .functions
+        .iter()
+        .filter(|(s, e, name, _)| {
+            *e > *s
+                && !name.starts_with("runtime.")
+                && !name.starts_with("internal/")
+                && !name.starts_with("vendor/")
+        })
+        .map(|(s, e, name, _)| (!name.starts_with("main."), *s, *e))
+        .collect();
+    candidate_funcs.sort_unstable();
+
+    let mut total_code_bytes = 0usize;
+    for (_, f_start, f_end) in candidate_funcs.into_iter().take(1500) {
+        let f_len = (f_end - f_start).min(64 << 10) as usize;
+        if f_len == 0 || total_code_bytes + f_len > (512 << 10) {
+            continue;
+        }
+        let Some(bytes) = core.read_virt(f_start, f_len) else {
+            continue;
+        };
+        total_code_bytes += bytes.len();
+        let mut regs = [RegTag::None; 16];
+        let mut dec = Decoder::with_ip(64, &bytes, f_start, DecoderOptions::NONE);
+        while dec.can_decode() {
+            let insn = dec.decode();
+            if insn.is_invalid() {
+                continue;
+            }
+            let mn = insn.mnemonic();
+            if mn == Mnemonic::Lea && insn.op_count() >= 2 && insn.op0_kind() == OpKind::Register {
+                if let Some(d_idx) = reg_idx(insn.op0_register()) {
+                    if insn.is_ip_rel_memory_operand() {
+                        let target = insn.ip_rel_memory_address();
+                        if target >= types_base
+                            && target < types_hi
+                            && cat.types.contains_key(&target)
+                        {
+                            regs[d_idx] = RegTag::TypePtr(target);
+                        } else if in_ptr_writable(target) {
+                            regs[d_idx] = RegTag::GlobalSlot(target);
+                        } else {
+                            regs[d_idx] = RegTag::None;
+                        }
+                    } else {
+                        regs[d_idx] = RegTag::None;
+                    }
+                }
+            } else if mn == Mnemonic::Mov && insn.op_count() >= 2 {
+                if insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Register {
+                    if let Some(d) = reg_idx(insn.op0_register()) {
+                        regs[d] = reg_idx(insn.op1_register())
+                            .map(|s| regs[s])
+                            .unwrap_or(RegTag::None);
+                    }
+                } else if insn.op0_kind() == OpKind::Memory && insn.op1_kind() == OpKind::Register {
+                    if let Some(s) = reg_idx(insn.op1_register()) {
+                        if let RegTag::AllocObj(tva) = regs[s] {
+                            if insn.is_ip_rel_memory_operand() {
+                                let g_va = insn.ip_rel_memory_address();
+                                if in_ptr_writable(g_va) {
+                                    info.global_ptr_types.entry(g_va).or_insert(tva);
+                                }
+                            } else if insn.memory_displacement64() == 0
+                                && insn.memory_index() == Register::None
+                            {
+                                if let Some(b_idx) = reg_idx(insn.memory_base()) {
+                                    if let RegTag::GlobalSlot(g_va) = regs[b_idx] {
+                                        info.global_ptr_types.entry(g_va).or_insert(tva);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if insn.op0_kind() == OpKind::Register {
+                    if let Some(d) = reg_idx(insn.op0_register()) {
+                        regs[d] = RegTag::None;
+                    }
+                }
+            } else if mn == Mnemonic::Call {
+                let target = if insn.op0_kind() == OpKind::NearBranch64 {
+                    insn.near_branch64()
+                } else {
+                    0
+                };
+                if alloc_fns.contains(&target) {
+                    if let RegTag::TypePtr(tva) = regs[0] {
+                        info.known_alloc_types.insert(tva);
+                        regs[0] = RegTag::AllocObj(tva);
+                    } else {
+                        regs[0] = RegTag::None;
+                    }
+                } else if wb_fns.contains(&target) {
+                    // Go writeBarrier helper keeps target slot pointer in RDI or R11 on fastpath setups
+                    for &slot_r in &[7usize, 11usize, 2usize] {
+                        if let RegTag::GlobalSlot(g_va) = regs[slot_r] {
+                            for &val_r in &[0usize, 1usize, 3usize, 6usize] {
+                                if let RegTag::AllocObj(tva) = regs[val_r] {
+                                    info.global_ptr_types.entry(g_va).or_insert(tva);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    regs[0] = RegTag::None;
+                }
+            } else if matches!(
+                mn,
+                Mnemonic::Add
+                    | Mnemonic::Sub
+                    | Mnemonic::Xor
+                    | Mnemonic::Or
+                    | Mnemonic::And
+                    | Mnemonic::Pop
+                    | Mnemonic::Imul
+            ) && insn.op_count() >= 1
+                && insn.op0_kind() == OpKind::Register
+            {
+                if let Some(d) = reg_idx(insn.op0_register()) {
+                    regs[d] = RegTag::None;
+                }
+            }
+        }
+    }
+
+    info
+}
+
+fn validate_small_slot_candidate(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    ty: &AbiTypeInfo,
+    slot_bytes: &[u8],
+    types_base: u64,
+    types_hi: u64,
+    known_alloc_types: &HashSet<u64>,
+) -> Option<u32> {
+    if ty.kind != KIND_STRUCT
+        || ty.fields.is_empty()
+        || ty.size == 0
+        || ty.size as usize > slot_bytes.len()
+    {
+        return None;
+    }
+    let read_u64 = |off: usize| -> Option<u64> {
+        let s = slot_bytes.get(off..off + 8)?;
+        Some(u64::from_le_bytes(s.try_into().ok()?))
+    };
+    let mut valid_strs = 0u32;
+    let mut valid_ptrs = 0u32;
+    let mut expected_ptr_fields = 0u32;
+
+    for f in &ty.fields {
+        let off = f.offset as usize;
+        let Some(fty) = cat.types.get(&f.typ) else {
+            continue;
+        };
+        match fty.kind {
+            KIND_STRING => {
+                expected_ptr_fields += 1;
+                let ptr = read_u64(off)?;
+                let len = read_u64(off + 8)?;
+                if len == 0 {
+                    if ptr != 0
+                        && (ptr < 0x1000 || core.find_mapping(ptr).is_none_or(|m| !m.is_readable()))
+                    {
+                        return None;
+                    }
+                    continue;
+                }
+                if ptr < 0x1000
+                    || len > (1 << 20)
+                    || core.find_mapping(ptr).is_none_or(|m| !m.is_readable())
+                {
+                    return None;
+                }
+                let sample = core.read_virt(ptr, (len as usize).min(128))?;
+                let Ok(s) = std::str::from_utf8(&sample) else {
+                    return None;
+                };
+                if s.chars()
+                    .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                {
+                    return None;
+                }
+                valid_strs += 1;
+            }
+            KIND_SLICE => {
+                expected_ptr_fields += 1;
+                let ptr = read_u64(off)?;
+                let len = read_u64(off + 8)?;
+                let cap = read_u64(off + 16)?;
+                if len == 0 && cap == 0 {
+                    if ptr != 0 && core.find_mapping(ptr).is_none_or(|m| !m.is_readable()) {
+                        return None;
+                    }
+                    continue;
+                }
+                if len > cap || cap > 10_000_000 {
+                    return None;
+                }
+                if len > 0
+                    && (ptr < 0x1000 || core.find_mapping(ptr).is_none_or(|m| !m.is_readable()))
+                {
+                    return None;
+                }
+                if ptr != 0 {
+                    valid_ptrs += 1;
+                }
+            }
+            KIND_PTR | KIND_MAP | KIND_CHAN | KIND_FUNC | KIND_UNSAFE_PTR => {
+                expected_ptr_fields += 1;
+                let ptr = read_u64(off)?;
+                if ptr != 0 {
+                    if ptr < 0x1_0000
+                        || ptr % 8 != 0
+                        || core.find_mapping(ptr).is_none_or(|m| !m.is_readable())
+                    {
+                        return None;
+                    }
+                    valid_ptrs += 1;
+                }
+            }
+            KIND_INTERFACE => {
+                expected_ptr_fields += 1;
+                let w0 = read_u64(off)?;
+                let w1 = read_u64(off + 8)?;
+                if w0 != 0 {
+                    let known_tab =
+                        (w0 >= types_base && w0 < types_hi && cat.types.contains_key(&w0))
+                            || cat.itabs.contains_key(&w0);
+                    if !known_tab || w1 < 0x1000 {
+                        return None;
+                    }
+                    valid_ptrs += 1;
+                }
+            }
+            KIND_BOOL if *slot_bytes.get(off)? > 1 => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+
+    if expected_ptr_fields == 0 && !known_alloc_types.contains(&ty.addr) {
+        return None;
+    }
+    if valid_strs + valid_ptrs == 0 && !known_alloc_types.contains(&ty.addr) {
+        return None;
+    }
+    let is_user = !ty.name.starts_with("runtime.")
+        && !ty.name.starts_with("reflect.")
+        && !ty.name.starts_with("internal/");
+    let is_interesting = is_user
+        || is_interesting_child_promotion_type(&ty.name)
+        || is_cri_or_grpc_priority_type(&ty.name);
+    if !is_interesting && !known_alloc_types.contains(&ty.addr) {
+        return None;
+    }
+
+    let score = (known_alloc_types.contains(&ty.addr) as u32) * 1000
+        + (is_user as u32) * 500
+        + (ty.name.starts_with("main.") as u32) * 200
+        + valid_strs * 40
+        + valid_ptrs * 25
+        + (ty.fields.len().min(20) as u32) * 5;
+    Some(score)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infer_small_slot_type(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    slot_addr: u64,
+    elemsize: u64,
+    known_alloc_types: &HashSet<u64>,
+    types_base: u64,
+    types_hi: u64,
+    preferred_types: &[u64],
+) -> Option<u64> {
+    if elemsize == 0 || elemsize > 512 {
+        return None;
+    }
+    let slot_bytes = core.read_virt(slot_addr, elemsize as usize)?;
+
+    for &tva in preferred_types {
+        if let Some(ty) = cat.types.get(&tva) {
+            if ty.kind == KIND_STRUCT
+                && ty.size > 0
+                && go_size_class(ty.size) == elemsize
+                && validate_small_slot_candidate(
+                    core,
+                    cat,
+                    ty,
+                    &slot_bytes,
+                    types_base,
+                    types_hi,
+                    known_alloc_types,
+                )
+                .is_some()
+            {
+                return Some(tva);
+            }
+        }
+    }
+
+    let mut best: Option<(u32, u64)> = None;
+    for ty in cat.types.values() {
+        if ty.kind != KIND_STRUCT || ty.size == 0 || go_size_class(ty.size) != elemsize {
+            continue;
+        }
+        if let Some(score) = validate_small_slot_candidate(
+            core,
+            cat,
+            ty,
+            &slot_bytes,
+            types_base,
+            types_hi,
+            known_alloc_types,
+        ) {
+            if best.is_none_or(|(bs, _)| score > bs) {
+                best = Some((score, ty.addr));
+            }
+        }
+    }
+    best.map(|(_, tva)| tva)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn promote_struct_children(
     core: &ElfCore,
     cat: &TypeCatalog,
     struct_ty: &AbiTypeInfo,
     struct_addr: u64,
     holder: &str,
+    promote_depth: usize,
     collector: &mut DecodeCollector,
+    links: &mut Vec<GoRecoveredLink>,
     visited_guard: &mut DecodeGuard,
 ) {
-    if struct_ty.kind != KIND_STRUCT || collector.is_full() {
+    if struct_ty.kind != KIND_STRUCT || collector.is_full() || promote_depth > 4 {
         return;
     }
     for f in struct_ty.fields.iter().take(32) {
@@ -1979,6 +2698,17 @@ fn promote_struct_children(
                     semantic_summary: summary,
                     elem_count: cnt,
                 });
+                links.push(GoRecoveredLink {
+                    source_id: format!("object:{struct_addr:#x}"),
+                    source_object_addr: Some(struct_addr),
+                    dst_id: format!("object:{map_va:#x}"),
+                    dst_object_addr: Some(map_va),
+                    relationship: "field_ref".to_string(),
+                    member_name: Some(format!("/{}", f.name)),
+                    element_index: None,
+                    status: "observed".to_string(),
+                    basis: format!("go_struct_field:{}", struct_ty.name),
+                });
             }
             KIND_CHAN => {
                 let Some(ch_va) = core.read_u64(field_addr) else {
@@ -1993,6 +2723,125 @@ fn promote_struct_children(
                     Some(&fty.name),
                     visited_guard,
                 );
+                if ch_va != 0 && collector.seen_chans.contains(&ch_va) {
+                    links.push(GoRecoveredLink {
+                        source_id: format!("object:{struct_addr:#x}"),
+                        source_object_addr: Some(struct_addr),
+                        dst_id: format!("object:{ch_va:#x}"),
+                        dst_object_addr: Some(ch_va),
+                        relationship: "field_ref".to_string(),
+                        member_name: Some(format!("/{}", f.name)),
+                        element_index: None,
+                        status: "observed".to_string(),
+                        basis: format!("go_struct_field:{}", struct_ty.name),
+                    });
+                }
+            }
+            KIND_PTR => {
+                let Some(elem_ty) = cat.types.get(&fty.elem) else {
+                    continue;
+                };
+                if elem_ty.kind != KIND_STRUCT
+                    || !is_interesting_child_promotion_type(&elem_ty.name)
+                {
+                    continue;
+                }
+                let Some(child_va) = core.read_u64(field_addr) else {
+                    continue;
+                };
+                if child_va == 0 || core.find_mapping(child_va).is_none_or(|m| !m.is_readable()) {
+                    continue;
+                }
+                links.push(GoRecoveredLink {
+                    source_id: format!("object:{struct_addr:#x}"),
+                    source_object_addr: Some(struct_addr),
+                    dst_id: format!("object:{child_va:#x}"),
+                    dst_object_addr: Some(child_va),
+                    relationship: "field_ref".to_string(),
+                    member_name: Some(format!("/{}", f.name)),
+                    element_index: None,
+                    status: "observed".to_string(),
+                    basis: format!("go_struct_field:{}", struct_ty.name),
+                });
+                record_decoded_root(
+                    core,
+                    cat,
+                    fty.elem,
+                    elem_ty,
+                    child_va,
+                    false,
+                    format!("{holder}.{}", f.name),
+                    promote_depth + 1,
+                    collector,
+                    links,
+                    visited_guard,
+                );
+            }
+            KIND_STRUCT => {
+                if is_interesting_child_promotion_type(&fty.name) {
+                    promote_struct_children(
+                        core,
+                        cat,
+                        fty,
+                        field_addr,
+                        &format!("{holder}.{}", f.name),
+                        promote_depth + 1,
+                        collector,
+                        links,
+                        visited_guard,
+                    );
+                }
+            }
+            KIND_INTERFACE => {
+                let Some(w0) = core.read_u64(field_addr) else {
+                    continue;
+                };
+                let Some(w1) = core.read_u64(field_addr + 8) else {
+                    continue;
+                };
+                if w0 == 0 || w1 == 0 {
+                    continue;
+                }
+                let concrete_va = cat.itabs.get(&w0).map(|&(_, c)| c).unwrap_or(w0);
+                let Some(cty) = cat.types.get(&concrete_va) else {
+                    continue;
+                };
+                let (target_va, target_ty, target_addr) = if cty.kind == KIND_PTR {
+                    let Some(ety) = cat.types.get(&cty.elem) else {
+                        continue;
+                    };
+                    (cty.elem, ety, w1)
+                } else {
+                    (concrete_va, cty, w1)
+                };
+                if target_ty.kind == KIND_STRUCT
+                    && is_interesting_child_promotion_type(&target_ty.name)
+                {
+                    links.push(GoRecoveredLink {
+                        source_id: format!("object:{struct_addr:#x}"),
+                        source_object_addr: Some(struct_addr),
+                        dst_id: format!("object:{target_addr:#x}"),
+                        dst_object_addr: Some(target_addr),
+                        relationship: "field_ref".to_string(),
+                        member_name: Some(format!("/{}", f.name)),
+                        element_index: None,
+                        status: "observed".to_string(),
+                        basis: format!("go_struct_iface:{}", struct_ty.name),
+                    });
+                    record_decoded_root(
+                        core,
+                        cat,
+                        target_va,
+                        target_ty,
+                        target_addr,
+                        cty.kind != KIND_PTR && cty.direct_iface(),
+                        format!("{holder}.{}", f.name),
+                        promote_depth + 1,
+                        collector,
+                        links,
+                        visited_guard,
+                    );
+                }
             }
             _ => {}
         }
@@ -2008,7 +2857,9 @@ fn record_decoded_root(
     target_addr: u64,
     direct_iface: bool,
     holder: String,
+    promote_depth: usize,
     collector: &mut DecodeCollector,
+    links: &mut Vec<GoRecoveredLink>,
     visited_guard: &mut DecodeGuard,
 ) {
     // A type-looking word next to a code pointer or an unaligned byte is not
@@ -2085,7 +2936,9 @@ fn record_decoded_root(
             target_ty,
             target_addr,
             &holder,
+            promote_depth,
             collector,
+            links,
             visited_guard,
         );
     }
@@ -2114,17 +2967,21 @@ pub fn recover_go_objects(
                 stack_lo,
                 stack_hi,
                 active_sp,
+                tid: None,
+                thread_gprs: Vec::new(),
                 frames: Vec::new(),
             },
         )
         .collect();
-    recover_go_objects_with_catalog(core, cat, &stacks)
+    let ctx = ElfAnalysisContext::build(core);
+    recover_go_objects_with_catalog(core, cat, &stacks, &ctx)
 }
 
 pub(crate) fn recover_go_objects_with_catalog(
     core: &ElfCore,
     cat: TypeCatalog,
     goroutines: &[GoGoroutineStackInfo],
+    ctx: &ElfAnalysisContext,
 ) -> GoObjectRecovery {
     let types_base = cat.secs.types;
     let types_hi = cat
@@ -2173,10 +3030,566 @@ pub(crate) fn recover_go_objects_with_catalog(
         })
         .collect();
 
+    let static_info = infer_go_static_types(core, &cat, ctx, types_base, types_hi);
     let mspan_disc = discover_mspan_typed_slots(core, &cat);
     let mut collector = DecodeCollector::new();
     let mut visited_guard = DecodeGuard::new();
+    let mut roots: Vec<GoRecoveredRoot> = Vec::new();
+    let mut links: Vec<GoRecoveredLink> = Vec::new();
+    let mut seen_root_keys: HashSet<(String, u64, u64)> = HashSet::new();
 
+    let unwrap_ptr_target = |tva: u64, addr: u64| -> (u64, &AbiTypeInfo, u64) {
+        let ty = &cat.types[&tva];
+        if ty.kind == KIND_PTR {
+            if let Some(ety) = cat.types.get(&ty.elem) {
+                if let Some(pv) = core.read_u64(addr) {
+                    if pv != 0 && core.find_mapping(pv).is_some_and(|m| m.is_readable()) {
+                        return (ty.elem, ety, pv);
+                    }
+                }
+            }
+        }
+        (tva, ty, addr)
+    };
+
+    let mod_writable = [
+        ("data", cat.secs.data_start, cat.secs.data_end),
+        ("bss", cat.secs.bss_start, cat.secs.bss_end),
+        (
+            "noptrdata",
+            cat.secs.noptrdata_start,
+            cat.secs.noptrdata_end,
+        ),
+        ("noptrbss", cat.secs.noptrbss_start, cat.secs.noptrbss_end),
+    ];
+
+    // 1. Recover global variable roots across .data / .bss / .noptrdata / .noptrbss (pointer & value globals).
+    let preferred_known: Vec<u64> = static_info.known_alloc_types.iter().copied().collect();
+    for (sec_label, s, e) in mod_writable {
+        if s == 0 || e <= s || (e - s) > (64 << 20) || collector.is_full() {
+            continue;
+        }
+        let check_ptr_roots = sec_label == "data" || sec_label == "bss";
+        for (piece_va, bytes) in core.pieces(s, e) {
+            if !check_ptr_roots {
+                continue;
+            }
+            let skip = ((piece_va as usize).wrapping_neg()) % 8;
+            if skip + 8 > bytes.len() {
+                continue;
+            }
+            let usable = (bytes.len() - skip) / 8 * 8;
+            for (wi, chunk) in bytes[skip..skip + usable].chunks_exact(8).enumerate() {
+                if collector.is_full() {
+                    break;
+                }
+                let word_va = piece_va + (skip + wi * 8) as u64;
+                let w0 = u64::from_le_bytes(chunk.try_into().unwrap());
+                let sym_opt = static_info.global_names.get(&word_va).cloned();
+                let global_holder = match sym_opt {
+                    Some(ref nm) => format!("global:{nm}"),
+                    None => format!("global:{sec_label}@{word_va:#x}"),
+                };
+
+                // G1: Statically inferred pointer global (`var heldState *EncryptionState`)
+                if let Some(&tva) = static_info.global_ptr_types.get(&word_va) {
+                    if w0 >= 0x1_0000
+                        && w0 % 8 == 0
+                        && core.find_mapping(w0).is_some_and(|m| {
+                            m.is_readable() && m.is_writable() && !m.is_executable()
+                        })
+                        && cat.types.contains_key(&tva)
+                    {
+                        let (ttva, tty, taddr) = unwrap_ptr_target(tva, w0);
+                        if seen_root_keys.insert(("global_var".to_string(), word_va, taddr)) {
+                            roots.push(GoRecoveredRoot {
+                                kind: "global_var".to_string(),
+                                root_name: sym_opt
+                                    .clone()
+                                    .or_else(|| Some(format!("{sec_label}@{word_va:#x}"))),
+                                goroutine_address: None,
+                                frame_index: None,
+                                slot_address: word_va,
+                                value_address: Some(taddr),
+                                func_name: None,
+                                raw_pc: None,
+                                argp: None,
+                                frame_identity: None,
+                                status: "confirmed".to_string(),
+                                basis: "static_newobject_global_store".to_string(),
+                            });
+                            links.push(GoRecoveredLink {
+                                source_id: format!("root:global:{word_va:#x}"),
+                                source_object_addr: None,
+                                dst_id: format!("object:{taddr:#x}"),
+                                dst_object_addr: Some(taddr),
+                                relationship: "points_to".to_string(),
+                                member_name: sym_opt.clone(),
+                                element_index: None,
+                                status: "observed".to_string(),
+                                basis: "static_newobject_global_store".to_string(),
+                            });
+                        }
+                        record_decoded_root(
+                            core,
+                            &cat,
+                            ttva,
+                            tty,
+                            taddr,
+                            false,
+                            global_holder,
+                            0,
+                            &mut collector,
+                            &mut links,
+                            &mut visited_guard,
+                        );
+                        continue;
+                    }
+                }
+
+                // G2: Pointer in .data/.bss pointing directly into an allocated Go mspan slot (including <=512B slots!)
+                if w0 >= 0x1_0000 && w0 % 8 == 0 {
+                    if let Some(hit) = mspan_disc
+                        .live_index
+                        .lookup(core, &cat, w0, types_base, types_hi)
+                    {
+                        let inferred_tva = hit.type_va.or_else(|| {
+                            infer_small_slot_type(
+                                core,
+                                &cat,
+                                hit.payload_addr,
+                                hit.payload_cap,
+                                &static_info.known_alloc_types,
+                                types_base,
+                                types_hi,
+                                &preferred_known,
+                            )
+                        });
+                        if let Some(tva) = inferred_tva {
+                            if let Some(ty) = cat.types.get(&tva) {
+                                let is_internal_noise = (ty.name.starts_with("runtime.")
+                                    || ty.name.starts_with("reflect.")
+                                    || ty.name.starts_with("internal/"))
+                                    && !is_interesting_handle_internal_type(&ty.name);
+                                if is_interesting_root_type(ty)
+                                    && (!is_internal_noise || sym_opt.is_some())
+                                {
+                                    let (ttva, tty, taddr) = if let Some(ety) = (ty.kind
+                                        == KIND_PTR)
+                                        .then(|| cat.types.get(&ty.elem))
+                                        .flatten()
+                                    {
+                                        (ty.elem, ety, hit.payload_addr)
+                                    } else {
+                                        (tva, ty, hit.payload_addr)
+                                    };
+                                    let root_status = if sym_opt.is_some()
+                                        || hit.type_va.is_some()
+                                        || static_info.known_alloc_types.contains(&tva)
+                                    {
+                                        "confirmed"
+                                    } else {
+                                        "probable"
+                                    };
+                                    if seen_root_keys.insert((
+                                        "global_var".to_string(),
+                                        word_va,
+                                        taddr,
+                                    )) {
+                                        roots.push(GoRecoveredRoot {
+                                            kind: "global_var".to_string(),
+                                            root_name: sym_opt.clone().or_else(|| {
+                                                Some(format!("{sec_label}@{word_va:#x}"))
+                                            }),
+                                            goroutine_address: None,
+                                            frame_index: None,
+                                            slot_address: word_va,
+                                            value_address: Some(taddr),
+                                            func_name: None,
+                                            raw_pc: None,
+                                            argp: None,
+                                            frame_identity: None,
+                                            status: root_status.to_string(),
+                                            basis: "bss_data_live_heap_root".to_string(),
+                                        });
+                                        links.push(GoRecoveredLink {
+                                            source_id: format!("root:global:{word_va:#x}"),
+                                            source_object_addr: None,
+                                            dst_id: format!("object:{taddr:#x}"),
+                                            dst_object_addr: Some(taddr),
+                                            relationship: "points_to".to_string(),
+                                            member_name: sym_opt.clone(),
+                                            element_index: None,
+                                            status: "observed".to_string(),
+                                            basis: "bss_data_live_heap_root".to_string(),
+                                        });
+                                    }
+                                    record_decoded_root(
+                                        core,
+                                        &cat,
+                                        ttva,
+                                        tty,
+                                        taddr,
+                                        false,
+                                        global_holder,
+                                        0,
+                                        &mut collector,
+                                        &mut links,
+                                        &mut visited_guard,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // G3: DWARF / .symtab named value globals (structs/slices/strings stored inline in .data/.bss)
+    for (&g_va, tname) in &static_info.dwarf_global_types {
+        if collector.is_full() {
+            break;
+        }
+        let clean_tname = tname.trim();
+        let sym_name = static_info
+            .global_names
+            .get(&g_va)
+            .cloned()
+            .unwrap_or_else(|| format!("global@{g_va:#x}"));
+        if let Some(stripped) = clean_tname.strip_prefix('*') {
+            if let Some(ty) = cat.types.values().find(|t| t.name == stripped) {
+                if let Some(pv) = core.read_u64(g_va) {
+                    if pv != 0 && !seen_root_keys.contains(&("global_var".to_string(), g_va, pv)) {
+                        seen_root_keys.insert(("global_var".to_string(), g_va, pv));
+                        roots.push(GoRecoveredRoot {
+                            kind: "global_var".to_string(),
+                            root_name: Some(sym_name.clone()),
+                            goroutine_address: None,
+                            frame_index: None,
+                            slot_address: g_va,
+                            value_address: Some(pv),
+                            func_name: None,
+                            raw_pc: None,
+                            argp: None,
+                            frame_identity: None,
+                            status: "confirmed".to_string(),
+                            basis: "dwarf_global_pointer".to_string(),
+                        });
+                        record_decoded_root(
+                            core,
+                            &cat,
+                            ty.addr,
+                            ty,
+                            pv,
+                            false,
+                            format!("global:{sym_name}"),
+                            0,
+                            &mut collector,
+                            &mut links,
+                            &mut visited_guard,
+                        );
+                    }
+                }
+            }
+        } else if let Some(ty) = cat.types.values().find(|t| t.name == clean_tname) {
+            if ty.kind == KIND_STRUCT
+                && !seen_root_keys.contains(&("global_var".to_string(), g_va, g_va))
+            {
+                seen_root_keys.insert(("global_var".to_string(), g_va, g_va));
+                roots.push(GoRecoveredRoot {
+                    kind: "global_var".to_string(),
+                    root_name: Some(sym_name.clone()),
+                    goroutine_address: None,
+                    frame_index: None,
+                    slot_address: g_va,
+                    value_address: Some(g_va),
+                    func_name: None,
+                    raw_pc: None,
+                    argp: None,
+                    frame_identity: None,
+                    status: "confirmed".to_string(),
+                    basis: "dwarf_global_value".to_string(),
+                });
+                record_decoded_root(
+                    core,
+                    &cat,
+                    ty.addr,
+                    ty,
+                    g_va,
+                    false,
+                    format!("global:{sym_name}"),
+                    0,
+                    &mut collector,
+                    &mut links,
+                    &mut visited_guard,
+                );
+            }
+        }
+    }
+
+    // 2. Promote active thread registers, GC stackmap pointers, and conservative stack words on goroutines.
+    for g in goroutines {
+        if collector.is_full() {
+            break;
+        }
+        let g_addr_str = (g.g_addr != 0).then(|| format!("{:#x}", g.g_addr));
+        for &(reg_name, reg_val) in &g.thread_gprs {
+            if collector.is_full() || reg_val < 0x1_0000 || reg_val % 8 != 0 {
+                continue;
+            }
+            if let Some(hit) = mspan_disc
+                .live_index
+                .lookup(core, &cat, reg_val, types_base, types_hi)
+            {
+                let inferred_tva = hit.type_va.or_else(|| {
+                    infer_small_slot_type(
+                        core,
+                        &cat,
+                        hit.payload_addr,
+                        hit.payload_cap,
+                        &static_info.known_alloc_types,
+                        types_base,
+                        types_hi,
+                        &preferred_known,
+                    )
+                });
+                if let Some(tva) = inferred_tva {
+                    if let Some(ty) = cat.types.get(&tva) {
+                        let is_user_or_handle = (!ty.name.starts_with("runtime.")
+                            && !ty.name.starts_with("reflect.")
+                            && !ty.name.starts_with("internal/"))
+                            || is_interesting_handle_internal_type(&ty.name);
+                        if is_interesting_root_type(ty) && is_user_or_handle {
+                            let (ttva, tty, taddr) = if let Some(ety) = (ty.kind == KIND_PTR)
+                                .then(|| cat.types.get(&ty.elem))
+                                .flatten()
+                            {
+                                (ty.elem, ety, hit.payload_addr)
+                            } else {
+                                (tva, ty, hit.payload_addr)
+                            };
+                            let slot_key = if g.g_addr != 0 { g.g_addr } else { reg_val };
+                            if seen_root_keys.insert((
+                                "thread_register".to_string(),
+                                slot_key,
+                                taddr,
+                            )) {
+                                roots.push(GoRecoveredRoot {
+                                    kind: "thread_register".to_string(),
+                                    root_name: Some(format!("goid={}:{reg_name}", g.goid)),
+                                    goroutine_address: g_addr_str.clone(),
+                                    frame_index: Some(0),
+                                    slot_address: slot_key,
+                                    value_address: Some(taddr),
+                                    func_name: g.frames.first().and_then(|f| f.func_name.clone()),
+                                    raw_pc: g.frames.first().map(|f| f.pc),
+                                    argp: None,
+                                    frame_identity: Some(format!("tid={}", g.tid.unwrap_or(0))),
+                                    status: "confirmed".to_string(),
+                                    basis: "prstatus_gpr_live_heap".to_string(),
+                                });
+                            }
+                            record_decoded_root(
+                                core,
+                                &cat,
+                                ttva,
+                                tty,
+                                taddr,
+                                false,
+                                format!("goroutine:{}:reg:{reg_name}", g.goid),
+                                0,
+                                &mut collector,
+                                &mut links,
+                                &mut visited_guard,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        for fr in &g.frames {
+            if collector.is_full() {
+                break;
+            }
+            let fname = fr.func_name.as_deref().unwrap_or("");
+            let mut gc_slot_set: HashSet<u64> = HashSet::new();
+            for &(slot_va, ptr_val) in fr.gc_live_ptrs.iter().chain(fr.gc_closure_ptrs.iter()) {
+                gc_slot_set.insert(slot_va);
+                if collector.is_full() {
+                    break;
+                }
+                if let Some(hit) = mspan_disc
+                    .live_index
+                    .lookup(core, &cat, ptr_val, types_base, types_hi)
+                {
+                    let resolved_tva = hit.type_va.or_else(|| {
+                        infer_small_slot_type(
+                            core,
+                            &cat,
+                            hit.payload_addr,
+                            hit.payload_cap,
+                            &static_info.known_alloc_types,
+                            types_base,
+                            types_hi,
+                            &preferred_known,
+                        )
+                    });
+                    if let Some(tva) = resolved_tva {
+                        if let Some(ty) = cat.types.get(&tva) {
+                            let (target_tva, target_ty, target_addr) = if let Some(ety) = (ty.kind
+                                == KIND_PTR)
+                                .then(|| cat.types.get(&ty.elem))
+                                .flatten()
+                            {
+                                (ty.elem, ety, hit.payload_addr)
+                            } else {
+                                (tva, ty, hit.payload_addr)
+                            };
+                            if seen_root_keys.insert((
+                                "goroutine_frame".to_string(),
+                                slot_va,
+                                target_addr,
+                            )) {
+                                roots.push(GoRecoveredRoot {
+                                    kind: "goroutine_frame".to_string(),
+                                    root_name: Some(format!(
+                                        "goid={}:frame={}:{}",
+                                        g.goid, fr.index, fname
+                                    )),
+                                    goroutine_address: g_addr_str.clone(),
+                                    frame_index: Some(fr.index as i64),
+                                    slot_address: slot_va,
+                                    value_address: Some(target_addr),
+                                    func_name: fr.func_name.clone(),
+                                    raw_pc: Some(fr.pc),
+                                    argp: (fr.fp != 0).then_some(fr.fp),
+                                    frame_identity: Some(fname.to_string()),
+                                    status: "confirmed".to_string(),
+                                    basis: "gopclntab_gc_stackmap".to_string(),
+                                });
+                            }
+                            record_decoded_root(
+                                core,
+                                &cat,
+                                target_tva,
+                                target_ty,
+                                target_addr,
+                                false,
+                                format!("goroutine:{}:frame:{}:{fname}", g.goid, fr.index),
+                                0,
+                                &mut collector,
+                                &mut links,
+                                &mut visited_guard,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Conservative frame scan for spilled parameters/locals beyond exact current-PC stackmap bits
+            let f_hi = if fr.fp > fr.sp {
+                fr.fp.min(fr.sp.saturating_add(4096))
+            } else {
+                fr.sp.saturating_add(1024).min(g.stack_hi)
+            };
+            if f_hi > fr.sp && f_hi - fr.sp <= 4096 {
+                if let Some(frame_bytes) = core.read_virt(fr.sp, (f_hi - fr.sp) as usize) {
+                    for (wi, chunk) in frame_bytes.chunks_exact(8).enumerate() {
+                        if collector.is_full() {
+                            break;
+                        }
+                        let slot_va = fr.sp + (wi as u64) * 8;
+                        if gc_slot_set.contains(&slot_va) {
+                            continue;
+                        }
+                        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+                        if word < 0x1_0000 || word % 8 != 0 {
+                            continue;
+                        }
+                        if let Some(hit) = mspan_disc
+                            .live_index
+                            .lookup(core, &cat, word, types_base, types_hi)
+                        {
+                            let inferred = hit.type_va.or_else(|| {
+                                infer_small_slot_type(
+                                    core,
+                                    &cat,
+                                    hit.payload_addr,
+                                    hit.payload_cap,
+                                    &static_info.known_alloc_types,
+                                    types_base,
+                                    types_hi,
+                                    &preferred_known,
+                                )
+                            });
+                            if let Some(tva) = inferred {
+                                if let Some(ty) = cat.types.get(&tva) {
+                                    let is_user = !ty.name.starts_with("runtime.")
+                                        && !ty.name.starts_with("reflect.")
+                                        && !ty.name.starts_with("internal/");
+                                    if is_user && is_interesting_root_type(ty) {
+                                        let (ttva, tty, taddr) = if let Some(ety) = (ty.kind
+                                            == KIND_PTR)
+                                            .then(|| cat.types.get(&ty.elem))
+                                            .flatten()
+                                        {
+                                            (ty.elem, ety, hit.payload_addr)
+                                        } else {
+                                            (tva, ty, hit.payload_addr)
+                                        };
+                                        if seen_root_keys.insert((
+                                            "stack_slot".to_string(),
+                                            slot_va,
+                                            taddr,
+                                        )) {
+                                            roots.push(GoRecoveredRoot {
+                                                kind: "stack_slot".to_string(),
+                                                root_name: Some(format!(
+                                                    "goid={}:frame={}:{fname}",
+                                                    g.goid, fr.index
+                                                )),
+                                                goroutine_address: g_addr_str.clone(),
+                                                frame_index: Some(fr.index as i64),
+                                                slot_address: slot_va,
+                                                value_address: Some(taddr),
+                                                func_name: fr.func_name.clone(),
+                                                raw_pc: Some(fr.pc),
+                                                argp: (fr.fp != 0).then_some(fr.fp),
+                                                frame_identity: Some(fname.to_string()),
+                                                status: "candidate".to_string(),
+                                                basis: "conservative_stack_slot_live_heap"
+                                                    .to_string(),
+                                            });
+                                        }
+                                        record_decoded_root(
+                                            core,
+                                            &cat,
+                                            ttva,
+                                            tty,
+                                            taddr,
+                                            false,
+                                            format!(
+                                                "goroutine:{}:frame:{}:{fname}",
+                                                g.goid, fr.index
+                                            ),
+                                            0,
+                                            &mut collector,
+                                            &mut links,
+                                            &mut visited_guard,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Process mspan typed seeds (>512B mallocHeader and large spans).
     for seed in &mspan_disc.seeds {
         if collector.is_full() {
             break;
@@ -2206,53 +3619,123 @@ pub(crate) fn recover_go_objects_with_catalog(
             target_addr,
             false,
             format!("mspan:{:#x}", seed.span_va),
+            0,
             &mut collector,
+            &mut links,
             &mut visited_guard,
         );
     }
 
-    // Promote GC-live pointers on unwound frames whose heap slots carry resolved abi.Type descriptors.
-    for g in goroutines {
-        for fr in &g.frames {
-            let fname = fr.func_name.as_deref().unwrap_or("");
-            for &(_, ptr_val) in fr.gc_live_ptrs.iter().chain(fr.gc_closure_ptrs.iter()) {
-                if collector.is_full() {
-                    break;
+    // 3b. Recover residual <=512B mspan objects matching statically known `newobject` user types.
+    if !preferred_known.is_empty() && !collector.is_full() {
+        let known_sizes: HashSet<u64> = preferred_known
+            .iter()
+            .filter_map(|tva| cat.types.get(tva))
+            .filter(|ty| ty.kind == KIND_STRUCT && ty.size > 0 && ty.size <= 512)
+            .map(|ty| go_size_class(ty.size))
+            .collect();
+        let known_only_set: HashSet<u64> = preferred_known.iter().copied().collect();
+        for &(span_va, slot_addr, elemsize) in mspan_disc.small_slots.iter().take(40_000) {
+            if collector.is_full() {
+                break;
+            }
+            if !known_sizes.contains(&elemsize) {
+                continue;
+            }
+            let Some(bytes) = core.read_virt(slot_addr, elemsize as usize) else {
+                continue;
+            };
+            let mut matched_tva = None;
+            for &tva in &preferred_known {
+                if let Some(ty) = cat.types.get(&tva) {
+                    if ty.kind == KIND_STRUCT
+                        && go_size_class(ty.size) == elemsize
+                        && validate_small_slot_candidate(
+                            core,
+                            &cat,
+                            ty,
+                            &bytes,
+                            types_base,
+                            types_hi,
+                            &known_only_set,
+                        )
+                        .is_some()
+                    {
+                        matched_tva = Some(tva);
+                        break;
+                    }
                 }
-                if let Some(hit) = mspan_disc
-                    .live_index
-                    .lookup(core, &cat, ptr_val, types_base, types_hi)
-                {
-                    if let Some(tva) = hit.type_va {
-                        if let Some(ty) = cat.types.get(&tva) {
-                            let (target_tva, target_ty, target_addr) = if let Some(ety) = (ty.kind
-                                == KIND_PTR)
-                                .then(|| cat.types.get(&ty.elem))
-                                .flatten()
-                            {
-                                (ty.elem, ety, hit.payload_addr)
-                            } else {
-                                (tva, ty, hit.payload_addr)
-                            };
-                            record_decoded_root(
-                                core,
-                                &cat,
-                                target_tva,
-                                target_ty,
-                                target_addr,
-                                false,
-                                format!("goroutine:{}:frame:{}:{fname}", g.goid, fr.index),
-                                &mut collector,
-                                &mut visited_guard,
-                            );
-                        }
+            }
+            if let Some(tva) = matched_tva {
+                if let Some(ty) = cat.types.get(&tva) {
+                    if !collector
+                        .seen_objects
+                        .contains(&(ty.name.clone(), slot_addr))
+                    {
+                        record_decoded_root(
+                            core,
+                            &cat,
+                            tva,
+                            ty,
+                            slot_addr,
+                            false,
+                            format!("mspan:{span_va:#x}"),
+                            0,
+                            &mut collector,
+                            &mut links,
+                            &mut visited_guard,
+                        );
                     }
                 }
             }
         }
     }
 
-    // Collect scan regions: goroutine stacks -> .data/.bss -> ASLR/Go heap mappings.
+    // 3c. Recover noscan heap slots containing AES key schedules (`crypto/aes.aesCipher*`).
+    for &(span_va, slot_addr, elemsize) in mspan_disc.noscan_aes_slots.iter().take(4000) {
+        if collector.is_full() {
+            break;
+        }
+        let Some(buf) = core.read_virt(slot_addr, elemsize as usize) else {
+            continue;
+        };
+        let hits = scan_aes_key_schedules(&buf);
+        for hit in hits {
+            if hit.offset > 64 {
+                continue;
+            }
+            let key_hex = format!("0x{}", hex::encode(&hit.key));
+            let val = json!({
+                "Key": key_hex,
+                "key_bits": hit.key.len() * 8,
+                "word_swapped": hit.word_swapped,
+                "schedule_offset": hit.offset,
+            });
+            if collector
+                .seen_objects
+                .insert(("crypto/aes.aesCipher".to_string(), slot_addr))
+            {
+                collector.push(GoDecodedObject {
+                    address: slot_addr,
+                    holder: format!("mspan:{span_va:#x}:noscan"),
+                    kind: "struct".to_string(),
+                    type_name: "crypto/aes.aesCipher".to_string(),
+                    value: val.clone(),
+                    fields: Some(val),
+                    entries: None,
+                    channel_state: None,
+                    semantic_summary: Some(format!(
+                        "crypto/aes.aesCipher ({}-bit key)",
+                        hit.key.len() * 8
+                    )),
+                    elem_count: None,
+                });
+            }
+            break;
+        }
+    }
+
+    // Collect scan regions: goroutine stacks -> .data/.bss/.noptrdata/.noptrbss -> ASLR/Go heap mappings.
     let mut regions: Vec<(u64, String, Vec<u8>)> = Vec::new();
     let mut api_string_roots = HashSet::new();
     let mut stack_ranges: Vec<(u64, u64)> = Vec::new();
@@ -2273,17 +3756,7 @@ pub(crate) fn recover_go_objects_with_catalog(
             }
         }
     }
-    let mod_writable = [
-        ("data", cat.secs.data_start, cat.secs.data_end),
-        ("bss", cat.secs.bss_start, cat.secs.bss_end),
-        (
-            "noptrdata",
-            cat.secs.noptrdata_start,
-            cat.secs.noptrdata_end,
-        ),
-        ("noptrbss", cat.secs.noptrbss_start, cat.secs.noptrbss_end),
-    ];
-    for (label, s, e) in [mod_writable[0], mod_writable[1]] {
+    for (label, s, e) in mod_writable {
         if s != 0 && e > s && (e - s) <= (64 << 20) {
             for (pva, bytes) in core.pieces(s, e) {
                 regions.push((pva, label.to_string(), bytes.to_vec()));
@@ -2430,7 +3903,9 @@ pub(crate) fn recover_go_objects_with_catalog(
                         word_va + 8,
                         false,
                         holder.clone(),
+                        0,
                         &mut collector,
+                        &mut links,
                         &mut visited_guard,
                     );
                 }
@@ -2455,7 +3930,9 @@ pub(crate) fn recover_go_objects_with_catalog(
                 target_addr,
                 direct_iface,
                 holder.clone(),
+                0,
                 &mut collector,
+                &mut links,
                 &mut visited_guard,
             );
         }
@@ -2468,7 +3945,13 @@ pub(crate) fn recover_go_objects_with_catalog(
     collector.objects.sort_by_key(|o| {
         let is_user = !o.type_name.starts_with("runtime.") && !o.type_name.starts_with("reflect.");
         let is_stack = o.holder.starts_with("goroutine:");
-        (u8::from(!is_user), u8::from(!is_stack), o.address)
+        let is_global = o.holder.starts_with("global:");
+        (
+            u8::from(!is_user),
+            u8::from(!is_global),
+            u8::from(!is_stack),
+            o.address,
+        )
     });
 
     let mut extra_tls_addrs: Vec<u64> = Vec::new();
@@ -2519,6 +4002,8 @@ pub(crate) fn recover_go_objects_with_catalog(
         tls_sessions: http_cri.tls_sessions,
         types: types_summary,
         objects: collector.objects,
+        roots,
+        links,
         total_catalog_types: cat.types.len(),
     }
 }

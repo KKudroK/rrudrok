@@ -519,6 +519,14 @@ fn scan_go_buildinfo(
     (hits, reasons)
 }
 
+fn is_supported_go_release(release: &str) -> bool {
+    let Some(rest) = release.strip_prefix("go1.") else {
+        return false;
+    };
+    let minor_str = rest.split('.').next().unwrap_or("");
+    matches!(minor_str.parse::<u32>(), Ok(24..=27))
+}
+
 fn evaluate_go_routing(hit: &GoBuildInfoHit) -> (String, Vec<String>) {
     if hit.experiment_suffix.is_some() {
         return (
@@ -528,24 +536,7 @@ fn evaluate_go_routing(hit: &GoBuildInfoHit) -> (String, Vec<String>) {
             ],
         );
     }
-    let supported = matches!(
-        hit.release.as_str(),
-        "go1.26.0"
-            | "go1.26.1"
-            | "go1.26.2"
-            | "go1.26.3"
-            | "go1.26.4"
-            | "go1.26.5"
-            | "go1.26.6"
-            | "go1.26.7"
-            | "go1.26.8"
-            | "go1.26.9"
-            | "go1.26.10"
-            | "go1.27.0"
-            | "go1.27.1"
-            | "go1.27.2"
-            | "go1.27.3"
-    );
+    let supported = is_supported_go_release(&hit.release);
     if !supported {
         return (
             "unsupported".to_string(),
@@ -575,12 +566,7 @@ fn evaluate_go_routing(hit: &GoBuildInfoHit) -> (String, Vec<String>) {
             );
         }
     }
-    let required = [
-        ("-compiler", "gc"),
-        ("GOOS", "linux"),
-        ("GOARCH", "amd64"),
-        ("GOAMD64", "v1"),
-    ];
+    let required = [("-compiler", "gc"), ("GOOS", "linux"), ("GOARCH", "amd64")];
     for &(k, expected) in &required {
         if let Some(actual) = hit.settings.get(k) {
             if actual != expected {
@@ -591,6 +577,16 @@ fn evaluate_go_routing(hit: &GoBuildInfoHit) -> (String, Vec<String>) {
                     )],
                 );
             }
+        }
+    }
+    if let Some(goamd64) = hit.settings.get("GOAMD64") {
+        if !matches!(goamd64.as_str(), "v1" | "v2" | "v3" | "v4") {
+            return (
+                "unsupported".to_string(),
+                vec![format!(
+                    "BuildInfo setting GOAMD64={goamd64} outside supported policy (v1, v2, v3, v4)"
+                )],
+            );
         }
     }
     if hit

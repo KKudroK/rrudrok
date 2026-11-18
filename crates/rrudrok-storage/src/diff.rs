@@ -815,10 +815,16 @@ fn diff_go_objects(
         }
         let lvec = l_by_type.get(&tname).map(Vec::as_slice).unwrap_or(&[]);
         let rvec = r_by_type.get(&tname).map(Vec::as_slice).unwrap_or(&[]);
-        if lvec.len() == 1 && rvec.len() == 1 {
-            let (ref cat, ref lf) = lvec[0];
-            let (ref rcat, ref rf) = rvec[0];
+        let pair_count = lvec.len().min(rvec.len());
+        for idx in 0..pair_count {
+            let (ref cat, ref lf) = lvec[idx];
+            let (ref rcat, ref rf) = rvec[idx];
             let eff_cat = cat.clone().or_else(|| rcat.clone());
+            let path_prefix = if lvec.len() > 1 || rvec.len() > 1 {
+                format!("[{idx}].")
+            } else {
+                String::new()
+            };
             let mut keys: BTreeSet<&String> = lf.keys().collect();
             keys.extend(rf.keys());
             for k in keys {
@@ -834,29 +840,39 @@ fn diff_go_objects(
                     diffs.push(GoObjectFieldDiff {
                         type_name: tname.clone(),
                         category: eff_cat.clone(),
-                        field_path: k.clone(),
+                        field_path: format!("{path_prefix}{k}"),
                         left_value: lv.cloned(),
                         right_value: rv.cloned(),
                         side: side.to_string(),
                     });
                 }
             }
-        } else if lvec.is_empty() && !rvec.is_empty() {
-            let (cat, rf) = &rvec[0];
+        }
+        for (idx, (cat, rf)) in rvec.iter().enumerate().skip(pair_count) {
+            let field_path = if rvec.len() > 1 {
+                format!("[{idx}].<struct>")
+            } else {
+                "<struct>".into()
+            };
             diffs.push(GoObjectFieldDiff {
-                type_name: tname,
+                type_name: tname.clone(),
                 category: cat.clone(),
-                field_path: "<struct>".into(),
+                field_path,
                 left_value: None,
                 right_value: Some(summarize_struct_fields(rf)),
                 side: "right_only".into(),
             });
-        } else if !lvec.is_empty() && rvec.is_empty() {
-            let (cat, lf) = &lvec[0];
+        }
+        for (idx, (cat, lf)) in lvec.iter().enumerate().skip(pair_count) {
+            let field_path = if lvec.len() > 1 {
+                format!("[{idx}].<struct>")
+            } else {
+                "<struct>".into()
+            };
             diffs.push(GoObjectFieldDiff {
-                type_name: tname,
+                type_name: tname.clone(),
                 category: cat.clone(),
-                field_path: "<struct>".into(),
+                field_path,
                 left_value: Some(summarize_struct_fields(lf)),
                 right_value: None,
                 side: "left_only".into(),

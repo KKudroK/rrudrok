@@ -24,7 +24,7 @@ use crate::net::{
 use crate::writer::{
     new_run_id, resolve_isf_for_kernel, write_analysis_outputs_with_progress,
     SingleNodeWriteSummary, WriteParams, SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
-    SCHEMA_V7,
+    SCHEMA_V7, SCHEMA_V8,
 };
 
 /// Explicit analysis input specification for one cluster node.
@@ -845,12 +845,40 @@ fn classify_flow_category(
 
 /// Core 4-tier horizontal correlation algorithm across nodes.
 pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation> {
+    let mut ip_counts: HashMap<String, usize> = HashMap::new();
+    let mut node_host_ips: HashSet<String> = HashSet::new();
+    for n in nodes {
+        for p in &n.pods {
+            if let Some(ref ip) = p.pod_ip {
+                if !is_loopback_or_unspecified(Some(ip)) {
+                    *ip_counts.entry(ip.clone()).or_insert(0) += 1;
+                    // Pods sharing netns with PID 1 or hostNetwork proxies carry host IP; track duplicates
+                    let proxy_ni = n
+                        .pods
+                        .iter()
+                        .find(|hp| {
+                            hp.pod_name
+                                .as_deref()
+                                .is_some_and(|s| s.starts_with("kube-proxy"))
+                                && hp.netns_inum.is_some()
+                        })
+                        .and_then(|hp| hp.netns_inum);
+                    if proxy_ni.is_some() && p.netns_inum == proxy_ni {
+                        node_host_ips.insert(ip.clone());
+                    }
+                }
+            }
+        }
+    }
     let mut ip_to_pod: HashMap<String, (&NodeNetworkEvidence, &PodRow)> = HashMap::new();
     let mut netns_to_pod: HashMap<(String, i64), (&NodeNetworkEvidence, &PodRow)> = HashMap::new();
     for n in nodes {
         for p in &n.pods {
             if let Some(ref ip) = p.pod_ip {
-                if !is_loopback_or_unspecified(Some(ip)) {
+                if !is_loopback_or_unspecified(Some(ip))
+                    && ip_counts.get(ip).copied().unwrap_or(0) == 1
+                    && !node_host_ips.contains(ip)
+                {
                     ip_to_pod.insert(ip.clone(), (n, p));
                 }
             }
@@ -860,9 +888,35 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
         }
     }
     // Attribute `TIME_WAIT` & live socket IPs via netns_inum even when dead pod lost its pod_ip!
+    let mut netns_ip_counts: HashMap<String, usize> = HashMap::new();
     for n in nodes {
         for tw in &n.timewaits {
             if !is_loopback_or_unspecified(Some(&tw.src_ip)) && !ip_to_pod.contains_key(&tw.src_ip)
+            {
+                if let Some(ni) = tw.netns_inum {
+                    if netns_to_pod.contains_key(&(n.node_name.clone(), ni)) {
+                        *netns_ip_counts.entry(tw.src_ip.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        for sk in &n.sockets {
+            if !is_loopback_or_unspecified(Some(&sk.src_ip)) && !ip_to_pod.contains_key(&sk.src_ip)
+            {
+                if let Some(ni) = sk.netns_inum {
+                    if netns_to_pod.contains_key(&(n.node_name.clone(), ni)) {
+                        *netns_ip_counts.entry(sk.src_ip.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    for n in nodes {
+        for tw in &n.timewaits {
+            if !is_loopback_or_unspecified(Some(&tw.src_ip))
+                && !ip_to_pod.contains_key(&tw.src_ip)
+                && !node_host_ips.contains(&tw.src_ip)
+                && netns_ip_counts.get(&tw.src_ip).copied().unwrap_or(0) == 1
             {
                 if let Some(ni) = tw.netns_inum {
                     if let Some(&(pn, pp)) = netns_to_pod.get(&(n.node_name.clone(), ni)) {
@@ -872,7 +926,10 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
             }
         }
         for sk in &n.sockets {
-            if !is_loopback_or_unspecified(Some(&sk.src_ip)) && !ip_to_pod.contains_key(&sk.src_ip)
+            if !is_loopback_or_unspecified(Some(&sk.src_ip))
+                && !ip_to_pod.contains_key(&sk.src_ip)
+                && !node_host_ips.contains(&sk.src_ip)
+                && netns_ip_counts.get(&sk.src_ip).copied().unwrap_or(0) == 1
             {
                 if let Some(ni) = sk.netns_inum {
                     if let Some(&(pn, pp)) = netns_to_pod.get(&(n.node_name.clone(), ni)) {
@@ -1425,6 +1482,7 @@ fn merge_and_correlate_node_dirs(
     conn.execute_batch(SCHEMA_V5)?;
     conn.execute_batch(SCHEMA_V6)?;
     conn.execute_batch(SCHEMA_V7)?;
+    conn.execute_batch(SCHEMA_V8)?;
 
     let finished_at = Utc::now().to_rfc3339();
     let tx = conn.transaction()?;
@@ -1452,6 +1510,8 @@ fn merge_and_correlate_node_dirs(
     let mut intra_count = 0usize;
     let mut node_summaries: Vec<NodeRunSummary> = Vec::new();
     let mut overall_partial = false;
+    let mut all_nodes_hash_verified = !node_dirs.is_empty();
+    let mut engine_totals: HashMap<String, (i64, i64)> = HashMap::new();
 
     for (slug, node_dir) in node_dirs {
         let sub_rel = format!("nodes/{slug}");
@@ -1459,6 +1519,30 @@ fn merge_and_correlate_node_dirs(
             node_dir.join("analysis.db"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
+        let node_hash_ok: i64 = ndb
+            .query_row(
+                "SELECT COALESCE(post_analysis_hash_verified, 0) FROM analysis_runs LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if node_hash_ok == 0 {
+            all_nodes_hash_verified = false;
+        }
+        if let Ok(mut s) = ndb.prepare(
+            "SELECT engine_name, COALESCE(error_count, 0), COALESCE(warning_count, 0) FROM engine_runs",
+        ) {
+            if let Ok(mut rows) = s.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    let eng: String = r.get(0)?;
+                    let ec: i64 = r.get(1)?;
+                    let wc: i64 = r.get(2)?;
+                    let entry = engine_totals.entry(eng).or_insert((0, 0));
+                    entry.0 += ec;
+                    entry.1 += wc;
+                }
+            }
+        }
 
         crate::control_socket::merge_control_tables(&tx, &ndb, &sub_rel)?;
 
@@ -2143,14 +2227,19 @@ fn merge_and_correlate_node_dirs(
     )?;
 
     tx.execute(
-        "UPDATE analysis_runs SET overall_status = ?1 WHERE run_id = ?2",
-        params![overall_status, cluster_run_id],
+        "UPDATE analysis_runs SET overall_status = ?1, post_analysis_hash_verified = ?2 WHERE run_id = ?3",
+        params![
+            overall_status,
+            if all_nodes_hash_verified { 1i64 } else { 0i64 },
+            cluster_run_id
+        ],
     )?;
     for eng in ["kernel", "runtime"] {
+        let (ec, wc) = engine_totals.get(eng).copied().unwrap_or((0, 0));
         tx.execute(
             "INSERT OR REPLACE INTO engine_runs(engine_name, run_id, status, started_at, ended_at, error_count, warning_count, detail_manifest_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, NULL)",
-            params![eng, cluster_run_id, overall_status, started_at, finished_at],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+            params![eng, cluster_run_id, overall_status, started_at, finished_at, ec, wc],
         )?;
     }
     tx.commit()?;
@@ -2468,7 +2557,7 @@ fn analyze_host_daemons(
                     runtime: "go".to_string(),
                     message: msg,
                 }],
-                core_scan: None,
+                ..Default::default()
             });
             continue;
         }

@@ -8,7 +8,7 @@ use rrudrok_core::tls_crypto::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-const MAX_WRITABLE_SCAN_BYTES: usize = 128 * 1024 * 1024;
+const MAX_WRITABLE_SCAN_BYTES: usize = 256 * 1024 * 1024;
 const MAX_AES_KEYS_PER_CORE: usize = 64;
 const MAX_NEIGHBORHOODS_PER_KEY: usize = 4;
 const MAX_CHACHA_PER_CORE: usize = 96;
@@ -387,9 +387,13 @@ pub fn scan_core_tls_material_raw(target_id: &str, core: &ElfCore) -> Option<Run
         };
         scanned_bytes += slice.len();
 
-        // 1. AES key schedules (BE & word-swapped LE)
+        // 1. AES key schedules (BE & word-swapped LE, forward & Equivalent Inverse Cipher)
         for hit in scan_aes_key_schedules(slice) {
-            let sched_len = if hit.key.len() == 32 { 240 } else { 176 };
+            let sched_len = match hit.key.len() {
+                32 => 240,
+                24 => 208,
+                _ => 176,
+            };
             let nb_start = hit.offset.saturating_sub(768);
             let nb_end = (hit.offset + sched_len + 512).min(slice.len());
             let nb_hex = hex::encode(&slice[nb_start..nb_end]);

@@ -549,21 +549,40 @@ pub(crate) fn populate_container_drift_with_targets(
     }
 
     // Track inode/path -> process owner hints from open FDs, VMAs, and process executables
-    let mut owner_by_path: HashMap<String, ProcOwnerInfo> = HashMap::new();
+    // Key paths by `(pod_uid, path)` to avoid cross-pod collisions while keeping unique global lookup.
+    let mut owner_by_scoped_path: HashMap<(Option<String>, String), ProcOwnerInfo> = HashMap::new();
+    let mut owners_by_path: HashMap<String, Vec<ProcOwnerInfo>> = HashMap::new();
     let mut owner_by_inode: HashMap<String, ProcOwnerInfo> = HashMap::new();
     let mut insert_owner_path = |p: &str, info: &ProcOwnerInfo| {
         if p.is_empty() {
             return;
         }
-        owner_by_path
-            .entry(p.to_string())
-            .or_insert_with(|| info.clone());
-        if let Some(stripped) = p.strip_suffix(" (deleted)") {
-            owner_by_path
-                .entry(stripped.to_string())
+        for cand in std::iter::once(p).chain(p.strip_suffix(" (deleted)")) {
+            owner_by_scoped_path
+                .entry((info.pod_uid.clone(), cand.to_string()))
                 .or_insert_with(|| info.clone());
+            let vec = owners_by_path.entry(cand.to_string()).or_default();
+            if !vec.iter().any(|existing| {
+                existing.pod_uid == info.pod_uid && existing.host_pid == info.host_pid
+            }) {
+                vec.push(info.clone());
+            }
         }
     };
+    fn lookup_owner_by_path<'a>(
+        owners_by_path: &'a HashMap<String, Vec<ProcOwnerInfo>>,
+        p: &str,
+    ) -> Option<&'a ProcOwnerInfo> {
+        let list = owners_by_path.get(p)?;
+        let pod_uids: HashSet<&str> = list.iter().filter_map(|o| o.pod_uid.as_deref()).collect();
+        if pod_uids.len() <= 1 {
+            list.iter()
+                .find(|o| o.pod_uid.is_some())
+                .or_else(|| list.first())
+        } else {
+            None
+        }
+    }
     for fd in &kernel_report.fds {
         if let Some(info) = proc_by_pkey
             .get(&fd.process_key)
@@ -606,6 +625,94 @@ pub(crate) fn populate_container_drift_with_targets(
         }
     }
 
+    // Build OverlayFS upperdir snapshot -> container mountpoint + Pod owner map from isolation.mounts,
+    // plus unambiguous workload host_mount sources (e.g., `/var/log` mounted into an encryption pod).
+    let mut mnt_ns_to_owner: HashMap<u64, ProcOwnerInfo> = HashMap::new();
+    let host_mnt_ns = kernel_report
+        .isolation
+        .host
+        .namespaces
+        .get("mount")
+        .and_then(|o| o.value.as_ref())
+        .map(|n| n.address);
+    for t in &kernel_report.isolation.tasks {
+        let Some(puid) = normalize_pod_uid(t.pod_uid.as_deref()) else {
+            continue;
+        };
+        let Some(ns_addr) = t
+            .namespaces
+            .get("mount")
+            .and_then(|o| o.value.as_ref())
+            .map(|n| n.address)
+        else {
+            continue;
+        };
+        if Some(ns_addr) == host_mnt_ns {
+            continue;
+        }
+        let info = proc_by_pkey
+            .get(&t.process_key)
+            .cloned()
+            .or_else(|| proc_by_pid.get(&t.host_tgid).cloned())
+            .unwrap_or(ProcOwnerInfo {
+                host_pid: t.host_tgid,
+                comm: t.comm.clone(),
+                pod_uid: Some(puid),
+                container_id: normalize_container_id(t.container_id.as_deref()),
+            });
+        mnt_ns_to_owner.entry(ns_addr).or_insert(info);
+    }
+    let mut overlay_upper_maps: Vec<(String, String, Option<ProcOwnerInfo>)> = Vec::new();
+    for mnt in &kernel_report.isolation.mounts {
+        if Some(mnt.namespace_address) == host_mnt_ns {
+            continue;
+        }
+        let owner_opt = mnt_ns_to_owner.get(&mnt.namespace_address).cloned();
+        let cpath = mnt
+            .container_path
+            .value
+            .as_deref()
+            .unwrap_or("/")
+            .to_string();
+        for hp in &mnt.host_paths {
+            if hp.contains("/snapshots/") && hp.ends_with("/fs") {
+                overlay_upper_maps.push((hp.clone(), cpath.clone(), owner_opt.clone()));
+            }
+        }
+    }
+    overlay_upper_maps.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
+
+    let mut host_mount_src_owners: HashMap<String, Vec<ProcOwnerInfo>> = HashMap::new();
+    for kp in &kernel_report.processes {
+        let Some(info) = proc_by_pkey
+            .get(&kp.process_key)
+            .or_else(|| proc_by_pid.get(&kp.host_pid))
+        else {
+            continue;
+        };
+        if info.pod_uid.is_none() {
+            continue;
+        }
+        for hm in &kp.host_mounts {
+            let src = hm.source_path.trim();
+            if src.is_empty()
+                || src == "/"
+                || src.starts_with("/proc")
+                || src.starts_with("/sys")
+                || src.starts_with("/dev")
+                || src.starts_with("/var/lib/kubelet")
+                || src.starts_with("/var/log/pods")
+                || src.starts_with("/run/containerd")
+            {
+                continue;
+            }
+            let list = host_mount_src_owners.entry(src.to_string()).or_default();
+            if !list.iter().any(|x| x.pod_uid == info.pod_uid) {
+                list.push(info.clone());
+            }
+        }
+    }
+
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
     let mut drift_idx = 0usize;
     let mut recovered_go_mod_by_pid_path: HashMap<(Option<i64>, String), String> = HashMap::new();
@@ -632,8 +739,8 @@ pub(crate) fn populate_container_drift_with_targets(
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'blobs/captured.bin', ?7, ?8, ?9)",
     )?;
     let mut stmt_cu = tx.prepare(
-        "INSERT OR REPLACE INTO code_units(unit_id, engine, target_id, input_id, module_id, name, kind, record_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT OR REPLACE INTO code_units(unit_id, engine, target_id, input_id, module_id, name, kind, record_id, source_file, source_line, dialect)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )?;
     let mut stmt_cr = tx.prepare(
         "INSERT OR REPLACE INTO code_ranges(unit_id, ordinal, address_space, start_addr, end_addr)
@@ -658,6 +765,7 @@ pub(crate) fn populate_container_drift_with_targets(
                              fallback_preview: Option<String>,
                              extra_basis: Value|
      -> Result<()> {
+        let _ = &owner_by_scoped_path;
         let path_pod = parse_pod_path(path);
         let pod_uid = owner
             .and_then(|o| o.pod_uid.clone())
@@ -858,6 +966,20 @@ pub(crate) fn populate_container_drift_with_targets(
                                 let rec_ref = inserted_records
                                     .contains(&cu.record_id)
                                     .then_some(cu.record_id.as_str());
+                                let fn_meta = rt
+                                    .records
+                                    .iter()
+                                    .find(|r| r.record_id == cu.record_id)
+                                    .and_then(|r| r.payload.get("function"));
+                                let source_file = fn_meta
+                                    .and_then(|f| f.get("source_file"))
+                                    .and_then(|v| v.as_str());
+                                let source_line = fn_meta
+                                    .and_then(|f| f.get("source_line"))
+                                    .and_then(|v| v.as_i64());
+                                let dialect = fn_meta
+                                    .and_then(|f| f.get("dialect"))
+                                    .and_then(|v| v.as_str());
                                 stmt_cu.execute(params![
                                     cu.unit_id,
                                     rt.engine,
@@ -867,6 +989,9 @@ pub(crate) fn populate_container_drift_with_targets(
                                     cu.name,
                                     cu.kind,
                                     rec_ref,
+                                    source_file,
+                                    source_line,
+                                    dialect,
                                 ])?;
                                 let end_addr = cu.end_addr.max(cu.start_addr);
                                 stmt_cr.execute(params![
@@ -1111,20 +1236,80 @@ pub(crate) fn populate_container_drift_with_targets(
         )?;
     }
 
-    // 4. Dcache page-cache files (e.g. stealth_loader.bin, /exploit_plan.txt, /data/*, memfd:)
+    // 4. Dcache page-cache files (e.g. stealth_loader.bin, /exploit_plan.txt, /data/*, memfd:,
+    // closed container OverlayFS upperdir files, and workload-mounted `.enc`/artifact files)
+    let is_ext_artifact = |p: &str| {
+        let lower = p.to_ascii_lowercase();
+        [".enc", ".locked", ".crypt", ".encrypted", ".ransom"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+    };
     for dc in &kernel_report.dcache_files {
+        let mut effective_path = dc.path.clone();
+        let mut mapped_owner: Option<&ProcOwnerInfo> = None;
+        for (upper_pfx, cpath, mnt_owner) in &overlay_upper_maps {
+            if let Some(rel) = dc.path.strip_prefix(upper_pfx.as_str()) {
+                if rel.is_empty() || rel.starts_with('/') {
+                    let base = cpath.trim_end_matches('/');
+                    effective_path = if base.is_empty() {
+                        if rel.is_empty() {
+                            "/".to_string()
+                        } else {
+                            rel.to_string()
+                        }
+                    } else {
+                        format!("{base}{rel}")
+                    };
+                    mapped_owner = mnt_owner.as_ref();
+                    break;
+                }
+            }
+        }
+        // Fallback: recognize `/snapshots/<N>/fs/...` relative paths if host prefix was truncated on dentry walk
+        if mapped_owner.is_none()
+            && (dc.path.starts_with("/var/lib/containerd/")
+                || dc
+                    .path
+                    .starts_with("/var/lib/rancher/k3s/agent/containerd/"))
+        {
+            if let Some(pos) = dc.path.find("/snapshots/") {
+                let after_snap = &dc.path[pos + "/snapshots/".len()..];
+                if let Some(fs_pos) = after_snap.find("/fs/") {
+                    effective_path = after_snap[fs_pos + "/fs".len()..].to_string();
+                }
+            }
+        }
+        if mapped_owner.is_none() && is_ext_artifact(&effective_path) {
+            let mut best_len = 0usize;
+            for (src, owners) in &host_mount_src_owners {
+                if owners.len() == 1
+                    && effective_path.starts_with(src.as_str())
+                    && (effective_path.len() == src.len()
+                        || effective_path.as_bytes().get(src.len()) == Some(&b'/'))
+                    && src.len() > best_len
+                {
+                    best_len = src.len();
+                    mapped_owner = Some(&owners[0]);
+                }
+            }
+        }
         let owner = owner_by_inode
             .get(&dc.inode_address)
-            .or_else(|| owner_by_path.get(&dc.path));
+            .or_else(|| lookup_owner_by_path(&owners_by_path, &effective_path))
+            .or_else(|| lookup_owner_by_path(&owners_by_path, &dc.path))
+            .or(mapped_owner);
         let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some()
-            || parse_pod_path(&dc.path).and_then(|p| p.pod_uid).is_some();
-        let Some(kind) = classify_drift_candidate(&dc.path, dc.unlinked, false, has_pod) else {
+            || parse_pod_path(&effective_path)
+                .and_then(|p| p.pod_uid)
+                .is_some();
+        let Some(kind) = classify_drift_candidate(&effective_path, dc.unlinked, false, has_pod)
+        else {
             continue;
         };
         persist_drift(
             kind,
             "kernel_dcache",
-            &dc.path,
+            &effective_path,
             Some(dc.file_id.as_str()),
             Some(dc.inode_address.as_str()),
             dc.unlinked,
@@ -1133,7 +1318,11 @@ pub(crate) fn populate_container_drift_with_targets(
             Some(dc.size_bytes),
             None,
             None,
-            json!({ "fs_type": dc.fs_type, "status": dc.status }),
+            json!({
+                "fs_type": dc.fs_type,
+                "status": dc.status,
+                "raw_dcache_path": (effective_path != dc.path).then_some(dc.path.as_str()),
+            }),
         )?;
     }
 
@@ -1145,7 +1334,7 @@ pub(crate) fn populate_container_drift_with_targets(
         }
         let owner = owner_by_inode
             .get(&vf.inode_address)
-            .or_else(|| owner_by_path.get(p));
+            .or_else(|| lookup_owner_by_path(&owners_by_path, p));
         let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some()
             || parse_pod_path(p).and_then(|p| p.pod_uid).is_some();
         let Some(kind) = classify_drift_candidate(p, vf.unlinked, false, has_pod) else {
@@ -1572,6 +1761,8 @@ mod tests {
             capabilities: vec![],
             runtime_issues: vec![],
             core_scan: None,
+            runtime_roots: vec![],
+            runtime_links: vec![],
         };
 
         let tx = db.transaction().unwrap();

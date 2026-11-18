@@ -728,7 +728,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rrudrok-cli"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "rrudrok-core"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cpp_demangle",
@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "rrudrok-kernel"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "rrudrok-runtime"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cpp_demangle",
@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "rrudrok-storage"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",

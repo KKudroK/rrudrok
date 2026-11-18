@@ -1152,7 +1152,7 @@ pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
         } else {
             for sd in &v.slab_decay {
                 let spoof = if sd.spoofed_kthread != 0 {
-                    format!(" {}", col.red("SPOOFED_KTHREAD"))
+                    format!(" {}", col.red("KTHREAD_NAME_MISMATCH"))
                 } else {
                     String::new()
                 };
@@ -1328,7 +1328,7 @@ pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
             .map(|(k, cnt)| format!("{k}={cnt}"))
             .collect();
         println!(
-            "  goroutines={}  code_units={}  runtime_objects={} ({})",
+            "  goroutines={}  code_units={}  runtime_objects={} ({})  roots={}  links={}",
             v.goroutines_total,
             v.code_units_total,
             v.runtime_objects.len(),
@@ -1336,7 +1336,9 @@ pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
                 "none".to_string()
             } else {
                 kind_summary.join(", ")
-            }
+            },
+            v.runtime_roots.len(),
+            v.evidence_links.len(),
         );
         let mut structured_shown = 0usize;
         let mut raw_shown = 0usize;
@@ -1350,6 +1352,9 @@ pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
                     | "rust_arc_dyn"
                     | "rust_ref_dyn"
                     | "rust_tokio_task"
+                    | "rust_global"
+                    | "native_global"
+                    | "native_stdio_file"
                     | "cpp_vtable_instance"
             );
             if is_structured {
@@ -1365,13 +1370,62 @@ pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
                 }
                 raw_shown += 1;
             }
+            let root_tag = if obj.roots.is_empty() {
+                String::new()
+            } else {
+                let parts: Vec<String> = obj
+                    .roots
+                    .iter()
+                    .take(2)
+                    .map(|r| {
+                        let k = r.get("kind").and_then(Value::as_str).unwrap_or("root");
+                        let sym = r
+                            .get("symbol_name")
+                            .or_else(|| r.get("func_name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        let sec = r
+                            .get("section_name")
+                            .and_then(Value::as_str)
+                            .map(|s| format!(" {s}"))
+                            .unwrap_or_default();
+                        format!("{k}:{sym}{sec}")
+                    })
+                    .collect();
+                format!(" root=[{}]", parts.join(","))
+            };
+            let bind_tag = if obj.resource_bindings.is_empty() {
+                String::new()
+            } else {
+                let parts: Vec<String> = obj
+                    .resource_bindings
+                    .iter()
+                    .take(3)
+                    .map(|b| {
+                        let fd = b
+                            .get("fd_number")
+                            .and_then(Value::as_i64)
+                            .map(|n| format!("fd={n}"))
+                            .unwrap_or_else(|| "fd=?".into());
+                        let bk = b.get("binding_kind").and_then(Value::as_str).unwrap_or("");
+                        if bk.is_empty() {
+                            fd
+                        } else {
+                            format!("{fd}({bk})")
+                        }
+                    })
+                    .collect();
+                format!(" bind=[{}]", parts.join(","))
+            };
             println!(
-                "  [{}] {} @ {} type={} ({}) -> {}",
+                "  [{}] {} @ {} type={} ({}){}{} -> {}",
                 col.cyan(&obj.object_kind),
                 obj.comm.as_deref().unwrap_or(&obj.target_id),
                 obj.address.as_deref().unwrap_or("-"),
                 obj.type_name.as_deref().unwrap_or("-"),
                 obj.status,
+                root_tag,
+                bind_tag,
                 truncate_display(&obj.summary_text, 140)
             );
         }
@@ -2133,11 +2187,64 @@ pub fn render_process_detail(v: &ProcessDetailView, col: &Colorizer) {
                 .collect();
             if !items.is_empty() {
                 println!("  environ ({}):", items.len());
-                for item in items.iter().take(40) {
+                let show_n = if col.detail { items.len() } else { 40 };
+                for item in items.iter().take(show_n) {
                     println!("    {item}");
+                }
+                if items.len() > show_n {
+                    println!(
+                        "    {}",
+                        col.dim(&format!(
+                            "... +{} more environ entries (--detail to show all)",
+                            items.len() - show_n
+                        ))
+                    );
                 }
             }
         }
+    }
+    if !v.threads.is_empty() {
+        println!();
+        println!("  {} ({})", col.bold("Kernel Threads"), v.threads.len());
+        let t_limit = if col.detail { v.threads.len() } else { 16 };
+        for th in v.threads.iter().take(t_limit) {
+            println!(
+                "    tid={}  comm={}  task={}  rip={}  rsp={}",
+                th.tid,
+                th.comm
+                    .as_deref()
+                    .map(safe_text)
+                    .unwrap_or_else(|| "-".into()),
+                th.task_address.as_deref().unwrap_or("-"),
+                th.rip.as_deref().unwrap_or("-"),
+                th.rsp.as_deref().unwrap_or("-"),
+            );
+        }
+        if v.threads.len() > t_limit {
+            println!(
+                "    {}",
+                col.dim(&format!(
+                    "... +{} more threads (--detail)",
+                    v.threads.len() - t_limit
+                ))
+            );
+        }
+    }
+    if !v.goroutines.is_empty() {
+        println!();
+        let gv = GoroutinesView {
+            goroutines: v.goroutines.clone(),
+            unsupported_targets: Vec::new(),
+        };
+        render_goroutines(&gv, col);
+    }
+    if !v.runtime_objects.is_empty() {
+        println!();
+        render_objects(&v.runtime_objects, 0, col);
+    }
+    if !v.code_units.is_empty() {
+        println!();
+        render_code(&v.code_units, col);
     }
     if !v.capabilities.is_empty() {
         println!();
@@ -2447,7 +2554,7 @@ pub fn render_slab(v: &SlabView, col: &Colorizer) {
             "COMM",
             "EXIT",
             "POD",
-            "SPOOFED_KT",
+            "KT_MISMATCH",
             "TASK_ADDR",
         ],
         &drows,
@@ -2506,6 +2613,19 @@ pub fn render_vfs(files: &[VfsView], col: &Colorizer) {
     );
 }
 
+pub fn render_goroutines_with_query(v: &GoroutinesView, query: Option<&str>, col: &Colorizer) {
+    if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+        println!(
+            "  {}  {}  ({} matching goroutine(s))",
+            col.bold("QUERY"),
+            col.cyan(&safe_text(q)),
+            v.goroutines.len()
+        );
+        println!();
+    }
+    render_goroutines(v, col);
+}
+
 pub fn render_goroutines(v: &GoroutinesView, col: &Colorizer) {
     if !v.unsupported_targets.is_empty() {
         println!("{}", col.bold("Unsupported / Skipped Targets"));
@@ -2559,6 +2679,190 @@ pub fn render_goroutines(v: &GoroutinesView, col: &Colorizer) {
         &rows,
         col,
     );
+    if col.detail {
+        for g in &v.goroutines {
+            let Some(frames) = g
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("frames"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            println!();
+            println!(
+                "  {}  goid={}  g_addr={}  status={}  wait={}  target={}",
+                col.bold("GOROUTINE FRAMES"),
+                g.goid,
+                g.g_address.as_deref().unwrap_or("-"),
+                g.status_label.as_deref().unwrap_or("-"),
+                g.waitreason.as_deref().unwrap_or("-"),
+                g.target_id
+            );
+            for (fallback_idx, fr) in frames.iter().enumerate() {
+                let idx = fr
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(fallback_idx as u64);
+                let pc = fr.get("pc").and_then(Value::as_str).unwrap_or("-");
+                let sp = fr.get("sp").and_then(Value::as_str).unwrap_or("-");
+                let func = fr
+                    .get("function")
+                    .or_else(|| fr.get("func_name"))
+                    .and_then(Value::as_str)
+                    .map(safe_text)
+                    .unwrap_or_else(|| "-".to_string());
+                let sfile = fr
+                    .get("source_file")
+                    .or_else(|| fr.get("file"))
+                    .and_then(Value::as_str)
+                    .map(safe_text);
+                let sline = fr
+                    .get("source_line")
+                    .or_else(|| fr.get("line"))
+                    .and_then(Value::as_i64);
+                let loc = match (sfile, sline) {
+                    (Some(f), Some(l)) if l > 0 => format!("  ({f}:{l})"),
+                    (Some(f), _) => format!("  ({f})"),
+                    _ => String::new(),
+                };
+                println!("    #{idx:<2}  {pc}  sp={sp}  {func}{loc}");
+            }
+        }
+    }
+}
+
+fn format_code_source(u: &CodeUnitView) -> String {
+    match (&u.source_file, u.source_line) {
+        (Some(f), Some(ln)) if ln > 0 => format!("{}:{}", truncate_display(&safe_text(f), 28), ln),
+        (Some(f), _) => truncate_display(&safe_text(f), 32),
+        _ => "-".to_string(),
+    }
+}
+
+fn render_code_unit_detail(u: &CodeUnitView, max_disasm_lines: usize, col: &Colorizer) {
+    println!();
+    println!(
+        "  {}  {}  unit={}  target={}  kind={}  dialect={}  range={}..{}",
+        col.bold("CODE UNIT"),
+        col.cyan(&safe_text(&u.name)),
+        u.unit_id,
+        u.target_id,
+        u.kind,
+        u.dialect.as_deref().unwrap_or("-"),
+        u.start_addr.as_deref().unwrap_or("-"),
+        u.end_addr.as_deref().unwrap_or("-")
+    );
+    let src = format_code_source(u);
+    println!(
+        "  source={}  module={}  reps={}",
+        src,
+        u.module_id
+            .as_deref()
+            .map(safe_text)
+            .unwrap_or_else(|| "-".into()),
+        if u.representations.is_empty() {
+            "-".to_string()
+        } else {
+            u.representations.join(",")
+        }
+    );
+    let Some(ref det) = u.detail else {
+        return;
+    };
+    if let Some(pseudo) = det.get("pseudocode") {
+        let mode = pseudo.get("mode").and_then(Value::as_str).unwrap_or("-");
+        let complete = pseudo
+            .get("status")
+            .and_then(|s| s.get("complete"))
+            .and_then(Value::as_bool);
+        println!(
+            "  {}  mode={mode}  complete={}",
+            col.bold("[PSEUDOCODE]"),
+            complete
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "-".into())
+        );
+        if let Some(text) = pseudo.get("text").and_then(Value::as_str) {
+            for line in text.lines() {
+                println!("    {}", safe_text(line));
+            }
+        }
+        if let Some(lits) = pseudo.get("literals").and_then(Value::as_array) {
+            if !lits.is_empty() {
+                println!("  {} ({})", col.bold("[LITERALS]"), lits.len());
+                for lit in lits.iter().take(16) {
+                    let addr = lit.get("address").and_then(Value::as_str).unwrap_or("-");
+                    let val = lit
+                        .get("text")
+                        .or_else(|| lit.get("value"))
+                        .and_then(Value::as_str)
+                        .map(safe_text)
+                        .unwrap_or_else(|| safe_text(&lit.to_string()));
+                    println!("    {addr}: {val}");
+                }
+            }
+        }
+    }
+    if let Some(cfg) = det.get("control_flow") {
+        let n_blocks = cfg
+            .get("blocks")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let n_edges = cfg
+            .get("edges")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let calls = cfg.get("calls").and_then(Value::as_array);
+        let n_calls = calls.map(|a| a.len()).unwrap_or(0);
+        let closed = cfg
+            .get("cfg_closed")
+            .and_then(Value::as_bool)
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "-".into());
+        println!(
+            "  {}  blocks={n_blocks}  edges={n_edges}  calls={n_calls}  cfg_closed={closed}",
+            col.bold("[CONTROL FLOW]")
+        );
+        if let Some(call_list) = calls {
+            for c in call_list.iter().take(24) {
+                let target = c
+                    .get("target_name")
+                    .or_else(|| c.get("target"))
+                    .and_then(Value::as_str)
+                    .map(safe_text)
+                    .unwrap_or_else(|| safe_text(&c.to_string()));
+                let at = c
+                    .get("call_site")
+                    .or_else(|| c.get("pc"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                println!("    call @ {at} -> {target}");
+            }
+        }
+    }
+    if max_disasm_lines > 0 {
+        if let Some(dis) = det.get("disassembly") {
+            if let Some(text) = dis.get("text").and_then(Value::as_str) {
+                let total = text.lines().count();
+                println!("  {} ({total} lines)", col.bold("[DISASSEMBLY]"));
+                for line in text.lines().take(max_disasm_lines) {
+                    println!("    {}", safe_text(line));
+                }
+                if total > max_disasm_lines {
+                    println!(
+                        "    {}",
+                        col.dim(&format!(
+                            "... +{} more disassembly lines (use `rrudrok inspect <unit_id>`)",
+                            total - max_disasm_lines
+                        ))
+                    );
+                }
+            }
+        }
+    }
 }
 
 pub fn render_code(units: &[CodeUnitView], col: &Colorizer) {
@@ -2568,7 +2872,10 @@ pub fn render_code(units: &[CodeUnitView], col: &Colorizer) {
             vec![
                 u.node_name.clone(),
                 u.target_id.clone(),
+                u.unit_id.clone(),
                 u.kind.clone(),
+                u.dialect.clone().unwrap_or_else(|| "-".to_string()),
+                format_code_source(u),
                 format!(
                     "{}..{}",
                     u.start_addr.as_deref().unwrap_or("-"),
@@ -2580,31 +2887,253 @@ pub fn render_code(units: &[CodeUnitView], col: &Colorizer) {
         })
         .collect();
     print_table(
-        &["NODE", "TARGET", "KIND", "RANGE", "REPS", "NAME"],
+        &[
+            "NODE", "TARGET", "UNIT_ID", "KIND", "DIALECT", "SOURCE", "RANGE", "REPS", "NAME",
+        ],
         &rows,
         col,
     );
+    if col.detail {
+        for u in units {
+            render_code_unit_detail(u, 120, col);
+        }
+    }
+}
+
+pub fn render_code_inspect(val: &Value, col: &Colorizer) {
+    let units: Vec<CodeUnitView> = if val.is_array() {
+        val.as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        serde_json::from_value::<CodeUnitViewHelper>(item.clone())
+                            .ok()
+                            .map(CodeUnitViewHelper::into_view)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else if val.is_object() {
+        serde_json::from_value::<CodeUnitViewHelper>(val.clone())
+            .ok()
+            .map(|h| vec![h.into_view()])
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if units.is_empty() {
+        println!("{}", col.dim("(no matching code units)"));
+        return;
+    }
+    for u in &units {
+        render_code_unit_detail(u, 400, col);
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CodeUnitViewHelper {
+    node_name: String,
+    unit_id: String,
+    target_id: String,
+    module_id: Option<String>,
+    name: String,
+    kind: String,
+    start_addr: Option<String>,
+    end_addr: Option<String>,
+    #[serde(default)]
+    source_file: Option<String>,
+    #[serde(default)]
+    source_line: Option<i64>,
+    #[serde(default)]
+    dialect: Option<String>,
+    #[serde(default)]
+    representations: Vec<String>,
+    #[serde(default)]
+    detail: Option<Value>,
+}
+
+impl CodeUnitViewHelper {
+    fn into_view(self) -> CodeUnitView {
+        CodeUnitView {
+            node_name: self.node_name,
+            unit_id: self.unit_id,
+            target_id: self.target_id,
+            module_id: self.module_id,
+            name: self.name,
+            kind: self.kind,
+            start_addr: self.start_addr,
+            end_addr: self.end_addr,
+            source_file: self.source_file,
+            source_line: self.source_line,
+            dialect: self.dialect,
+            representations: self.representations,
+            detail: self.detail,
+        }
+    }
+}
+
+fn summarize_object_root(rv: &Value) -> String {
+    let rk = rv
+        .get("root_kind")
+        .or_else(|| rv.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("root");
+    if let Some(sym) = rv.get("symbol_name").and_then(Value::as_str) {
+        let sec = rv.get("section_name").and_then(Value::as_str);
+        return match sec {
+            Some(s) if !s.is_empty() => format!("global:{} ({})", safe_text(sym), safe_text(s)),
+            _ => format!("global:{}", safe_text(sym)),
+        };
+    }
+    if let Some(fnm) = rv.get("func_name").and_then(Value::as_str) {
+        let fi = rv
+            .get("frame_index")
+            .and_then(Value::as_i64)
+            .map(|n| format!("#{n}"))
+            .unwrap_or_default();
+        return format!("{rk}:{}{fi}", truncate_display(&safe_text(fnm), 24));
+    }
+    rk.to_string()
+}
+
+fn summarize_object_binding(bv: &Value) -> String {
+    let bk = bv
+        .get("binding_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("binding");
+    let fd = bv.get("fd_number").and_then(Value::as_i64);
+    let rid = bv.get("resource_id").and_then(Value::as_str);
+    match (fd, rid) {
+        (Some(n), Some(r)) => format!("fd={n} {bk} ({})", truncate_display(&safe_text(r), 20)),
+        (Some(n), None) => format!("fd={n} ({bk})"),
+        (None, Some(r)) => format!("{bk}:{}", truncate_display(&safe_text(r), 22)),
+        (None, None) => bk.to_string(),
+    }
 }
 
 pub fn render_objects(objs: &[RuntimeObjectView], hidden_boilerplate: usize, col: &Colorizer) {
     let rows: Vec<Vec<String>> = objs
         .iter()
         .map(|o| {
+            let root_s = o.roots.first().map(summarize_object_root);
+            let bind_s = o.resource_bindings.first().map(summarize_object_binding);
+            let mut rb = match (root_s, bind_s) {
+                (Some(r), Some(b)) => format!("{r} -> {b}"),
+                (Some(r), None) => r,
+                (None, Some(b)) => b,
+                (None, None) => "-".to_string(),
+            };
+            let extra =
+                o.roots.len().saturating_sub(1) + o.resource_bindings.len().saturating_sub(1);
+            if extra > 0 {
+                rb.push_str(&format!(" (+{extra})"));
+            }
             vec![
                 o.node_name.clone(),
                 o.target_id.clone(),
+                o.object_id.clone(),
                 o.object_kind.clone(),
                 o.address.clone().unwrap_or_else(|| "-".to_string()),
                 o.status.clone(),
-                truncate_display(o.type_name.as_deref().unwrap_or("-"), 56),
+                truncate_display(&rb, 48),
+                truncate_display(o.type_name.as_deref().unwrap_or("-"), 48),
             ]
         })
         .collect();
     print_table(
-        &["NODE", "TARGET", "KIND", "ADDR", "STATUS", "TYPE"],
+        &[
+            "NODE",
+            "TARGET",
+            "ID",
+            "KIND",
+            "ADDR",
+            "STATUS",
+            "ROOT_AND_BINDING",
+            "TYPE",
+        ],
         &rows,
         col,
     );
+    if col.detail {
+        for o in objs {
+            println!();
+            println!(
+                "  {}  {}  kind={}  addr={}  status={}  type={}",
+                col.bold("OBJECT"),
+                col.cyan(&o.object_id),
+                o.object_kind,
+                o.address.as_deref().unwrap_or("-"),
+                o.status,
+                o.type_name
+                    .as_deref()
+                    .map(safe_text)
+                    .unwrap_or_else(|| "-".into())
+            );
+            for rv in &o.roots {
+                println!(
+                    "    ROOT     {}  slot={}  val={}  g={}",
+                    summarize_object_root(rv),
+                    rv.get("slot_address")
+                        .and_then(Value::as_str)
+                        .unwrap_or("-"),
+                    rv.get("value_address")
+                        .and_then(Value::as_str)
+                        .unwrap_or("-"),
+                    rv.get("goroutine_address")
+                        .and_then(Value::as_str)
+                        .unwrap_or("-")
+                );
+            }
+            for bv in &o.resource_bindings {
+                let conf = bv.get("confidence").and_then(Value::as_str).unwrap_or("-");
+                let st = bv.get("status").and_then(Value::as_str).unwrap_or("-");
+                let reason = bv
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(safe_text)
+                    .unwrap_or_else(|| "-".into());
+                println!(
+                    "    BINDING  {}  status={st}  conf={conf}  reason={reason}",
+                    summarize_object_binding(bv)
+                );
+            }
+            if let Some(ref det) = o.detail {
+                if let Some(cat) = det.get("category").and_then(Value::as_str) {
+                    println!("    CATEGORY {}", safe_text(cat));
+                }
+                if let Some(sum) = det.get("semantic_summary").and_then(Value::as_str) {
+                    println!("    SUMMARY  {}", safe_text(sum));
+                }
+                if let Some(fields) = det.get("fields").and_then(Value::as_object) {
+                    for (k, v) in fields {
+                        println!(
+                            "    FIELD    {} = {}",
+                            safe_text(k),
+                            safe_text(&v.to_string())
+                        );
+                    }
+                } else if let Some(fields) = det.get("fields").and_then(Value::as_array) {
+                    for fv in fields.iter().take(32) {
+                        println!("    FIELD    {}", safe_text(&fv.to_string()));
+                    }
+                }
+                if let Some(entries) = det.get("entries").and_then(Value::as_array) {
+                    for ev in entries.iter().take(16) {
+                        println!("    ENTRY    {}", safe_text(&ev.to_string()));
+                    }
+                }
+                for key in ["channel_state", "key_hex", "raw_preview", "value"] {
+                    if let Some(v) = det.get(key) {
+                        println!(
+                            "    {} {}",
+                            key.to_ascii_uppercase(),
+                            safe_text(&v.to_string())
+                        );
+                    }
+                }
+            }
+        }
+    }
     if hidden_boilerplate > 0 {
         println!(
             "  {}",
@@ -3069,13 +3598,19 @@ fn render_session_lines(sessions: &[SessionBufferView], limit: usize, col: &Colo
                 .unwrap_or_else(|| "-".into()),
             s.source_kind,
         );
-        if s.fd.is_some() || col.detail {
+        if s.fd.is_some() || s.sock_address.is_some() || col.detail {
+            let sock_part = s
+                .sock_address
+                .as_deref()
+                .map(|sa| format!("  sock={sa}"))
+                .unwrap_or_default();
             println!(
-                "  SOCKET  {}  {}  {}",
+                "  SOCKET  {}  {}  {}{}",
                 ep,
                 peer,
                 s.fd.map(|f| format!("fd={f}"))
-                    .unwrap_or_else(|| "unresolved".into())
+                    .unwrap_or_else(|| "unresolved".into()),
+                sock_part
             );
         }
         if s.method_or_status.is_some() || s.path_or_uri.is_some() || s.host_header.is_some() {
@@ -3101,57 +3636,116 @@ fn render_session_lines(sessions: &[SessionBufferView], limit: usize, col: &Colo
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if tag_verified {
-            let aead = s
-                .basis
-                .as_ref()
-                .and_then(|b| b.get("aead_algorithm"))
-                .and_then(Value::as_str)
-                .unwrap_or("-");
-            let tls_ver = s
-                .basis
-                .as_ref()
-                .and_then(|b| b.get("tls_version_label"))
-                .and_then(Value::as_str)
-                .unwrap_or("TLS");
-            let seqs = s
-                .basis
-                .as_ref()
-                .and_then(|b| b.get("matched_seqs"))
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_u64)
-                        .map(|x| x.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .filter(|x| !x.is_empty())
-                .unwrap_or_else(|| "-".into());
-            let sni = s
-                .basis
-                .as_ref()
-                .and_then(|b| b.get("server_name"))
-                .and_then(Value::as_str)
-                .unwrap_or("-");
-            println!(
-                "  {}  {aead}  {tls_ver}  seq={seqs}  sni={sni}  {}",
-                col.bold("TLS DECRYPT"),
-                col.green("tag=VERIFIED (128-bit)")
-            );
+            if s.protocol == "aead" {
+                let b = s.basis.as_ref();
+                let cipher = b
+                    .and_then(|v| v.get("cipher"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("AEAD");
+                let layout = b
+                    .and_then(|v| v.get("layout"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                let nonce = b
+                    .and_then(|v| v.get("nonce_hex"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                let key_label = b
+                    .and_then(|v| v.get("key_label"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                let key_sha = b
+                    .and_then(|v| v.get("key_sha256_prefix"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                println!(
+                    "  {}  {cipher}  layout={layout}  nonce={nonce}  key={key_label} ({key_sha})  {}",
+                    col.bold("AEAD DECRYPT"),
+                    col.green("tag=VERIFIED (128-bit)")
+                );
+                let owner_pod = b
+                    .and_then(|v| v.get("key_owner_pod_uid"))
+                    .and_then(Value::as_str);
+                let cross_pod = b
+                    .and_then(|v| v.get("cross_pod_key"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let cross_node = b
+                    .and_then(|v| v.get("cross_node_peer_key"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let frame_src = b
+                    .and_then(|v| v.get("frame_source"))
+                    .and_then(Value::as_str);
+                if cross_pod || cross_node || col.detail {
+                    println!(
+                        "  KEY SCOPE  owner_pod={}  cross_pod={}  cross_node={}  frame_source={}",
+                        owner_pod.unwrap_or("-"),
+                        cross_pod,
+                        cross_node,
+                        frame_src.unwrap_or("-")
+                    );
+                }
+            } else {
+                let aead = s
+                    .basis
+                    .as_ref()
+                    .and_then(|b| b.get("aead_algorithm"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                let tls_ver = s
+                    .basis
+                    .as_ref()
+                    .and_then(|b| b.get("tls_version_label"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("TLS");
+                let seqs = s
+                    .basis
+                    .as_ref()
+                    .and_then(|b| b.get("matched_seqs"))
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_u64)
+                            .map(|x| x.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .filter(|x| !x.is_empty())
+                    .unwrap_or_else(|| "-".into());
+                let sni = s
+                    .basis
+                    .as_ref()
+                    .and_then(|b| b.get("server_name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                println!(
+                    "  {}  {aead}  {tls_ver}  seq={seqs}  sni={sni}  {}",
+                    col.bold("TLS DECRYPT"),
+                    col.green("tag=VERIFIED (128-bit)")
+                );
+            }
         }
         if !s.correlation_ids.is_empty() {
             recovered_text("MATCHING TEXT", &s.correlation_ids.join(", "), col);
         }
         if let Some(ref prev) = s.preview_utf8 {
-            recovered_text(
-                if tag_verified {
-                    "DECRYPTED TLS DATA"
-                } else {
-                    "RECOVERED DATA"
-                },
-                prev,
-                col,
-            );
+            let label = if tag_verified && s.protocol == "aead" {
+                "DECRYPTED AEAD DATA"
+            } else if tag_verified {
+                "DECRYPTED TLS DATA"
+            } else {
+                "RECOVERED DATA"
+            };
+            recovered_text(label, prev, col);
+        }
+        if col.detail {
+            if let Some(ref hex_p) = s.preview_hex {
+                println!(
+                    "  HEX PREVIEW  {}",
+                    truncate_display(&safe_text(hex_p), 256)
+                );
+            }
         }
     }
     if sessions.len() > limit {
@@ -3316,6 +3910,7 @@ fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
             if let Some(prev) = &d.preview_text {
                 recovered_text("RECOVERED DATA", prev, col);
             }
+            render_drift_aead_decrypt(d, false, col);
         }
         return;
     }
@@ -3420,6 +4015,55 @@ fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
                     truncate_display(prev, 120)
                 );
             }
+        }
+        render_drift_aead_decrypt(d, true, col);
+    }
+}
+
+fn render_drift_aead_decrypt(d: &DriftFileView, include_hex: bool, col: &Colorizer) {
+    if d.decrypted_status.as_deref() != Some("tag_verified") {
+        return;
+    }
+    let b = d.decrypted_basis.as_ref();
+    let cipher = b
+        .and_then(|v| v.get("cipher"))
+        .and_then(Value::as_str)
+        .unwrap_or("AEAD");
+    let layout = b
+        .and_then(|v| v.get("layout"))
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let nonce = b
+        .and_then(|v| v.get("nonce_hex"))
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let key_label = b
+        .and_then(|v| v.get("key_label"))
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let key_sha = b
+        .and_then(|v| v.get("key_sha256_prefix"))
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let owner_pod = b
+        .and_then(|v| v.get("key_owner_pod_uid"))
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    println!(
+        "  {}  file={}  {cipher}  layout={layout}  nonce={nonce}  key={key_label} ({key_sha})  owner_pod={owner_pod}  {}",
+        col.bold("AEAD DECRYPT"),
+        truncate_display(&safe_text(&d.path), 48),
+        col.green("tag=VERIFIED (128-bit)")
+    );
+    if let Some(ref dprev) = d.decrypted_preview_utf8 {
+        recovered_text("DECRYPTED FILE DATA", dprev, col);
+    }
+    if include_hex {
+        if let Some(ref dhex) = d.decrypted_preview_hex {
+            println!(
+                "  DECRYPTED HEX  {}",
+                truncate_display(&safe_text(dhex), 256)
+            );
         }
     }
 }

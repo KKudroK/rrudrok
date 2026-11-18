@@ -158,8 +158,10 @@ pub fn inspect_elf_bytes(data: &[u8]) -> ElfByteClassification {
     let e_machine = u16::from_le_bytes(data[18..20].try_into().unwrap());
     let e_entry = u64::from_le_bytes(data[24..32].try_into().unwrap());
     let e_phoff = u64::from_le_bytes(data[32..40].try_into().unwrap());
+    let e_shoff = u64::from_le_bytes(data[40..48].try_into().unwrap());
     let e_phentsize = u16::from_le_bytes(data[54..56].try_into().unwrap());
-    let e_phnum = u16::from_le_bytes(data[56..58].try_into().unwrap());
+    let e_phnum_raw = u16::from_le_bytes(data[56..58].try_into().unwrap());
+    let e_shentsize = u16::from_le_bytes(data[58..60].try_into().unwrap());
     let e_shnum = u16::from_le_bytes(data[60..62].try_into().unwrap());
 
     if !matches!(e_type, 2..=4) || e_machine != 62 {
@@ -170,15 +172,26 @@ pub fn inspect_elf_bytes(data: &[u8]) -> ElfByteClassification {
             printable_runs: runs,
         };
     }
-    if e_phentsize < 56 || !(1..=128).contains(&e_phnum) {
+    let effective_phnum: usize = if e_phnum_raw == 0xffff
+        && e_shoff > 0
+        && e_shentsize >= 64
+        && e_shoff.saturating_add(64) <= data.len() as u64
+    {
+        let sh0 = e_shoff as usize;
+        u32::from_le_bytes(data[sh0 + 44..sh0 + 48].try_into().unwrap()) as usize
+    } else {
+        e_phnum_raw as usize
+    };
+    if e_phentsize < 56 || !(1..=65536).contains(&effective_phnum) {
         return ElfByteClassification::ElfMagicPayloadOnly {
             reason: format!(
-                "invalid program header geometry (phentsize={e_phentsize}, phnum={e_phnum})"
+                "invalid program header geometry (phentsize={e_phentsize}, phnum={effective_phnum})"
             ),
             printable_runs: runs,
         };
     }
-    let Some(ph_end) = e_phoff.checked_add((e_phnum as u64).saturating_mul(e_phentsize as u64))
+    let Some(ph_end) =
+        e_phoff.checked_add((effective_phnum as u64).saturating_mul(e_phentsize as u64))
     else {
         return ElfByteClassification::ElfMagicPayloadOnly {
             reason: "program header table offset overflow".to_string(),
@@ -195,7 +208,7 @@ pub fn inspect_elf_bytes(data: &[u8]) -> ElfByteClassification {
         };
     }
     let mut has_load = false;
-    for i in 0..e_phnum as usize {
+    for i in 0..effective_phnum {
         let off = e_phoff as usize + i * e_phentsize as usize;
         let p_type = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
         let p_offset = u64::from_le_bytes(data[off + 8..off + 16].try_into().unwrap());
@@ -214,7 +227,7 @@ pub fn inspect_elf_bytes(data: &[u8]) -> ElfByteClassification {
     ElfByteClassification::ValidElf64X86_64 {
         e_type,
         e_entry,
-        phnum: e_phnum,
+        phnum: e_phnum_raw,
         shnum: e_shnum,
     }
 }
@@ -320,8 +333,20 @@ impl ElfCore {
         }
 
         let e_phoff = read_u64_le(&map, 32)? as usize;
+        let e_shoff = read_u64_le(&map, 40)? as usize;
         let e_phentsize = read_u16_le(&map, 54)? as usize;
-        let e_phnum = read_u16_le(&map, 56)? as usize;
+        let e_phnum_raw = read_u16_le(&map, 56)? as usize;
+        let e_shentsize = read_u16_le(&map, 58)? as usize;
+        let e_phnum = if e_phnum_raw == 0xffff
+            && e_shoff > 0
+            && e_shentsize >= 64
+            && e_shoff.saturating_add(64) <= map.len()
+        {
+            read_u32_le(&map, e_shoff + 44)? as usize
+        } else {
+            e_phnum_raw
+        }
+        .min(65536);
 
         let mut segments = Vec::new();
         let mut prstatus = Vec::new();
@@ -438,11 +463,22 @@ impl ElfCore {
         }
 
         let e_phoff = read_u64_le(data, 32)? as usize;
+        let e_shoff = read_u64_le(data, 40)? as usize;
         let e_phentsize = read_u16_le(data, 54)? as usize;
+        let e_shentsize = read_u16_le(data, 58)? as usize;
+        let eff_phnum = if phnum == 0xffff
+            && e_shoff > 0
+            && e_shentsize >= 64
+            && e_shoff.saturating_add(64) <= data.len()
+        {
+            read_u32_le(data, e_shoff + 44)? as usize
+        } else {
+            phnum as usize
+        };
 
         let mut raw_loads = Vec::new();
         let mut min_vaddr = u64::MAX;
-        for i in 0..phnum as usize {
+        for i in 0..eff_phnum {
             let off = e_phoff + i * e_phentsize;
             let p_type = read_u32_le(data, off)?;
             let p_flags = read_u32_le(data, off + 4)?;

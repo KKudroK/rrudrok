@@ -1,6 +1,6 @@
 //! Rust runtime state recovery: std objects (String/Vec/dyn vtables), Tokio tasks, and artifacts.
 
-use crate::code_recon::{discover_eh_less_functions, enrich_rust_signatures, reconstruct_code};
+use crate::code_recon::{discover_eh_less_functions, enrich_rust_signatures};
 use crate::heap_glibc::{extract_printable_runs, recover_heap, HeapAllocation, HeapReport};
 use crate::identify::{
     format_family_for_release, lookup_rust_profile, RuntimeIdentity, RustProfileData,
@@ -8,7 +8,8 @@ use crate::identify::{
 use crate::native_rt::unwind_thread_full;
 use crate::{
     make_code_records, make_identity_observation, CapabilityRecord, EvidenceRecordItem,
-    RuntimeObjectRecord, TargetAnalysisResult, TargetObservationRecord,
+    RuntimeLinkRecord, RuntimeObjectRecord, RuntimeRootRecord, TargetAnalysisResult,
+    TargetObservationRecord,
 };
 use regex::bytes::Regex as BytesRegex;
 use rrudrok_core::elf_core::{ElfCore, PodTarget};
@@ -87,9 +88,19 @@ pub fn analyze_rust_with_progress(
     }
 
     stage.finish("complete");
+    let fn_starts: HashSet<u64> = ctx.functions.iter().map(|f| f.0).collect();
+    let vtables = find_dyn_vtables(core, &ctx, &fn_starts);
+
     let stage = progress.start("rust", "functions / disassembly / pseudocode");
-    // 2. Machine code reconstruction with Rust (ptr, len) &str ABI handling.
-    let code = reconstruct_code(core, &ctx, true, &frame_seed_pcs);
+    // 2. Machine code reconstruction with Rust (ptr, len) &str ABI handling + vtable hints.
+    let code = crate::code_recon::reconstruct_code_with_dialect(
+        core,
+        &ctx,
+        crate::code_recon::RuntimeDialect::Rust,
+        None,
+        &frame_seed_pcs,
+        None,
+    );
     issues.extend(code.issues.clone());
 
     stage.finish("complete");
@@ -107,8 +118,6 @@ pub fn analyze_rust_with_progress(
     issues.extend(heap.issues.iter().map(|s| format!("heap: {s}")));
 
     // 4. Rust std typed objects & dyn vtables.
-    let fn_starts: HashSet<u64> = ctx.functions.iter().map(|f| f.0).collect();
-    let vtables = find_dyn_vtables(core, &ctx, &fn_starts);
     let std_objects = infer_rust_objects(core, &ctx, &heap, profile, &vtables);
 
     stage.finish("complete");
@@ -465,6 +474,241 @@ pub fn analyze_rust_with_progress(
         });
     }
 
+    // Recover named Rust globals + stdlib FD handle types (File/TcpStream/TcpListener/Child)
+    let mut runtime_roots: Vec<RuntimeRootRecord> = Vec::new();
+    let mut runtime_links: Vec<RuntimeLinkRecord> = Vec::new();
+    let main_clean = core
+        .main_image_path()
+        .map(|p| p.strip_suffix(" (deleted)").unwrap_or(p))
+        .unwrap_or("");
+    let mut sorted_obj_syms: Vec<_> = ctx
+        .object_symbols
+        .iter()
+        .filter(|s| {
+            !s.is_tls && s.addr != 0 && !s.name.starts_with("__") && !s.name.starts_with(".L")
+        })
+        .collect();
+    sorted_obj_syms.sort_by_key(|s| {
+        let clean = s
+            .image_path
+            .strip_suffix(" (deleted)")
+            .unwrap_or(&s.image_path);
+        let is_main = !main_clean.is_empty() && clean == main_clean;
+        (!is_main, s.addr)
+    });
+    for (g_idx, sym) in sorted_obj_syms.into_iter().take(400).enumerate() {
+        let sz = (sym.size as usize).clamp(4, 256);
+        let Some(gbytes) = core.read_virt(sym.addr, sz) else {
+            continue;
+        };
+        let dwarf_ty = ctx
+            .dwarf_index
+            .as_ref()
+            .and_then(|di| di.globals.iter().find(|dg| dg.name == sym.name))
+            .and_then(|dg| (!dg.type_name.is_empty()).then(|| dg.type_name.clone()));
+        let handle_fd = dwarf_ty
+            .as_deref()
+            .filter(|tn| {
+                tn.contains("fs::File")
+                    || tn.contains("net::tcp::TcpStream")
+                    || tn.contains("net::tcp::TcpListener")
+                    || tn.contains("process::Child")
+            })
+            .and_then(|_| {
+                (0..=gbytes.len().saturating_sub(4).min(24))
+                    .step_by(4)
+                    .map(|off| i32::from_le_bytes(gbytes[off..off + 4].try_into().unwrap()))
+                    .find(|&fd| (0..4096).contains(&fd))
+            });
+        let ptr_target = (gbytes.len() >= 8)
+            .then(|| u64::from_le_bytes(gbytes[0..8].try_into().unwrap()))
+            .filter(|&w| w >= 0x1_0000 && core.find_mapping(w).is_some_and(|m| m.is_readable()));
+        let obj_id = format!("{prefix}:object:global:{g_idx}:{:x}", sym.addr);
+        let root_id = format!("{prefix}:root:global:{g_idx}");
+        let type_name = dwarf_ty.clone().unwrap_or_else(|| sym.name.clone());
+        let (kind_lbl, payload) = if let Some(fd) = handle_fd {
+            (
+                "rust_std_handle",
+                serde_json::json!({
+                    "name": sym.name,
+                    "location": format!("{:#x}", sym.addr),
+                    "type": type_name,
+                    "holder": format!("global:{}", sym.name),
+                    "Sysfd": fd,
+                    "basis": "elf_symtab_object+dwarf_type",
+                }),
+            )
+        } else {
+            (
+                "rust_global",
+                serde_json::json!({
+                    "name": sym.name,
+                    "location": format!("{:#x}", sym.addr),
+                    "type": type_name,
+                    "size": sym.size,
+                    "holder": format!("global:{}", sym.name),
+                    "value": format!("0x{}", hex::encode(&gbytes[..gbytes.len().min(64)])),
+                    "basis": "elf_symtab_object",
+                }),
+            )
+        };
+        records.push(EvidenceRecordItem {
+            record_id: obj_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            kind: "runtime_object".to_string(),
+            detail_file: Some("runtime-state.json".to_string()),
+            json_pointer: Some(format!("/globals/{g_idx}")),
+            payload,
+        });
+        runtime_objects.push(RuntimeObjectRecord {
+            object_id: obj_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            address: Some(sym.addr),
+            type_name,
+            object_kind: kind_lbl.to_string(),
+            status: "observed".to_string(),
+        });
+        runtime_roots.push(RuntimeRootRecord {
+            root_id: root_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            kind: "global_var".to_string(),
+            root_name: Some(sym.name.clone()),
+            goroutine_address: None,
+            frame_index: None,
+            slot_address: sym.addr,
+            value_address: ptr_target,
+            func_name: None,
+            raw_pc: None,
+            argp: None,
+            frame_identity: None,
+            status: "confirmed".to_string(),
+            target_object_id: Some(obj_id.clone()),
+            basis: "elf_symtab_stt_object".to_string(),
+        });
+        if let Some(pt) = ptr_target {
+            runtime_links.push(RuntimeLinkRecord {
+                link_id: format!("{prefix}:link:global:{g_idx}"),
+                target_id: target.target_id.clone(),
+                input_id: core_input_id.to_string(),
+                source_id: root_id,
+                dst_id: obj_id,
+                relationship: "points_to".to_string(),
+                member_name: Some(sym.name.clone()),
+                element_index: None,
+                status: "observed".to_string(),
+                record_id: Some(format!("{pt:#x}")),
+                basis: "elf_symtab_pointer".to_string(),
+            });
+        }
+    }
+
+    // Unnamed RIP-relative RW globals inside the main Rust binary (.data/.bss)
+    for (rw_idx, (va, span_len)) in crate::code_recon::discover_main_rw_global_refs(core, &ctx)
+        .into_iter()
+        .enumerate()
+    {
+        let Some(gbytes) = core.read_virt(va, span_len) else {
+            continue;
+        };
+        let ptr_target = (gbytes.len() >= 8)
+            .then(|| u64::from_le_bytes(gbytes[0..8].try_into().unwrap()))
+            .filter(|&w| w >= 0x1_0000 && core.find_mapping(w).is_some_and(|m| m.is_readable()));
+        let read_utf8_cand = |ptr: u64, len: u64| -> Option<String> {
+            if ptr < 0x1_0000 || !(1..=4096).contains(&len) {
+                return None;
+            }
+            let b = core.read_virt(ptr, len as usize)?;
+            let s = std::str::from_utf8(&b).ok()?;
+            (!s.bytes().any(|c| c == 0)).then(|| s.to_string())
+        };
+        let string_val = if gbytes.len() >= 24 {
+            let w0 = u64::from_le_bytes(gbytes[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(gbytes[8..16].try_into().unwrap());
+            let w2 = u64::from_le_bytes(gbytes[16..24].try_into().unwrap());
+            read_utf8_cand(w0, w2)
+                .filter(|_| w1 >= w2)
+                .or_else(|| read_utf8_cand(w1, w2).filter(|_| w0 >= w2))
+                .or_else(|| read_utf8_cand(w0, w1))
+        } else if gbytes.len() >= 16 {
+            let w0 = u64::from_le_bytes(gbytes[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(gbytes[8..16].try_into().unwrap());
+            read_utf8_cand(w0, w1)
+        } else {
+            None
+        };
+        let name = format!("rw_global@{va:#x}");
+        let raw_hex = format!("0x{}", hex::encode(&gbytes[..gbytes.len().min(64)]));
+        let mut payload = serde_json::json!({
+            "name": name,
+            "location": format!("{va:#x}"),
+            "type": "main_rw_global",
+            "type_name": "main_rw_global",
+            "size": span_len,
+            "holder": format!("global:{name}"),
+            "value": raw_hex,
+            "basis": "main_rip_rel_rw_global",
+        });
+        if let Some(sv) = string_val {
+            payload["string_value"] = serde_json::json!(sv);
+        }
+        let obj_id = format!("{prefix}:object:rw_global:{rw_idx}:{va:x}");
+        let root_id = format!("{prefix}:root:rw_global:{rw_idx}");
+        records.push(EvidenceRecordItem {
+            record_id: obj_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            kind: "runtime_object".to_string(),
+            detail_file: Some("runtime-state.json".to_string()),
+            json_pointer: Some(format!("/rw_globals/{rw_idx}")),
+            payload,
+        });
+        runtime_objects.push(RuntimeObjectRecord {
+            object_id: obj_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            address: Some(va),
+            type_name: "main_rw_global".to_string(),
+            object_kind: "rust_global".to_string(),
+            status: "observed".to_string(),
+        });
+        runtime_roots.push(RuntimeRootRecord {
+            root_id: root_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            kind: "global_var".to_string(),
+            root_name: Some(name.clone()),
+            goroutine_address: None,
+            frame_index: None,
+            slot_address: va,
+            value_address: ptr_target,
+            func_name: None,
+            raw_pc: None,
+            argp: None,
+            frame_identity: None,
+            status: "confirmed".to_string(),
+            target_object_id: Some(obj_id.clone()),
+            basis: "main_rip_rel_rw_global".to_string(),
+        });
+        if let Some(pt) = ptr_target {
+            runtime_links.push(RuntimeLinkRecord {
+                link_id: format!("{prefix}:link:rw_global:{rw_idx}"),
+                target_id: target.target_id.clone(),
+                input_id: core_input_id.to_string(),
+                source_id: root_id,
+                dst_id: obj_id,
+                relationship: "points_to".to_string(),
+                member_name: Some(name),
+                element_index: None,
+                status: "observed".to_string(),
+                record_id: Some(format!("{pt:#x}")),
+                basis: "main_rip_rel_rw_global_pointer".to_string(),
+            });
+        }
+    }
+
     let decoded_count = code
         .functions
         .iter()
@@ -474,7 +718,7 @@ pub fn analyze_rust_with_progress(
         .iter()
         .filter_map(|t| t.get("frames").and_then(|v| v.as_array()).map(|a| a.len()))
         .sum();
-    let total_objects = std_objects.len() + tasks.len();
+    let total_objects = std_objects.len() + tasks.len() + runtime_roots.len();
     let total_types = type_counts.len() + vtables.len();
 
     let mut capabilities = vec![
@@ -536,6 +780,8 @@ pub fn analyze_rust_with_progress(
             &unique_issues,
         ),
         core_scan: None,
+        runtime_roots,
+        runtime_links,
     }
 }
 
@@ -829,27 +1075,38 @@ fn infer_rust_objects(
             .collect();
         let n = words.len();
 
-        // Pass A: String / typed Vec<T> headers
-        if n >= vec_width && !sorted_allocs.is_empty() {
+        // Pass A: String / typed Vec<T> headers (glibc heap blocks or writable-VMA fallback when heap allocs empty)
+        let allow_fallback_vma = sorted_allocs.is_empty();
+        if n >= vec_width {
             for base in 0..=n - vec_width {
                 let ptr = words[base + ptr_i];
-                let Some(&block) = alloc_by_ptr.get(&ptr) else {
-                    continue;
-                };
                 let cap = words[base + cap_i];
                 let len = words[base + len_i];
-                if cap == 0 || len > cap {
+                if cap == 0 || len > cap || ptr < 0x1_0000 {
                     continue;
                 }
-                let matched_elem = ELEMENT_SIZES.iter().copied().find(|&elem| {
-                    cap.checked_mul(elem)
-                        .map(|bytes_cap| {
-                            bytes_cap <= block.size as u64
-                                && (block.size as u64).saturating_sub(24) < bytes_cap
-                        })
-                        .unwrap_or(false)
-                });
-                let Some(elem_size) = matched_elem else {
+                let (elem_size, alloc_cap_opt) = if let Some(&block) = alloc_by_ptr.get(&ptr) {
+                    let matched_elem = ELEMENT_SIZES.iter().copied().find(|&elem| {
+                        cap.checked_mul(elem)
+                            .map(|bytes_cap| {
+                                bytes_cap <= block.size as u64
+                                    && (block.size as u64).saturating_sub(24) < bytes_cap
+                            })
+                            .unwrap_or(false)
+                    });
+                    let Some(esz) = matched_elem else {
+                        continue;
+                    };
+                    (esz, Some(block.size as u64))
+                } else if allow_fallback_vma
+                    && cap <= (1 << 20)
+                    && len > 0
+                    && core
+                        .find_mapping(ptr)
+                        .is_some_and(|m| m.is_readable() && m.is_writable() && !m.is_executable())
+                {
+                    (1u64, None)
+                } else {
                     continue;
                 };
                 let location = base_va + (skip as u64) + (base as u64) * 8;
@@ -859,7 +1116,8 @@ fn infer_rust_objects(
                     let truncated = (len as usize) > read_len;
                     if let Some(payload) = core.read_virt(ptr, read_len) {
                         if let Some(text) = decode_utf8_prefix_printable(&payload, truncated) {
-                            if seen_kind_loc.insert(("string", location))
+                            if (!allow_fallback_vma || text.len() >= 4)
+                                && seen_kind_loc.insert(("string", location))
                                 && *counts.get("string").unwrap_or(&0) < MAX_PER_CATEGORY
                             {
                                 *counts.entry("string").or_insert(0) += 1;
@@ -879,7 +1137,9 @@ fn infer_rust_objects(
                             }
                             continue;
                         }
-                        if seen_kind_loc.insert(("vec", location))
+                        if (((!allow_fallback_vma || cap <= 65_536) && alloc_cap_opt.is_some())
+                            || (allow_fallback_vma && !payload.is_empty() && cap <= 65_536))
+                            && seen_kind_loc.insert(("vec", location))
                             && *counts.get("vec").unwrap_or(&0) < MAX_PER_CATEGORY
                         {
                             *counts.entry("vec").or_insert(0) += 1;
@@ -889,9 +1149,7 @@ fn infer_rust_objects(
                                 type_name: "alloc::vec::Vec<u8>".to_string(),
                                 kind: "vec".to_string(),
                                 holder: holder.clone(),
-                                value: serde_json::json!(String::from_utf8_lossy(
-                                    &payload[..payload.len().min(256)]
-                                )),
+                                value: serde_json::json!(format!("0x{}", hex::encode(&payload))),
                                 len,
                                 cap,
                                 extra: serde_json::json!({ "element_size": 1 }),

@@ -13,11 +13,11 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use read_mem::{execute_read_memory, ReadMemoryArgs};
 use render::{
     render_between, render_cases, render_chains, render_cluster_analyze, render_code, render_diff,
-    render_drift, render_fds, render_files, render_find, render_goroutines, render_net,
-    render_nodes, render_objects, render_pod_case, render_pods, render_printk,
-    render_process_detail, render_processes, render_read_memory, render_requests, render_save_file,
-    render_secrets, render_sessions, render_single_analyze, render_slab, render_summary,
-    render_threads, render_timeline, render_vfs, Colorizer,
+    render_drift, render_fds, render_files, render_find, render_net, render_nodes, render_objects,
+    render_pod_case, render_pods, render_printk, render_process_detail, render_processes,
+    render_read_memory, render_requests, render_save_file, render_secrets, render_sessions,
+    render_single_analyze, render_slab, render_summary, render_threads, render_timeline,
+    render_vfs, Colorizer,
 };
 use rrudrok_core::capture::DumpCase;
 use rrudrok_core::elf_core::load_pod_manifest_detailed;
@@ -334,14 +334,17 @@ enum ShowView {
         )]
         scope: Option<String>,
     },
-    /// Plaintext, decrypted Go TLS, and CRI wire session buffers
+    /// Plaintext, decrypted Go TLS / AEAD, and CRI wire session buffers
     Sessions {
         query: Option<String>,
-        #[arg(long, help = "Filter by session protocol (http, tls, cri_grpc, http2)")]
+        #[arg(
+            long,
+            help = "Filter by session protocol (http, tls, aead, cri_grpc, http2)"
+        )]
         protocol: Option<String>,
         #[arg(
             long,
-            help = "Filter by buffer source (e.g. go_tls_decrypted_skb, runtime_tls_decrypted_skb, go_tls_decrypted_rtx_skb, runtime_tls_decrypted_freed_skb, ktls_decrypted_skb, go_http_client, kernel_cri_skb, core_rw_buffer)"
+            help = "Filter by buffer source (e.g. aead_runtime_frame, aead_socket_queue, aead_pipe_buffer, aead_cross_node_frame, go_tls_decrypted_skb, runtime_tls_decrypted_skb, ktls_decrypted_skb, go_http_client, kernel_cri_skb, core_rw_buffer)"
         )]
         source: Option<String>,
     },
@@ -411,7 +414,7 @@ enum ShowView {
         category: Option<String>,
     },
     /// Go goroutines and unsupported target boundaries
-    Goroutines,
+    Goroutines { query: Option<String> },
     /// Native / Rust / Go recovered code units and address ranges
     Code { query: Option<String> },
     /// Search across pods, processes, files, and code units
@@ -481,6 +484,9 @@ struct ReadMemoryCmd {
         help = "Explicit page directory physical address for virtual LiME reads"
     )]
     pgd: Option<String>,
+
+    #[arg(long = "node", help = "Node name or ID when resolving cluster outputs")]
+    node: Option<String>,
 
     #[arg(long = "pid", help = "Resolve PGD or PodDump core from host PID")]
     pid: Option<i64>,
@@ -1106,12 +1112,16 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 render_vfs(&data, col);
             }
         }
-        ShowView::Goroutines => {
-            let data = reader.goroutines(&base_filter)?;
+        ShowView::Goroutines { query } => {
+            let f = QueryFilter {
+                query: query.clone(),
+                ..base_filter
+            };
+            let data = reader.goroutines(&f)?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
-                render_goroutines(&data, col);
+                render::render_goroutines_with_query(&data, query.as_deref(), col);
             }
         }
         ShowView::Code { query } => {
@@ -1203,6 +1213,12 @@ fn main() -> Result<()> {
                 && (cmd.target.starts_with("isolation:") || cmd.target.starts_with("host-access:"))
             {
                 render::render_isolation_inspect(&data, &col);
+            } else if !cli.json
+                && data
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty() && a[0].get("unit_id").is_some())
+            {
+                render::render_code_inspect(&data, &col);
             } else {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             }
@@ -1215,6 +1231,7 @@ fn main() -> Result<()> {
                 } else {
                     Some(workspace::resolve_output(cmd.out.as_deref())?)
                 },
+                node: cmd.node.clone(),
                 input_id: cmd.input_id.clone(),
                 space: cmd.space.clone(),
                 address: cmd.address.clone(),

@@ -1,3 +1,4 @@
+use crate::dwarf::{parse_elf_dwarf_from_core_map, DwarfIndex, DwarfSubprogram};
 use crate::elf_core::ElfCore;
 use cpp_demangle::DemangleOptions;
 use rustc_demangle::try_demangle;
@@ -63,6 +64,18 @@ pub struct SymbolInfo {
     pub name: String,
     pub image_path: String,
     pub is_plt: bool,
+    pub is_func: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ElfDataSymbol {
+    pub addr: u64,
+    pub size: u64,
+    pub raw_name: String,
+    pub name: String,
+    pub image_path: String,
+    pub is_tls: bool,
+    pub is_readonly: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +87,10 @@ pub struct ElfAnalysisContext {
     pub got_slots: HashMap<u64, String>,
     /// Function ranges sorted by start: (start, end, name, image_path)
     pub functions: Vec<(u64, u64, String, String)>,
+    /// Data/global/TLS symbols sorted by addr (STT_OBJECT, STT_TLS, DWARF globals)
+    pub object_symbols: Vec<ElfDataSymbol>,
+    /// Optional DWARF index (for unstripped/recovered ELF images carrying .debug_* sections)
+    pub dwarf_index: Option<DwarfIndex>,
 }
 
 impl ElfAnalysisContext {
@@ -82,6 +99,8 @@ impl ElfAnalysisContext {
         let mut symbols_by_addr: BTreeMap<u64, SymbolInfo> = BTreeMap::new();
         let mut got_slots: HashMap<u64, String> = HashMap::new();
         let mut fn_set: HashMap<(u64, u64), (String, String)> = HashMap::new();
+        let mut object_symbols: Vec<ElfDataSymbol> = Vec::new();
+        let mut dwarf_index: Option<DwarfIndex> = None;
 
         for img in &mut images {
             // 1. Parse .eh_frame_hdr if present
@@ -99,13 +118,72 @@ impl ElfAnalysisContext {
             }
             // 2. Parse PT_DYNAMIC: symtab, strtab, GOT/PLT relocs
             if img.dynamic_va.is_some() {
-                parse_dynamic_symbols(core, img, &mut symbols_by_addr, &mut got_slots, &mut fn_set);
+                parse_dynamic_symbols(
+                    core,
+                    img,
+                    &mut symbols_by_addr,
+                    &mut got_slots,
+                    &mut fn_set,
+                    &mut object_symbols,
+                );
             }
             // 3. Scan PLT stubs inside executable ranges targeting known GOT slots
             scan_plt_stubs(core, img, &got_slots, &mut symbols_by_addr);
-            // 4. For recovered ELF file images, read section `.symtab`/`.strtab` if present in buffer
-            if core.prstatus.is_empty() {
-                parse_section_symtab(core, img, &mut symbols_by_addr, &mut fn_set);
+            // 4. Read section `.symtab`/`.strtab` and DWARF if present in an ELF image buffer
+            parse_section_symtab(
+                core,
+                img,
+                &mut symbols_by_addr,
+                &mut fn_set,
+                &mut object_symbols,
+            );
+            if dwarf_index.is_none() {
+                if let Some(dw) = parse_elf_dwarf_from_core_map(core, img.load_bias) {
+                    for g in &dw.globals {
+                        let clean = demangle_symbol(&g.name);
+                        let name = if clean.is_empty() {
+                            g.name.clone()
+                        } else {
+                            clean
+                        };
+                        let is_ro = img
+                            .load_ranges
+                            .iter()
+                            .any(|&(s, e, fl)| g.addr >= s && g.addr < e && (fl & 2) == 0);
+                        object_symbols.push(ElfDataSymbol {
+                            addr: g.addr,
+                            size: g.byte_size.unwrap_or(0),
+                            raw_name: g.linkage_name.clone().unwrap_or_else(|| g.name.clone()),
+                            name,
+                            image_path: img.path.clone(),
+                            is_tls: false,
+                            is_readonly: is_ro,
+                        });
+                    }
+                    for sp in &dw.subprograms {
+                        if sp.low_pc != 0 && sp.high_pc > sp.low_pc {
+                            let clean = demangle_symbol(&sp.name);
+                            fn_set
+                                .entry((sp.low_pc, sp.high_pc))
+                                .or_insert_with(|| (clean.clone(), img.path.clone()));
+                            symbols_by_addr
+                                .entry(sp.low_pc)
+                                .or_insert_with(|| SymbolInfo {
+                                    addr: sp.low_pc,
+                                    size: sp.high_pc - sp.low_pc,
+                                    raw_name: sp
+                                        .linkage_name
+                                        .clone()
+                                        .unwrap_or_else(|| sp.name.clone()),
+                                    name: clean,
+                                    image_path: img.path.clone(),
+                                    is_plt: false,
+                                    is_func: true,
+                                });
+                        }
+                    }
+                    dwarf_index = Some(dw);
+                }
             }
         }
 
@@ -113,18 +191,24 @@ impl ElfAnalysisContext {
         for (&(start, end), (name, _)) in fn_set.iter_mut() {
             if name.starts_with("sub_") {
                 if let Some(sym) = symbols_by_addr.get(&start) {
-                    *name = sym.name.clone();
+                    if sym.is_func {
+                        *name = sym.name.clone();
+                    }
                 } else if let Some((_, sym)) = symbols_by_addr.range(..=start).next_back() {
-                    if sym.size > 0 && start >= sym.addr && start < sym.addr + sym.size {
+                    if sym.is_func
+                        && sym.size > 0
+                        && start >= sym.addr
+                        && start < sym.addr + sym.size
+                    {
                         *name = sym.name.clone();
                     }
                 }
             }
             let _ = end;
         }
-        // Also ensure dynamic symbols with nonzero size not covered by FDEs appear in functions
+        // Also ensure function symbols with nonzero size not covered by FDEs appear in functions
         for sym in symbols_by_addr.values() {
-            if sym.size >= 4 && !sym.is_plt && !sym.name.is_empty() {
+            if sym.is_func && sym.size >= 4 && !sym.is_plt && !sym.name.is_empty() {
                 let exists = fn_set.keys().any(|&(s, e)| s <= sym.addr && sym.addr < e);
                 if !exists {
                     fn_set.insert(
@@ -141,12 +225,90 @@ impl ElfAnalysisContext {
             .collect();
         functions.sort_by_key(|f| f.0);
 
+        object_symbols.sort_by_key(|o| (o.is_tls, o.addr, std::cmp::Reverse(o.size)));
+        object_symbols.dedup_by(|a, b| {
+            a.is_tls == b.is_tls && a.addr == b.addr && (a.name == b.name || b.size >= a.size)
+        });
+
         Self {
             images,
             symbols_by_addr,
             got_slots,
             functions,
+            object_symbols,
+            dwarf_index,
         }
+    }
+
+    pub fn register_runtime_function(
+        &mut self,
+        start: u64,
+        end: u64,
+        name: String,
+        image_path: String,
+    ) {
+        if start == 0 || name.is_empty() {
+            return;
+        }
+        let size = end.saturating_sub(start);
+        self.symbols_by_addr
+            .entry(start)
+            .or_insert_with(|| SymbolInfo {
+                addr: start,
+                size,
+                raw_name: name.clone(),
+                name: name.clone(),
+                image_path: image_path.clone(),
+                is_plt: false,
+                is_func: true,
+            });
+        if end > start {
+            let idx = self.functions.partition_point(|f| f.0 < start);
+            let dup = self
+                .functions
+                .get(idx)
+                .is_some_and(|f| f.0 == start && f.1 == end);
+            if !dup {
+                self.functions.insert(idx, (start, end, name, image_path));
+            }
+        }
+    }
+
+    pub fn resolve_data_symbol(&self, addr: u64) -> Option<(&ElfDataSymbol, u64)> {
+        if self.object_symbols.is_empty() || addr == 0 {
+            return None;
+        }
+        // Only match non-TLS VA symbols here
+        let non_tls_end = self.object_symbols.partition_point(|o| !o.is_tls);
+        let non_tls = &self.object_symbols[..non_tls_end];
+        let idx = non_tls.partition_point(|o| o.addr <= addr);
+        // Check exact match or enclosing symbol backwards
+        for i in (0..idx).rev().take(8) {
+            let sym = &non_tls[i];
+            if sym.addr == addr {
+                return Some((sym, 0));
+            }
+            if sym.size > 0 && addr >= sym.addr && addr < sym.addr.saturating_add(sym.size) {
+                return Some((sym, addr - sym.addr));
+            }
+            if addr.saturating_sub(sym.addr) > 0x10_0000 {
+                break;
+            }
+        }
+        None
+    }
+
+    pub fn resolve_source_loc(&self, addr: u64) -> Option<(&str, u32)> {
+        self.dwarf_index
+            .as_ref()
+            .and_then(|d| d.lookup_source_loc(addr))
+            .map(|l| (l.file.as_str(), l.line))
+    }
+
+    pub fn resolve_subprogram(&self, entry_va: u64) -> Option<&DwarfSubprogram> {
+        self.dwarf_index
+            .as_ref()
+            .and_then(|d| d.lookup_subprogram(entry_va))
     }
 
     pub fn resolve_address(&self, addr: u64) -> Option<(String, Option<u64>, &str)> {
@@ -237,12 +399,17 @@ impl ElfAnalysisContext {
         let mut valid_mask = (1u32 << 17) - 1;
         let mut out = Vec::new();
         let mut pc = pr.rip;
+        let mut prev_was_signal = false;
 
         for idx in 0..max_frames {
             if pc < 0x1000 {
                 break;
             }
-            let lookup_pc = if idx == 0 { pc } else { pc.saturating_sub(1) };
+            let lookup_pc = if idx == 0 || prev_was_signal {
+                pc
+            } else {
+                pc.saturating_sub(1)
+            };
             let (fn_name, fn_addr, img_path) = self
                 .resolve_address(lookup_pc)
                 .map(|(n, s, p)| (Some(n), s, Some(p.to_string())))
@@ -256,10 +423,13 @@ impl ElfAnalysisContext {
 
             let mut method = if idx == 0 { "entry_pc" } else { "dwarf_cfi" };
             let table = self.find_eh_table(lookup_pc);
+            let mut is_sig = false;
             let step_res = table.and_then(|t| {
                 let fde = t.lookup(core, lookup_pc)?;
+                is_sig = fde.cie.is_signal_frame;
                 step_cfi(core, &fde, &regs, valid_mask, lookup_pc).ok()
             });
+            prev_was_signal = is_sig;
 
             out.push(UnwoundFrame {
                 index: idx,
@@ -369,7 +539,7 @@ fn discover_resident_images(core: &ElfCore) -> Vec<LoadedImage> {
         let e_phoff = u64::from_le_bytes(ehdr[32..40].try_into().unwrap());
         let e_phentsize = u16::from_le_bytes(ehdr[54..56].try_into().unwrap()) as u64;
         let e_phnum = u16::from_le_bytes(ehdr[56..58].try_into().unwrap()) as u64;
-        if e_phentsize < 56 || e_phnum == 0 || e_phnum > 128 {
+        if e_phentsize < 56 || e_phnum == 0 || e_phnum > 65535 {
             continue;
         }
         let Some(ph_bytes) = core.read_virt(base + e_phoff, (e_phnum * e_phentsize) as usize)
@@ -443,6 +613,7 @@ fn parse_dynamic_symbols(
     symbols: &mut BTreeMap<u64, SymbolInfo>,
     got_slots: &mut HashMap<u64, String>,
     fn_set: &mut HashMap<(u64, u64), (String, String)>,
+    object_symbols: &mut Vec<ElfDataSymbol>,
 ) {
     let Some(dyn_va) = img.dynamic_va else {
         return;
@@ -458,7 +629,7 @@ fn parse_dynamic_symbols(
     let mut rela = 0u64;
     let mut relasz = 0u64;
 
-    for i in 0..256u64 {
+    for i in 0..512u64 {
         let entry_va = dyn_va + i * 16;
         let Some(tag) = core.read_u64(entry_va) else {
             break;
@@ -494,18 +665,18 @@ fn parse_dynamic_symbols(
         core.read_u32(dt_hash + 4).unwrap_or(0) as usize
     } else if dt_gnu_hash != 0 {
         gnu_hash_nsyms(core, dt_gnu_hash).unwrap_or(4096)
-    } else if strtab > symtab && strtab - symtab < 4 * 1024 * 1024 {
+    } else if strtab > symtab && strtab - symtab < 16 * 1024 * 1024 {
         ((strtab - symtab) / syment) as usize
     } else {
         4096
     }
-    .min(65536);
+    .min(256_000);
 
     let mut dynsym_names: Vec<String> = Vec::with_capacity(nsyms);
     let max_str = if strsz > 0 {
-        strsz.min(8 * 1024 * 1024)
+        strsz.min(16 * 1024 * 1024)
     } else {
-        8 * 1024 * 1024
+        16 * 1024 * 1024
     };
 
     for idx in 0..nsyms {
@@ -532,20 +703,51 @@ fn parse_dynamic_symbols(
         });
 
         let st_type = st_info & 0xf;
-        if st_shndx != 0 && st_value != 0 && (st_type == 2 || st_type == 10 || st_size > 0) {
+        let is_func = st_type == 2 || st_type == 10;
+        let is_obj = st_type == 1 || st_type == 6;
+        if st_shndx != 0 && (st_value != 0 || st_type == 6) && (is_func || is_obj || st_size > 0) {
+            if st_type == 6 {
+                if !clean_name.is_empty() {
+                    object_symbols.push(ElfDataSymbol {
+                        addr: st_value,
+                        size: st_size,
+                        raw_name,
+                        name: clean_name,
+                        image_path: img.path.clone(),
+                        is_tls: true,
+                        is_readonly: false,
+                    });
+                }
+                continue;
+            }
             let addr = (st_value as i64).wrapping_add(img.load_bias) as u64;
             symbols.entry(addr).or_insert_with(|| SymbolInfo {
                 addr,
                 size: st_size,
-                raw_name,
+                raw_name: raw_name.clone(),
                 name: clean_name.clone(),
                 image_path: img.path.clone(),
                 is_plt: false,
+                is_func,
             });
-            if st_type == 2 && st_size >= 4 && !clean_name.is_empty() {
+            if is_func && st_size >= 4 && !clean_name.is_empty() {
                 fn_set
                     .entry((addr, addr + st_size))
                     .or_insert_with(|| (clean_name, img.path.clone()));
+            } else if is_obj && !clean_name.is_empty() {
+                let is_ro = img
+                    .load_ranges
+                    .iter()
+                    .any(|&(s, e, fl)| addr >= s && addr < e && (fl & 2) == 0);
+                object_symbols.push(ElfDataSymbol {
+                    addr,
+                    size: st_size,
+                    raw_name,
+                    name: clean_name,
+                    image_path: img.path.clone(),
+                    is_tls: false,
+                    is_readonly: is_ro,
+                });
             }
         }
     }
@@ -555,7 +757,7 @@ fn parse_dynamic_symbols(
         if table == 0 || bytes == 0 {
             return;
         }
-        let count = (bytes / 24).min(32768);
+        let count = (bytes / 24).min(65536);
         for i in 0..count {
             let Some(raw) = core.slice_virt(table + i * 24, 24) else {
                 break;
@@ -593,14 +795,26 @@ fn parse_section_symtab(
     img: &LoadedImage,
     symbols: &mut BTreeMap<u64, SymbolInfo>,
     fn_set: &mut HashMap<(u64, u64), (String, String)>,
+    object_symbols: &mut Vec<ElfDataSymbol>,
 ) {
     if core.map.len() < 64 || !core.is_file_range_covered(0, 64) || &core.map[0..4] != b"\x7fELF" {
         return;
     }
+    let e_type = u16::from_le_bytes(core.map[16..18].try_into().unwrap());
+    if e_type == 4 {
+        return;
+    }
     let e_shoff = u64::from_le_bytes(core.map[40..48].try_into().unwrap()) as usize;
     let e_shentsize = u16::from_le_bytes(core.map[58..60].try_into().unwrap()) as usize;
-    let e_shnum = u16::from_le_bytes(core.map[60..62].try_into().unwrap()) as usize;
-    if e_shoff == 0 || e_shentsize < 64 || e_shnum == 0 || e_shnum > 256 {
+    let mut e_shnum = u16::from_le_bytes(core.map[60..62].try_into().unwrap()) as usize;
+    if e_shoff == 0 || e_shentsize < 64 || e_shoff.saturating_add(64) > core.map.len() {
+        return;
+    }
+    if e_shnum == 0 && core.is_file_range_covered(e_shoff as u64, 64) {
+        e_shnum =
+            u64::from_le_bytes(core.map[e_shoff + 40..e_shoff + 48].try_into().unwrap()) as usize;
+    }
+    if e_shnum == 0 || e_shnum > 4096 {
         return;
     }
     let Some(sh_end) = e_shoff.checked_add(e_shnum.saturating_mul(e_shentsize)) else {
@@ -641,7 +855,7 @@ fn parse_section_symtab(
             continue;
         }
         let strtab = &core.map[str_off..str_off + str_sz];
-        let count = (sym_sz / sym_entsz).min(65536);
+        let count = (sym_sz / sym_entsz).min(500_000);
         for s_idx in 0..count {
             let so = sym_off + s_idx * sym_entsz;
             let st_name = u32::from_le_bytes(core.map[so..so + 4].try_into().unwrap()) as usize;
@@ -650,7 +864,13 @@ fn parse_section_symtab(
             let st_value = u64::from_le_bytes(core.map[so + 8..so + 16].try_into().unwrap());
             let st_size = u64::from_le_bytes(core.map[so + 16..so + 24].try_into().unwrap());
             let st_type = st_info & 0xf;
-            if st_shndx == 0 || st_value == 0 || st_type != 2 || st_name >= strtab.len() {
+            let is_func = st_type == 2 || st_type == 10;
+            let is_obj = st_type == 1 || st_type == 6;
+            if st_shndx == 0
+                || (st_value == 0 && st_type != 6)
+                || (!is_func && !is_obj)
+                || st_name >= strtab.len()
+            {
                 continue;
             }
             let nul = strtab[st_name..]
@@ -662,19 +882,46 @@ fn parse_section_symtab(
                 continue;
             }
             let clean_name = demangle_symbol(&raw_name);
+            if st_type == 6 {
+                object_symbols.push(ElfDataSymbol {
+                    addr: st_value,
+                    size: st_size,
+                    raw_name,
+                    name: clean_name,
+                    image_path: img.path.clone(),
+                    is_tls: true,
+                    is_readonly: false,
+                });
+                continue;
+            }
             let addr = fix_dyn_ptr(st_value, img);
             symbols.entry(addr).or_insert_with(|| SymbolInfo {
                 addr,
                 size: st_size,
-                raw_name,
+                raw_name: raw_name.clone(),
                 name: clean_name.clone(),
                 image_path: img.path.clone(),
                 is_plt: false,
+                is_func,
             });
-            if st_size >= 4 && !clean_name.is_empty() {
+            if is_func && st_size >= 4 && !clean_name.is_empty() {
                 fn_set
                     .entry((addr, addr + st_size))
                     .or_insert_with(|| (clean_name, img.path.clone()));
+            } else if is_obj && !clean_name.is_empty() {
+                let is_ro = img
+                    .load_ranges
+                    .iter()
+                    .any(|&(s, e, fl)| addr >= s && addr < e && (fl & 2) == 0);
+                object_symbols.push(ElfDataSymbol {
+                    addr,
+                    size: st_size,
+                    raw_name,
+                    name: clean_name,
+                    image_path: img.path.clone(),
+                    is_tls: false,
+                    is_readonly: is_ro,
+                });
             }
         }
     }
@@ -755,6 +1002,7 @@ fn scan_plt_stubs(
                             name: name.clone(),
                             image_path: img.path.clone(),
                             is_plt: true,
+                            is_func: true,
                         });
                     }
                 }
@@ -772,6 +1020,7 @@ struct CieInfo {
     ra_reg: u16,
     fde_enc: u8,
     has_z: bool,
+    is_signal_frame: bool,
     instr_start: u64,
     instr_end: u64,
 }
@@ -876,6 +1125,7 @@ fn parse_cie(core: &ElfCore, address: u64) -> Result<CieInfo, ()> {
         r as u16
     };
     let has_z = aug.starts_with('z');
+    let is_signal_frame = aug.contains('S');
     let mut fde_enc = 0u8;
     if has_z {
         let (sz, next) = read_uleb(core, cursor)?;
@@ -907,6 +1157,7 @@ fn parse_cie(core: &ElfCore, address: u64) -> Result<CieInfo, ()> {
         ra_reg,
         fde_enc,
         has_z,
+        is_signal_frame,
         instr_start: cursor,
         instr_end: end,
     })
@@ -1014,12 +1265,15 @@ enum CfiRule {
     Register(u16),
     Undefined,
     Same,
-    Expression,
+    Expression(u64, u64),
+    ValExpression(u64, u64),
 }
 
 #[derive(Debug, Clone)]
 struct CfiState {
     cfa_is_expr: bool,
+    cfa_expr_start: u64,
+    cfa_expr_end: u64,
     cfa_reg: u16,
     cfa_off: i64,
     rules: HashMap<u16, CfiRule>,
@@ -1172,11 +1426,21 @@ fn run_cfi_program(
                         cursor = next;
                     }
                     let (sz, next) = read_uleb(core, cursor)?;
-                    cursor = next + sz;
+                    let expr_start = next;
+                    let expr_end = next.saturating_add(sz);
+                    cursor = expr_end;
                     if op == 0x0f {
                         state.cfa_is_expr = true;
+                        state.cfa_expr_start = expr_start;
+                        state.cfa_expr_end = expr_end;
+                    } else if op == 0x16 {
+                        state
+                            .rules
+                            .insert(reg_id, CfiRule::ValExpression(expr_start, expr_end));
                     } else {
-                        state.rules.insert(reg_id, CfiRule::Expression);
+                        state
+                            .rules
+                            .insert(reg_id, CfiRule::Expression(expr_start, expr_end));
                     }
                 }
                 0x14 | 0x15 => {
@@ -1213,6 +1477,178 @@ fn run_cfi_program(
 type CfiRegsSnapshot = ([u64; 17], u32);
 type CfiStepResult = (Option<CfiRegsSnapshot>, u64);
 
+fn eval_dwarf_expr(
+    core: &ElfCore,
+    start: u64,
+    end: u64,
+    regs: &[u64; 17],
+    valid_mask: u32,
+    initial_stack: Option<u64>,
+) -> Option<u64> {
+    if end <= start || end - start > 1024 {
+        return None;
+    }
+    let bytes = core.read_virt(start, (end - start) as usize)?;
+    let mut stack: Vec<u64> = Vec::with_capacity(8);
+    if let Some(init) = initial_stack {
+        stack.push(init);
+    }
+    let mut i = 0usize;
+    let read_uleb_slice = |b: &[u8], p: &mut usize| -> Option<u64> {
+        let mut res = 0u64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let byte = *b.get(*p)?;
+            *p += 1;
+            if shift < 64 {
+                res |= ((byte & 0x7f) as u64) << shift;
+            }
+            shift += 7;
+            if byte < 0x80 {
+                return Some(res);
+            }
+        }
+        None
+    };
+    let read_sleb_slice = |b: &[u8], p: &mut usize| -> Option<i64> {
+        let mut res = 0i64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let byte = *b.get(*p)?;
+            *p += 1;
+            if shift < 64 {
+                res |= ((byte & 0x7f) as i64) << shift;
+            }
+            shift += 7;
+            if byte < 0x80 {
+                if shift < 64 && (byte & 0x40) != 0 {
+                    res |= !0i64 << shift;
+                }
+                return Some(res);
+            }
+        }
+        None
+    };
+
+    while i < bytes.len() {
+        let op = bytes[i];
+        i += 1;
+        match op {
+            0x06 => {
+                // DW_OP_deref
+                let addr = stack.pop()?;
+                stack.push(core.read_u64(addr)?);
+            }
+            0x08 => {
+                let v = *bytes.get(i)? as u64;
+                i += 1;
+                stack.push(v);
+            }
+            0x09 => {
+                let v = *bytes.get(i)? as i8 as i64 as u64;
+                i += 1;
+                stack.push(v);
+            }
+            0x0a => {
+                let s = bytes.get(i..i + 2)?;
+                i += 2;
+                stack.push(u16::from_le_bytes(s.try_into().ok()?) as u64);
+            }
+            0x0b => {
+                let s = bytes.get(i..i + 2)?;
+                i += 2;
+                stack.push(i16::from_le_bytes(s.try_into().ok()?) as i64 as u64);
+            }
+            0x0c => {
+                let s = bytes.get(i..i + 4)?;
+                i += 4;
+                stack.push(u32::from_le_bytes(s.try_into().ok()?) as u64);
+            }
+            0x0d => {
+                let s = bytes.get(i..i + 4)?;
+                i += 4;
+                stack.push(i32::from_le_bytes(s.try_into().ok()?) as i64 as u64);
+            }
+            0x10 => {
+                stack.push(read_uleb_slice(&bytes, &mut i)?);
+            }
+            0x11 => {
+                stack.push(read_sleb_slice(&bytes, &mut i)? as u64);
+            }
+            0x12 => {
+                let a = stack.pop()?;
+                stack.push(a);
+                stack.push(a);
+            }
+            0x13 => {
+                let _ = stack.pop()?;
+            }
+            0x1a => {
+                let a = stack.pop()?;
+                let b = stack.pop()?;
+                stack.push(b & a);
+            }
+            0x1c => {
+                let a = stack.pop()?;
+                let b = stack.pop()?;
+                stack.push(b.wrapping_sub(a));
+            }
+            0x1e => {
+                let a = stack.pop()?;
+                let b = stack.pop()?;
+                stack.push(b.wrapping_mul(a));
+            }
+            0x21 => {
+                let a = stack.pop()?;
+                let b = stack.pop()?;
+                stack.push(b | a);
+            }
+            0x22 => {
+                let a = stack.pop()?;
+                let b = stack.pop()?;
+                stack.push(b.wrapping_add(a));
+            }
+            0x23 => {
+                let off = read_uleb_slice(&bytes, &mut i)?;
+                let a = stack.pop()?;
+                stack.push(a.wrapping_add(off));
+            }
+            0x24 => {
+                let sh = (stack.pop()? & 63) as u32;
+                let v = stack.pop()?;
+                stack.push(v.wrapping_shl(sh));
+            }
+            0x27 => {
+                let a = stack.pop()?;
+                let b = stack.pop()?;
+                stack.push(b ^ a);
+            }
+            0x30..=0x4f => {
+                stack.push((op - 0x30) as u64);
+            }
+            0x70..=0x8f => {
+                let r = (op - 0x70) as usize;
+                let off = read_sleb_slice(&bytes, &mut i)?;
+                if r >= 17 || (valid_mask & (1 << r)) == 0 {
+                    return None;
+                }
+                stack.push((regs[r] as i64).wrapping_add(off) as u64);
+            }
+            0x92 => {
+                let r = read_uleb_slice(&bytes, &mut i)? as usize;
+                let off = read_sleb_slice(&bytes, &mut i)?;
+                if r >= 17 || (valid_mask & (1 << r)) == 0 {
+                    return None;
+                }
+                stack.push((regs[r] as i64).wrapping_add(off) as u64);
+            }
+            0x96 => {}
+            _ => return None,
+        }
+    }
+    stack.pop()
+}
+
 fn step_cfi(
     core: &ElfCore,
     fde: &FdeInfo,
@@ -1222,6 +1658,8 @@ fn step_cfi(
 ) -> Result<CfiStepResult, ()> {
     let mut state = CfiState {
         cfa_is_expr: false,
+        cfa_expr_start: 0,
+        cfa_expr_end: 0,
         cfa_reg: DWARF_RSP,
         cfa_off: 8,
         rules: HashMap::new(),
@@ -1253,12 +1691,23 @@ fn step_cfi(
         &initial,
         &mut stack,
     )?;
-    if state.cfa_is_expr || state.cfa_reg as usize >= 17 || (valid_mask & (1 << state.cfa_reg)) == 0
-    {
-        return Err(());
-    }
-    let base = regs[state.cfa_reg as usize];
-    let cfa = (base as i64).wrapping_add(state.cfa_off) as u64;
+    let cfa = if state.cfa_is_expr {
+        eval_dwarf_expr(
+            core,
+            state.cfa_expr_start,
+            state.cfa_expr_end,
+            regs,
+            valid_mask,
+            None,
+        )
+        .ok_or(())?
+    } else {
+        if state.cfa_reg as usize >= 17 || (valid_mask & (1 << state.cfa_reg)) == 0 {
+            return Err(());
+        }
+        let base = regs[state.cfa_reg as usize];
+        (base as i64).wrapping_add(state.cfa_off) as u64
+    };
     let mut caller = [0u64; 17];
     let mut caller_mask = 0u32;
     for r in [3u16, 6, 12, 13, 14, 15] {
@@ -1275,11 +1724,14 @@ fn step_cfi(
         }
         match rule {
             CfiRule::Offset(off) => {
-                let saved = core
-                    .read_u64((cfa as i64).wrapping_add(off) as u64)
-                    .ok_or(())?;
-                caller[slot as usize] = saved;
-                caller_mask |= 1 << slot;
+                if let Some(saved) = core.read_u64((cfa as i64).wrapping_add(off) as u64) {
+                    caller[slot as usize] = saved;
+                    caller_mask |= 1 << slot;
+                } else if slot == DWARF_RA {
+                    return Err(());
+                } else {
+                    caller_mask &= !(1 << slot);
+                }
             }
             CfiRule::ValOffset(off) => {
                 caller[slot as usize] = (cfa as i64).wrapping_add(off) as u64;
@@ -1291,7 +1743,27 @@ fn step_cfi(
                     caller_mask |= 1 << slot;
                 }
             }
-            CfiRule::Undefined | CfiRule::Expression => {
+            CfiRule::Expression(es, ee) => {
+                if let Some(addr) = eval_dwarf_expr(core, es, ee, regs, valid_mask, Some(cfa)) {
+                    if let Some(saved) = core.read_u64(addr) {
+                        caller[slot as usize] = saved;
+                        caller_mask |= 1 << slot;
+                    } else {
+                        caller_mask &= !(1 << slot);
+                    }
+                } else {
+                    caller_mask &= !(1 << slot);
+                }
+            }
+            CfiRule::ValExpression(es, ee) => {
+                if let Some(val) = eval_dwarf_expr(core, es, ee, regs, valid_mask, Some(cfa)) {
+                    caller[slot as usize] = val;
+                    caller_mask |= 1 << slot;
+                } else {
+                    caller_mask &= !(1 << slot);
+                }
+            }
+            CfiRule::Undefined => {
                 caller_mask &= !(1 << slot);
             }
             CfiRule::Same => {

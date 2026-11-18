@@ -354,6 +354,201 @@ pub(crate) fn populate_secret_lineage(
     )
 }
 
+fn decode_exact_hex_key_str(raw: &str) -> Option<(String, Vec<u8>)> {
+    let trimmed = raw.trim();
+    let hex_body = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if !matches!(hex_body.len(), 32 | 48 | 64) || !hex_body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes = hex::decode(hex_body).ok()?;
+    Some((format!("0x{}", hex_body.to_ascii_lowercase()), bytes))
+}
+
+fn is_symmetric_key_field_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let tokens = [
+        "key", "aes", "cipher", "gcm", "chacha", "secret", "seed", "dek", "kek",
+    ];
+    tokens.iter().any(|t| lower.contains(t))
+        && !lower.contains("public")
+        && !lower.contains("pubkey")
+        && !lower.contains("keyid")
+        && !lower.contains("key_id")
+}
+
+fn is_aes_schedule_field_name(name: &str, type_hint: &str) -> bool {
+    let ln = name.to_ascii_lowercase();
+    let lt = type_hint.to_ascii_lowercase();
+    (ln == "enc" || ln == "dec" || ln == "ek" || ln == "dk" || ln.contains("schedule"))
+        && (lt.contains("aes") || lt.contains("cipher") || lt.contains("block"))
+}
+
+fn try_extract_aes_schedule_words(v: &serde_json::Value) -> Option<Vec<u32>> {
+    match v {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            let body = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .unwrap_or(trimmed);
+            if !matches!(body.len(), 352 | 416 | 480)
+                || !body.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            let bytes = hex::decode(body).ok()?;
+            Some(
+                bytes
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect(),
+            )
+        }
+        serde_json::Value::Array(arr) if matches!(arr.len(), 44 | 52 | 60) => {
+            let mut words = Vec::with_capacity(arr.len());
+            for item in arr {
+                let n = item.as_u64()?;
+                words.push(u32::try_from(n).ok()?);
+            }
+            Some(words)
+        }
+        serde_json::Value::Array(arr) if matches!(arr.len(), 176 | 208 | 240) => {
+            let mut bytes = Vec::with_capacity(arr.len());
+            for item in arr {
+                let b = item.as_u64()?;
+                bytes.push(u8::try_from(b).ok()?);
+            }
+            Some(
+                bytes
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn collect_symmetric_hex_keys(
+    val: &serde_json::Value,
+    type_hint: &str,
+    label_hint: &str,
+    key_context: bool,
+    out: &mut Vec<(String, String)>,
+) {
+    match val {
+        serde_json::Value::String(s) => {
+            if key_context {
+                if let Some((canonical, _)) = decode_exact_hex_key_str(s) {
+                    out.push((label_hint.to_string(), canonical));
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            if key_context && matches!(arr.len(), 16 | 24 | 32) {
+                let bytes: Option<Vec<u8>> = arr
+                    .iter()
+                    .map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                    .collect();
+                if let Some(b) = bytes {
+                    out.push((label_hint.to_string(), format!("0x{}", hex::encode(b))));
+                    return;
+                }
+            }
+            for (idx, item) in arr.iter().enumerate() {
+                if idx >= 128 {
+                    break;
+                }
+                let child_label = format!("{label_hint}[{idx}]");
+                collect_symmetric_hex_keys(item, type_hint, &child_label, key_context, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let nested_type = map
+                .get("type_name")
+                .or_else(|| map.get("type"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(type_hint);
+            if let Some(serde_json::Value::Array(scheds)) = map.get("aes_schedules") {
+                for (si, entry) in scheds.iter().enumerate() {
+                    if let Some(khex) = entry.get("key_hex").and_then(serde_json::Value::as_str) {
+                        if let Some((canonical, _)) = decode_exact_hex_key_str(khex) {
+                            out.push((format!("{label_hint}.aes_schedule[{si}]"), canonical));
+                        }
+                    }
+                }
+            }
+            if let Some(serde_json::Value::Array(cands)) = map.get("chacha_candidates") {
+                for (ci, entry) in cands.iter().enumerate() {
+                    if let Some(khex) = entry.get("key_hex").and_then(serde_json::Value::as_str) {
+                        if let Some((canonical, _)) = decode_exact_hex_key_str(khex) {
+                            out.push((format!("{label_hint}.chacha[{ci}]"), canonical));
+                        }
+                    } else if let Some(serde_json::Value::Array(bytes)) = entry.get("key") {
+                        if bytes.len() == 32 {
+                            let raw: Option<Vec<u8>> = bytes
+                                .iter()
+                                .map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                                .collect();
+                            if let Some(b) = raw {
+                                out.push((
+                                    format!("{label_hint}.chacha[{ci}]"),
+                                    format!("0x{}", hex::encode(b)),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            for (k, v) in map {
+                let child_label = if label_hint.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{label_hint}.{k}")
+                };
+                if is_aes_schedule_field_name(k, nested_type) {
+                    if let Some(words) = try_extract_aes_schedule_words(v) {
+                        let nk = match words.len() {
+                            44 => 4,
+                            52 => 6,
+                            60 => 8,
+                            _ => 0,
+                        };
+                        if nk > 0 {
+                            let mk =
+                                if k.eq_ignore_ascii_case("dec") || k.eq_ignore_ascii_case("dk") {
+                                    rrudrok_core::tls_crypto::invert_aes_dec_schedule_to_master_key(
+                                        &words, nk,
+                                    )
+                                } else {
+                                    rrudrok_core::tls_crypto::invert_aes_round_words_to_master_key(
+                                        &words, 0, nk,
+                                    )
+                                };
+                            if let Some(bytes) = mk {
+                                if bytes.iter().any(|&b| b != 0) {
+                                    out.push((
+                                        format!("{child_label}.inverted_master_key"),
+                                        format!("0x{}", hex::encode(bytes)),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                let next_ctx = key_context
+                    || is_symmetric_key_field_name(k)
+                    || is_symmetric_key_field_name(nested_type);
+                collect_symmetric_hex_keys(v, nested_type, &child_label, next_ctx, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn populate_secret_lineage_with_inputs(
     tx: &Transaction,
@@ -856,6 +1051,104 @@ pub(crate) fn populate_secret_lineage_with_inputs(
         }
     }
 
+    // Extract symmetric cryptographic keys from runtime objects, global/stack roots, and TLS material
+    for rt in runtime_results {
+        let pmeta = proc_by_target.get(&rt.target_id);
+        let puid = pmeta.and_then(|p| p.pod_uid.clone());
+        let pname = pmeta.and_then(|p| p.pod_name.clone());
+        let mut root_by_obj: HashMap<&str, String> = HashMap::new();
+        for root in &rt.runtime_roots {
+            if let Some(ref oid) = root.target_object_id {
+                let rname = root
+                    .root_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(root.kind.as_str());
+                root_by_obj
+                    .entry(oid.as_str())
+                    .or_insert_with(|| format!("{}:{rname}", root.kind));
+            }
+        }
+        let rec_by_id: HashMap<&str, &rrudrok_runtime::EvidenceRecordItem> = rt
+            .records
+            .iter()
+            .map(|r| (r.record_id.as_str(), r))
+            .collect();
+        let mut seen_sym: HashSet<(String, String)> = HashSet::new();
+        for obj in &rt.runtime_objects {
+            if let Some(rec) = rec_by_id.get(obj.object_id.as_str()) {
+                let base_label = root_by_obj
+                    .get(obj.object_id.as_str())
+                    .map(|r| format!("{} ({r})", obj.type_name))
+                    .unwrap_or_else(|| obj.type_name.clone());
+                let mut found = Vec::new();
+                collect_symmetric_hex_keys(
+                    &rec.payload,
+                    &obj.type_name,
+                    &base_label,
+                    is_symmetric_key_field_name(&obj.type_name),
+                    &mut found,
+                );
+                let src = if root_by_obj.contains_key(obj.object_id.as_str()) {
+                    "runtime_root_object"
+                } else {
+                    "runtime_object"
+                };
+                for (label, raw_hex) in found {
+                    if !seen_sym.insert((label.clone(), raw_hex.clone())) {
+                        continue;
+                    }
+                    upsert_secret(SecretCandidate {
+                        secret_kind: "symmetric_key".to_string(),
+                        key_or_label: label,
+                        sha256_prefix: sha256_prefix_8(&raw_hex),
+                        raw_value: raw_hex,
+                        jwt_issuer: None,
+                        jwt_namespace: None,
+                        jwt_service_account: None,
+                        jwt_pod_name: None,
+                        jwt_pod_uid: None,
+                        jwt_exp: None,
+                        origin_pod_uid: puid.clone(),
+                        origin_pod_name: pname.clone(),
+                        origin_source: Some(src.to_string()),
+                    });
+                }
+            }
+        }
+        for rec in &rt.records {
+            if rec.kind != "runtime_tls_material"
+                && rec.kind != "go_object"
+                && !rec.kind.starts_with("rust_")
+                && !rec.kind.starts_with("native_")
+            {
+                continue;
+            }
+            let mut found = Vec::new();
+            collect_symmetric_hex_keys(&rec.payload, &rec.kind, &rec.kind, false, &mut found);
+            for (label, raw_hex) in found {
+                if !seen_sym.insert((label.clone(), raw_hex.clone())) {
+                    continue;
+                }
+                upsert_secret(SecretCandidate {
+                    secret_kind: "symmetric_key".to_string(),
+                    key_or_label: label,
+                    sha256_prefix: sha256_prefix_8(&raw_hex),
+                    raw_value: raw_hex,
+                    jwt_issuer: None,
+                    jwt_namespace: None,
+                    jwt_service_account: None,
+                    jwt_pod_name: None,
+                    jwt_pod_uid: None,
+                    jwt_exp: None,
+                    origin_pod_uid: puid.clone(),
+                    origin_pod_name: pname.clone(),
+                    origin_source: Some(rec.kind.clone()),
+                });
+            }
+        }
+    }
+
     // Persist secret_lineage and secret_sightings
     let mut stmt_lin = tx.prepare(
         "INSERT OR REPLACE INTO secret_lineage(
@@ -987,12 +1280,25 @@ pub(crate) fn populate_secret_lineage_with_inputs(
             for rec in &rt.records {
                 if !matches!(
                     rec.kind.as_str(),
-                    "go_object" | "go_http_request" | "go_http_client"
-                ) {
+                    "runtime_object"
+                        | "go_object"
+                        | "go_http_request"
+                        | "go_http_client"
+                        | "runtime_tls_material"
+                ) && !rec.kind.starts_with("rust_")
+                    && !rec.kind.starts_with("native_")
+                    && !rec.kind.starts_with("cpp_")
+                {
                     continue;
                 }
                 let s = rec.payload.to_string();
-                if !contains_secret(&s, &needle, &cand.secret_kind) {
+                let s_lower = s.to_ascii_lowercase();
+                let needle_lower = needle.to_ascii_lowercase();
+                let needle_no_prefix = needle_lower.strip_prefix("0x").unwrap_or(&needle_lower);
+                if !contains_secret(&s, &needle, &cand.secret_kind)
+                    && !(cand.secret_kind == "symmetric_key"
+                        && (s_lower.contains(&needle_lower) || s_lower.contains(needle_no_prefix)))
+                {
                     continue;
                 }
                 let in_headers = rec.kind == "go_http_request"
@@ -1003,6 +1309,10 @@ pub(crate) fn populate_secret_lineage_with_inputs(
                         .unwrap_or(false);
                 let loc_kind = if in_headers {
                     "go_http_header"
+                } else if rec.kind == "runtime_tls_material" {
+                    "runtime_tls_material"
+                } else if rec.kind == "runtime_object" {
+                    "runtime_object"
                 } else {
                     "go_runtime_object"
                 };
@@ -1754,15 +2064,7 @@ mod tests {
                     }),
                 },
             ],
-            observations: vec![],
-            code_units: vec![],
-            code_reps: vec![],
-            blobs: vec![],
-            runtime_objects: vec![],
-            goroutines: vec![],
-            capabilities: vec![],
-            runtime_issues: vec![],
-            core_scan: None,
+            ..Default::default()
         };
 
         let mut rt = rt;

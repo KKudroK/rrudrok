@@ -1151,3 +1151,900 @@ fn environment_jwt_evidence_points_to_value_and_preserves_assignment_address() {
         token.as_bytes()
     );
 }
+
+#[test]
+fn go_bss_global_small_span_key_and_file_recovery() {
+    fn write_u16(buf: &mut [u8], off: usize, v: u16) {
+        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    fn write_u32(buf: &mut [u8], off: usize, v: u32) {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn write_i32(buf: &mut [u8], off: usize, v: i32) {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn write_u64(buf: &mut [u8], off: usize, v: u64) {
+        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    fn write_abi_name(buf: &mut [u8], off: usize, exported: bool, s: &str) {
+        buf[off] = u8::from(exported);
+        buf[off + 1] = s.len() as u8;
+        buf[off + 2..off + 2 + s.len()].copy_from_slice(s.as_bytes());
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn write_abi_type_hdr(
+        buf: &mut [u8],
+        off: usize,
+        size: u64,
+        ptr_bytes: u64,
+        tflag: u8,
+        align: u8,
+        kind: u8,
+        str_off: u32,
+    ) {
+        write_u64(buf, off, size);
+        write_u64(buf, off + 8, ptr_bytes);
+        buf[off + 20] = tflag;
+        buf[off + 21] = align;
+        buf[off + 22] = align;
+        buf[off + 23] = kind;
+        write_u32(buf, off + 40, str_off);
+    }
+
+    let td = TempDir::new("go126_bss_small_span");
+    let text_base: u64 = 0x40_0000;
+    let types_base: u64 = 0x48_0000;
+    let data_base: u64 = 0x54_0000;
+    let aslr_heap_va: u64 = 0x02a0_0000_0000;
+
+    let mut text_seg = vec![0u8; 0x1000];
+    text_seg[0x100..0x10e].copy_from_slice(b"\xff Go buildinf:");
+    text_seg[0x10e] = 8; // ptrSize = 8
+    text_seg[0x10f] = 2; // flags = 2 (inline varint)
+    text_seg[0x120] = 9; // len("go1.26.10")
+    text_seg[0x121..0x12a].copy_from_slice(b"go1.26.10");
+    text_seg[0x12a] = 0;
+
+    let mut rodata_seg = vec![0u8; 0x2000];
+    let mut name_cursor = 0x0100usize;
+    let mut alloc_name = |exported: bool, s: &str| -> (usize, u64) {
+        let off = name_cursor;
+        write_abi_name(&mut rodata_seg, off, exported, s);
+        name_cursor += 2 + s.len() + 2;
+        name_cursor = (name_cursor + 7) & !7;
+        (off, types_base + off as u64)
+    };
+
+    let (sn_u8_off, _) = alloc_name(true, "uint8");
+    let (sn_int_off, _) = alloc_name(true, "int");
+    let (sn_str_off, _) = alloc_name(true, "string");
+    let (sn_arr32_off, _) = alloc_name(false, "[32]uint8");
+    let (sn_arr12_off, _) = alloc_name(false, "[12]uint8");
+    let (sn_pollfd_off, _) = alloc_name(true, "poll.FD");
+    let (sn_osfile_in_off, _) = alloc_name(true, "os.file");
+    let (sn_ptr_osfile_in_off, _) = alloc_name(false, "*os.file");
+    let (sn_osfile_off, _) = alloc_name(true, "os.File");
+    let (sn_ptr_osfile_off, _) = alloc_name(false, "*os.File");
+    let (sn_state_off, _) = alloc_name(true, "main.EncryptionState");
+
+    let (_, fn_sysfd_va) = alloc_name(true, "Sysfd");
+    let (_, fn_pfd_va) = alloc_name(false, "pfd");
+    let (_, fn_name_va) = alloc_name(false, "name");
+    let (_, fn_file_va) = alloc_name(false, "file");
+    let (_, fn_key_va) = alloc_name(true, "Key");
+    let (_, fn_holdfile_va) = alloc_name(true, "HoldFile");
+    let (_, fn_nonce_va) = alloc_name(true, "Nonce");
+
+    let ty_u8_off = 0x0500usize;
+    let ty_int_off = 0x0540usize;
+    let ty_str_off = 0x0580usize;
+    let ty_arr32_off = 0x05c0usize;
+    let ty_arr12_off = 0x0620usize;
+    let ty_pollfd_off = 0x0680usize;
+    let ty_osfile_in_off = 0x0700usize;
+    let ty_ptr_osfile_in_off = 0x0780usize;
+    let ty_osfile_off = 0x07c0usize;
+    let ty_ptr_osfile_off = 0x0840usize;
+    let ty_state_off = 0x0880usize;
+
+    write_abi_type_hdr(
+        &mut rodata_seg,
+        ty_u8_off,
+        1,
+        0,
+        0x04,
+        1,
+        8,
+        sn_u8_off as u32,
+    );
+    write_abi_type_hdr(
+        &mut rodata_seg,
+        ty_int_off,
+        8,
+        0,
+        0x04,
+        8,
+        2,
+        sn_int_off as u32,
+    );
+    write_abi_type_hdr(
+        &mut rodata_seg,
+        ty_str_off,
+        16,
+        8,
+        0x04,
+        8,
+        24,
+        sn_str_off as u32,
+    );
+
+    // [32]uint8 and [12]uint8 (ArrayType: elem @ +48, len @ +64)
+    write_abi_type_hdr(
+        &mut rodata_seg,
+        ty_arr32_off,
+        32,
+        0,
+        0x04,
+        1,
+        17,
+        sn_arr32_off as u32,
+    );
+    write_u64(
+        &mut rodata_seg,
+        ty_arr32_off + 48,
+        types_base + ty_u8_off as u64,
+    );
+    write_u64(&mut rodata_seg, ty_arr32_off + 64, 32);
+
+    write_abi_type_hdr(
+        &mut rodata_seg,
+        ty_arr12_off,
+        12,
+        0,
+        0x04,
+        1,
+        17,
+        sn_arr12_off as u32,
+    );
+    write_u64(
+        &mut rodata_seg,
+        ty_arr12_off + 48,
+        types_base + ty_u8_off as u64,
+    );
+    write_u64(&mut rodata_seg, ty_arr12_off + 64, 12);
+
+    // StructFields array table starting at +0x0a00 (24 bytes per field)
+    let f_pollfd_off = 0x0a00usize;
+    write_u64(&mut rodata_seg, f_pollfd_off, fn_sysfd_va);
+    write_u64(
+        &mut rodata_seg,
+        f_pollfd_off + 8,
+        types_base + ty_int_off as u64,
+    );
+    write_u64(&mut rodata_seg, f_pollfd_off + 16, 0);
+
+    write_abi_type_hdr(
+        &mut rodata_seg,
+        ty_pollfd_off,
+        24,
+        0,
+        0x04,
+        8,
+        25,
+        sn_pollfd_off as u32,
+    );
+    write_u64(
+        &mut rodata_seg,
+        ty_pollfd_off + 56,
+        types_base + f_pollfd_off as u64,
+    );
+    write_u64(&mut rodata_seg, ty_pollfd_off + 64, 1);
+
+    let f_osfile_in_off = 0x0a40usize;
+    write_u64(&mut rodata_seg, f_osfile_in_off, fn_pfd_va);
+    write_u64(
+        &mut rodata_seg,
+        f_osfile_in_off + 8,
+        types_base + ty_pollfd_off as u64,
+    );
+    write_u64(&mut rodata_seg, f_osfile_in_off + 16, 0);
+    write_u64(&mut rodata_seg, f_osfile_in_off + 24, fn_name_va);
+    write_u64(
+        &mut rodata_seg,
+        f_osfile_in_off + 32,
+        types_base + ty_str_off as u64,
+    );
+    write_u64(&mut rodata_seg, f_osfile_in_off + 40, 24);
+
+    write_abi_type_hdr(
+        &mut rodata_seg,
+        ty_osfile_in_off,
+        48,
+        32,
+        0x04,
+        8,
+        25,
+        sn_osfile_in_off as u32,
+    );
+    write_u64(
+        &mut rodata_seg,
+        ty_osfile_in_off + 56,
+        types_base + f_osfile_in_off as u64,
+    );
+    write_u64(&mut rodata_seg, ty_osfile_in_off + 64, 2);
+
+    write_abi_type_hdr(
+        &mut rodata_seg,
+        ty_ptr_osfile_in_off,
+        8,
+        8,
+        0x04,
+        8,
+        22,
+        sn_ptr_osfile_in_off as u32,
+    );
+    write_u64(
+        &mut rodata_seg,
+        ty_ptr_osfile_in_off + 48,
+        types_base + ty_osfile_in_off as u64,
+    );
+
+    let f_osfile_off = 0x0a90usize;
+    write_u64(&mut rodata_seg, f_osfile_off, fn_file_va);
+    write_u64(
+        &mut rodata_seg,
+        f_osfile_off + 8,
+        types_base + ty_ptr_osfile_in_off as u64,
+    );
+    write_u64(&mut rodata_seg, f_osfile_off + 16, 0);
+
+    write_abi_type_hdr(
+        &mut rodata_seg,
+        ty_osfile_off,
+        8,
+        8,
+        0x04,
+        8,
+        25,
+        sn_osfile_off as u32,
+    );
+    write_u64(
+        &mut rodata_seg,
+        ty_osfile_off + 56,
+        types_base + f_osfile_off as u64,
+    );
+    write_u64(&mut rodata_seg, ty_osfile_off + 64, 1);
+
+    write_abi_type_hdr(
+        &mut rodata_seg,
+        ty_ptr_osfile_off,
+        8,
+        8,
+        0x04,
+        8,
+        22,
+        sn_ptr_osfile_off as u32,
+    );
+    write_u64(
+        &mut rodata_seg,
+        ty_ptr_osfile_off + 48,
+        types_base + ty_osfile_off as u64,
+    );
+
+    let f_state_off = 0x0ac0usize;
+    write_u64(&mut rodata_seg, f_state_off, fn_key_va);
+    write_u64(
+        &mut rodata_seg,
+        f_state_off + 8,
+        types_base + ty_arr32_off as u64,
+    );
+    write_u64(&mut rodata_seg, f_state_off + 16, 0);
+    write_u64(&mut rodata_seg, f_state_off + 24, fn_holdfile_va);
+    write_u64(
+        &mut rodata_seg,
+        f_state_off + 32,
+        types_base + ty_ptr_osfile_off as u64,
+    );
+    write_u64(&mut rodata_seg, f_state_off + 40, 32);
+    write_u64(&mut rodata_seg, f_state_off + 48, fn_nonce_va);
+    write_u64(
+        &mut rodata_seg,
+        f_state_off + 56,
+        types_base + ty_arr12_off as u64,
+    );
+    write_u64(&mut rodata_seg, f_state_off + 64, 40);
+
+    let ty_state_va = types_base + ty_state_off as u64;
+    write_abi_type_hdr(
+        &mut rodata_seg,
+        ty_state_off,
+        88,
+        40,
+        0x04,
+        8,
+        25,
+        sn_state_off as u32,
+    );
+    write_u64(
+        &mut rodata_seg,
+        ty_state_off + 56,
+        types_base + f_state_off as u64,
+    );
+    write_u64(&mut rodata_seg, ty_state_off + 64, 3);
+
+    // typelinks array at +0x0f00
+    let typelinks = [
+        ty_u8_off,
+        ty_int_off,
+        ty_str_off,
+        ty_arr32_off,
+        ty_arr12_off,
+        ty_pollfd_off,
+        ty_osfile_in_off,
+        ty_ptr_osfile_in_off,
+        ty_osfile_off,
+        ty_ptr_osfile_off,
+        ty_state_off,
+    ];
+    let typelinks_off = 0x0f00usize;
+    for (idx, &t_off) in typelinks.iter().enumerate() {
+        write_i32(&mut rodata_seg, typelinks_off + idx * 4, t_off as i32);
+    }
+
+    // Minimal go1.26 pcHeader at +0x1000 with main.initAndHold (0x40_0200) + runtime.newobject (0x40_0300)
+    let pch_off = 0x1000usize;
+    let pch_va = types_base + pch_off as u64;
+    rodata_seg[pch_off..pch_off + 8]
+        .copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0x00, 0x00, 0x01, 0x08]);
+    write_u64(&mut rodata_seg, pch_off + 8, 2); // nfunc = 2
+    write_u64(&mut rodata_seg, pch_off + 32, 0x100); // funcnameOffset
+    write_u64(&mut rodata_seg, pch_off + 56, 0x140); // pctabOffset
+    write_u64(&mut rodata_seg, pch_off + 64, 0x180); // pclnOffset
+    rodata_seg[pch_off + 0x100..pch_off + 0x111].copy_from_slice(b"main.initAndHold\0");
+    rodata_seg[pch_off + 0x111..pch_off + 0x123].copy_from_slice(b"runtime.newobject\0");
+    // ftab[0] = (0x00, 0x30), ftab[1] = (0x100, 0x60), ftab[2] = (0x120, 0)
+    write_u32(&mut rodata_seg, pch_off + 0x180, 0);
+    write_u32(&mut rodata_seg, pch_off + 0x184, 0x30);
+    write_u32(&mut rodata_seg, pch_off + 0x188, 0x100);
+    write_u32(&mut rodata_seg, pch_off + 0x18c, 0x60);
+    write_u32(&mut rodata_seg, pch_off + 0x190, 0x120);
+    write_u32(&mut rodata_seg, pch_off + 0x194, 0);
+    // _func[0] at pcln_base + 0x30: nameOff = 0 at +4
+    write_i32(&mut rodata_seg, pch_off + 0x180 + 0x30 + 4, 0);
+    // _func[1] at pcln_base + 0x60: nameOff = 0x11 at +4
+    write_i32(&mut rodata_seg, pch_off + 0x180 + 0x60 + 4, 0x11);
+
+    // Emit Go code in main.initAndHold (0x40_0200):
+    //   lea rax, [rip + disp(ty_state_va)]
+    //   call runtime.newobject (0x40_0300)
+    //   mov [rip + disp(bss_held_va)], rax
+    //   ret
+    let bss_held_off = 0x0420usize;
+    let bss_held_va = data_base + bss_held_off as u64;
+    let lea_next_pc = text_base + 0x200 + 7;
+    let disp_ty = (ty_state_va as i64 - lea_next_pc as i64) as i32;
+    text_seg[0x200..0x203].copy_from_slice(&[0x48, 0x8d, 0x05]);
+    write_i32(&mut text_seg, 0x203, disp_ty);
+    let call_next_pc = text_base + 0x207 + 5;
+    let disp_call = ((text_base + 0x300) as i64 - call_next_pc as i64) as i32;
+    text_seg[0x207] = 0xe8;
+    write_i32(&mut text_seg, 0x208, disp_call);
+    let mov_next_pc = text_base + 0x20c + 7;
+    let disp_bss = (bss_held_va as i64 - mov_next_pc as i64) as i32;
+    text_seg[0x20c..0x20f].copy_from_slice(&[0x48, 0x89, 0x05]);
+    write_i32(&mut text_seg, 0x20f, disp_bss);
+    text_seg[0x213] = 0xc3;
+    text_seg[0x300] = 0xc3; // runtime.newobject stub
+
+    // .data + .bss: moduledata + .bss heldState pointer + mheap.allspans + <=512B mspan
+    let mut data_seg = vec![0u8; 0x2000];
+    write_u64(&mut data_seg, 0, pch_va);
+    write_u64(&mut data_seg, 176, text_base + 0x200);
+    write_u64(&mut data_seg, 184, text_base + 0x320);
+    write_u64(&mut data_seg, 208, data_base);
+    write_u64(&mut data_seg, 216, data_base + 0x400);
+    write_u64(&mut data_seg, 224, data_base + 0x400);
+    write_u64(&mut data_seg, 232, data_base + 0x2000);
+    write_u64(&mut data_seg, 296, types_base);
+    write_u64(&mut data_seg, 304, types_base + 0x1000);
+    write_u64(&mut data_seg, 312, types_base);
+    write_u64(&mut data_seg, 320, pch_va);
+    write_u64(&mut data_seg, 360, types_base + typelinks_off as u64);
+    write_u64(&mut data_seg, 368, typelinks.len() as u64);
+
+    // .bss global pointer -> Slot 0 (88B EncryptionState in 96B small span, NO mallocHeader!)
+    write_u64(&mut data_seg, bss_held_off, aslr_heap_va);
+
+    // mheap.allspans slice header in .bss at +0x500 -> [mspan @ 0x54_0700]
+    write_u64(&mut data_seg, 0x500, data_base + 0x600);
+    write_u64(&mut data_seg, 0x508, 1);
+    write_u64(&mut data_seg, 0x510, 1);
+    write_u64(&mut data_seg, 0x600, data_base + 0x700);
+    let mo = 0x700usize;
+    write_u64(&mut data_seg, mo + 24, aslr_heap_va); // startAddr
+    write_u64(&mut data_seg, mo + 32, 1); // npages = 1
+    write_u16(&mut data_seg, mo + 48, 3); // freeindex = 3
+    write_u16(&mut data_seg, mo + 50, 10); // nelems = 10
+    data_seg[mo + 98] = 7 << 1; // spanclass = size class 7 (96B), !noscan
+    data_seg[mo + 99] = 1; // state = mSpanInUse
+    data_seg[mo + 101] = 0; // isUserArenaChunk = 0
+    write_u64(&mut data_seg, mo + 104, 96); // elemsize = 96 <= 512 (no mallocHeader!)
+    write_u64(&mut data_seg, mo + 112, aslr_heap_va + 960);
+
+    // Small-span Go heap slots (NO 8B header words!)
+    let mut go_heap = vec![0u8; 0x2000];
+    // Slot 0 (+0, 96B): main.EncryptionState
+    go_heap[0..32].fill(0xaa); // Key [32]byte
+    write_u64(&mut go_heap, 32, aslr_heap_va + 96); // HoldFile *os.File -> Slot 1
+    go_heap[40..52].fill(0x11); // Nonce [12]byte
+                                // Slot 1 (+96, 96B): os.File { file: Slot 2 }
+    write_u64(&mut go_heap, 96, aslr_heap_va + 192);
+    // Slot 2 (+192, 96B): os.file { pfd: { Sysfd: 7 }, name: "/tmp/secret.enc" }
+    write_u64(&mut go_heap, 192, 7);
+    let fname_bytes = b"/tmp/secret.enc";
+    go_heap[0x1000..0x1000 + fname_bytes.len()].copy_from_slice(fname_bytes);
+    write_u64(&mut go_heap, 192 + 24, aslr_heap_va + 0x1000);
+    write_u64(&mut go_heap, 192 + 32, fname_bytes.len() as u64);
+
+    let core_bytes = build_synthetic_elf_core(&[
+        SegSpec {
+            vaddr: text_base,
+            flags: 5,
+            path: "/app/go_bss",
+            data: text_seg,
+        },
+        SegSpec {
+            vaddr: types_base,
+            flags: 4,
+            path: "/app/go_bss",
+            data: rodata_seg,
+        },
+        SegSpec {
+            vaddr: data_base,
+            flags: 6,
+            path: "/app/go_bss",
+            data: data_seg,
+        },
+        SegSpec {
+            vaddr: aslr_heap_va,
+            flags: 6,
+            path: "",
+            data: go_heap,
+        },
+    ]);
+    let target = make_target(&td, "go126_bss.core", &core_bytes);
+    let res = analyze_target(&target);
+
+    let expected_key_hex = format!("0x{}", "aa".repeat(32));
+    let enc_obj = res
+        .runtime_objects
+        .iter()
+        .find(|o| o.object_kind == "go_value" && o.type_name == "main.EncryptionState")
+        .expect("expected main.EncryptionState recovered from .bss global + 96B small span");
+    let rec_dump = serde_json::to_string(&res.records).unwrap();
+    assert!(
+        rec_dump.contains(&expected_key_hex),
+        "expected [32]byte key rendered as 0x<hex>, got: {rec_dump}"
+    );
+    assert!(
+        res.runtime_objects
+            .iter()
+            .any(|o| o.object_kind == "go_value" && o.type_name == "os.File"),
+        "expected child os.File promoted from main.EncryptionState.HoldFile"
+    );
+    assert!(
+        rec_dump.contains("/tmp/secret.enc") && rec_dump.contains("\"Sysfd\":7"),
+        "expected Sysfd=7 and /tmp/secret.enc decoded in child os.File"
+    );
+    assert!(
+        res.runtime_roots
+            .iter()
+            .any(|r| r.slot_address == bss_held_va
+                && r.target_object_id.as_deref() == Some(enc_obj.object_id.as_str())),
+        "expected RuntimeRootRecord linking .bss global pointer to main.EncryptionState, got {:?}",
+        res.runtime_roots
+    );
+    assert!(
+        res.runtime_links
+            .iter()
+            .any(|l| l.source_id == enc_obj.object_id
+                && l.member_name.as_deref() == Some("/HoldFile")),
+        "expected RuntimeLinkRecord from main.EncryptionState via /HoldFile, got {:?}",
+        res.runtime_links
+    );
+}
+
+#[test]
+fn code_recon_dialects_go_abi_and_rust_str_slices() {
+    fn write_u32(buf: &mut [u8], off: usize, v: u32) {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn write_i32(buf: &mut [u8], off: usize, v: i32) {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn write_u64(buf: &mut [u8], off: usize, v: u64) {
+        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    // 1. Go dialect: morestack prologue elision + runtime.newobject rewrite + structured `if`
+    let td = TempDir::new("code_recon_dialects");
+    let text_base: u64 = 0x40_0000;
+    let types_base: u64 = 0x48_0000;
+    let data_base: u64 = 0x54_0000;
+
+    let mut text_seg = vec![0u8; 0x1000];
+    text_seg[0x100..0x10e].copy_from_slice(b"\xff Go buildinf:");
+    text_seg[0x10e] = 8;
+    text_seg[0x10f] = 2;
+    text_seg[0x120] = 9;
+    text_seg[0x121..0x12a].copy_from_slice(b"go1.26.10");
+
+    let mut rodata_seg = vec![0u8; 0x2000];
+    rodata_seg[0x200] = 1;
+    rodata_seg[0x201] = 10;
+    rodata_seg[0x202..0x20c].copy_from_slice(b"main.State");
+    write_u64(&mut rodata_seg, 0x300, 32); // size
+    rodata_seg[0x314] = 0x04;
+    rodata_seg[0x317] = 25; // KIND_STRUCT
+    write_u32(&mut rodata_seg, 0x328, 0x200);
+    let ty_state_va = types_base + 0x300;
+    write_i32(&mut rodata_seg, 0xf00, 0x300);
+
+    let pch_off = 0x1000usize;
+    let pch_va = types_base + pch_off as u64;
+    rodata_seg[pch_off..pch_off + 8]
+        .copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0x00, 0x00, 0x01, 0x08]);
+    write_u64(&mut rodata_seg, pch_off + 8, 3); // nfunc = 3
+    write_u64(&mut rodata_seg, pch_off + 32, 0x100);
+    write_u64(&mut rodata_seg, pch_off + 56, 0x160);
+    write_u64(&mut rodata_seg, pch_off + 64, 0x200);
+    rodata_seg[pch_off + 0x100..pch_off + 0x112].copy_from_slice(b"main.processState\0");
+    rodata_seg[pch_off + 0x112..pch_off + 0x124].copy_from_slice(b"runtime.newobject\0");
+    rodata_seg[pch_off + 0x124..pch_off + 0x13d].copy_from_slice(b"runtime.morestack_noctxt\0");
+    // ftab for 0x40_0200, 0x40_0300, 0x40_0320, end 0x40_0340
+    write_u32(&mut rodata_seg, pch_off + 0x200, 0);
+    write_u32(&mut rodata_seg, pch_off + 0x204, 0x40);
+    write_u32(&mut rodata_seg, pch_off + 0x208, 0x100);
+    write_u32(&mut rodata_seg, pch_off + 0x20c, 0x70);
+    write_u32(&mut rodata_seg, pch_off + 0x210, 0x120);
+    write_u32(&mut rodata_seg, pch_off + 0x214, 0xa0);
+    write_u32(&mut rodata_seg, pch_off + 0x218, 0x140);
+    write_u32(&mut rodata_seg, pch_off + 0x21c, 0);
+    write_i32(&mut rodata_seg, pch_off + 0x200 + 0x40 + 4, 0);
+    write_i32(&mut rodata_seg, pch_off + 0x200 + 0x70 + 4, 0x12);
+    write_i32(&mut rodata_seg, pch_off + 0x200 + 0xa0 + 4, 0x24);
+
+    // Function main.processState @ 0x40_0200:
+    // +0x00: cmp rsp, [r14+0x10] (49 3b 66 10)
+    // +0x04: jbe +0x17 -> +0x21 (0f 86 17 00 00 00) [morestack_stub]
+    // +0x0a: test rax, rax (48 85 c0)
+    // +0x0d: je +0x0d -> +0x1c (74 0d)
+    // +0x0f: lea rax, [rip + disp(ty_state)] (48 8d 05 ...)
+    // +0x16: call 0x40_0300 (e8 ...)
+    // +0x1b: ret (c3)
+    // +0x1c: xor eax, eax; ret (31 c0 c3)
+    // +0x21: jmp 0x40_0320 (e9 ...)
+    let fn_off = 0x200usize;
+    text_seg[fn_off..fn_off + 15].copy_from_slice(&[
+        0x49, 0x3b, 0x66, 0x10, 0x0f, 0x86, 0x17, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc0, 0x74, 0x0d,
+    ]);
+    let lea_next = text_base + 0x216;
+    text_seg[fn_off + 0x0f..fn_off + 0x12].copy_from_slice(&[0x48, 0x8d, 0x05]);
+    write_i32(
+        &mut text_seg,
+        fn_off + 0x12,
+        (ty_state_va as i64 - lea_next as i64) as i32,
+    );
+    let call_next = text_base + 0x21b;
+    text_seg[fn_off + 0x16] = 0xe8;
+    write_i32(
+        &mut text_seg,
+        fn_off + 0x17,
+        ((text_base + 0x300) as i64 - call_next as i64) as i32,
+    );
+    text_seg[fn_off + 0x1b..fn_off + 0x1f].copy_from_slice(&[0xc3, 0x31, 0xc0, 0xc3]);
+    let jmp_next = text_base + 0x226;
+    text_seg[fn_off + 0x21] = 0xe9;
+    write_i32(
+        &mut text_seg,
+        fn_off + 0x22,
+        ((text_base + 0x320) as i64 - jmp_next as i64) as i32,
+    );
+    text_seg[fn_off + 0x26..0x300].fill(0xcc);
+    text_seg[0x300] = 0xc3;
+    text_seg[0x301..0x320].fill(0xcc);
+    text_seg[0x320] = 0xc3;
+    text_seg[0x321..0x340].fill(0xcc);
+
+    let mut data_seg = vec![0u8; 0x1000];
+    write_u64(&mut data_seg, 0, pch_va);
+    write_u64(&mut data_seg, 176, text_base + 0x200);
+    write_u64(&mut data_seg, 184, text_base + 0x340);
+    write_u64(&mut data_seg, 208, data_base);
+    write_u64(&mut data_seg, 216, data_base + 0x400);
+    write_u64(&mut data_seg, 224, data_base + 0x400);
+    write_u64(&mut data_seg, 232, data_base + 0x1000);
+    write_u64(&mut data_seg, 296, types_base);
+    write_u64(&mut data_seg, 304, types_base + 0x1000);
+    write_u64(&mut data_seg, 312, types_base);
+    write_u64(&mut data_seg, 320, pch_va);
+    write_u64(&mut data_seg, 360, types_base + 0xf00);
+    write_u64(&mut data_seg, 368, 1);
+
+    let go_core = build_synthetic_elf_core(&[
+        SegSpec {
+            vaddr: text_base,
+            flags: 5,
+            path: "/app/go_recon",
+            data: text_seg,
+        },
+        SegSpec {
+            vaddr: types_base,
+            flags: 4,
+            path: "/app/go_recon",
+            data: rodata_seg,
+        },
+        SegSpec {
+            vaddr: data_base,
+            flags: 6,
+            path: "/app/go_recon",
+            data: data_seg,
+        },
+    ]);
+    let target = make_target(&td, "go_recon.core", &go_core);
+    let res = analyze_target(&target);
+    let unit = res
+        .code_units
+        .iter()
+        .find(|u| u.name == "main.processState")
+        .unwrap_or_else(|| {
+            panic!(
+                "expected main.processState CodeUnitRecord, got {:?}",
+                res.code_units
+                    .iter()
+                    .map(|u| (&u.name, &u.kind))
+                    .collect::<Vec<_>>()
+            )
+        });
+    let fn_rec = res
+        .records
+        .iter()
+        .find(|r| r.record_id == unit.record_id)
+        .expect("expected record matching unit.record_id for main.processState");
+    assert_eq!(
+        fn_rec.payload["function"]["dialect"].as_str(),
+        Some("go"),
+        "expected dialect='go' in function payload: {}",
+        fn_rec.payload
+    );
+    let pseudo_rep = res
+        .code_reps
+        .iter()
+        .find(|cr| cr.unit_id == unit.unit_id && cr.kind == "pseudocode")
+        .expect("expected pseudocode representation for main.processState");
+    let pseudo_rec = res
+        .records
+        .iter()
+        .find(|r| r.record_id == pseudo_rep.record_id)
+        .expect("expected pseudocode record for main.processState");
+    let ptext = pseudo_rec.payload["text"].as_str().unwrap_or("");
+    assert!(
+        ptext.contains("func main.processState") && !ptext.contains("morestack"),
+        "expected Go func header without morestack stub, got:\n{ptext}"
+    );
+    assert!(
+        ptext.contains("&main.State{}") || ptext.contains("new(main.State)"),
+        "expected Go typed allocation rewrite, got:\n{ptext}"
+    );
+    assert!(
+        !ptext.lines().any(|l| l.trim_start().starts_with("if (")),
+        "expected Go unparenthesized `if` condition, got:\n{ptext}"
+    );
+
+    // 2. Rust dialect: `(ptr, len)` &str literal slice collapsing
+    let rust_text_base: u64 = 0x40_0000;
+    let rust_ro_base: u64 = 0x48_0000;
+    let mut rust_text = vec![0xccu8; 0x400];
+    let mut rust_ro = vec![0u8; 0x400];
+    let rmarkers = b"/rustc/17067e9ac6d7ecb70e50f92c1944e545188d2359/library/std/src/ panicked at ";
+    rust_ro[0x20..0x20 + rmarkers.len()].copy_from_slice(rmarkers);
+    let hello_va = rust_ro_base + 0x100;
+    rust_ro[0x100..0x10b].copy_from_slice(b"hello_slice");
+    // Caller @ 0x40_0100: push rbp; mov rbp, rsp; lea rdi, [rip+hello]; mov esi, 11; call 0x40_0200; pop rbp; ret
+    rust_text[0x100..0x104].copy_from_slice(&[0x55, 0x48, 0x89, 0xe5]);
+    rust_text[0x104..0x107].copy_from_slice(&[0x48, 0x8d, 0x3d]);
+    let r_lea_next = rust_text_base + 0x10b;
+    write_i32(
+        &mut rust_text,
+        0x107,
+        (hello_va as i64 - r_lea_next as i64) as i32,
+    );
+    rust_text[0x10b..0x110].copy_from_slice(&[0xbe, 0x0b, 0x00, 0x00, 0x00]);
+    rust_text[0x110] = 0xe8;
+    let r_call_next = rust_text_base + 0x115;
+    write_i32(
+        &mut rust_text,
+        0x111,
+        ((rust_text_base + 0x200) as i64 - r_call_next as i64) as i32,
+    );
+    rust_text[0x115..0x117].copy_from_slice(&[0x5d, 0xc3]);
+    rust_text[0x200..0x206].copy_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3]);
+    let rust_core = build_synthetic_elf_core(&[
+        SegSpec {
+            vaddr: rust_text_base,
+            flags: 5,
+            path: "/app/rust_recon",
+            data: rust_text,
+        },
+        SegSpec {
+            vaddr: rust_ro_base,
+            flags: 4,
+            path: "/app/rust_recon",
+            data: rust_ro,
+        },
+    ]);
+    let r_target = make_target(&td, "rust_recon.core", &rust_core);
+    let r_res = analyze_target(&r_target);
+    let r_fn_rec_ids: std::collections::HashSet<&str> = r_res
+        .code_units
+        .iter()
+        .map(|u| u.record_id.as_str())
+        .collect();
+    let r_pseudo_rec_ids: std::collections::HashSet<&str> = r_res
+        .code_reps
+        .iter()
+        .filter(|cr| cr.kind == "pseudocode")
+        .map(|cr| cr.record_id.as_str())
+        .collect();
+    assert!(
+        !r_res.code_units.is_empty(),
+        "expected Rust functions reconstructed via prologue discovery"
+    );
+    assert!(
+        r_res.records.iter().any(|r| {
+            r_fn_rec_ids.contains(r.record_id.as_str())
+                && r.payload["function"]["dialect"].as_str() == Some("rust")
+        }),
+        "expected dialect='rust' in reconstructed function metadata"
+    );
+    assert!(
+        r_res.records.iter().any(|r| {
+            r_pseudo_rec_ids.contains(r.record_id.as_str())
+                && r.payload["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("\"hello_slice\"")
+        }),
+        "expected collapsed \"hello_slice\" literal in Rust pseudocode, got: {:?}",
+        r_res
+            .records
+            .iter()
+            .filter(|r| r_pseudo_rec_ids.contains(r.record_id.as_str()))
+            .map(|r| &r.payload)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn reconstruct_elf_image_uses_runtime_dialect_and_dwarf_debug_line() {
+    let shstrtab = b"\0.shstrtab\0.text\0.debug_line\0".to_vec();
+    let base_va: u64 = 0x40_0000;
+    let text_off: usize = 0x1000;
+    let entry_va: u64 = base_va + text_off as u64;
+
+    // Minimal DWARF v4 .debug_line unit mapping entry_va -> /app/src/worker.rs:42
+    let mut line_prog = Vec::new();
+    line_prog.extend_from_slice(&[0x00, 0x09, 0x02]); // DW_LNE_set_address (8 bytes)
+    line_prog.extend_from_slice(&entry_va.to_le_bytes());
+    line_prog.extend_from_slice(&[0x03, 41]); // DW_LNS_advance_line (+41 -> line 42)
+    line_prog.push(0x01); // DW_LNS_copy
+    line_prog.extend_from_slice(&[0x00, 0x01, 0x01]); // DW_LNE_end_sequence
+
+    let mut line_hdr = vec![
+        1,            // minimum_instruction_length
+        1,            // maximum_operations_per_instruction
+        1,            // default_is_stmt
+        (-5i8) as u8, // line_base
+        14,           // line_range
+        13,           // opcode_base
+    ];
+    line_hdr.extend_from_slice(&[0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]);
+    line_hdr.extend_from_slice(b"/app/src\0\0");
+    line_hdr.extend_from_slice(b"worker.rs\0\x01\x00\x00\x00");
+
+    let mut debug_line = Vec::new();
+    let unit_len = 2 + 4 + line_hdr.len() + line_prog.len();
+    debug_line.extend_from_slice(&(unit_len as u32).to_le_bytes());
+    debug_line.extend_from_slice(&4u16.to_le_bytes()); // version 4
+    debug_line.extend_from_slice(&(line_hdr.len() as u32).to_le_bytes());
+    debug_line.extend_from_slice(&line_hdr);
+    debug_line.extend_from_slice(&line_prog);
+
+    let text_len = 0x200usize;
+    let shstr_off = text_off + text_len;
+    let dbg_off = shstr_off + shstrtab.len();
+    let shoff = (dbg_off + debug_line.len() + 7) & !7;
+
+    let mut elf = vec![0u8; shoff + 4 * 64];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2; // 64-bit
+    elf[5] = 1; // little-endian
+    elf[6] = 1; // EV_CURRENT
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..32].copy_from_slice(&entry_va.to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+    elf[60..62].copy_from_slice(&4u16.to_le_bytes()); // e_shnum
+    elf[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx = .shstrtab
+
+    // PT_LOAD covering ELF header + Rust marker string + .text
+    let put_u64 =
+        |buf: &mut [u8], off: usize, v: u64| buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    let ph = 64usize;
+    elf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    elf[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    put_u64(&mut elf, ph + 8, 0);
+    put_u64(&mut elf, ph + 16, base_va);
+    put_u64(&mut elf, ph + 24, base_va);
+    put_u64(&mut elf, ph + 32, (text_off + text_len) as u64);
+    put_u64(&mut elf, ph + 40, (text_off + text_len) as u64);
+    put_u64(&mut elf, ph + 48, 0x1000);
+
+    let rmarkers = b"/rustc/17067e9ac6d7ecb70e50f92c1944e545188d2359/library/std/src/ panicked at ";
+    elf[0x200..0x200 + rmarkers.len()].copy_from_slice(rmarkers);
+    // Function body at entry_va: push rbp; mov rbp, rsp; mov eax, 42; pop rbp; ret
+    let body = [
+        0x55u8, 0x48, 0x89, 0xe5, 0xb8, 0x2a, 0x00, 0x00, 0x00, 0x5d, 0xc3,
+    ];
+    elf[text_off..text_off + body.len()].copy_from_slice(&body);
+    elf[shstr_off..shstr_off + shstrtab.len()].copy_from_slice(&shstrtab);
+    elf[dbg_off..dbg_off + debug_line.len()].copy_from_slice(&debug_line);
+
+    let mut write_shdr =
+        |idx: usize, name_off: u32, sh_type: u32, flags: u64, addr: u64, off: usize, sz: usize| {
+            let s = shoff + idx * 64;
+            elf[s..s + 4].copy_from_slice(&name_off.to_le_bytes());
+            elf[s + 4..s + 8].copy_from_slice(&sh_type.to_le_bytes());
+            put_u64(&mut elf, s + 8, flags);
+            put_u64(&mut elf, s + 16, addr);
+            put_u64(&mut elf, s + 24, off as u64);
+            put_u64(&mut elf, s + 32, sz as u64);
+        };
+    write_shdr(1, 1, 3, 0, 0, shstr_off, shstrtab.len()); // .shstrtab
+    write_shdr(2, 11, 1, 6, entry_va, text_off, text_len); // .text
+    write_shdr(3, 17, 1, 0, 0, dbg_off, debug_line.len()); // .debug_line
+
+    let res = rrudrok_runtime::reconstruct_elf_image_bytes(
+        "lime:primary",
+        "drift:1",
+        "/app/worker",
+        &elf,
+    )
+    .expect("reconstruct succeeds")
+    .expect("ELF64 reconstructed");
+    assert!(
+        !res.code_units.is_empty(),
+        "expected reconstructed code units"
+    );
+    let has_dwarf_rust = res.records.iter().any(|r| {
+        r.payload.get("function").is_some()
+            && r.payload["function"]["dialect"].as_str() == Some("rust")
+            && r.payload["function"]["source_file"].as_str() == Some("/app/src/worker.rs")
+            && r.payload["function"]["source_line"].as_u64() == Some(42)
+    });
+    assert!(
+        has_dwarf_rust,
+        "expected dialect=rust and /app/src/worker.rs:42 in reconstructed ELF, got: {:?}",
+        res.records
+            .iter()
+            .filter(|r| r.payload.get("function").is_some())
+            .map(|r| &r.payload)
+            .collect::<Vec<_>>()
+    );
+}

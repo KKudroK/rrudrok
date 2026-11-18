@@ -46,6 +46,7 @@ pub struct KernelAnalysisReport {
     pub slab: slab::SlabScanResult,
     pub tty_buffers: Vec<tty::KernelTtyBufferRecord>,
     pub carved_artifacts: Vec<carve::CarvedForensicArtifact>,
+    pub scan_warnings: Vec<String>,
 }
 
 pub fn analyze_kernel(
@@ -214,6 +215,7 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
         calls,
     };
     stage.finish("complete");
+    let mut scan_warnings = Vec::new();
     let stage = progress.start("kernel", "file cache / VFS");
     let dcache_scan = dcache::scan_dcache_files(&kernel);
     stage.finish(if dcache_scan.is_ok() {
@@ -221,10 +223,16 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
     } else {
         "unavailable"
     });
-    let dcache_res = dcache_scan.unwrap_or(dcache::DcacheScanResult {
-        files: Vec::new(),
-        residuals: Vec::new(),
-    });
+    let dcache_res = match dcache_scan {
+        Ok(res) => res,
+        Err(err) => {
+            scan_warnings.push(format!("dcache scan failed: {err}"));
+            dcache::DcacheScanResult {
+                files: Vec::new(),
+                residuals: Vec::new(),
+            }
+        }
+    };
     let stage = progress.start("kernel", "printk logs");
     let printk_scan = printk::scan_printk(&kernel);
     stage.finish(if printk_scan.is_ok() {
@@ -232,7 +240,13 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
     } else {
         "unavailable"
     });
-    let printk_events = printk_scan.unwrap_or_default();
+    let printk_events = match printk_scan {
+        Ok(ev) => ev,
+        Err(err) => {
+            scan_warnings.push(format!("printk scan failed: {err}"));
+            Vec::new()
+        }
+    };
     let stage = progress.start("kernel", "SLAB / terminated task remnants");
     let live_skbs: HashSet<u64> = network_res
         .socket_payloads
@@ -250,7 +264,13 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
     } else {
         "unavailable"
     });
-    let mut slab_res = slab_scan.unwrap_or_default();
+    let mut slab_res = match slab_scan {
+        Ok(res) => res,
+        Err(err) => {
+            scan_warnings.push(format!("slab scan failed: {err}"));
+            slab::SlabScanResult::default()
+        }
+    };
     network_res.residual_tls_skbs = slab_res.residual_tls_skbs.clone();
 
     // Merge dcache superblock residuals + extract any /var/log/pods hints from dcache paths too
@@ -327,5 +347,6 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
         slab: slab_res,
         tty_buffers,
         carved_artifacts,
+        scan_warnings,
     })
 }

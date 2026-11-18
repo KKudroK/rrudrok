@@ -278,8 +278,10 @@ impl AnalysisReader {
                 ..Default::default()
             });
         }
-        let mut stmt=self.conn.prepare("SELECT kind,payload FROM api_usage_records WHERE (?1 IS NULL OR node_name=?1) ORDER BY id")?;
-        let mut rows = stmt.query(params![filter.node])?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT kind,payload FROM api_usage_records ORDER BY id")?;
+        let mut rows = stmt.query([])?;
         let mut tokens = BTreeMap::<String, ApiTokenRecord>::new();
         let mut requests = Vec::new();
         let mut statuses = Vec::new();
@@ -290,13 +292,19 @@ impl AnalysisReader {
             match kind.as_str() {
                 "scope" => {
                     let v: Value = serde_json::from_str(&payload)?;
-                    statuses.push(v["status"].as_str().unwrap_or("partial").to_string());
-                    if let Some(a) = v["reasons"].as_array() {
-                        reasons.extend(a.iter().filter_map(|s| s.as_str().map(str::to_string)));
+                    if filter
+                        .node
+                        .as_deref()
+                        .is_none_or(|nf| v["scope"]["node_name"].as_str() == Some(nf))
+                    {
+                        statuses.push(v["status"].as_str().unwrap_or("partial").to_string());
+                        if let Some(a) = v["reasons"].as_array() {
+                            reasons.extend(a.iter().filter_map(|s| s.as_str().map(str::to_string)));
+                        }
                     }
                 }
                 "token" => {
-                    let mut t: ApiTokenRecord = serde_json::from_str(&payload)?;
+                    let t: ApiTokenRecord = serde_json::from_str(&payload)?;
                     if token.is_some_and(|id| id != t.id)
                         || service_account.is_some_and(|sa| {
                             format!(
@@ -306,22 +314,6 @@ impl AnalysisReader {
                             ) != sa
                         })
                     {
-                        continue;
-                    }
-                    t.also_observed_in = t
-                        .locations
-                        .iter()
-                        .filter(|l| !matches_holder(l, filter, target.as_ref()))
-                        .filter_map(|l| {
-                            l.namespace
-                                .as_ref()
-                                .zip(l.pod_name.as_ref())
-                                .map(|(n, p)| format!("{n}/{p}"))
-                        })
-                        .collect();
-                    t.locations
-                        .retain(|l| matches_holder(l, filter, target.as_ref()));
-                    if t.locations.is_empty() {
                         continue;
                     }
                     if let Some(old) = tokens.get_mut(&t.id) {
@@ -341,6 +333,23 @@ impl AnalysisReader {
                 _ => {}
             }
         }
+        tokens.retain(|_, t| {
+            let extra_obs = t
+                .locations
+                .iter()
+                .filter(|l| !matches_holder(l, filter, target.as_ref()))
+                .filter_map(|l| {
+                    l.namespace
+                        .as_ref()
+                        .zip(l.pod_name.as_ref())
+                        .map(|(n, p)| format!("{n}/{p}"))
+                })
+                .collect::<Vec<_>>();
+            t.also_observed_in.extend(extra_obs);
+            t.locations
+                .retain(|l| matches_holder(l, filter, target.as_ref()));
+            !t.locations.is_empty()
+        });
         requests.retain(|r| tokens.contains_key(&r.token_id));
         for t in tokens.values_mut() {
             t.locations.sort_by(|a, b| a.id.cmp(&b.id));
@@ -473,7 +482,7 @@ pub(crate) fn merge_api_usage(tx: &Transaction<'_>, source: &Connection, slug: &
             payload = serde_json::to_string(&request)?;
         }
         tx.execute(
-            "INSERT INTO api_usage_records VALUES(?1,?2,?3,?4,?5,?6)",
+            "INSERT OR REPLACE INTO api_usage_records VALUES(?1,?2,?3,?4,?5,?6)",
             params![
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,

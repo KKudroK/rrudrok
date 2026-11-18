@@ -1,16 +1,17 @@
 //! Go runtime analysis: unsupported-version guard + supported go1.26/go1.27 moduledata,
 //! gopclntab function table, runtime.allgs goroutine unwinding, and stack/heap observation.
 
-use crate::code_recon::{reconstruct_code_scoped, CodeReport};
+use crate::code_recon::{reconstruct_code_with_dialect, CodeReport, GoCodeContext, RuntimeDialect};
 use crate::heap_glibc::extract_printable_runs;
 use crate::identify::RuntimeIdentity;
 use crate::{
     make_code_records, make_identity_observation, CapabilityRecord, EvidenceRecordItem,
-    GoroutineRowRecord, RuntimeObjectRecord, TargetAnalysisResult, TargetObservationRecord,
+    GoroutineRowRecord, RuntimeLinkRecord, RuntimeObjectRecord, RuntimeRootRecord,
+    TargetAnalysisResult, TargetObservationRecord,
 };
 use rrudrok_core::elf_core::{ElfCore, MappingInfo, PodTarget};
 use rrudrok_core::elf_image::ElfAnalysisContext;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const G_STACK_LO_OFF: u64 = 0;
 const G_STACK_HI_OFF: u64 = 8;
@@ -81,13 +82,9 @@ pub fn analyze_go_with_progress(
     // 1. Find pcHeader & moduledata to recover Go function names and code bounds.
     let mod_meta = recover_go_moduledata(core, is_go127);
     if let Some(ref meta) = mod_meta {
+        let exe_path = target.executable.clone().unwrap_or_default();
         for gf in &meta.functions {
-            ctx.functions.push((
-                gf.entry,
-                gf.end,
-                gf.name.clone(),
-                target.executable.clone().unwrap_or_default(),
-            ));
+            ctx.register_runtime_function(gf.entry, gf.end, gf.name.clone(), exe_path.clone());
         }
         ctx.functions.sort_by_key(|f| f.0);
     } else {
@@ -105,19 +102,45 @@ pub fn analyze_go_with_progress(
     if let Some(ref reason) = abi_mismatch {
         issues.push(reason.clone());
     }
+    let m_procid_off = type_catalog.as_ref().and_then(|cat| {
+        cat.types
+            .values()
+            .find(|t| t.name == "runtime.m")
+            .and_then(|t| {
+                t.fields
+                    .iter()
+                    .find(|f| f.name == "procid")
+                    .map(|f| f.offset)
+            })
+    });
 
     stage.finish("complete");
     let stage = progress.start("go", "goroutines / stack frames");
     // 3. Recover runtime.allgs + thread anchors + g stacks (gated on runtime ABI check).
     let goroutines = match (mod_meta.as_ref(), abi_mismatch.as_ref()) {
-        (Some(meta), None) => recover_goroutines(core, meta),
+        (Some(meta), None) => recover_goroutines(core, meta, m_procid_off),
         _ => Vec::new(),
     };
 
     stage.finish("complete");
     let stage = progress.start("go", "functions / disassembly / pseudocode");
-    // 2. Reconstruct machine code for Go functions (prioritizing main package + runtime seeds).
-    let code = reconstruct_go_code(core, &ctx, mod_meta.as_ref(), &goroutines);
+    // 2. Reconstruct machine code for Go functions (prioritizing main + user module + observed stack functions).
+    let go_code_ctx = if abi_mismatch.is_none() {
+        Some(crate::go_objects::build_go_code_context(
+            type_catalog.as_ref(),
+            &ctx,
+        ))
+    } else {
+        None
+    };
+    let code = reconstruct_go_code(
+        core,
+        &ctx,
+        mod_meta.as_ref(),
+        &goroutines,
+        identity.go_module_path.as_deref(),
+        go_code_ctx,
+    );
     issues.extend(code.issues.clone());
 
     stage.finish("complete");
@@ -244,6 +267,8 @@ pub fn analyze_go_with_progress(
                     "pc": format!("{:#x}", fr.pc),
                     "sp": format!("{:#x}", fr.sp),
                     "function": fr.func_name,
+                    "source_file": fr.source_file,
+                    "source_line": fr.source_line,
                     "method": "gopclntab_pcsp",
                     "frame_status": "valid",
                 })
@@ -260,6 +285,8 @@ pub fn analyze_go_with_progress(
                 "goid": g.goid,
                 "g_address": format!("{:#x}", g.address),
                 "status": g.state_name,
+                "waitreason": g.waitreason_name,
+                "tid": g.tid,
                 "frames": frame_vals,
                 "execution_history": false,
             }),
@@ -296,6 +323,8 @@ pub fn analyze_go_with_progress(
                         stack_lo: g.stack_lo,
                         stack_hi: g.stack_hi,
                         active_sp,
+                        tid: g.tid,
+                        thread_gprs: g.thread_gprs.clone(),
                         frames: g
                             .frames
                             .iter()
@@ -314,7 +343,7 @@ pub fn analyze_go_with_progress(
                     }
                 })
                 .collect();
-            crate::go_objects::recover_go_objects_with_catalog(core, cat, &stack_infos)
+            crate::go_objects::recover_go_objects_with_catalog(core, cat, &stack_infos, &ctx)
         } else {
             crate::go_objects::GoObjectRecovery::default()
         }
@@ -366,10 +395,30 @@ pub fn analyze_go_with_progress(
             "value": obj.value,
             "basis": "abi.Type catalog + eface/iface/hchan root decode",
         });
+        let has_hex_key_field = obj
+            .fields
+            .as_ref()
+            .and_then(|f| f.as_object())
+            .is_some_and(|m| {
+                m.iter().any(|(k, v)| {
+                    (k.eq_ignore_ascii_case("key")
+                        || k.to_ascii_lowercase().contains("aes")
+                        || k.to_ascii_lowercase().contains("secret"))
+                        && v.as_str().is_some_and(|s| {
+                            s.strip_prefix("0x").is_some_and(|h| {
+                                matches!(h.len(), 32 | 48 | 64)
+                                    && h.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                        })
+                })
+            });
         let obj_category = if obj.type_name.contains("aes.")
             || obj.type_name.contains("cipher.")
             || obj.type_name.ends_with("tls.halfConn")
             || obj.type_name.contains("hmac.")
+            || obj.type_name.contains("Encrypt")
+            || obj.type_name.contains("Cipher")
+            || has_hex_key_field
         {
             Some("crypto")
         } else if obj.type_name.ends_with("tls.Conn") || obj.type_name.ends_with("tls.Config") {
@@ -427,13 +476,91 @@ pub fn analyze_go_with_progress(
             payload,
         });
         runtime_objects.push(RuntimeObjectRecord {
-            object_id: obj_id,
+            object_id: obj_id.clone(),
             target_id: target.target_id.clone(),
             input_id: core_input_id.clone(),
             address: Some(obj.address),
             type_name: obj.type_name.clone(),
             object_kind: "go_value".to_string(),
             status: "observed".to_string(),
+        });
+    }
+
+    let obj_id_by_addr: HashMap<u64, String> = runtime_objects
+        .iter()
+        .filter_map(|o| o.address.map(|a| (a, o.object_id.clone())))
+        .collect();
+    let mut runtime_roots: Vec<RuntimeRootRecord> = Vec::with_capacity(go_recovery.roots.len());
+    for (r_idx, r) in go_recovery.roots.iter().enumerate() {
+        let root_id = format!("{prefix}:root:go:{r_idx}");
+        let target_object_id = r
+            .value_address
+            .and_then(|va| obj_id_by_addr.get(&va).cloned());
+        records.push(EvidenceRecordItem {
+            record_id: root_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.clone(),
+            kind: "runtime_root".to_string(),
+            detail_file: Some("runtime-state.json".to_string()),
+            json_pointer: Some(format!("/runtime_roots/{r_idx}")),
+            payload: serde_json::json!({
+                "root_id": root_id,
+                "kind": r.kind,
+                "root_name": r.root_name,
+                "goroutine_address": r.goroutine_address,
+                "frame_index": r.frame_index,
+                "slot_address": format!("{:#x}", r.slot_address),
+                "value_address": r.value_address.map(|a| format!("{a:#x}")),
+                "func_name": r.func_name,
+                "raw_pc": r.raw_pc.map(|p| format!("{p:#x}")),
+                "target_object_id": target_object_id,
+                "status": r.status,
+                "basis": r.basis,
+            }),
+        });
+        runtime_roots.push(RuntimeRootRecord {
+            root_id,
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.clone(),
+            kind: r.kind.clone(),
+            root_name: r.root_name.clone(),
+            goroutine_address: r.goroutine_address.clone(),
+            frame_index: r.frame_index,
+            slot_address: r.slot_address,
+            value_address: r.value_address,
+            func_name: r.func_name.clone(),
+            raw_pc: r.raw_pc,
+            argp: r.argp,
+            frame_identity: r.frame_identity.clone(),
+            status: r.status.clone(),
+            target_object_id,
+            basis: r.basis.clone(),
+        });
+    }
+    let mut runtime_links: Vec<RuntimeLinkRecord> = Vec::with_capacity(go_recovery.links.len());
+    for (l_idx, lk) in go_recovery.links.iter().enumerate() {
+        let src_id = lk
+            .source_object_addr
+            .and_then(|a| obj_id_by_addr.get(&a).cloned())
+            .unwrap_or_else(|| lk.source_id.clone());
+        let dst_id = lk
+            .dst_object_addr
+            .and_then(|a| obj_id_by_addr.get(&a).cloned())
+            .unwrap_or_else(|| lk.dst_id.clone());
+        runtime_links.push(RuntimeLinkRecord {
+            link_id: format!("{prefix}:link:go:{l_idx}"),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.clone(),
+            source_id: src_id,
+            dst_id,
+            relationship: lk.relationship.clone(),
+            member_name: lk.member_name.clone(),
+            element_index: lk.element_index,
+            status: lk.status.clone(),
+            record_id: lk
+                .source_object_addr
+                .and_then(|a| obj_id_by_addr.get(&a).cloned()),
+            basis: lk.basis.clone(),
         });
     }
 
@@ -650,6 +777,8 @@ pub fn analyze_go_with_progress(
         capabilities,
         runtime_issues: crate::build_warnings(&target.target_id, "go_analysis_incomplete", &issues),
         core_scan: None,
+        runtime_roots,
+        runtime_links,
     }
 }
 
@@ -711,6 +840,7 @@ fn build_unsupported_go(
             message: msg,
         }],
         core_scan: None,
+        ..Default::default()
     }
 }
 
@@ -736,6 +866,8 @@ pub struct GoGoroutineStackInfo {
     pub stack_lo: u64,
     pub stack_hi: u64,
     pub active_sp: u64,
+    pub tid: Option<u32>,
+    pub thread_gprs: Vec<(&'static str, u64)>,
     pub frames: Vec<GoGoroutineFrameSummary>,
 }
 
@@ -745,15 +877,25 @@ struct GoFuncEntry {
     name: String,
     args_size: i32,
     pcsp_off: u32,
+    pcfile_off: u32,
+    pcln_off: u32,
     pcdata_stackmap_off: u32,
+    cu_offset: u32,
+    #[allow(dead_code)]
+    start_line: i32,
     flag: u8,
     funcdata_args_va: Option<u64>,
     funcdata_locals_va: Option<u64>,
+    source_file: Option<String>,
+    source_line: Option<u32>,
 }
 
 struct GoModuleMeta {
     mod_va: u64,
+    #[allow(dead_code)]
     funcnames_base: u64,
+    cutab_base: u64,
+    filetab_base: u64,
     pctab_base: u64,
     text_base: u64,
     etext: u64,
@@ -811,6 +953,8 @@ fn recover_go_moduledata(core: &ElfCore, is_go127: bool) -> Option<GoModuleMeta>
     let header_va = header_va?;
     let nfunc = core.read_u64(header_va + 8)? as usize;
     let funcname_off = core.read_u64(header_va + 32)?;
+    let cu_off = core.read_u64(header_va + 40).unwrap_or(0);
+    let filetab_off = core.read_u64(header_va + 48).unwrap_or(0);
     let pctab_off = core.read_u64(header_va + 56)?;
     let pcln_off = core.read_u64(header_va + 64)?;
 
@@ -858,6 +1002,12 @@ fn recover_go_moduledata(core: &ElfCore, is_go127: bool) -> Option<GoModuleMeta>
 
     let pcln_base = header_va + pcln_off;
     let funcname_base = header_va + funcname_off;
+    let cutab_base = if cu_off != 0 { header_va + cu_off } else { 0 };
+    let filetab_base = if filetab_off != 0 {
+        header_va + filetab_off
+    } else {
+        0
+    };
     let pctab_base = header_va + pctab_off;
 
     let cap_n = nfunc.min(400_000);
@@ -891,7 +1041,11 @@ fn recover_go_moduledata(core: &ElfCore, is_go127: bool) -> Option<GoModuleMeta>
         let name_off = u32::from_le_bytes(fhdr[4..8].try_into().unwrap()) as u64;
         let args_size = i32::from_le_bytes(fhdr[8..12].try_into().unwrap());
         let pcsp_off = u32::from_le_bytes(fhdr[16..20].try_into().unwrap());
+        let pcfile_off = u32::from_le_bytes(fhdr[20..24].try_into().unwrap());
+        let pcln_fn_off = u32::from_le_bytes(fhdr[24..28].try_into().unwrap());
         let npcdata = u32::from_le_bytes(fhdr[28..32].try_into().unwrap());
+        let cu_offset = u32::from_le_bytes(fhdr[32..36].try_into().unwrap());
+        let start_line = i32::from_le_bytes(fhdr[36..40].try_into().unwrap());
         let flag = fhdr[41];
         let nfuncdata = fhdr[43];
 
@@ -922,16 +1076,38 @@ fn recover_go_moduledata(core: &ElfCore, is_go127: bool) -> Option<GoModuleMeta>
         let entry = text + entry_off;
         let end = (text + next_entry_off).min(etext);
         if end > entry {
+            let source_file = resolve_pcfile_name(
+                core,
+                cutab_base,
+                filetab_base,
+                pctab_base,
+                pcfile_off,
+                cu_offset,
+                0,
+            );
+            let source_line = if start_line > 0 {
+                Some(start_line as u32)
+            } else {
+                decode_pcdata_val(core, pctab_base, pcln_fn_off, 0)
+                    .filter(|&v| v > 0)
+                    .map(|v| v as u32)
+            };
             functions.push(GoFuncEntry {
                 entry,
                 end,
                 name,
                 args_size,
                 pcsp_off,
+                pcfile_off,
+                pcln_off: pcln_fn_off,
                 pcdata_stackmap_off,
+                cu_offset,
+                start_line,
                 flag,
                 funcdata_args_va,
                 funcdata_locals_va,
+                source_file,
+                source_line,
             });
         }
     }
@@ -939,6 +1115,8 @@ fn recover_go_moduledata(core: &ElfCore, is_go127: bool) -> Option<GoModuleMeta>
     Some(GoModuleMeta {
         mod_va,
         funcnames_base: funcname_base,
+        cutab_base,
+        filetab_base,
         pctab_base,
         text_base: text,
         etext,
@@ -951,28 +1129,128 @@ fn recover_go_moduledata(core: &ElfCore, is_go127: bool) -> Option<GoModuleMeta>
     })
 }
 
+fn resolve_pcfile_name(
+    core: &ElfCore,
+    cutab_base: u64,
+    filetab_base: u64,
+    pctab_base: u64,
+    pcfile_off: u32,
+    cu_offset: u32,
+    target_delta: u64,
+) -> Option<String> {
+    if cutab_base == 0 || filetab_base == 0 || pcfile_off == 0 {
+        return None;
+    }
+    let fileno = decode_pcdata_val(core, pctab_base, pcfile_off, target_delta)?;
+    if fileno < 0 {
+        return None;
+    }
+    let cu_idx = (cu_offset as u64).checked_add(fileno as u64)?;
+    let file_off = core.read_u32(cutab_base.saturating_add(cu_idx * 4))?;
+    if file_off == u32::MAX {
+        return None;
+    }
+    core.read_cstring(filetab_base.saturating_add(file_off as u64), 256)
+}
+
+fn resolve_go_pc_loc(
+    core: &ElfCore,
+    meta: &GoModuleMeta,
+    f: &GoFuncEntry,
+    pc: u64,
+) -> (Option<String>, Option<u32>) {
+    let delta = pc.saturating_sub(f.entry);
+    let file = resolve_pcfile_name(
+        core,
+        meta.cutab_base,
+        meta.filetab_base,
+        meta.pctab_base,
+        f.pcfile_off,
+        f.cu_offset,
+        delta,
+    )
+    .or_else(|| f.source_file.clone());
+    let line = if f.pcln_off != 0 {
+        decode_pcdata_val(core, meta.pctab_base, f.pcln_off, delta)
+            .filter(|&l| l > 0)
+            .map(|l| l as u32)
+            .or(f.source_line)
+    } else {
+        f.source_line
+    };
+    (file, line)
+}
+
 fn reconstruct_go_code(
     core: &ElfCore,
     ctx: &ElfAnalysisContext,
     mod_meta: Option<&GoModuleMeta>,
     goroutines: &[GoGoroutine],
+    module_path: Option<&str>,
+    mut go_ctx: Option<GoCodeContext>,
 ) -> CodeReport {
+    const MAX_GO_RECON_FUNCS: usize = 1_500;
     let mut selected = HashSet::new();
+    let active_pcs: Vec<u64> = goroutines
+        .iter()
+        .flat_map(|g| g.frames.iter().map(|f| f.pc))
+        .collect();
     if let Some(m) = mod_meta {
+        if let Some(ref mut gc) = go_ctx {
+            for f in &m.functions {
+                if let (Some(sf), Some(sl)) = (f.source_file.as_ref(), f.source_line) {
+                    gc.func_source_locs.insert(f.entry, (sf.clone(), sl));
+                }
+            }
+        }
+        // Tier 1: user `main.*` functions and functions observed on active goroutine stacks
         for f in &m.functions {
+            if selected.len() >= MAX_GO_RECON_FUNCS {
+                break;
+            }
             if f.name.starts_with("main.")
-                || goroutines
-                    .iter()
-                    .flat_map(|g| &g.frames)
-                    .any(|fr| fr.pc >= f.entry && fr.pc < f.end)
+                || active_pcs.iter().any(|&pc| pc >= f.entry && pc < f.end)
             {
                 selected.insert(f.entry);
             }
         }
+        // Tier 2: user module packages matching Go buildinfo module_path (e.g. pkg/..., internal/...)
+        if let Some(mp) = module_path.filter(|s| !s.is_empty()) {
+            let pkg_prefix = format!("{mp}/");
+            for f in &m.functions {
+                if selected.len() >= MAX_GO_RECON_FUNCS {
+                    break;
+                }
+                if f.name.starts_with(mp)
+                    && (f.name.starts_with(&pkg_prefix) || f.name.contains('.'))
+                {
+                    selected.insert(f.entry);
+                }
+            }
+        }
     }
     let seeds: Vec<u64> = selected.iter().copied().collect();
-    let _ = mod_meta.map(|m| (m.funcnames_base, m.text_base));
-    reconstruct_code_scoped(core, ctx, false, &seeds, Some(&selected))
+    let mut rep = reconstruct_code_with_dialect(
+        core,
+        ctx,
+        RuntimeDialect::Go,
+        go_ctx.as_ref(),
+        &seeds,
+        Some(&selected),
+    );
+    if let Some(m) = mod_meta {
+        for rf in &mut rep.functions {
+            if let Some(gf) = m.functions.iter().find(|f| f.entry == rf.start) {
+                if rf.source_file.is_none() {
+                    rf.source_file = gf.source_file.clone();
+                }
+                if rf.source_line.is_none() {
+                    rf.source_line = gf.source_line;
+                }
+            }
+        }
+    }
+    rep
 }
 
 struct GoFrame {
@@ -980,6 +1258,8 @@ struct GoFrame {
     sp: u64,
     fp: u64,
     func_name: Option<String>,
+    source_file: Option<String>,
+    source_line: Option<u32>,
     stackmap_verified: bool,
     gc_live_ptrs: Vec<(u64, u64)>,
     gc_closure_ptrs: Vec<(u64, u64)>,
@@ -993,6 +1273,8 @@ struct GoGoroutine {
     waitreason_name: Option<String>,
     stack_lo: u64,
     stack_hi: u64,
+    tid: Option<u32>,
+    thread_gprs: Vec<(&'static str, u64)>,
     frames: Vec<GoFrame>,
 }
 
@@ -1082,7 +1364,58 @@ fn decode_pcdata_val(core: &ElfCore, pctab_base: u64, off: u32, target_delta: u6
     None
 }
 
-fn recover_goroutines(core: &ElfCore, meta: &GoModuleMeta) -> Vec<GoGoroutine> {
+fn collect_thread_gprs(pr: &rrudrok_core::elf_core::PrStatus) -> Vec<(&'static str, u64)> {
+    vec![
+        ("RAX", pr.rax),
+        ("RBX", pr.rbx),
+        ("RCX", pr.rcx),
+        ("RDX", pr.rdx),
+        ("RSI", pr.rsi),
+        ("RDI", pr.rdi),
+        ("RBP", pr.rbp),
+        ("RSP", pr.rsp),
+        ("R8", pr.r8),
+        ("R9", pr.r9),
+        ("R10", pr.r10),
+        ("R11", pr.r11),
+        ("R12", pr.r12),
+        ("R13", pr.r13),
+        ("R14", pr.r14),
+        ("R15", pr.r15),
+    ]
+}
+
+fn match_prstatus_for_g(
+    core: &ElfCore,
+    gp: u64,
+    m_procid_off: Option<u64>,
+) -> Option<&rrudrok_core::elf_core::PrStatus> {
+    if let Some(pr) = core.prstatus.iter().find(|pr| {
+        pr.r14 == gp || pr.fs_base.checked_sub(8).and_then(|a| core.read_u64(a)) == Some(gp)
+    }) {
+        return Some(pr);
+    }
+    let off = m_procid_off?;
+    let m_ptr = core
+        .read_u64(gp + G_M_OFF)
+        .filter(|&v| v != 0 && v % 8 == 0)?;
+    let procid = core.read_u64(m_ptr + off)?;
+    if procid == 0 {
+        return None;
+    }
+    let curg = core.read_u64(m_ptr + M_CURG_OFF).unwrap_or(0);
+    let g0 = core.read_u64(m_ptr + M_G0_OFF).unwrap_or(0);
+    if curg != gp && g0 != gp {
+        return None;
+    }
+    core.prstatus.iter().find(|pr| pr.pid as u64 == procid)
+}
+
+fn recover_goroutines(
+    core: &ElfCore,
+    meta: &GoModuleMeta,
+    m_procid_off: Option<u64>,
+) -> Vec<GoGoroutine> {
     let mut g_ptrs: Vec<u64> = Vec::new();
     let mut seen = HashSet::new();
 
@@ -1115,6 +1448,8 @@ fn recover_goroutines(core: &ElfCore, meta: &GoModuleMeta) -> Vec<GoGoroutine> {
     }
 
     // 2. Scan data & bss slices for the `runtime.allgs` slice header (`[]*runtime.g`: data, n, cap).
+    // Select the highest-cardinality validated slice rather than stopping on the first candidate match.
+    let mut best_allgs: Option<(u64, u64)> = None;
     for &(start, end) in &[
         (meta.data_start, meta.data_end),
         (meta.bss_start, meta.bss_end),
@@ -1122,9 +1457,7 @@ fn recover_goroutines(core: &ElfCore, meta: &GoModuleMeta) -> Vec<GoGoroutine> {
         if start == 0 || end <= start || (end - start) > (32 << 20) {
             continue;
         }
-        let mut found_allgs = false;
-        for (piece_va, bytes) in core.pieces(start, end) {
-            let _ = piece_va;
+        for (_piece_va, bytes) in core.pieces(start, end) {
             if bytes.len() < 24 {
                 continue;
             }
@@ -1139,31 +1472,48 @@ fn recover_goroutines(core: &ElfCore, meta: &GoModuleMeta) -> Vec<GoGoroutine> {
                 if data == 0 || data % 8 != 0 || len == 0 || len > cap || len > 100_000 {
                     continue;
                 }
+                if best_allgs.is_some_and(|(_, best_len)| len <= best_len) {
+                    continue;
+                }
                 let Some(m) = core.find_mapping(data) else {
                     continue;
                 };
                 if !m.is_writable() {
                     continue;
                 }
-                // Validate first element looks like a real G pointer
                 let Some(g0) = core.read_u64(data) else {
                     continue;
                 };
                 if validate_g_struct(core, g0).is_none() {
                     continue;
                 }
-                for idx in 0..len.min(65_536) {
-                    if let Some(gp) = core.read_u64(data + idx * 8) {
-                        if gp != 0 && gp % 8 == 0 && seen.insert(gp) {
-                            g_ptrs.push(gp);
-                        }
+                if len > 1 {
+                    let Some(glast) = core.read_u64(data + (len - 1) * 8) else {
+                        continue;
+                    };
+                    if validate_g_struct(core, glast).is_none() {
+                        continue;
                     }
                 }
-                found_allgs = true;
-                break;
+                if len > 2 {
+                    let mid = len / 2;
+                    let Some(gmid) = core.read_u64(data + mid * 8) else {
+                        continue;
+                    };
+                    if validate_g_struct(core, gmid).is_none() {
+                        continue;
+                    }
+                }
+                best_allgs = Some((data, len));
             }
-            if found_allgs {
-                break;
+        }
+    }
+    if let Some((data, len)) = best_allgs {
+        for idx in 0..len.min(65_536) {
+            if let Some(gp) = core.read_u64(data + idx * 8) {
+                if gp != 0 && gp % 8 == 0 && seen.insert(gp) {
+                    g_ptrs.push(gp);
+                }
             }
         }
     }
@@ -1213,15 +1563,14 @@ fn recover_goroutines(core: &ElfCore, meta: &GoModuleMeta) -> Vec<GoGoroutine> {
     let mut out = Vec::new();
     for gp in g_ptrs {
         if let Some(mut g) = validate_g_struct(core, gp) {
+            let matched_pr = match_prstatus_for_g(core, gp, m_procid_off);
+            g.tid = matched_pr.and_then(|p| u32::try_from(p.pid).ok());
+            g.thread_gprs = matched_pr.map(collect_thread_gprs).unwrap_or_default();
+
             let mut frames = Vec::new();
             let state = g.atomicstatus & !_G_SCAN_BIT;
             let (mut pc, mut sp) = if state == 2 {
-                // _Grunning: use thread registers whose R14 == gp
-                core.prstatus
-                    .iter()
-                    .find(|pr| pr.r14 == gp)
-                    .map(|pr| (pr.rip, pr.rsp))
-                    .unwrap_or((0, 0))
+                matched_pr.map(|pr| (pr.rip, pr.rsp)).unwrap_or((0, 0))
             } else {
                 let sc_sp = core.read_u64(gp + G_SYSCALLSP_OFF).unwrap_or(0);
                 if sc_sp != 0 {
@@ -1348,11 +1697,14 @@ fn recover_goroutines(core: &ElfCore, meta: &GoModuleMeta) -> Vec<GoGoroutine> {
                     }
                 }
 
+                let (source_file, source_line) = resolve_go_pc_loc(core, meta, f, lookup_pc);
                 frames.push(GoFrame {
                     pc,
                     sp,
                     fp,
                     func_name: Some(f.name.clone()),
+                    source_file,
+                    source_line,
                     stackmap_verified,
                     gc_live_ptrs,
                     gc_closure_ptrs,
@@ -1372,6 +1724,62 @@ fn recover_goroutines(core: &ElfCore, meta: &GoModuleMeta) -> Vec<GoGoroutine> {
     }
     out.sort_by_key(|g| g.goid);
     out
+}
+
+fn go_wait_reason_name(raw: u8) -> Option<String> {
+    if raw == 0 {
+        return None;
+    }
+    let s = match raw {
+        1 => "GC assist marking",
+        2 => "IO wait",
+        3 => "dumping heap",
+        4 => "garbage collection",
+        5 => "garbage collection scan",
+        6 => "panicwait",
+        7 => "GC assist wait",
+        8 => "GC sweep wait",
+        9 => "GC scavenge wait",
+        10 => "finalizer wait",
+        11 => "force gc (idle)",
+        12 => "GOMAXPROCS updater (idle)",
+        13 => "semacquire",
+        14 => "sleep",
+        15 => "chan receive (nil chan)",
+        16 => "chan send (nil chan)",
+        17 => "select (no cases)",
+        18 => "select",
+        19 => "chan receive",
+        20 => "chan send",
+        21 => "sync.Cond.Wait",
+        22 => "sync.Mutex.Lock",
+        23 => "sync.RWMutex.RLock",
+        24 => "sync.RWMutex.Lock",
+        25 => "sync.WaitGroup.Wait",
+        26 => "trace reader (blocked)",
+        27 => "wait for GC cycle",
+        28 => "GC worker (idle)",
+        29 => "GC worker (active)",
+        30 => "preempted",
+        31 => "debug call",
+        32 => "GC mark termination",
+        33 => "stopping the world",
+        34 => "flushing proc caches",
+        35 => "trace goroutine status",
+        36 => "trace proc status",
+        37 => "page trace flush",
+        38 => "coroutine",
+        39 => "GC weak to strong wait",
+        40 => "synctest.Run",
+        41 => "synctest.Wait",
+        42 => "chan receive (durable)",
+        43 => "chan send (durable)",
+        44 => "select (durable)",
+        45 => "sync.WaitGroup.Wait (durable)",
+        46 => "cleanup wait",
+        other => return Some(format!("waitReason#{other}")),
+    };
+    Some(s.to_string())
 }
 
 fn validate_g_struct(core: &ElfCore, gp: u64) -> Option<GoGoroutine> {
@@ -1397,9 +1805,11 @@ fn validate_g_struct(core: &ElfCore, gp: u64) -> Option<GoGoroutine> {
         goid,
         atomicstatus,
         state_name: go_state_name(atomicstatus).to_string(),
-        waitreason_name: (waitreason != 0).then(|| format!("waitReason#{waitreason}")),
+        waitreason_name: go_wait_reason_name(waitreason),
         stack_lo,
         stack_hi,
+        tid: None,
+        thread_gprs: Vec::new(),
         frames: Vec::new(),
     })
 }

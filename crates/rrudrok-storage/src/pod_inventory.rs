@@ -808,18 +808,45 @@ pub fn derive_intra_node_relations(
     observed_raw: Option<&str>,
 ) -> Result<()> {
     let mut ip_to_pod: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut ip_counts: HashMap<String, usize> = HashMap::new();
+    let mut host_netns: HashSet<i64> = HashSet::new();
+    {
+        let mut s_hn = tx.prepare(
+            "SELECT DISTINCT s.netns_inum
+             FROM kernel_sockets s
+             JOIN socket_owners o ON o.socket_id = s.id
+             JOIN processes p ON p.host_pid = o.host_pid
+             WHERE (p.comm IN ('kube-proxy', 'kubelet') OR p.host_pid = 1)
+               AND s.netns_inum IS NOT NULL",
+        )?;
+        let mut rows = s_hn.query([])?;
+        while let Some(r) = rows.next()? {
+            if let Ok(Some(ni)) = r.get::<_, Option<i64>>(0) {
+                host_netns.insert(ni);
+            }
+        }
+    }
+    let mut pod_rows: Vec<(String, Option<String>, String, Option<i64>)> = Vec::new();
     {
         let mut stmt = tx.prepare(
-            "SELECT pod_uid, pod_name, pod_ip FROM pod_inventory WHERE pod_ip IS NOT NULL",
+            "SELECT pod_uid, pod_name, pod_ip, netns_inum FROM pod_inventory WHERE pod_ip IS NOT NULL",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let uid: String = r.get(0)?;
             let name: Option<String> = r.get(1)?;
             let ip: String = r.get(2)?;
+            let netns: Option<i64> = r.get(3)?;
             if let Some(norm) = normalize_ip(Some(&ip)) {
-                ip_to_pod.insert(norm, (uid, name));
+                *ip_counts.entry(norm.clone()).or_insert(0) += 1;
+                pod_rows.push((uid, name, norm, netns));
             }
+        }
+    }
+    for (uid, name, norm, netns) in pod_rows {
+        let is_host_net = netns.is_some_and(|ni| host_netns.contains(&ni));
+        if ip_counts.get(&norm).copied().unwrap_or(0) == 1 && !is_host_net {
+            ip_to_pod.insert(norm, (uid, name));
         }
     }
     if ip_to_pod.is_empty() {

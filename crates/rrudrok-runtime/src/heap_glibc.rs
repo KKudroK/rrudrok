@@ -88,19 +88,48 @@ pub fn extract_printable_runs(bytes: &[u8], min_len: usize, limit: usize) -> Vec
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() && out.len() < limit {
-        if (0x20..=0x7e).contains(&bytes[i]) {
-            let start = i;
-            while i < bytes.len() && (0x20..=0x7e).contains(&bytes[i]) {
-                i += 1;
+        let b0 = bytes[i];
+        if (b0 < 0x20 && !matches!(b0, b'\t' | b'\n' | b'\r')) || b0 == 0x7f || b0 >= 0xf8 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut char_count = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x80 {
+                if (0x20..=0x7e).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r') {
+                    i += 1;
+                    char_count += 1;
+                    continue;
+                }
+                break;
             }
-            if i - start >= min_len {
-                let text = String::from_utf8_lossy(&bytes[start..i]).to_string();
-                out.push(TextSlice {
-                    offset: start,
-                    text,
-                });
+            let window = &bytes[i..bytes.len().min(i + 4)];
+            let ch = match std::str::from_utf8(window) {
+                Ok(ws) => ws.chars().next(),
+                Err(e) if e.valid_up_to() > 0 => std::str::from_utf8(&window[..e.valid_up_to()])
+                    .ok()
+                    .and_then(|ws| ws.chars().next()),
+                _ => None,
+            };
+            let Some(ch) = ch else {
+                break;
+            };
+            if (!ch.is_control() && ch != '\u{fffd}') || matches!(ch, '\t' | '\n' | '\r') {
+                i += ch.len_utf8();
+                char_count += 1;
+            } else {
+                break;
             }
-        } else {
+        }
+        if char_count >= min_len {
+            out.push(TextSlice {
+                offset: start,
+                text: String::from_utf8_lossy(&bytes[start..i]).into_owned(),
+            });
+        }
+        if i == start {
             i += 1;
         }
     }
@@ -396,41 +425,45 @@ pub fn recover_heap(core: &ElfCore) -> HeapReport {
         .filter(|m| (m.path.is_empty() || m.path == "[anon]") && m.is_writable() && m.is_readable())
         .collect();
     for m in &rw_anon {
-        if m.start % HEAP_MAX != 0 {
-            continue;
-        }
-        let Some(ar_ptr) = core.read_u64(m.start) else {
-            continue;
-        };
-        let Some(size) = core.read_u64(m.start + 16) else {
-            continue;
-        };
-        if size == 0 || size > HEAP_MAX || m.start + size > m.end {
-            continue;
-        }
-        for header in [48u64, 32u64] {
-            let mut first = m.start + header;
-            if ar_ptr == first {
-                first += MALLOC_STATE_SIZE as u64;
+        let mut sub = m.start.div_ceil(HEAP_MAX) * HEAP_MAX;
+        while sub + 64 <= m.end {
+            let Some(ar_ptr) = core.read_u64(sub) else {
+                sub = sub.saturating_add(HEAP_MAX);
+                continue;
+            };
+            let Some(size) = core.read_u64(sub + 16) else {
+                sub = sub.saturating_add(HEAP_MAX);
+                continue;
+            };
+            if size == 0 || size > HEAP_MAX || sub + size > m.end {
+                sub = sub.saturating_add(HEAP_MAX);
+                continue;
             }
-            first = ((first + 16 + 15) & !15) - 16;
-            let (chunks, ok) = walk_chunks(core, first, m.start + size);
-            if ok && !chunks.is_empty() {
-                let label = format!("arena@{ar_ptr:#x}");
-                let top = chunks.last().map(|c| c.0);
-                let walked_end = chunks.last().map(|c| c.0 + c.1);
-                regions.push((label.clone(), first, m.start + size));
-                report.arenas.push(ArenaInfo {
-                    arena: label,
-                    heap: m.start,
-                    size,
-                    first_chunk: first,
-                    top,
-                    walked_end,
-                    malloc_state: Some(ar_ptr),
-                });
-                break;
+            for header in [48u64, 32u64] {
+                let mut first = sub + header;
+                if ar_ptr == first {
+                    first += MALLOC_STATE_SIZE as u64;
+                }
+                first = ((first + 16 + 15) & !15) - 16;
+                let (chunks, ok) = walk_chunks(core, first, sub + size);
+                if ok && !chunks.is_empty() {
+                    let label = format!("arena@{ar_ptr:#x}");
+                    let top = chunks.last().map(|c| c.0);
+                    let walked_end = chunks.last().map(|c| c.0 + c.1);
+                    regions.push((label.clone(), first, sub + size));
+                    report.arenas.push(ArenaInfo {
+                        arena: label,
+                        heap: sub,
+                        size,
+                        first_chunk: first,
+                        top,
+                        walked_end,
+                        malloc_state: Some(ar_ptr),
+                    });
+                    break;
+                }
             }
+            sub = sub.saturating_add(HEAP_MAX);
         }
     }
 
@@ -557,4 +590,30 @@ pub fn recover_heap(core: &ElfCore) -> HeapReport {
         "partial".to_string()
     };
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_printable_runs;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn extract_printable_runs_is_linear_on_large_zeroed_buffers() {
+        const BUF_LEN: usize = 8 * 1024 * 1024;
+        let url = b"https://example.invalid/test";
+        let offset = BUF_LEN - 64;
+        let mut buf = vec![0u8; BUF_LEN];
+        buf[offset..offset + url.len()].copy_from_slice(url);
+        buf[0x1200] = 0xff; // non-UTF8 byte before valid UTF-8 run
+        let started = Instant::now();
+        let runs = extract_printable_runs(&buf, 8, 16);
+        let elapsed = started.elapsed();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].offset, offset);
+        assert_eq!(runs[0].text, "https://example.invalid/test");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected linear O(N) scan < 500ms, took {elapsed:?}"
+        );
+    }
 }

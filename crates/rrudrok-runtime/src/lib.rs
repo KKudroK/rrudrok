@@ -86,6 +86,41 @@ pub struct RuntimeObjectRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeRootRecord {
+    pub root_id: String,
+    pub target_id: String,
+    pub input_id: String,
+    pub kind: String,
+    pub root_name: Option<String>,
+    pub goroutine_address: Option<String>,
+    pub frame_index: Option<i64>,
+    pub slot_address: u64,
+    pub value_address: Option<u64>,
+    pub func_name: Option<String>,
+    pub raw_pc: Option<u64>,
+    pub argp: Option<u64>,
+    pub frame_identity: Option<String>,
+    pub status: String,
+    pub target_object_id: Option<String>,
+    pub basis: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeLinkRecord {
+    pub link_id: String,
+    pub target_id: String,
+    pub input_id: String,
+    pub source_id: String,
+    pub dst_id: String,
+    pub relationship: String,
+    pub member_name: Option<String>,
+    pub element_index: Option<i64>,
+    pub status: String,
+    pub record_id: Option<String>,
+    pub basis: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoroutineRowRecord {
     pub target_id: String,
     pub goid: String,
@@ -118,7 +153,7 @@ pub struct RuntimeIssueRecord {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TargetAnalysisResult {
     pub target_id: String,
     /// Must always remain "runtime" across native/rust/go/unsupported backends.
@@ -137,6 +172,10 @@ pub struct TargetAnalysisResult {
     pub runtime_issues: Vec<RuntimeIssueRecord>,
     #[serde(default)]
     pub core_scan: Option<core_scan::CoreGenericScan>,
+    #[serde(default)]
+    pub runtime_roots: Vec<RuntimeRootRecord>,
+    #[serde(default)]
+    pub runtime_links: Vec<RuntimeLinkRecord>,
 }
 
 pub fn analyze_targets(targets: &[PodTarget]) -> Vec<TargetAnalysisResult> {
@@ -189,12 +228,135 @@ pub fn analyze_elf_core_with_target(
         other => make_unsupported_managed(target, other, &identity),
     };
     stage.finish(&res.status);
-    if matches!(identity.kind.as_str(), "native" | "rust")
-        || (identity.kind == "go" && res.status == "complete")
-    {
+    if matches!(identity.kind.as_str(), "native" | "rust" | "go") {
         let tls_stage = progress.start("runtime", "TLS key schedule / cipher state carving");
-        if let Some(tls_item) = tls_carve::scan_core_tls_material(target, core) {
-            res.records.push(tls_item);
+        if let Some(mat) = tls_carve::scan_core_tls_material_raw(&target.target_id, core) {
+            let prefix = format!("runtime:core:{}", target.target_id);
+            let core_input_id = if target.capture_status == "resident_daemon_lime" {
+                "lime:primary".to_string()
+            } else {
+                format!("core:{}", target.target_id)
+            };
+            if let Ok(payload) = serde_json::to_value(&mat) {
+                res.records.push(EvidenceRecordItem {
+                    record_id: format!("{prefix}:tls_material"),
+                    target_id: target.target_id.clone(),
+                    input_id: core_input_id.clone(),
+                    kind: "runtime_tls_material".to_string(),
+                    detail_file: Some("runtime-state.json".to_string()),
+                    json_pointer: Some("/tls_material".to_string()),
+                    payload,
+                });
+            }
+
+            let mut existing_keys_lower = String::new();
+            for r in &res.records {
+                if matches!(
+                    r.kind.as_str(),
+                    "go_object" | "rust_object" | "native_object" | "cpp_object"
+                ) {
+                    if let Ok(s) = serde_json::to_string(&r.payload) {
+                        existing_keys_lower.push_str(&s.to_ascii_lowercase());
+                        existing_keys_lower.push('\n');
+                    }
+                }
+            }
+            let mut emitted_hexes: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut carved_idx = 0usize;
+            for aes in &mat.aes_schedules {
+                let k_low = aes.key_hex.to_ascii_lowercase();
+                if k_low.len() < 32 || !emitted_hexes.insert(k_low.clone()) {
+                    continue;
+                }
+                if existing_keys_lower.contains(&k_low) {
+                    continue;
+                }
+                let cipher_name = match k_low.len() / 2 {
+                    32 => "AES-256",
+                    24 => "AES-192",
+                    _ => "AES-128",
+                };
+                let obj_id = format!("{prefix}:object:carved_crypto:{carved_idx}");
+                carved_idx += 1;
+                res.records.push(EvidenceRecordItem {
+                    record_id: obj_id.clone(),
+                    target_id: target.target_id.clone(),
+                    input_id: core_input_id.clone(),
+                    kind: "carved_crypto_material".to_string(),
+                    detail_file: Some("runtime-state.json".to_string()),
+                    json_pointer: Some(format!("/carved_crypto/{}", carved_idx - 1)),
+                    payload: serde_json::json!({
+                        "id": format!("carved_aes_{}", carved_idx - 1),
+                        "holder": "writable_memory_scan",
+                        "kind": "carved_crypto_material",
+                        "category": "crypto",
+                        "cipher": cipher_name,
+                        "type_name": format!("crypto.key_schedule.{cipher_name}"),
+                        "key_hex": k_low,
+                        "word_swapped": aes.word_swapped,
+                        "neighborhood_count": aes.neighborhoods_hex.len(),
+                        "basis": "tls_carve:aes_key_schedule_scan",
+                    }),
+                });
+                res.observations.push(TargetObservationRecord {
+                    target_id: target.target_id.clone(),
+                    section: "objects".to_string(),
+                    record_id: obj_id.clone(),
+                    status: "available".to_string(),
+                });
+                res.runtime_objects.push(RuntimeObjectRecord {
+                    object_id: obj_id,
+                    target_id: target.target_id.clone(),
+                    input_id: core_input_id.clone(),
+                    address: None,
+                    type_name: format!("crypto.key_schedule.{cipher_name}"),
+                    object_kind: "carved_crypto_material".to_string(),
+                    status: "observed".to_string(),
+                });
+            }
+            for cc in &mat.chacha_candidates {
+                let k_low = hex::encode(cc.key);
+                if !emitted_hexes.insert(k_low.clone()) || existing_keys_lower.contains(&k_low) {
+                    continue;
+                }
+                let obj_id = format!("{prefix}:object:carved_crypto:{carved_idx}");
+                carved_idx += 1;
+                res.records.push(EvidenceRecordItem {
+                    record_id: obj_id.clone(),
+                    target_id: target.target_id.clone(),
+                    input_id: core_input_id.clone(),
+                    kind: "carved_crypto_material".to_string(),
+                    detail_file: Some("runtime-state.json".to_string()),
+                    json_pointer: Some(format!("/carved_crypto/{}", carved_idx - 1)),
+                    payload: serde_json::json!({
+                        "id": format!("carved_chacha_{}", carved_idx - 1),
+                        "holder": "writable_memory_scan",
+                        "kind": "carved_crypto_material",
+                        "category": "crypto",
+                        "cipher": "ChaCha20-Poly1305",
+                        "type_name": "crypto.key_schedule.ChaCha20-Poly1305",
+                        "key_hex": k_low,
+                        "nonce_sample_hex": hex::encode(cc.nonce_sample),
+                        "basis": format!("tls_carve:{}", cc.basis),
+                    }),
+                });
+                res.observations.push(TargetObservationRecord {
+                    target_id: target.target_id.clone(),
+                    section: "objects".to_string(),
+                    record_id: obj_id.clone(),
+                    status: "available".to_string(),
+                });
+                res.runtime_objects.push(RuntimeObjectRecord {
+                    object_id: obj_id,
+                    target_id: target.target_id.clone(),
+                    input_id: core_input_id.clone(),
+                    address: None,
+                    type_name: "crypto.key_schedule.ChaCha20-Poly1305".to_string(),
+                    object_kind: "carved_crypto_material".to_string(),
+                    status: "observed".to_string(),
+                });
+            }
         }
         tls_stage.finish("complete");
     }
@@ -371,10 +533,6 @@ fn reconstruct_elf_image_inner(
     } else if e_entry != 0 {
         seeds.push(e_entry);
     }
-    let code = code_recon::reconstruct_code(&core, &ctx, false, &seeds);
-    if let Some(out) = cov_out {
-        *out = summarize_elf_code_coverage(&core, &ctx, &code);
-    }
     let prefix = format!("kernel:elf:{target_id}");
     let dummy_target = PodTarget {
         target_id: target_id.to_string(),
@@ -396,6 +554,26 @@ fn reconstruct_elf_image_inner(
         manifest_path: std::path::PathBuf::new(),
         manifest_mappings: Vec::new(),
     };
+    let (go_hits, _) = identify::scan_go_buildinfo_bytes(0, bytes);
+    let ident = identify::identify_runtime(&core);
+    let dialect = if !go_hits.is_empty() || ident.kind == "go" {
+        code_recon::RuntimeDialect::Go
+    } else if ident.kind == "rust" {
+        code_recon::RuntimeDialect::Rust
+    } else if ident.language_hint.contains("cpp")
+        || ctx
+            .symbols_by_addr
+            .values()
+            .any(|s| s.raw_name.starts_with("_Z"))
+    {
+        code_recon::RuntimeDialect::NativeCpp
+    } else {
+        code_recon::RuntimeDialect::NativeC
+    };
+    let code = code_recon::reconstruct_code_with_dialect(&core, &ctx, dialect, None, &seeds, None);
+    if let Some(out) = cov_out {
+        *out = summarize_elf_code_coverage(&core, &ctx, &code);
+    }
 
     let mut records = Vec::new();
     let mut code_units = Vec::new();
@@ -414,7 +592,6 @@ fn reconstruct_elf_image_inner(
         &mut code_reps,
         &mut blobs,
     );
-    let (go_hits, _) = identify::scan_go_buildinfo_bytes(0, bytes);
     let go_version = go_hits.first().map(|h| h.raw_version.clone());
     if let Some(hit) = go_hits.first() {
         records.push(EvidenceRecordItem {
@@ -451,6 +628,7 @@ fn reconstruct_elf_image_inner(
         capabilities: Vec::new(),
         runtime_issues: Vec::new(),
         core_scan: None,
+        ..Default::default()
     }))
 }
 
@@ -504,6 +682,7 @@ fn make_unavailable_target(target: &PodTarget, msg: &str) -> TargetAnalysisResul
             message: msg.to_string(),
         }],
         core_scan: None,
+        ..Default::default()
     }
 }
 
@@ -559,7 +738,7 @@ fn make_unsupported_managed(
         runtime_objects: Vec::new(),
         goroutines: Vec::new(),
         capabilities: caps,
-        runtime_issues: vec![RuntimeIssueRecord {
+        runtime_issues: vec![crate::RuntimeIssueRecord {
             code: "unsupported_runtime".to_string(),
             severity: "warning".to_string(),
             target_id: target.target_id.clone(),
@@ -567,6 +746,7 @@ fn make_unsupported_managed(
             message: msg,
         }],
         core_scan: None,
+        ..Default::default()
     }
 }
 
@@ -751,6 +931,9 @@ fn emit_one_function(
             "end": format!("{:#x}", f.end),
             "module": f.module,
             "module_path": f.module_path,
+            "source_file": f.source_file,
+            "source_line": f.source_line,
+            "dialect": f.dialect,
             "boundary": f.boundary,
             "reasons": f.reasons,
         },

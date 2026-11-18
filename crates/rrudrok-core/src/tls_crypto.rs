@@ -325,6 +325,24 @@ pub struct CarvedAesSchedule {
     pub word_swapped: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymmetricCipherKind {
+    Aes128Gcm,
+    Aes192Gcm,
+    Aes256Gcm,
+    ChaCha20Poly1305,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedSymmetricPlaintext {
+    pub cipher: String,
+    pub layout: String,
+    pub nonce: [u8; 12],
+    pub plaintext: Vec<u8>,
+    pub tag_verified: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CarvedChaChaCandidate {
     pub key: [u8; 32],
@@ -352,6 +370,134 @@ fn read_u32_le_at(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
+#[inline]
+fn gf256_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut res = 0u8;
+    for _ in 0..8 {
+        if (b & 1) != 0 {
+            res ^= a;
+        }
+        a = xtime(a);
+        b >>= 1;
+    }
+    res
+}
+
+/// Apply forward AES MixColumns to one 32-bit big-endian column word, inverting AESIMC (`InvMixColumns`).
+#[inline]
+fn mix_columns_word(w: u32) -> u32 {
+    let [s0, s1, s2, s3] = w.to_be_bytes();
+    let r0 = gf256_mul(2, s0) ^ gf256_mul(3, s1) ^ s2 ^ s3;
+    let r1 = s0 ^ gf256_mul(2, s1) ^ gf256_mul(3, s2) ^ s3;
+    let r2 = s0 ^ s1 ^ gf256_mul(2, s2) ^ gf256_mul(3, s3);
+    let r3 = gf256_mul(3, s0) ^ s1 ^ s2 ^ gf256_mul(2, s3);
+    u32::from_be_bytes([r0, r1, r2, r3])
+}
+
+#[inline]
+fn aes_schedule_temp(prev_word: u32, i: usize, nk: usize) -> u32 {
+    if i % nk == 0 {
+        aes_sub_word(prev_word.rotate_left(8)) ^ ((RCON[i / nk] as u32) << 24)
+    } else if nk > 6 && i % nk == 4 {
+        aes_sub_word(prev_word)
+    } else {
+        prev_word
+    }
+}
+
+/// Invert any `Nk` (4, 6, or 8) or more consecutive forward AES key-schedule words starting at
+/// `start_word_idx` deterministically back to the raw 128/192/256-bit master key (`W[0..nk]`).
+pub fn invert_aes_round_words_to_master_key(
+    words: &[u32],
+    start_word_idx: usize,
+    nk: usize,
+) -> Option<Vec<u8>> {
+    let nr = match nk {
+        4 => 10usize,
+        6 => 12usize,
+        8 => 14usize,
+        _ => return None,
+    };
+    let total_words = 4 * (nr + 1);
+    if words.len() < nk || start_word_idx.saturating_add(words.len()) > total_words {
+        return None;
+    }
+
+    let mut rk = [0u32; 60];
+    for (idx, &w) in words.iter().enumerate() {
+        rk[start_word_idx + idx] = w;
+    }
+
+    // Step backward from `start_word_idx + nk - 1` down to `nk` using W[i - nk] = W[i] ^ f(i, W[i - 1])
+    for i in (nk..(start_word_idx + nk)).rev() {
+        let temp = aes_schedule_temp(rk[i - 1], i, nk);
+        rk[i - nk] = rk[i] ^ temp;
+    }
+
+    let non_zero = rk[..nk].iter().filter(|&&w| w != 0).count();
+    if non_zero < 2 {
+        return None;
+    }
+
+    // Re-expand forward across the full supplied window to reject false positives.
+    for i in nk..total_words {
+        let temp = aes_schedule_temp(rk[i - 1], i, nk);
+        let expected = rk[i - nk] ^ temp;
+        if i >= start_word_idx && i < start_word_idx + words.len() {
+            if expected != rk[i] {
+                return None;
+            }
+        } else {
+            rk[i] = expected;
+        }
+    }
+
+    let mut key = Vec::with_capacity(nk * 4);
+    for &w in &rk[..nk] {
+        key.extend_from_slice(&w.to_be_bytes());
+    }
+    Some(key)
+}
+
+/// Recover the original 128/192/256-bit AES master key from an Equivalent Inverse Cipher (`dec`)
+/// round-key schedule (e.g. Go `blockExpanded.dec`, OpenSSL decrypt `AES_KEY`, Rust `Aes*Dec`).
+pub fn invert_aes_dec_schedule_to_master_key(dec_words: &[u32], nk: usize) -> Option<Vec<u8>> {
+    let nr = match nk {
+        4 => 10usize,
+        6 => 12usize,
+        8 => 14usize,
+        _ => return None,
+    };
+    let total_words = 4 * (nr + 1);
+    if dec_words.len() < total_words {
+        return None;
+    }
+
+    let mut enc = [0u32; 60];
+    // dec round 0 == enc round Nr; dec round Nr == enc round 0; interior rounds have InvMixColumns applied
+    for r in 0..=nr {
+        let enc_r = nr - r;
+        let dec_base = r * 4;
+        let enc_base = enc_r * 4;
+        for c in 0..4 {
+            let w = dec_words[dec_base + c];
+            enc[enc_base + c] = if r == 0 || r == nr {
+                w
+            } else {
+                mix_columns_word(w)
+            };
+        }
+    }
+    if verify_aes_schedule_words(nk, nr, |i| enc[i]) {
+        let mut key = Vec::with_capacity(nk * 4);
+        for &w in &enc[..nk] {
+            key.extend_from_slice(&w.to_be_bytes());
+        }
+        return Some(key);
+    }
+    None
+}
+
 fn verify_aes_schedule_words<F: Fn(usize) -> u32>(nk: usize, nr: usize, word_at: F) -> bool {
     let mut non_zero = 0usize;
     for i in 0..nk {
@@ -368,12 +514,7 @@ fn verify_aes_schedule_words<F: Fn(usize) -> u32>(nk: usize, nr: usize, word_at:
         *slot = word_at(i);
     }
     for i in nk..total_words {
-        let mut temp = rk[i - 1];
-        if i % nk == 0 {
-            temp = aes_sub_word(temp.rotate_left(8)) ^ ((RCON[i / nk] as u32) << 24);
-        } else if nk > 6 && i % nk == 4 {
-            temp = aes_sub_word(temp);
-        }
+        let temp = aes_schedule_temp(rk[i - 1], i, nk);
         let expected = rk[i - nk] ^ temp;
         let actual = word_at(i);
         if expected != actual {
@@ -384,19 +525,32 @@ fn verify_aes_schedule_words<F: Fn(usize) -> u32>(nk: usize, nr: usize, word_at:
     true
 }
 
-/// Scans an arbitrary byte slice (4-byte aligned) for valid AES-128 (176 B) and
-/// AES-256 (240 B) forward key schedules in both big-endian word order (OpenSSL/AES-NI/rustls)
-/// and little-endian host `u32` order (`expandKeyGeneric` / Java `AESCrypt`).
+/// Scans an arbitrary byte slice (4-byte aligned) for valid AES-128 (176 B), AES-192 (208 B),
+/// and AES-256 (240 B) forward schedules, zeroed-head partial forward schedules, and Equivalent
+/// Inverse Cipher (`dec`) schedules in both big-endian and little-endian host `u32` word orders.
 pub fn scan_aes_key_schedules(buf: &[u8]) -> Vec<CarvedAesSchedule> {
     let mut out = Vec::new();
     if buf.len() < 176 {
         return out;
     }
 
+    let mut seen: std::collections::HashSet<(usize, Vec<u8>, bool)> =
+        std::collections::HashSet::new();
+    let mut push_hit = |offset: usize, key: Vec<u8>, word_swapped: bool| {
+        if seen.insert((offset, key.clone(), word_swapped)) {
+            out.push(CarvedAesSchedule {
+                offset,
+                key,
+                word_swapped,
+            });
+        }
+    };
+
     let mut off = 0usize;
     while off + 176 <= buf.len() {
+        // 1. AES-256 (240 B)
         if off + 240 <= buf.len() {
-            // Standard BE AES-256 prefilter: w9 == w1 ^ w8 && w10 == w2 ^ w9
+            // BE forward
             let w1 = read_u32_be_at(buf, off + 4);
             let w8 = read_u32_be_at(buf, off + 32);
             let w9 = read_u32_be_at(buf, off + 36);
@@ -406,15 +560,23 @@ pub fn scan_aes_key_schedules(buf: &[u8]) -> Vec<CarvedAesSchedule> {
                 if (w2 ^ w9) == w10
                     && verify_aes_schedule_words(8, 14, |i| read_u32_be_at(buf, off + i * 4))
                 {
-                    out.push(CarvedAesSchedule {
-                        offset: off,
-                        key: buf[off..off + 32].to_vec(),
-                        word_swapped: false,
-                    });
+                    push_hit(off, buf[off..off + 32].to_vec(), false);
+                }
+            } else {
+                // Zeroed-head forward AES-256 BE: check W[9]^W[16] == W[17]
+                let w9 = read_u32_be_at(buf, off + 36);
+                let w16 = read_u32_be_at(buf, off + 64);
+                let w17 = read_u32_be_at(buf, off + 68);
+                if (w9 ^ w16) == w17 && w17 != 0 {
+                    let words: Vec<u32> =
+                        (8..60).map(|i| read_u32_be_at(buf, off + i * 4)).collect();
+                    if let Some(k) = invert_aes_round_words_to_master_key(&words, 8, 8) {
+                        push_hit(off, k, false);
+                    }
                 }
             }
 
-            // Host-LE word-swapped AES-256 prefilter
+            // LE word-swapped forward
             let lw1 = read_u32_le_at(buf, off + 4);
             let lw8 = read_u32_le_at(buf, off + 32);
             let lw9 = read_u32_le_at(buf, off + 36);
@@ -428,16 +590,79 @@ pub fn scan_aes_key_schedules(buf: &[u8]) -> Vec<CarvedAesSchedule> {
                     for i in 0..8 {
                         k.extend_from_slice(&read_u32_le_at(buf, off + i * 4).to_be_bytes());
                     }
-                    out.push(CarvedAesSchedule {
-                        offset: off,
-                        key: k,
-                        word_swapped: true,
-                    });
+                    push_hit(off, k, true);
+                }
+            } else {
+                let lw9 = read_u32_le_at(buf, off + 36);
+                let lw16 = read_u32_le_at(buf, off + 64);
+                let lw17 = read_u32_le_at(buf, off + 68);
+                if (lw9 ^ lw16) == lw17 && lw17 != 0 {
+                    let words: Vec<u32> =
+                        (8..60).map(|i| read_u32_le_at(buf, off + i * 4)).collect();
+                    if let Some(k) = invert_aes_round_words_to_master_key(&words, 8, 8) {
+                        push_hit(off, k, true);
+                    }
+                }
+            }
+
+            // Equivalent Inverse Cipher (`dec`) AES-256 prefilter:
+            // dec[0] == enc[56], dec[1] == enc[57], dec[4] == InvMixColumns(enc[52]) -> MixCol(dec[5]) ^ dec[1] == MixCol(dec[9])?
+            // Simpler cheap prefilter: MixCol(dec[5]) ^ MixCol(dec[6])? Wait: enc[57] = enc[49] ^ enc[56] => enc[57]^enc[56] == enc[49] = MixCol(dec[9])!
+            let d0 = read_u32_be_at(buf, off);
+            let d1 = read_u32_be_at(buf, off + 4);
+            let d9 = read_u32_be_at(buf, off + 36);
+            if d1 != 0 && (d1 ^ d0) == mix_columns_word(d9) {
+                let dec_words: Vec<u32> =
+                    (0..60).map(|i| read_u32_be_at(buf, off + i * 4)).collect();
+                if let Some(k) = invert_aes_dec_schedule_to_master_key(&dec_words, 8) {
+                    push_hit(off, k, false);
+                }
+            }
+            let ld0 = read_u32_le_at(buf, off);
+            let ld1 = read_u32_le_at(buf, off + 4);
+            let ld9 = read_u32_le_at(buf, off + 36);
+            if ld1 != 0 && (ld1 ^ ld0) == mix_columns_word(ld9) {
+                let dec_words: Vec<u32> =
+                    (0..60).map(|i| read_u32_le_at(buf, off + i * 4)).collect();
+                if let Some(k) = invert_aes_dec_schedule_to_master_key(&dec_words, 8) {
+                    push_hit(off, k, true);
                 }
             }
         }
 
-        // Standard BE AES-128 prefilter: w5 == w1 ^ w4 && w6 == w2 ^ w5
+        // 2. AES-192 (208 B)
+        if off + 208 <= buf.len() {
+            let w1 = read_u32_be_at(buf, off + 4);
+            let w6 = read_u32_be_at(buf, off + 24);
+            let w7 = read_u32_be_at(buf, off + 28);
+            if (w1 ^ w6) == w7 && w7 != 0 {
+                let w2 = read_u32_be_at(buf, off + 8);
+                let w8 = read_u32_be_at(buf, off + 32);
+                if (w2 ^ w7) == w8
+                    && verify_aes_schedule_words(6, 12, |i| read_u32_be_at(buf, off + i * 4))
+                {
+                    push_hit(off, buf[off..off + 24].to_vec(), false);
+                }
+            }
+            let lw1 = read_u32_le_at(buf, off + 4);
+            let lw6 = read_u32_le_at(buf, off + 24);
+            let lw7 = read_u32_le_at(buf, off + 28);
+            if (lw1 ^ lw6) == lw7 && lw7 != 0 {
+                let lw2 = read_u32_le_at(buf, off + 8);
+                let lw8 = read_u32_le_at(buf, off + 32);
+                if (lw2 ^ lw7) == lw8
+                    && verify_aes_schedule_words(6, 12, |i| read_u32_le_at(buf, off + i * 4))
+                {
+                    let mut k = Vec::with_capacity(24);
+                    for i in 0..6 {
+                        k.extend_from_slice(&read_u32_le_at(buf, off + i * 4).to_be_bytes());
+                    }
+                    push_hit(off, k, true);
+                }
+            }
+        }
+
+        // 3. AES-128 (176 B)
         let w1 = read_u32_be_at(buf, off + 4);
         let w4 = read_u32_be_at(buf, off + 16);
         let w5 = read_u32_be_at(buf, off + 20);
@@ -447,15 +672,21 @@ pub fn scan_aes_key_schedules(buf: &[u8]) -> Vec<CarvedAesSchedule> {
             if (w2 ^ w5) == w6
                 && verify_aes_schedule_words(4, 10, |i| read_u32_be_at(buf, off + i * 4))
             {
-                out.push(CarvedAesSchedule {
-                    offset: off,
-                    key: buf[off..off + 16].to_vec(),
-                    word_swapped: false,
-                });
+                push_hit(off, buf[off..off + 16].to_vec(), false);
+            }
+        } else {
+            // Zeroed-head forward AES-128 BE: W[5]^W[8] == W[9]
+            let w5 = read_u32_be_at(buf, off + 20);
+            let w8 = read_u32_be_at(buf, off + 32);
+            let w9 = read_u32_be_at(buf, off + 36);
+            if (w5 ^ w8) == w9 && w9 != 0 {
+                let words: Vec<u32> = (4..44).map(|i| read_u32_be_at(buf, off + i * 4)).collect();
+                if let Some(k) = invert_aes_round_words_to_master_key(&words, 4, 4) {
+                    push_hit(off, k, false);
+                }
             }
         }
 
-        // Host-LE word-swapped AES-128 prefilter
         let lw1 = read_u32_le_at(buf, off + 4);
         let lw4 = read_u32_le_at(buf, off + 16);
         let lw5 = read_u32_le_at(buf, off + 20);
@@ -469,11 +700,37 @@ pub fn scan_aes_key_schedules(buf: &[u8]) -> Vec<CarvedAesSchedule> {
                 for i in 0..4 {
                     k.extend_from_slice(&read_u32_le_at(buf, off + i * 4).to_be_bytes());
                 }
-                out.push(CarvedAesSchedule {
-                    offset: off,
-                    key: k,
-                    word_swapped: true,
-                });
+                push_hit(off, k, true);
+            }
+        } else {
+            let lw5 = read_u32_le_at(buf, off + 20);
+            let lw8 = read_u32_le_at(buf, off + 32);
+            let lw9 = read_u32_le_at(buf, off + 36);
+            if (lw5 ^ lw8) == lw9 && lw9 != 0 {
+                let words: Vec<u32> = (4..44).map(|i| read_u32_le_at(buf, off + i * 4)).collect();
+                if let Some(k) = invert_aes_round_words_to_master_key(&words, 4, 4) {
+                    push_hit(off, k, true);
+                }
+            }
+        }
+
+        // Equivalent Inverse Cipher (`dec`) AES-128: enc[41]^enc[40] == enc[37] = MixCol(dec[5])
+        let d0 = read_u32_be_at(buf, off);
+        let d1 = read_u32_be_at(buf, off + 4);
+        let d5 = read_u32_be_at(buf, off + 20);
+        if d1 != 0 && (d1 ^ d0) == mix_columns_word(d5) {
+            let dec_words: Vec<u32> = (0..44).map(|i| read_u32_be_at(buf, off + i * 4)).collect();
+            if let Some(k) = invert_aes_dec_schedule_to_master_key(&dec_words, 4) {
+                push_hit(off, k, false);
+            }
+        }
+        let ld0 = read_u32_le_at(buf, off);
+        let ld1 = read_u32_le_at(buf, off + 4);
+        let ld5 = read_u32_le_at(buf, off + 20);
+        if ld1 != 0 && (ld1 ^ ld0) == mix_columns_word(ld5) {
+            let dec_words: Vec<u32> = (0..44).map(|i| read_u32_le_at(buf, off + i * 4)).collect();
+            if let Some(k) = invert_aes_dec_schedule_to_master_key(&dec_words, 4) {
+                push_hit(off, k, true);
             }
         }
 
@@ -481,6 +738,103 @@ pub fn scan_aes_key_schedules(buf: &[u8]) -> Vec<CarvedAesSchedule> {
     }
 
     out
+}
+
+/// Strictly tag-verified AEAD decryption for non-TLS encrypted files and custom wire blobs
+/// (`nonce[12] || ciphertext || tag[16]`, or 4-byte length prefix + `nonce[12] || ct || tag[16]`).
+pub fn try_decrypt_aead_blob_with_key(
+    key: &[u8],
+    cipher_kind: SymmetricCipherKind,
+    raw: &[u8],
+) -> Option<VerifiedSymmetricPlaintext> {
+    let expected_key_len = match cipher_kind {
+        SymmetricCipherKind::Aes128Gcm => 16,
+        SymmetricCipherKind::Aes192Gcm => 24,
+        SymmetricCipherKind::Aes256Gcm | SymmetricCipherKind::ChaCha20Poly1305 => 32,
+    };
+    if key.len() != expected_key_len || raw.len() < 12 + 16 {
+        return None;
+    }
+    let cipher_name = match cipher_kind {
+        SymmetricCipherKind::Aes128Gcm => "AES-128-GCM",
+        SymmetricCipherKind::Aes192Gcm => "AES-192-GCM",
+        SymmetricCipherKind::Aes256Gcm => "AES-256-GCM",
+        SymmetricCipherKind::ChaCha20Poly1305 => "ChaCha20-Poly1305",
+    };
+
+    let open_payload = |nonce: &[u8; 12], aad: &[u8], ct_tag: &[u8]| -> Option<Vec<u8>> {
+        match cipher_kind {
+            SymmetricCipherKind::Aes128Gcm
+            | SymmetricCipherKind::Aes192Gcm
+            | SymmetricCipherKind::Aes256Gcm => aes_gcm_open(key, nonce, aad, ct_tag),
+            SymmetricCipherKind::ChaCha20Poly1305 => {
+                let k32: &[u8; 32] = key.try_into().ok()?;
+                chacha20_poly1305_open(k32, nonce, aad, ct_tag)
+            }
+        }
+    };
+
+    // Layout 1: `nonce[12] || ciphertext || tag[16]` (Go cipher.AEAD.Seal(nonce, nonce, pt, nil))
+    let nonce1: [u8; 12] = raw[..12].try_into().ok()?;
+    if let Some(pt) = open_payload(&nonce1, &[], &raw[12..]) {
+        return Some(VerifiedSymmetricPlaintext {
+            cipher: cipher_name.to_string(),
+            layout: "nonce12_ct_tag16".to_string(),
+            nonce: nonce1,
+            plaintext: pt,
+            tag_verified: true,
+        });
+    }
+
+    // Layout 2: `[u32 len] || nonce[12] || ciphertext || tag[16]`
+    if raw.len() >= 4 + 12 + 16 {
+        let rem = (raw.len() - 4) as u32;
+        let len_be = u32::from_be_bytes(raw[..4].try_into().ok()?);
+        let len_le = u32::from_le_bytes(raw[..4].try_into().ok()?);
+        for (tag_ok, layout) in [
+            (len_be == rem, "u32be_len_nonce12_ct_tag16"),
+            (len_le == rem, "u32le_len_nonce12_ct_tag16"),
+        ] {
+            if tag_ok {
+                let nonce2: [u8; 12] = raw[4..16].try_into().ok()?;
+                for aad in [&[][..], &raw[..4]] {
+                    if let Some(pt) = open_payload(&nonce2, aad, &raw[16..]) {
+                        return Some(VerifiedSymmetricPlaintext {
+                            cipher: cipher_name.to_string(),
+                            layout: layout.to_string(),
+                            nonce: nonce2,
+                            plaintext: pt,
+                            tag_verified: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Layout 3: `[magic/header] || nonce[12] || ciphertext || tag[16]` (4..16 B fixed header)
+    for hdr_len in [4usize, 6, 8, 10, 12, 16] {
+        if raw.len() < hdr_len + 12 + 16 {
+            continue;
+        }
+        let Ok(nonce3): Result<[u8; 12], _> = raw[hdr_len..hdr_len + 12].try_into() else {
+            continue;
+        };
+        let ct_tag = &raw[hdr_len + 12..];
+        for aad in [&[][..], &raw[..hdr_len]] {
+            if let Some(pt) = open_payload(&nonce3, aad, ct_tag) {
+                return Some(VerifiedSymmetricPlaintext {
+                    cipher: cipher_name.to_string(),
+                    layout: format!("hdr{hdr_len}_nonce12_ct_tag16"),
+                    nonce: nonce3,
+                    plaintext: pt,
+                    tag_verified: true,
+                });
+            }
+        }
+    }
+
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1361,6 +1715,34 @@ pub fn seal_tls13_aes_gcm_record(
     Some(out)
 }
 
+/// Seal plaintext with AES-GCM (AES-128/192/256 depending on `key.len()`), returning `ciphertext || tag`.
+pub fn seal_aes_gcm(key: &[u8], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Option<Vec<u8>> {
+    let aes = AesKey::new(key)?;
+    let h = u128::from_be_bytes(aes.encrypt_block(&[0u8; 16]));
+    let mut j0 = [0u8; 16];
+    j0[..12].copy_from_slice(nonce);
+    j0[15] = 1;
+
+    let mut ct = Vec::with_capacity(plaintext.len() + 16);
+    let mut ctr = 2u32;
+    for chunk in plaintext.chunks(16) {
+        let mut icb = j0;
+        icb[12..16].copy_from_slice(&ctr.to_be_bytes());
+        ctr = ctr.wrapping_add(1);
+        let ks = aes.encrypt_block(&icb);
+        for (i, &b) in chunk.iter().enumerate() {
+            ct.push(b ^ ks[i]);
+        }
+    }
+    let tag_mask = aes.encrypt_block(&j0);
+    let mut tag = ghash(h, aad, &ct);
+    for i in 0..16 {
+        tag[i] ^= tag_mask[i];
+    }
+    ct.extend_from_slice(&tag);
+    Some(ct)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1785,5 +2167,118 @@ mod tests {
         assert_eq!(any_recs.len(), 2);
         assert_eq!(any_recs[0].matched_seq, 5);
         assert_eq!(any_recs[1].matched_seq, 1);
+    }
+
+    #[test]
+    fn round_key_backward_inversion_aes128_aes192_aes256_and_dec_schedule() {
+        let k128 = hex::decode("00112233445566778899aabbccddeeff").unwrap();
+        let k192 = hex::decode("00112233445566778899aabbccddeeff0123456789abcdef").unwrap();
+        let k256 = hex::decode("feffe9928665731c6d6a8f946730830811223344556677889900aabbccddeeff")
+            .unwrap();
+
+        // 1. Invert AES-128 from last round key only (words 40..44)
+        let a128 = AesKey::new(&k128).unwrap();
+        assert_eq!(
+            invert_aes_round_words_to_master_key(&a128.rk[40..44], 40, 4).as_deref(),
+            Some(k128.as_slice())
+        );
+
+        // 2. Invert AES-192 from final 6 words (words 46..52)
+        let a192 = AesKey::new(&k192).unwrap();
+        assert_eq!(
+            invert_aes_round_words_to_master_key(&a192.rk[46..52], 46, 6).as_deref(),
+            Some(k192.as_slice())
+        );
+
+        // 3. Invert AES-256 from final 8 words (words 52..60)
+        let a256 = AesKey::new(&k256).unwrap();
+        assert_eq!(
+            invert_aes_round_words_to_master_key(&a256.rk[52..60], 52, 8).as_deref(),
+            Some(k256.as_slice())
+        );
+
+        // 4. Scanner recovers master key even when W[0..8] was wiped in memory!
+        let mut wiped_buf = vec![0u8; 300];
+        for (i, &w) in a256.rk[..60].iter().enumerate() {
+            let off = 16 + i * 4;
+            wiped_buf[off..off + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        for b in &mut wiped_buf[16..16 + 32] {
+            *b = 0;
+        }
+        let hits = scan_aes_key_schedules(&wiped_buf);
+        assert!(
+            hits.iter().any(|h| h.offset == 16 && h.key == k256),
+            "Scanner must invert wiped-head AES-256 round keys back to master key"
+        );
+
+        // 5. Equivalent Inverse Cipher (`dec` schedule with InvMixColumns on interior rounds)
+        // Construct `dec` from `a256` where InvMixColumns is inverse of forward `mix_columns_word`
+        let inv_mix_word = |w: u32| -> u32 {
+            let [a0, a1, a2, a3] = w.to_be_bytes();
+            let mul = |x: u8, c: u8| gf256_mul(x, c);
+            let r0 = mul(a0, 14) ^ mul(a1, 11) ^ mul(a2, 13) ^ mul(a3, 9);
+            let r1 = mul(a0, 9) ^ mul(a1, 14) ^ mul(a2, 11) ^ mul(a3, 13);
+            let r2 = mul(a0, 13) ^ mul(a1, 9) ^ mul(a2, 14) ^ mul(a3, 11);
+            let r3 = mul(a0, 11) ^ mul(a1, 13) ^ mul(a2, 9) ^ mul(a3, 14);
+            u32::from_be_bytes([r0, r1, r2, r3])
+        };
+        let mut dec256 = [0u32; 60];
+        for r in 0..=14 {
+            let enc_r = 14 - r;
+            for c in 0..4 {
+                let w = a256.rk[enc_r * 4 + c];
+                dec256[r * 4 + c] = if r == 0 || r == 14 {
+                    w
+                } else {
+                    inv_mix_word(w)
+                };
+            }
+        }
+        assert_eq!(
+            invert_aes_dec_schedule_to_master_key(&dec256, 8).as_deref(),
+            Some(k256.as_slice())
+        );
+
+        let mut dec_buf = vec![0u8; 300];
+        for (i, &w) in dec256.iter().enumerate() {
+            let off = 24 + i * 4;
+            dec_buf[off..off + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let dec_hits = scan_aes_key_schedules(&dec_buf);
+        assert!(dec_hits.iter().any(|h| h.offset == 24 && h.key == k256));
+
+        // 6. AES-192 schedule scan
+        let mut buf192 = vec![0u8; 256];
+        for (i, &w) in a192.rk[..52].iter().enumerate() {
+            let off = 12 + i * 4;
+            buf192[off..off + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let hits192 = scan_aes_key_schedules(&buf192);
+        assert!(hits192.iter().any(|h| h.offset == 12 && h.key == k192));
+    }
+
+    #[test]
+    fn non_tls_aead_blob_decryption_verifies_tag() {
+        let key = hex::decode("6eb54675234690b002dc9c5d07b6b8d980b7d239d0f8e3d9e3cb30108c835a98")
+            .unwrap();
+        let nonce: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let pt = b"2026-11-18 auth failed for root from 10.0.0.9\n";
+        let ct_tag = seal_aes_gcm_for_test(&key, &nonce, &[], pt);
+        let mut blob = nonce.to_vec();
+        blob.extend_from_slice(&ct_tag);
+
+        let dec = try_decrypt_aead_blob_with_key(&key, SymmetricCipherKind::Aes256Gcm, &blob)
+            .expect("valid AES-256-GCM nonce||ct||tag must decrypt");
+        assert!(dec.tag_verified);
+        assert_eq!(dec.layout, "nonce12_ct_tag16");
+        assert_eq!(dec.plaintext, pt);
+
+        // Tampered byte must reject
+        let mut bad = blob.clone();
+        bad[15] ^= 0x01;
+        assert!(
+            try_decrypt_aead_blob_with_key(&key, SymmetricCipherKind::Aes256Gcm, &bad).is_none()
+        );
     }
 }

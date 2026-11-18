@@ -152,6 +152,11 @@ pub fn scan_printk(kernel: &LinuxKernel) -> Result<Vec<PrintkEventRecord>> {
         let idx = (id & desc_mask) as usize;
         let d_off = idx * (desc_size as usize);
         let i_off = idx * (info_size as usize);
+        if d_off + (desc_size as usize) > descs_buf.len()
+            || i_off + (info_size as usize) > infos_buf.len()
+        {
+            continue;
+        }
 
         let sv = u64::from_le_bytes(
             descs_buf[d_off + sv_off as usize..d_off + sv_off as usize + 8]
@@ -206,9 +211,15 @@ pub fn scan_printk(kernel: &LinuxKernel) -> Result<Vec<PrintkEventRecord>> {
         };
 
         let message = if text_len > 0 && next > begin && (next - begin) <= text_size {
-            // Data block starts with 8-byte id, then text
+            // Data block starts with 8-byte id, then text; Linux prb wraps blocks to offset 0 when they would straddle ring end.
             let blk_off = (begin & text_mask) as usize;
-            let text_start = blk_off + 8;
+            let text_start = if blk_off + 8 + text_len <= text_buf.len() {
+                blk_off + 8
+            } else if 8 + text_len <= text_buf.len() {
+                8
+            } else {
+                blk_off + 8
+            };
             let avail = (text_buf.len().saturating_sub(text_start)).min(text_len);
             String::from_utf8_lossy(&text_buf[text_start..text_start + avail]).into_owned()
         } else {

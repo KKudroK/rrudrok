@@ -18,6 +18,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct ReadMemoryArgs {
     pub out_dir: Option<PathBuf>,
+    pub node: Option<String>,
     pub input_id: Option<String>,
     pub space: String,
     pub address: String,
@@ -118,12 +119,88 @@ fn read_from_elf_core(core_path: &Path, addr: u64, size: usize) -> Result<Vec<u8
 fn resolve_from_db(
     args: &ReadMemoryArgs,
 ) -> Result<(String, PathBuf, Option<String>, Option<u64>)> {
-    let out_dir = args
+    let base_out_dir = args
         .out_dir
         .as_ref()
         .context("--out is required unless --kernel-dump or --core-file is provided")?;
+    let mut active_out_dir = base_out_dir.clone();
+    let mut conn = Connection::open_with_flags(
+        active_out_dir.join("analysis.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+
+    // Cluster bundles delegate inputs/processes into `sub_output_dir` per node.
+    let mut sub_nodes: Vec<(String, String, String)> = Vec::new();
+    if let Ok(mut s) = conn.prepare(
+        "SELECT node_id, node_name, sub_output_dir FROM capture_nodes
+         WHERE sub_output_dir IS NOT NULL AND sub_output_dir != ''",
+    ) {
+        if let Ok(mut rows) = s.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(nid), Ok(nn), Ok(sub)) = (
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                ) {
+                    sub_nodes.push((nid, nn, sub));
+                }
+            }
+        }
+    }
+    if !sub_nodes.is_empty() {
+        let prefix_hint = args
+            .target_id
+            .as_deref()
+            .and_then(|t| t.split_once(':').map(|(p, _)| p))
+            .or_else(|| {
+                args.input_id
+                    .as_deref()
+                    .and_then(|t| t.split_once(':').map(|(p, _)| p))
+            })
+            .filter(|p| !p.chars().all(|c| c.is_ascii_digit()));
+        let chosen = if let Some(ref want) = args.node {
+            sub_nodes
+                .iter()
+                .find(|(nid, nn, _)| {
+                    nid.eq_ignore_ascii_case(want) || nn.eq_ignore_ascii_case(want)
+                })
+                .cloned()
+                .with_context(|| {
+                    format!(
+                        "Node '{}' not found in cluster {}",
+                        want,
+                        base_out_dir.display()
+                    )
+                })?
+        } else if let Some(pref) = prefix_hint {
+            sub_nodes
+                .iter()
+                .find(|(nid, nn, _)| {
+                    nid.eq_ignore_ascii_case(pref) || nn.eq_ignore_ascii_case(pref)
+                })
+                .cloned()
+                .with_context(|| {
+                    format!(
+                        "Node prefix '{pref}' not found in cluster {}",
+                        base_out_dir.display()
+                    )
+                })?
+        } else if sub_nodes.len() == 1 {
+            sub_nodes[0].clone()
+        } else {
+            anyhow::bail!(
+                "Cluster output has {} nodes; pass --node <NODE> or a node-qualified --target-id/--input-id",
+                sub_nodes.len()
+            );
+        };
+        active_out_dir = base_out_dir.join(&chosen.2);
+        conn = Connection::open_with_flags(
+            active_out_dir.join("analysis.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+    }
+    let out_dir = &active_out_dir;
     let db_path = out_dir.join("analysis.db");
-    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
 
     // 1. Explicit input_id
     if let Some(ref iid) = args.input_id {

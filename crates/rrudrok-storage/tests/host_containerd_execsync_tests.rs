@@ -1203,6 +1203,7 @@ fn empty_report(kernel: Arc<LinuxKernel>) -> KernelAnalysisReport {
         slab: SlabScanResult::default(),
         tty_buffers: Vec::new(),
         carved_artifacts: Vec::new(),
+        scan_warnings: Vec::new(),
     }
 }
 
@@ -1633,15 +1634,7 @@ fn host_containerd_w1_three_tier_attribution_and_negative_controls() {
                 "basis": "elf_core_initial_stack_vector",
             }),
         }],
-        observations: vec![],
-        code_units: vec![],
-        code_reps: vec![],
-        blobs: vec![],
-        runtime_objects: vec![],
-        goroutines: vec![],
-        capabilities: vec![],
-        runtime_issues: vec![],
-        core_scan: None,
+        ..Default::default()
     };
 
     let out_dir = td.path.join("out");

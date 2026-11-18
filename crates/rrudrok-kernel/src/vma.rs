@@ -451,7 +451,7 @@ pub fn inspect_exec_vmas(
         if (vma.vm_flags & VM_SHARED) == 0 && !vma.file_path.is_empty() {
             if let (Some(ref table), Some(map_off)) = (&pt, page_mapping_off) {
                 let mut va = vma.vm_start;
-                let max_va = vma.vm_end.min(vma.vm_start.saturating_add(32 * 4096));
+                let max_va = vma.vm_end.min(vma.vm_start.saturating_add(4096 * 4096));
                 while va < max_va {
                     if let Ok(phys) = table.translate(va) {
                         let pfn = phys >> 12;
@@ -505,7 +505,7 @@ fn sample_first_resident_page(
         return (None, None, None);
     };
     let mut va = vma.vm_start;
-    let limit = vma.vm_end.min(vma.vm_start.saturating_add(16 * 4096));
+    let limit = vma.vm_end.min(vma.vm_start.saturating_add(512 * 4096));
     while va < limit {
         if let Ok(bytes) = table.read(va, 4096) {
             let sha = hex::encode(Sha256::digest(&bytes));
