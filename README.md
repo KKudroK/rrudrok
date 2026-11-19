@@ -7,7 +7,7 @@ rrudrok은 Rust로 작성한 Kubernetes 메모리 포렌식 분석기입니다. 
 - [CLI 설계, 옵션 명세, 런타임 지원 범위와 타임라인](docs/cli_design_and_reference.md)
 - [kubectl 및 로그와 rrudrok v0.3.0의 시나리오별 비교](docs/SCENARIO_ANALYSIS.md)
 
-## v1.0.0 빠른 시작
+## v1.0.1 빠른 시작
 
 Windows x64와 Linux x64 실행 파일을 [릴리스](https://github.com/KKudroK/rrudrok/releases)에서 받습니다. 각 압축 파일의 SHA-256은 함께 제공하는 `.sha256` 파일과 `sha256sums.txt`로 확인할 수 있습니다.
 
