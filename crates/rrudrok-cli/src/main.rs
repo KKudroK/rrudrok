@@ -348,8 +348,12 @@ enum ShowView {
         )]
         source: Option<String>,
     },
-    /// Typed Go HTTP/1 server requests, goroutine references, kernel sockets and peer Pods
-    Requests { query: Option<String> },
+    /// Typed runtime requests (Go HTTP/1, HTTP/2, gRPC, Rust h2), goroutine references, kernel sockets and peer Pods
+    Requests {
+        query: Option<String>,
+        #[arg(long, help = "Filter typed requests by protocol (http1, http2, grpc)")]
+        protocol: Option<String>,
+    },
     /// Chronological kernel/process/SLAB/capture timeline separated by clock domain
     Timeline {
         query: Option<String>,
@@ -409,7 +413,7 @@ enum ShowView {
         query: Option<String>,
         #[arg(
             long,
-            help = "Filter runtime objects by category (tls, crypto, net, cri, config, runtime)"
+            help = "Filter runtime objects by category (tls, crypto, net, cri, exec, k8s, db, ssh, io, config, runtime)"
         )]
         category: Option<String>,
     },
@@ -968,9 +972,10 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 render_secrets(&data, col);
             }
         }
-        ShowView::Requests { query } => {
+        ShowView::Requests { query, protocol } => {
             let f = QueryFilter {
                 query: query.clone(),
+                protocol: protocol.clone(),
                 ..base_filter
             };
             let data = reader.requests(&f)?;

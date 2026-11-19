@@ -125,6 +125,36 @@ pub fn compute_diff(reader: &AnalysisReader, opts: &DiffOptions) -> Result<DiffV
                 .unwrap_or(false)
         });
     }
+    {
+        let mut by_key: HashMap<(String, String), PodView> = HashMap::new();
+        for p in pods.drain(..) {
+            let k = (p.node_name.clone(), p.pod_uid.clone());
+            by_key
+                .entry(k)
+                .and_modify(|cur| {
+                    let cand_rank = (
+                        !is_dead_state(&p.state),
+                        p.target_dump_count,
+                        p.live_proc_count,
+                    );
+                    let cur_rank = (
+                        !is_dead_state(&cur.state),
+                        cur.target_dump_count,
+                        cur.live_proc_count,
+                    );
+                    if cand_rank > cur_rank {
+                        *cur = p.clone();
+                    }
+                })
+                .or_insert(p);
+        }
+        pods = by_key.into_values().collect();
+        pods.sort_by(|a, b| {
+            a.node_name
+                .cmp(&b.node_name)
+                .then_with(|| a.pod_uid.cmp(&b.pod_uid))
+        });
+    }
 
     match (&opts.left, &opts.right) {
         (Some(l_sel), Some(r_sel)) => {
@@ -244,6 +274,15 @@ pub fn derive_workload_stem(pod_name: &str) -> Option<String> {
 
 fn resolve_pod_selector(pods: &[PodView], selector: &str) -> Result<PodView> {
     let sel_lower = selector.to_ascii_lowercase();
+    if let Some(exact_uid) = pods
+        .iter()
+        .find(|p| p.pod_uid.eq_ignore_ascii_case(selector))
+    {
+        return Ok(exact_uid.clone());
+    }
+    let is_live_pod = |p: &PodView| -> bool {
+        !is_dead_state(&p.state) && (p.live_proc_count > 0 || p.target_dump_count > 0)
+    };
     let matches: Vec<&PodView> = pods
         .iter()
         .filter(|p| {
@@ -253,8 +292,7 @@ fn resolve_pod_selector(pods: &[PodView], selector: &str) -> Result<PodView> {
                 p.pod_name.as_deref().unwrap_or("")
             )
             .to_ascii_lowercase();
-            p.pod_uid.eq_ignore_ascii_case(selector)
-                || p.pod_uid.to_ascii_lowercase().starts_with(&sel_lower)
+            p.pod_uid.to_ascii_lowercase().starts_with(&sel_lower)
                 || p.pod_name
                     .as_deref()
                     .is_some_and(|n| n.to_ascii_lowercase() == sel_lower)
@@ -263,6 +301,12 @@ fn resolve_pod_selector(pods: &[PodView], selector: &str) -> Result<PodView> {
         .collect();
     if matches.len() == 1 {
         return Ok(matches[0].clone());
+    }
+    if matches.len() > 1 {
+        let live: Vec<&PodView> = matches.iter().copied().filter(|p| is_live_pod(p)).collect();
+        if live.len() == 1 {
+            return Ok(live[0].clone());
+        }
     }
     let substr: Vec<&PodView> = pods
         .iter()
@@ -275,12 +319,27 @@ fn resolve_pod_selector(pods: &[PodView], selector: &str) -> Result<PodView> {
     if substr.len() == 1 {
         return Ok(substr[0].clone());
     }
+    if substr.len() > 1 {
+        let live: Vec<&PodView> = substr.iter().copied().filter(|p| is_live_pod(p)).collect();
+        if live.len() == 1 {
+            return Ok(live[0].clone());
+        }
+    }
     anyhow::bail!(
         "Pod selector '{}' did not resolve uniquely (found {} exact, {} partial matches)",
         selector,
         matches.len(),
         substr.len()
     );
+}
+
+fn is_encrypted_or_locked_path(path: &str) -> bool {
+    let low = path.to_ascii_lowercase();
+    low.ends_with(".locked")
+        || low.ends_with(".enc")
+        || low.ends_with(".crypt")
+        || low.ends_with(".encrypted")
+        || low.ends_with(".ransom")
 }
 
 fn anomaly_score(reader: &AnalysisReader, pod: &PodView) -> Result<usize> {
@@ -300,19 +359,85 @@ fn anomaly_score(reader: &AnalysisReader, pod: &PodView) -> Result<usize> {
         pod: Some(pod.pod_uid.clone()),
         ..Default::default()
     })?;
-    let mut score = drift.len() * 10 + secrets.len() * 10;
+    let objs = reader
+        .objects(&QueryFilter {
+            all: true,
+            pod: Some(pod.pod_uid.clone()),
+            ..Default::default()
+        })
+        .unwrap_or_default();
+
+    let mut score = 0usize;
+    for d in &drift {
+        if d.drift_kind == "modified_exec_vma" && d.path.starts_with("anon_exec:0x") {
+            continue;
+        }
+        if d.backing_source == "vfs_residual"
+            && !d.is_executable
+            && d.decrypted_status.is_none()
+            && !is_encrypted_or_locked_path(&d.path)
+        {
+            continue;
+        }
+        score += match d.drift_kind.as_str() {
+            "memfd_fileless" => 100,
+            "modified_exec_vma" => 80,
+            "identity_mismatch" => 60,
+            "host_socket_mount" => 50,
+            "writable_container_artifact" => {
+                if d.decrypted_status.is_some() || is_encrypted_or_locked_path(&d.path) {
+                    80
+                } else {
+                    40
+                }
+            }
+            _ => {
+                if d.decrypted_status.is_some() || is_encrypted_or_locked_path(&d.path) {
+                    80
+                } else {
+                    20
+                }
+            }
+        };
+    }
+
+    score += secrets.len() * 50;
+
     for p in procs {
+        if !p.comm.eq_ignore_ascii_case("pause") {
+            score += 5;
+        }
+        if p.comm.starts_with("memfd:") {
+            score += 80;
+        }
         if let Ok(det) = reader.process_detail(&p.process_key) {
             if let Some(id) = det.identity_record {
                 if id.get("is_shim_exec_child").and_then(Value::as_bool) == Some(true) {
-                    score += 10;
+                    score += 80;
                 }
-                if id.get("exe_unlinked").and_then(Value::as_bool) == Some(true) {
-                    score += 5;
+                let unlinked = id.get("exe_unlinked").and_then(Value::as_bool) == Some(true);
+                let memfd_exe = id
+                    .get("exe_path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|e| e.contains("memfd:"));
+                if unlinked || memfd_exe {
+                    score += 80;
                 }
             }
         }
     }
+
+    let crypto_objs = objs
+        .iter()
+        .filter(|o| {
+            let tn = o.type_name.as_deref().unwrap_or("");
+            tn.contains("aes.")
+                || tn.contains("gcm.")
+                || tn.contains("crypto.key_schedule")
+                || tn.contains("ChaCha20")
+        })
+        .count();
+    score += (crypto_objs * 25).min(75);
     Ok(score)
 }
 

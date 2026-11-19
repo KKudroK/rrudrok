@@ -7,12 +7,12 @@ use rrudrok_core::tls_crypto::{
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy)]
-struct Cursor {
-    addr: u64,
-    typ: u64,
+pub(super) struct Cursor {
+    pub(super) addr: u64,
+    pub(super) typ: u64,
 }
 
-fn resolve(core: &ElfCore, cat: &TypeCatalog, mut c: Cursor) -> Option<Cursor> {
+pub(super) fn resolve(core: &ElfCore, cat: &TypeCatalog, mut c: Cursor) -> Option<Cursor> {
     for _ in 0..8 {
         let ty = cat.types.get(&c.typ)?;
         match ty.kind {
@@ -66,7 +66,7 @@ fn resolve(core: &ElfCore, cat: &TypeCatalog, mut c: Cursor) -> Option<Cursor> {
     None
 }
 
-fn field(core: &ElfCore, cat: &TypeCatalog, c: Cursor, name: &str) -> Option<Cursor> {
+pub(super) fn field(core: &ElfCore, cat: &TypeCatalog, c: Cursor, name: &str) -> Option<Cursor> {
     let c = resolve(core, cat, c)?;
     let ty = cat.types.get(&c.typ)?;
     if ty.kind != KIND_STRUCT {
@@ -79,19 +79,24 @@ fn field(core: &ElfCore, cat: &TypeCatalog, c: Cursor, name: &str) -> Option<Cur
     })
 }
 
-fn path(core: &ElfCore, cat: &TypeCatalog, mut c: Cursor, names: &[&str]) -> Option<Cursor> {
+pub(super) fn path(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    mut c: Cursor,
+    names: &[&str],
+) -> Option<Cursor> {
     for name in names {
         c = field(core, cat, c, name)?;
     }
     Some(c)
 }
 
-fn string(core: &ElfCore, cat: &TypeCatalog, c: Cursor, name: &str) -> Option<String> {
+pub(super) fn string(core: &ElfCore, cat: &TypeCatalog, c: Cursor, name: &str) -> Option<String> {
     let f = field(core, cat, c, name)?;
     (cat.types.get(&f.typ)?.kind == KIND_STRING).then(|| read_go_string(core, f.addr))?
 }
 
-fn endpoint(core: &ElfCore, cat: &TypeCatalog, c: Cursor) -> Option<String> {
+pub(super) fn endpoint(core: &ElfCore, cat: &TypeCatalog, c: Cursor) -> Option<String> {
     let c = resolve(core, cat, c)?;
     let tname = cat.types.get(&c.typ)?.name.as_str();
     match tname {
@@ -155,7 +160,7 @@ fn is_tls_conn_type_name(name: &str) -> bool {
     name == "tls.Conn" || name == "crypto/tls.Conn" || name.ends_with("/tls.Conn")
 }
 
-fn read_byte_array(
+pub(super) fn read_byte_array(
     core: &ElfCore,
     cat: &TypeCatalog,
     c: Cursor,
@@ -168,7 +173,7 @@ fn read_byte_array(
     core.read_virt(c.addr, exact_len)
 }
 
-fn read_byte_slice(
+pub(super) fn read_byte_slice(
     core: &ElfCore,
     cat: &TypeCatalog,
     c: Cursor,
@@ -212,7 +217,7 @@ fn read_u32_array_or_slice(
     }
 }
 
-fn extract_aes_keys(
+pub(super) fn extract_aes_keys(
     core: &ElfCore,
     cat: &TypeCatalog,
     c: Cursor,
@@ -274,7 +279,7 @@ fn extract_aes_keys(
     None
 }
 
-fn extract_chacha_key(
+pub(super) fn extract_chacha_key(
     core: &ElfCore,
     cat: &TypeCatalog,
     c: Cursor,
@@ -376,7 +381,11 @@ fn extract_half_conn_state(
     ))
 }
 
-fn read_bytes_buffer_unread(core: &ElfCore, cat: &TypeCatalog, buf_cur: Cursor) -> Option<Vec<u8>> {
+pub(super) fn read_bytes_buffer_unread(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    buf_cur: Cursor,
+) -> Option<Vec<u8>> {
     let resolved = resolve(core, cat, buf_cur)?;
     let slice_f = field(core, cat, resolved, "buf")?;
     if cat.types.get(&slice_f.typ)?.kind != KIND_SLICE {
@@ -458,20 +467,42 @@ fn read_bytes_buffer_consumed(
     core.read_virt(ptr, take)
 }
 
-struct ConnDetails {
-    conn_kind: String,
-    fd: Option<u64>,
-    local_endpoint: Option<String>,
-    remote_endpoint: Option<String>,
-    tls: Option<Value>,
+pub(super) struct ConnDetails {
+    pub(super) conn_kind: String,
+    pub(super) fd: Option<u64>,
+    pub(super) local_endpoint: Option<String>,
+    pub(super) remote_endpoint: Option<String>,
+    pub(super) tls: Option<Value>,
 }
 
-fn extract_conn_details(core: &ElfCore, cat: &TypeCatalog, mut cur: Cursor) -> Option<ConnDetails> {
+pub(super) fn extract_conn_details(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    mut cur: Cursor,
+) -> Option<ConnDetails> {
     let mut tls: Option<Value> = None;
     for _ in 0..8 {
         let resolved = resolve(core, cat, cur)?;
         let ty = cat.types.get(&resolved.typ)?;
         let tname = ty.name.as_str();
+        if tname == "os.File" || tname == "os.file" {
+            let osfile = if tname == "os.File" {
+                field(core, cat, resolved, "file").and_then(|c| resolve(core, cat, c))?
+            } else {
+                resolved
+            };
+            let fd = path(core, cat, osfile, &["pfd", "Sysfd"])
+                .and_then(|c| core.read_u64(c.addr))
+                .filter(|&n| n < 1 << 20);
+            let fname = string(core, cat, osfile, "name").filter(|s| !s.is_empty());
+            return Some(ConnDetails {
+                conn_kind: "os.File".to_string(),
+                fd,
+                local_endpoint: fname,
+                remote_endpoint: None,
+                tls,
+            });
+        }
         if tname == "tls.Conn" || tname.ends_with("/tls.Conn") {
             let is_client = field(core, cat, resolved, "isClient")
                 .and_then(|f| read_u8(core, f.addr))
@@ -1226,7 +1257,11 @@ fn is_grpc_server_transport_frame(fn_name: &str) -> bool {
         || fn_name.contains("transport.(*http2Server).operateHeaders")
 }
 
-fn read_go_string_slice(core: &ElfCore, addr: u64, max_elems: usize) -> Option<Vec<String>> {
+pub(super) fn read_go_string_slice(
+    core: &ElfCore,
+    addr: u64,
+    max_elems: usize,
+) -> Option<Vec<String>> {
     let ptr = core.read_u64(addr)?;
     let len = core.read_u64(addr + 8)?;
     let cap = core.read_u64(addr + 16)?;
@@ -1254,12 +1289,12 @@ fn read_go_string_slice(core: &ElfCore, addr: u64, max_elems: usize) -> Option<V
     Some(out)
 }
 
-fn extract_swiss_map_u32_ptr(
+pub(super) fn extract_swiss_map_raw_entries(
     core: &ElfCore,
     cat: &TypeCatalog,
     map_cur: Cursor,
-) -> HashMap<u32, u64> {
-    let mut out = HashMap::new();
+) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
     let Some(map_ty) = cat.types.get(&map_cur.typ) else {
         return out;
     };
@@ -1340,13 +1375,39 @@ fn extract_swiss_map_u32_ptr(
             } else {
                 elem_va
             };
-            if let (Some(sid), Some(ptr_val)) =
-                (core.read_u32(actual_key_va), core.read_u64(actual_elem_va))
-            {
-                if ptr_val >= 0x1_0000 && ptr_val % 8 == 0 {
-                    out.insert(sid, ptr_val);
-                }
+            if actual_key_va != 0 && actual_elem_va != 0 {
+                out.push((actual_key_va, actual_elem_va));
             }
+        }
+    }
+    out
+}
+
+pub(super) fn extract_swiss_map_u32_ptr(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    map_cur: Cursor,
+) -> HashMap<u32, u64> {
+    let mut out = HashMap::new();
+    for (k_va, e_va) in extract_swiss_map_raw_entries(core, cat, map_cur) {
+        if let (Some(sid), Some(ptr_val)) = (core.read_u32(k_va), core.read_u64(e_va)) {
+            if ptr_val >= 0x1_0000 && ptr_val % 8 == 0 {
+                out.insert(sid, ptr_val);
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn extract_swiss_map_str_entries(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    map_cur: Cursor,
+) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    for (k_va, e_va) in extract_swiss_map_raw_entries(core, cat, map_cur) {
+        if let Some(k) = read_go_string(core, k_va) {
+            out.push((k, e_va));
         }
     }
     out

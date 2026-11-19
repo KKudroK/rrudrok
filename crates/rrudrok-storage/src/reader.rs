@@ -1236,7 +1236,7 @@ impl AnalysisReader {
         }
         self.conn
             .query_row(
-                "SELECT count(*) FROM session_buffers WHERE (source_kind='go_http_request') = ?1",
+                "SELECT count(*) FROM session_buffers WHERE (source_kind IN ('go_http_request','go_http2_stream','go_grpc_stream','rust_h2_stream')) = ?1",
                 [typed],
                 |r| r.get::<_, i64>(0),
             )
@@ -3038,18 +3038,19 @@ impl AnalysisReader {
                             let ruid: String = rr.get(0).unwrap_or_default();
                             let rk: String = rr.get(1).unwrap_or_default();
                             let st: String = rr.get(2).unwrap_or_default();
-                            let loc = if filter.detail {
-                                match (
-                                    rr.get::<_, Option<String>>(3),
-                                    rr.get::<_, Option<i64>>(4),
-                                    rr.get::<_, Option<i64>>(5),
-                                ) {
-                                    (Ok(Some(p)), Ok(Some(o)), Ok(Some(l))) => Some((p, o, l)),
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            };
+                            let loc =
+                                if filter.detail || (rk == "rust_like" && filter.query.is_some()) {
+                                    match (
+                                        rr.get::<_, Option<String>>(3),
+                                        rr.get::<_, Option<i64>>(4),
+                                        rr.get::<_, Option<i64>>(5),
+                                    ) {
+                                        (Ok(Some(p)), Ok(Some(o)), Ok(Some(l))) => Some((p, o, l)),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
                             reps_by_uid.entry(ruid).or_default().push((rk, st, loc));
                         }
                     }
@@ -3106,7 +3107,15 @@ impl AnalysisReader {
                     let mut det_map = serde_json::Map::new();
                     for (rk, st, loc) in rep_list {
                         reps.push(format!("{rk}:{st}"));
-                        if filter.detail {
+                        // Selecting a Rust function opens its primary source body.
+                        // Other runtime representations retain their existing loading behavior.
+                        if filter.detail
+                            || (rk == "rust_like"
+                                && filter.query.is_some()
+                                && out.len() >= filter.offset
+                                && out.len().saturating_sub(filter.offset)
+                                    < filter.effective_limit())
+                        {
                             if let Some((p, o, l)) = loc {
                                 if let Some(val) = read_record_at(base_dir, p, Some(*o), Some(*l)) {
                                     det_map.insert(rk.clone(), val);
@@ -3268,24 +3277,31 @@ impl AnalysisReader {
             .and_then(|v| v.as_str())
         {
             let lc = raw_cat.to_ascii_lowercase();
-            if lc == "tls" {
-                return "tls";
-            }
-            if lc == "crypto" {
-                return "crypto";
-            }
-            if lc == "cri" {
-                return "cri";
-            }
-            if lc == "config" {
-                return "config";
-            }
-            if lc == "net" || lc == "http" {
-                return "net";
+            match lc.as_str() {
+                "tls" => return "tls",
+                "crypto" => return "crypto",
+                "cri" => return "cri",
+                "exec" => return "exec",
+                "k8s" => return "k8s",
+                "db" => return "db",
+                "ssh" => return "ssh",
+                "io" => return "io",
+                "config" => return "config",
+                "net" | "http" => return "net",
+                _ => {}
             }
         }
-        if okind == "go_cri_object" {
-            return "cri";
+        match okind {
+            "go_cri_object" => return "cri",
+            "go_exec_cmd" | "rust_process_child" => return "exec",
+            "go_k8s_config" | "go_cloud_credential" => return "k8s",
+            "go_db_client" | "native_sqlite_db" | "native_pg_conn" => return "db",
+            "go_ssh_session" => return "ssh",
+            "go_bufio_buffer" | "glibc_stdio_stream" => return "io",
+            "go_websocket_conn" | "native_curl_easy" | "go_http2_stream" | "go_grpc_stream" => {
+                return "net";
+            }
+            _ => {}
         }
         let tl = tname.unwrap_or_default().to_ascii_lowercase();
         if tl.contains("crypto/tls") || tl.contains("*tls.") || tl.starts_with("tls.") {
@@ -3899,12 +3915,20 @@ impl AnalysisReader {
             let protocol: String = r.get(9)?;
             let direction: Option<String> = r.get(10)?;
             let source_kind: String = r.get(11)?;
-            if (source_kind == "go_http_request") != typed_only {
+            let is_typed_req = matches!(
+                source_kind.as_str(),
+                "go_http_request" | "go_http2_stream" | "go_grpc_stream" | "rust_h2_stream"
+            );
+            if is_typed_req != typed_only {
                 continue;
             }
             if let Some(ref want_proto) = filter.protocol {
                 let proto_ok = if want_proto.eq_ignore_ascii_case("tls") {
                     protocol.eq_ignore_ascii_case("tls") || protocol.eq_ignore_ascii_case("https")
+                } else if want_proto.eq_ignore_ascii_case("http1") {
+                    protocol.eq_ignore_ascii_case("http1")
+                        || protocol.eq_ignore_ascii_case("http")
+                        || protocol.eq_ignore_ascii_case("https")
                 } else {
                     protocol.eq_ignore_ascii_case(want_proto)
                 };

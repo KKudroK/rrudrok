@@ -89,12 +89,20 @@ impl RuntimeDialect {
     }
 }
 
+use crate::code_idioms::{
+    analyze_function_abi, annotate_c_arg, format_c_member_deref, lookup_c_prototype,
+    replace_identifier, DialectTag, InferredAbi,
+};
+pub use crate::code_idioms::{GoFuncSig, NativeCodeContext, VtableMethodMap};
+
 #[derive(Debug, Clone, Default)]
 pub struct GoCodeContext {
     pub types_by_addr: HashMap<u64, (String, String)>,
     pub globals_by_addr: HashMap<u64, String>,
     pub struct_fields: HashMap<String, Vec<(u64, String, String)>>,
     pub func_source_locs: HashMap<u64, (String, u32)>,
+    pub func_signatures: HashMap<u64, GoFuncSig>,
+    pub live_globals: HashMap<u64, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +125,7 @@ pub struct ReconstructedFunction {
     pub edges: Vec<CfgEdge>,
     pub calls: Vec<CallSite>,
     pub pseudocode: Option<PseudocodeOutput>,
+    pub rust_view: Option<crate::rust_view::RustView>,
     pub literals: Vec<LiteralRef>,
     pub gaps: Vec<serde_json::Value>,
     pub complete: bool,
@@ -289,6 +298,33 @@ pub fn enrich_rust_signatures(
     }
 }
 
+// A Rust process may contain libc/loader frames. Do not switch those modules'
+// output merely because the main executable was identified as Rust.
+fn rust_output_for_function(
+    rust_target: bool,
+    main_image: &str,
+    image: &str,
+    name: &str,
+    ctx: &ElfAnalysisContext,
+    start: u64,
+) -> bool {
+    if !rust_target || ctx.symbols_by_addr.get(&start).is_some_and(|s| s.is_plt) {
+        return false;
+    }
+    if !main_image.is_empty() && clean_image_path(image) == main_image {
+        return true;
+    }
+    // Frame lookup returns a display name; use the original symbol for language detection.
+    let name = ctx
+        .symbols_by_addr
+        .get(&start)
+        .map(|symbol| symbol.raw_name.as_str())
+        .unwrap_or(name);
+    let rust_symbol = name.starts_with("_R")
+        || (name.starts_with("_ZN") && name.contains("17h") && name.ends_with('E'));
+    rust_symbol && rustc_demangle::try_demangle(name).is_ok()
+}
+
 pub fn reconstruct_code(
     core: &ElfCore,
     ctx: &ElfAnalysisContext,
@@ -326,8 +362,29 @@ pub fn reconstruct_code_with_dialect(
     extra_seed_pcs: &[u64],
     selected_starts: Option<&HashSet<u64>>,
 ) -> CodeReport {
+    reconstruct_code_with_full_context(
+        core,
+        ctx,
+        dialect,
+        go_ctx,
+        None,
+        extra_seed_pcs,
+        selected_starts,
+    )
+}
+
+pub fn reconstruct_code_with_full_context(
+    core: &ElfCore,
+    ctx: &ElfAnalysisContext,
+    dialect: RuntimeDialect,
+    go_ctx: Option<&GoCodeContext>,
+    native_ctx: Option<&NativeCodeContext>,
+    extra_seed_pcs: &[u64],
+    selected_starts: Option<&HashSet<u64>>,
+) -> CodeReport {
     let main_path = core.main_image_path().unwrap_or("");
     let main_base = main_path.strip_suffix(" (deleted)").unwrap_or(main_path);
+    let rust_abi = dialect == RuntimeDialect::Rust;
 
     let mut worklist: Vec<(u64, u64, String, String, String, String)> = Vec::new();
     let mut seen_starts: HashSet<u64> = HashSet::new();
@@ -449,6 +506,27 @@ pub fn reconstruct_code_with_dialect(
     }
 
     if let Some(selected) = selected_starts {
+        if rust_abi {
+            // Rust's explicit scope can include otherwise undiscovered shared-library ranges.
+            let mut present: HashSet<_> = worklist.iter().map(|f| f.0).collect();
+            for (start, end, name, path) in &ctx.functions {
+                if selected.contains(start) && end > start && present.insert(*start) {
+                    worklist.push((
+                        *start,
+                        *end,
+                        name.clone(),
+                        path.clone(),
+                        "selected_range".into(),
+                        if name.starts_with("sub_") {
+                            "eh_frame"
+                        } else {
+                            "dynsym"
+                        }
+                        .into(),
+                    ));
+                }
+            }
+        }
         worklist.retain(|f| selected.contains(&f.0));
     }
     worklist.truncate(MAX_DECODED_FUNCTIONS);
@@ -463,10 +541,13 @@ pub fn reconstruct_code_with_dialect(
                 *end,
                 raw_name,
                 img_path,
+                main_base,
                 boundary,
                 name_source,
                 dialect,
                 go_ctx,
+                native_ctx,
+                rust_output_for_function(rust_abi, main_base, img_path, raw_name, ctx, *start),
             )
         })
         .collect();
@@ -479,11 +560,6 @@ pub fn reconstruct_code_with_dialect(
     }
 
     let mut issues = Vec::new();
-    if worklist.len() >= MAX_DECODED_FUNCTIONS {
-        issues.push(format!(
-            "function decode budget reached ({MAX_DECODED_FUNCTIONS})"
-        ));
-    }
     if functions.is_empty() {
         issues.push("no functions reconstructed from executable images".to_string());
     }
@@ -946,10 +1022,13 @@ fn reconstruct_one(
     end: u64,
     raw_name: &str,
     img_path: &str,
+    main_base: &str,
     boundary: &str,
     name_source: &str,
     dialect: RuntimeDialect,
     go_ctx: Option<&GoCodeContext>,
+    native_ctx: Option<&NativeCodeContext>,
+    rust_source: bool,
 ) -> ReconstructedFunction {
     let span = ((end - start) as usize).min(MAX_FUNCTION_SPAN);
     let bytes_opt = core.read_virt(start, span);
@@ -1091,8 +1170,42 @@ fn reconstruct_one(
     };
 
     let (blocks, edges, cfg_closed) = build_cfg(&raw_insns, start, end);
+    let external_native = dialect == RuntimeDialect::Rust
+        && !rust_source
+        && !main_base.is_empty()
+        && !img_path.is_empty()
+        && clean_image_path(img_path) != main_base;
+    let fn_dialect = if external_native {
+        RuntimeDialect::NativeC
+    } else {
+        dialect
+    };
     let (pseudocode, calls, literals) = if raw_insns.is_empty() {
         (None, Vec::new(), Vec::new())
+    } else if rust_source {
+        if raw_insns.len() > MAX_PSEUDOCODE_INSTRUCTIONS {
+            (
+                None,
+                extract_basic_calls(&raw_insns, ctx, start),
+                Vec::new(),
+            )
+        } else {
+            // Retain call/literal evidence without producing a C-style source body.
+            lift_and_render(
+                core,
+                ctx,
+                start,
+                end,
+                &display_name,
+                &raw_insns,
+                &blocks,
+                fn_dialect,
+                go_ctx,
+                native_ctx,
+                source_file.as_deref().zip(source_line),
+                false,
+            )
+        }
     } else if raw_insns.len() > MAX_PSEUDOCODE_INSTRUCTIONS {
         let lines: Vec<String> = std::iter::once(
             "// machine listing only: function is larger than the pseudocode budget".to_string(),
@@ -1122,9 +1235,11 @@ fn reconstruct_one(
             &display_name,
             &raw_insns,
             &blocks,
-            dialect,
+            fn_dialect,
             go_ctx,
+            native_ctx,
             source_file.as_deref().zip(source_line),
+            true,
         )
     };
 
@@ -1135,6 +1250,14 @@ fn reconstruct_one(
         Vec::new()
     };
 
+    let rust_view = rust_source.then(|| {
+        crate::rust_view::render(
+            start,
+            end,
+            &raw_insns,
+            complete && raw_insns.last().is_some_and(|i| i.next_ip() == end),
+        )
+    });
     ReconstructedFunction {
         start,
         end,
@@ -1145,7 +1268,7 @@ fn reconstruct_one(
         module_path: (!img_path.is_empty()).then(|| img_path.to_string()),
         source_file,
         source_line,
-        dialect: Some(dialect.as_str().to_string()),
+        dialect: Some(fn_dialect.as_str().to_string()),
         boundary: boundary.to_string(),
         reasons: Vec::new(),
         instructions: decoded,
@@ -1154,6 +1277,7 @@ fn reconstruct_one(
         edges,
         calls,
         pseudocode,
+        rust_view,
         literals,
         gaps,
         complete,
@@ -1170,7 +1294,10 @@ fn resolve_insn_target(
     fn_end: u64,
 ) -> (Option<String>, Option<String>) {
     match insn.flow_control() {
-        FlowControl::Call | FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch => {
+        FlowControl::Call
+        | FlowControl::IndirectCall
+        | FlowControl::UnconditionalBranch
+        | FlowControl::ConditionalBranch => {
             if matches!(
                 insn.op0_kind(),
                 OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
@@ -1364,7 +1491,10 @@ fn extract_basic_calls(
     let mut calls = Vec::new();
     let caller = format!("{fn_start:#x}");
     for insn in insns {
-        if insn.flow_control() == FlowControl::Call {
+        if matches!(
+            insn.flow_control(),
+            FlowControl::Call | FlowControl::IndirectCall
+        ) {
             let (t_hex, t_name) = resolve_insn_target(ctx, insn, fn_start, u64::MAX);
             calls.push(CallSite {
                 pc: format!("{:#x}", insn.ip()),
@@ -1583,6 +1713,10 @@ struct Expr {
     value: Option<i64>,
     literal: Option<String>,
     go_type: Option<String>,
+    cpp_type: Option<String>,
+    vtable_of: Option<String>,
+    map_slot: Option<(String, String)>,
+    live_note: Option<String>,
     prec: u8,
 }
 
@@ -1600,6 +1734,10 @@ impl Expr {
             value: Some(v),
             literal: None,
             go_type: None,
+            cpp_type: None,
+            vtable_of: None,
+            map_slot: None,
+            live_note: None,
             prec: 0,
         }
     }
@@ -1610,7 +1748,25 @@ impl Expr {
             value: None,
             literal: None,
             go_type: None,
+            cpp_type: None,
+            vtable_of: None,
+            map_slot: None,
+            live_note: None,
             prec: 0,
+        }
+    }
+
+    fn op(text: impl Into<String>, value: Option<i64>, prec: u8) -> Self {
+        Self {
+            text: text.into(),
+            value,
+            literal: None,
+            go_type: None,
+            cpp_type: None,
+            vtable_of: None,
+            map_slot: None,
+            live_note: None,
+            prec,
         }
     }
 
@@ -1630,16 +1786,24 @@ struct LiftState<'a> {
     fn_end: u64,
     dialect: RuntimeDialect,
     go_ctx: Option<&'a GoCodeContext>,
+    native_ctx: Option<&'a NativeCodeContext>,
+    emit_text: bool,
     env: BTreeMap<CanonReg, Expr>,
     reg_go_types: BTreeMap<CanonReg, String>,
+    reg_cpp_types: BTreeMap<CanonReg, String>,
+    reg_vtable_of: BTreeMap<CanonReg, String>,
+    reg_error_role: BTreeSet<CanonReg>,
     assigned: BTreeSet<CanonReg>,
     declared_vars: BTreeSet<String>,
     flags: Option<(String, Expr, Expr)>,
     literals: Vec<LiteralRef>,
     calls: Vec<CallSite>,
     slot_names: BTreeMap<i64, String>,
+    emitted_notes: HashSet<String>,
     rsp_delta: i64,
     rbp_delta: Option<i64>,
+    var_seq: usize,
+    pending_alloc: Option<(CanonReg, String, usize)>,
 }
 
 impl<'a> LiftState<'a> {
@@ -1651,16 +1815,90 @@ impl<'a> LiftState<'a> {
         }
     }
 
+    fn reg_from_name(name: &str) -> Option<CanonReg> {
+        match name {
+            "rax" => Some(CanonReg::Rax),
+            "rcx" => Some(CanonReg::Rcx),
+            "rdx" => Some(CanonReg::Rdx),
+            "rbx" => Some(CanonReg::Rbx),
+            "rsi" => Some(CanonReg::Rsi),
+            "rdi" => Some(CanonReg::Rdi),
+            "rbp" => Some(CanonReg::Rbp),
+            "rsp" => Some(CanonReg::Rsp),
+            "r8" => Some(CanonReg::R8),
+            "r9" => Some(CanonReg::R9),
+            "r10" => Some(CanonReg::R10),
+            "r11" => Some(CanonReg::R11),
+            "r12" => Some(CanonReg::R12),
+            "r13" => Some(CanonReg::R13),
+            "r14" => Some(CanonReg::R14),
+            "r15" => Some(CanonReg::R15),
+            _ => None,
+        }
+    }
+
+    fn next_var(&mut self, prefix: &str) -> String {
+        self.var_seq += 1;
+        format!("{prefix}{}", self.var_seq)
+    }
+
     fn bind_prefix(&mut self, lhs: &str) -> (&'static str, &'static str) {
         if self.dialect == RuntimeDialect::Rust && self.declared_vars.insert(lhs.to_string()) {
             ("let mut ", "=")
         } else if self.dialect == RuntimeDialect::Go
-            && (lhs.starts_with("local_") || lhs.starts_with("v"))
+            && (lhs.starts_with("local_")
+                || lhs.starts_with("v")
+                || lhs.starts_with("prev_")
+                || lhs.starts_with("err"))
             && self.declared_vars.insert(lhs.to_string())
         {
             ("", ":=")
         } else {
             ("", "=")
+        }
+    }
+
+    fn live_comment(&mut self, note: Option<&str>) -> String {
+        let Some(n) = note else {
+            return String::new();
+        };
+        if self.emitted_notes.insert(n.to_string()) {
+            format!(" // [memory] {n}")
+        } else {
+            String::new()
+        }
+    }
+
+    fn snapshot_flag_dependencies(
+        &mut self,
+        target_reg_name: &str,
+        extra_expr_text: Option<&mut String>,
+        pc: u64,
+        body_lines: &mut Vec<(String, Vec<u64>)>,
+    ) {
+        let uses_flag = self.flags.as_ref().is_some_and(|(_, a, b)| {
+            replace_identifier(&a.text, target_reg_name, "") != a.text
+                || replace_identifier(&b.text, target_reg_name, "") != b.text
+        });
+        if !uses_flag {
+            return;
+        }
+        let snap = format!("prev_{target_reg_name}");
+        if self.declared_vars.insert(snap.clone()) {
+            let s = self.semi();
+            let line = match self.dialect {
+                RuntimeDialect::Go => format!("{snap} := {target_reg_name}"),
+                RuntimeDialect::Rust => format!("let {snap} = {target_reg_name}{s}"),
+                _ => format!("uintptr_t {snap} = {target_reg_name}{s}"),
+            };
+            body_lines.push((line, vec![pc]));
+        }
+        if let Some((_, ref mut a, ref mut b)) = self.flags {
+            a.text = replace_identifier(&a.text, target_reg_name, &snap);
+            b.text = replace_identifier(&b.text, target_reg_name, &snap);
+        }
+        if let Some(et) = extra_expr_text {
+            *et = replace_identifier(et, target_reg_name, &snap);
         }
     }
 
@@ -1678,35 +1916,117 @@ impl<'a> LiftState<'a> {
     }
 
     fn read_reg(&self, reg: CanonReg) -> Expr {
-        self.env
+        let mut e = self
+            .env
             .get(&reg)
             .cloned()
-            .unwrap_or_else(|| Expr::atom(reg.name()))
+            .unwrap_or_else(|| Expr::atom(reg.name()));
+        if e.go_type.is_none() {
+            e.go_type = self.reg_go_types.get(&reg).cloned();
+        }
+        if e.cpp_type.is_none() {
+            e.cpp_type = self.reg_cpp_types.get(&reg).cloned();
+        }
+        if e.vtable_of.is_none() {
+            e.vtable_of = self.reg_vtable_of.get(&reg).cloned();
+        }
+        e
     }
 
     fn set_reg(
         &mut self,
         reg: CanonReg,
-        val: Expr,
+        mut val: Expr,
         pc: u64,
         body_lines: &mut Vec<(String, Vec<u64>)>,
     ) {
+        let rname = reg.name();
+        // Materialize any deferred register expression that still reads `rname` before we clobber it.
+        let readers: Vec<CanonReg> = self
+            .assigned
+            .iter()
+            .filter(|&other| {
+                *other != reg
+                    && self
+                        .env
+                        .get(other)
+                        .is_some_and(|e| replace_identifier(&e.text, rname, "") != e.text)
+            })
+            .cloned()
+            .collect();
+        if !readers.is_empty() {
+            let s = self.semi();
+            for other in readers {
+                if let Some(mut oval) = self.env.get(&other).cloned() {
+                    if oval.text != other.name() && oval.literal.is_none() {
+                        let note = self.live_comment(oval.live_note.take().as_deref());
+                        self.snapshot_flag_dependencies(
+                            other.name(),
+                            Some(&mut oval.text),
+                            pc,
+                            body_lines,
+                        );
+                        body_lines.push((
+                            format!("{} = {}{s}{note}", other.name(), oval.text),
+                            vec![pc],
+                        ));
+                        self.env.insert(
+                            other.clone(),
+                            Expr {
+                                text: other.name().to_string(),
+                                value: oval.value,
+                                literal: None,
+                                go_type: oval.go_type,
+                                cpp_type: oval.cpp_type,
+                                vtable_of: oval.vtable_of,
+                                map_slot: oval.map_slot,
+                                live_note: None,
+                                prec: 0,
+                            },
+                        );
+                    }
+                    self.assigned.remove(&other);
+                }
+            }
+        }
+        self.snapshot_flag_dependencies(rname, Some(&mut val.text), pc, body_lines);
+
         self.assigned.insert(reg.clone());
+        self.reg_error_role.remove(&reg);
         if let Some(ref gt) = val.go_type {
             self.reg_go_types.insert(reg.clone(), gt.clone());
         } else {
             self.reg_go_types.remove(&reg);
         }
+        if let Some(ref ct) = val.cpp_type {
+            self.reg_cpp_types.insert(reg.clone(), ct.clone());
+        } else {
+            self.reg_cpp_types.remove(&reg);
+        }
+        if let Some(ref vt) = val.vtable_of {
+            self.reg_vtable_of.insert(reg.clone(), vt.clone());
+        } else {
+            self.reg_vtable_of.remove(&reg);
+        }
         if val.literal.is_none() && val.text.len() > MAX_INLINE_EXPR_LEN {
-            let s = self.semi();
-            body_lines.push((format!("{} = {}{s}", reg.name(), val.text), vec![pc]));
+            let reg_nm = reg.name();
+            if self.emit_text {
+                let s = self.semi();
+                let note = self.live_comment(val.live_note.take().as_deref());
+                self.snapshot_flag_dependencies(reg_nm, Some(&mut val.text), pc, body_lines);
+                body_lines.push((format!("{reg_nm} = {}{s}{note}", val.text), vec![pc]));
+            }
             self.env.insert(
                 reg.clone(),
                 Expr {
-                    text: reg.name().to_string(),
+                    text: reg_nm.to_string(),
                     value: val.value,
                     literal: None,
                     go_type: val.go_type,
+                    cpp_type: val.cpp_type,
+                    vtable_of: val.vtable_of,
+                    map_slot: val.map_slot,
+                    live_note: None,
                     prec: 0,
                 },
             );
@@ -1719,9 +2039,16 @@ impl<'a> LiftState<'a> {
         let dirty: Vec<CanonReg> = self.assigned.iter().cloned().collect();
         let s = self.semi();
         for reg in dirty {
-            if let Some(val) = self.env.get(&reg).cloned() {
+            if let Some(mut val) = self.env.get(&reg).cloned() {
                 if val.text != reg.name() && val.literal.is_none() {
-                    body_lines.push((format!("{} = {}{s}", reg.name(), val.text), vec![pc]));
+                    let note = self.live_comment(val.live_note.take().as_deref());
+                    self.snapshot_flag_dependencies(
+                        reg.name(),
+                        Some(&mut val.text),
+                        pc,
+                        body_lines,
+                    );
+                    body_lines.push((format!("{} = {}{s}{note}", reg.name(), val.text), vec![pc]));
                     self.env.insert(
                         reg.clone(),
                         Expr {
@@ -1729,6 +2056,10 @@ impl<'a> LiftState<'a> {
                             value: val.value,
                             literal: None,
                             go_type: val.go_type,
+                            cpp_type: val.cpp_type,
+                            vtable_of: val.vtable_of,
+                            map_slot: val.map_slot,
+                            live_note: None,
                             prec: 0,
                         },
                     );
@@ -1771,6 +2102,9 @@ impl<'a> LiftState<'a> {
         for r in volatile {
             self.env.remove(r);
             self.reg_go_types.remove(r);
+            self.reg_cpp_types.remove(r);
+            self.reg_vtable_of.remove(r);
+            self.reg_error_role.remove(r);
             self.assigned.remove(r);
         }
         self.flags = None;
@@ -1784,15 +2118,28 @@ impl<'a> LiftState<'a> {
 
         if base == Register::RIP {
             let va = insn.memory_displacement64();
+            let live_note = self
+                .go_ctx
+                .and_then(|g| g.live_globals.get(&va))
+                .or_else(|| self.native_ctx.and_then(|n| n.live_globals.get(&va)))
+                .cloned();
+            let ptr_cpp = self
+                .native_ctx
+                .and_then(|n| n.ptr_types_by_global.get(&va))
+                .cloned();
             if let Some(gctx) = self.go_ctx {
                 if let Some((tname, _kind)) = gctx.types_by_addr.get(&va) {
                     let mut e = Expr::atom(format!("&type:{tname}"));
                     e.value = Some(va as i64);
                     e.go_type = Some(tname.clone());
+                    e.live_note = live_note;
                     return (Some(format!("type:{tname}")), e);
                 }
                 if let Some(gname) = gctx.globals_by_addr.get(&va) {
-                    return (Some(gname.clone()), Expr::atom(format!("&{gname}")));
+                    let mut e = Expr::atom(format!("&{gname}"));
+                    e.value = Some(va as i64);
+                    e.live_note = live_note;
+                    return (Some(gname.clone()), e);
                 }
             }
             if let Some((dsym, doff)) = self.ctx.resolve_data_symbol(va) {
@@ -1801,11 +2148,19 @@ impl<'a> LiftState<'a> {
                 } else {
                     format!("{}+{doff:#x}", dsym.name)
                 };
-                return (Some(name.clone()), Expr::atom(format!("&{name}")));
+                let mut e = Expr::atom(format!("&{name}"));
+                e.value = Some(va as i64);
+                e.cpp_type = ptr_cpp;
+                e.live_note = live_note;
+                return (Some(name), e);
             }
             if let Some(sym) = self.ctx.resolve_call_target(va) {
                 let clean = clean_symbol_display(&sym);
-                return (Some(clean.clone()), Expr::atom(format!("&{clean}")));
+                let mut e = Expr::atom(format!("&{clean}"));
+                e.value = Some(va as i64);
+                e.cpp_type = ptr_cpp;
+                e.live_note = live_note;
+                return (Some(clean), e);
             }
             if let Some((is_c, text)) = read_rodata_literal(self.core, va) {
                 let kind = if is_c { "string" } else { "text" };
@@ -1823,7 +2178,12 @@ impl<'a> LiftState<'a> {
                 }
                 return (None, e);
             }
-            return (Some(format!("g_{va:x}")), Expr::atom(format!("&g_{va:x}")));
+            let gname = format!("g_{va:x}");
+            let mut e = Expr::atom(format!("&{gname}"));
+            e.value = Some(va as i64);
+            e.cpp_type = ptr_cpp;
+            e.live_note = live_note;
+            return (Some(gname), e);
         }
 
         if let Some((CanonReg::Rsp, _, _)) = CanonReg::from_iced(base) {
@@ -1865,6 +2225,46 @@ impl<'a> LiftState<'a> {
             }
         }
 
+        // C++ / Rust vtable dereference tracking (`*(obj + 0)` -> vptr; `*(vptr + off)` -> method name)
+        if matches!(
+            self.dialect,
+            RuntimeDialect::NativeCpp | RuntimeDialect::Rust
+        ) && index == Register::None
+        {
+            if let Some((breg, _, _)) = CanonReg::from_iced(base) {
+                let base_e = self.read_reg(breg.clone());
+                if disp == 0 {
+                    if let Some(owner) = base_e
+                        .cpp_type
+                        .or_else(|| self.reg_cpp_types.get(&breg).cloned())
+                    {
+                        let mut ve = Expr::atom(format!("{}.vptr", base_e.text));
+                        ve.vtable_of = Some(owner.clone());
+                        return (Some(format!("{}.vptr", base_e.text)), ve);
+                    }
+                }
+                if disp >= 0 {
+                    if let (Some(owner), Some(nctx)) = (
+                        base_e
+                            .vtable_of
+                            .or_else(|| self.reg_vtable_of.get(&breg).cloned()),
+                        self.native_ctx,
+                    ) {
+                        if let Some(mname) = nctx
+                            .vtables_by_addr
+                            .values()
+                            .filter(|v| v.owner_type == owner)
+                            .find_map(|v| v.methods_by_offset.get(&(disp as u64)))
+                        {
+                            let clean_m = clean_symbol_display(mname);
+                            let e = Expr::atom(format!("&{clean_m}"));
+                            return (Some(clean_m), e);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut expr = if let Some((breg, _, _)) = CanonReg::from_iced(base) {
             Some(self.read_reg(breg))
         } else {
@@ -1878,6 +2278,10 @@ impl<'a> LiftState<'a> {
                     value: None,
                     literal: None,
                     go_type: None,
+                    cpp_type: None,
+                    vtable_of: None,
+                    map_slot: None,
+                    live_note: None,
                     prec: 2,
                 };
             }
@@ -1887,6 +2291,10 @@ impl<'a> LiftState<'a> {
                     value: None,
                     literal: None,
                     go_type: None,
+                    cpp_type: None,
+                    vtable_of: None,
+                    map_slot: None,
+                    live_note: None,
                     prec: 3,
                 },
                 None => idx_e,
@@ -1908,6 +2316,10 @@ impl<'a> LiftState<'a> {
                         value: b.value.map(|v| v.wrapping_add(disp)),
                         literal: None,
                         go_type: None,
+                        cpp_type: None,
+                        vtable_of: None,
+                        map_slot: None,
+                        live_note: b.live_note,
                         prec: 3,
                     },
                 )
@@ -1944,7 +2356,28 @@ impl<'a> LiftState<'a> {
                         value: addr_e.value,
                         literal: addr_e.literal,
                         go_type: addr_e.go_type,
+                        cpp_type: addr_e.cpp_type,
+                        vtable_of: addr_e.vtable_of,
+                        map_slot: addr_e.map_slot,
+                        live_note: addr_e.live_note,
                         prec: 0,
+                    }
+                } else if matches!(
+                    self.dialect,
+                    RuntimeDialect::NativeC | RuntimeDialect::NativeCpp
+                ) {
+                    let formatted = format_c_member_deref(&addr_e.text)
+                        .unwrap_or_else(|| format!("*({})", addr_e.text));
+                    Expr {
+                        text: formatted,
+                        value: None,
+                        literal: None,
+                        go_type: None,
+                        cpp_type: addr_e.cpp_type,
+                        vtable_of: addr_e.vtable_of,
+                        map_slot: None,
+                        live_note: addr_e.live_note,
+                        prec: 1,
                     }
                 } else {
                     Expr {
@@ -1952,6 +2385,10 @@ impl<'a> LiftState<'a> {
                         value: None,
                         literal: None,
                         go_type: None,
+                        cpp_type: addr_e.cpp_type,
+                        vtable_of: addr_e.vtable_of,
+                        map_slot: None,
+                        live_note: addr_e.live_note,
                         prec: 1,
                     }
                 }
@@ -1963,7 +2400,7 @@ impl<'a> LiftState<'a> {
     fn format_args(&self, reg_order: &[CanonReg]) -> Vec<(String, Option<String>)> {
         let mut count = 0usize;
         for (idx, r) in reg_order.iter().enumerate() {
-            if self.assigned.contains(r) {
+            if self.assigned.contains(r) || self.env.contains_key(r) {
                 count = idx + 1;
             }
         }
@@ -1992,10 +2429,17 @@ impl<'a> LiftState<'a> {
         out
     }
 
-    fn emit_call(&mut self, insn: &Instruction, lines: &mut Vec<(String, Vec<u64>)>, tail: bool) {
+    fn emit_call(
+        &mut self,
+        insn: &Instruction,
+        next_insns: &[&Instruction],
+        lines: &mut Vec<(String, Vec<u64>)>,
+        tail: bool,
+    ) {
         let pc = insn.ip();
         let (target_hex, target_name) =
             resolve_insn_target(self.ctx, insn, self.fn_start, self.fn_end);
+        let mut resolved_indirect: Option<String> = None;
         let callee = if let Some(ref name) = target_name {
             name.clone()
         } else if let Some(ref t) = target_hex {
@@ -2003,7 +2447,12 @@ impl<'a> LiftState<'a> {
             format!("fn_{trimmed}")
         } else {
             let e = self.eval_op(insn, 0, pc);
-            format!("(*{})", e.text)
+            if e.text.contains("::") {
+                resolved_indirect = Some(e.text.clone());
+                e.text.clone()
+            } else {
+                format!("(*{})", e.text)
+            }
         };
 
         let reg_order: &[CanonReg] = if self.dialect == RuntimeDialect::Go {
@@ -2035,9 +2484,33 @@ impl<'a> LiftState<'a> {
 
         let s = self.semi();
         let mut new_rax_type: Option<String> = None;
+        let mut new_rax_cpp_type: Option<String> = None;
+        let mut new_rax_var: Option<String> = None;
+        let mut new_rbx_var: Option<(String, bool)> = None;
+        let mut new_map_slot: Option<(String, String)> = None;
+
+        // Detect Go multi-return `(v, err)` when upcoming instructions inspect `rbx`
+        let next_reads_rbx = self.dialect == RuntimeDialect::Go
+            && !tail
+            && next_insns.iter().take(4).any(|ni| {
+                matches!(ni.mnemonic(), Mnemonic::Test | Mnemonic::Cmp)
+                    && ni.op_count() >= 1
+                    && ni.op0_kind() == OpKind::Register
+                    && matches!(ni.op0_register(), Register::RBX | Register::EBX)
+            });
+
+        // Detect Rust `?` try-propagation or `Result` check after call (`cmp eax, 1` or `test eax, eax`)
+        let next_rust_result_ret = self.dialect == RuntimeDialect::Rust
+            && !tail
+            && next_insns.len() >= 2
+            && matches!(next_insns[0].mnemonic(), Mnemonic::Test | Mnemonic::Cmp)
+            && next_insns[0].op_count() >= 1
+            && next_insns[0].op0_kind() == OpKind::Register
+            && matches!(next_insns[0].op0_register(), Register::RAX | Register::EAX);
 
         let stmt = if self.dialect == RuntimeDialect::Go {
             match callee.as_str() {
+                "runtime.deferreturn" if tail || next_insns.len() <= 2 => String::new(),
                 "runtime.newobject" => {
                     let t = arg_go_types
                         .first()
@@ -2051,10 +2524,13 @@ impl<'a> LiftState<'a> {
                         })
                         .unwrap_or_else(|| "any".to_string());
                     new_rax_type = Some(t.clone());
+                    let lhs = self.next_var("obj");
+                    self.declared_vars.insert(lhs.clone());
+                    new_rax_var = Some(lhs.clone());
                     if tail {
                         format!("return &{t}{{}}")
                     } else {
-                        format!("rax = &{t}{{}}")
+                        format!("{lhs} := &{t}{{}}")
                     }
                 }
                 "runtime.makeslice" => {
@@ -2126,26 +2602,271 @@ impl<'a> LiftState<'a> {
                         .first()
                         .cloned()
                         .unwrap_or_else(|| "ch".to_string());
-                    if tail {
+                    if next_reads_rbx {
+                        let v = self.next_var("v");
+                        self.declared_vars.insert(v.clone());
+                        new_rax_var = Some(v.clone());
+                        new_rbx_var = Some(("ok".to_string(), false));
+                        format!("{v}, ok := <-{ch}")
+                    } else if tail {
                         format!("return <-{ch}")
                     } else {
                         format!("rax = <-{ch}")
                     }
                 }
+                c if c.starts_with("runtime.mapaccess1") => {
+                    let m = arg_texts
+                        .get(1)
+                        .or(arg_texts.first())
+                        .cloned()
+                        .unwrap_or_else(|| "m".into());
+                    let k = arg_texts.get(2).cloned().unwrap_or_else(|| "key".into());
+                    format!("rax = {m}[{k}]")
+                }
+                c if c.starts_with("runtime.mapaccess2") => {
+                    let m = arg_texts
+                        .get(1)
+                        .or(arg_texts.first())
+                        .cloned()
+                        .unwrap_or_else(|| "m".into());
+                    let k = arg_texts.get(2).cloned().unwrap_or_else(|| "key".into());
+                    let v = self.next_var("v");
+                    self.declared_vars.insert(v.clone());
+                    new_rax_var = Some(v.clone());
+                    new_rbx_var = Some(("ok".to_string(), false));
+                    format!("{v}, ok := {m}[{k}]")
+                }
+                c if c.starts_with("runtime.mapassign") => {
+                    let m = arg_texts
+                        .get(1)
+                        .or(arg_texts.first())
+                        .cloned()
+                        .unwrap_or_else(|| "m".into());
+                    let k = arg_texts.get(2).cloned().unwrap_or_else(|| "key".into());
+                    new_map_slot = Some((m.clone(), k.clone()));
+                    format!("// map slot &{m}[{k}]")
+                }
+                c if c.starts_with("runtime.mapdelete") => {
+                    let m = arg_texts
+                        .get(1)
+                        .or(arg_texts.first())
+                        .cloned()
+                        .unwrap_or_else(|| "m".into());
+                    let k = arg_texts.get(2).cloned().unwrap_or_else(|| "key".into());
+                    format!("delete({m}, {k})")
+                }
+                "runtime.growslice" => {
+                    let slice = arg_texts.first().cloned().unwrap_or_else(|| "slice".into());
+                    let extra = arg_texts.get(1).cloned().unwrap_or_else(|| "...".into());
+                    if tail {
+                        format!("return append({slice}, {extra})")
+                    } else {
+                        format!("rax = append({slice}, {extra})")
+                    }
+                }
+                "runtime.typedslicecopy" | "runtime.slicecopy" => {
+                    let dst = arg_texts.first().cloned().unwrap_or_else(|| "dst".into());
+                    let src = arg_texts.get(1).cloned().unwrap_or_else(|| "src".into());
+                    format!("rax = copy({dst}, {src})")
+                }
+                c if c.starts_with("runtime.concatstring") => {
+                    let parts: Vec<&str> = arg_texts
+                        .iter()
+                        .skip(usize::from(
+                            arg_texts
+                                .first()
+                                .is_some_and(|a| a == "0" || a.starts_with("local_")),
+                        ))
+                        .map(String::as_str)
+                        .collect();
+                    let rhs = if parts.is_empty() {
+                        format!("{callee}({})", arg_texts.join(", "))
+                    } else {
+                        parts.join(" + ")
+                    };
+                    format!("rax = {rhs}")
+                }
+                c if c.starts_with("runtime.slicebytetostring") => {
+                    let b_arg = arg_texts
+                        .get(1)
+                        .or(arg_texts.first())
+                        .cloned()
+                        .unwrap_or_else(|| "b".into());
+                    format!("rax = string({b_arg})")
+                }
+                "runtime.stringtoslicebyte" => {
+                    let s_arg = arg_texts
+                        .get(1)
+                        .or(arg_texts.first())
+                        .cloned()
+                        .unwrap_or_else(|| "s".into());
+                    format!("rax = []byte({s_arg})")
+                }
+                "runtime.memequal" => {
+                    let a = arg_texts.first().cloned().unwrap_or_else(|| "a".into());
+                    let b = arg_texts.get(1).cloned().unwrap_or_else(|| "b".into());
+                    format!("rax = ({a} == {b})")
+                }
+                c if c.starts_with("runtime.assertI2I") || c.starts_with("runtime.assertE2I") => {
+                    let t = arg_go_types
+                        .first()
+                        .and_then(|o| o.clone())
+                        .unwrap_or_else(|| "T".into());
+                    let x = arg_texts.get(1).cloned().unwrap_or_else(|| "x".into());
+                    if next_reads_rbx || c.ends_with("2") {
+                        let v = self.next_var("v");
+                        self.declared_vars.insert(v.clone());
+                        new_rax_var = Some(v.clone());
+                        new_rbx_var = Some(("ok".to_string(), false));
+                        format!("{v}, ok := {x}.({t})")
+                    } else {
+                        format!("rax = {x}.({t})")
+                    }
+                }
+                c if c.starts_with("runtime.convT") => {
+                    let x = arg_texts.first().cloned().unwrap_or_else(|| "x".into());
+                    format!("rax = any({x})")
+                }
+                "runtime.selectgo" => format!(
+                    "select {{ /* runtime.selectgo({}) */ }}",
+                    arg_texts.join(", ")
+                ),
                 "runtime.gopanic" => format!("panic({})", arg_texts.join(", ")),
                 _ => {
                     let call_str = format!("{callee}({})", arg_texts.join(", "));
-                    if tail {
+                    if next_reads_rbx {
+                        let v = self.next_var("v");
+                        self.declared_vars.insert(v.clone());
+                        self.declared_vars.insert("err".to_string());
+                        new_rax_var = Some(v.clone());
+                        new_rbx_var = Some(("err".to_string(), true));
+                        format!("{v}, err := {call_str}")
+                    } else if tail {
                         format!("return {call_str}")
                     } else {
                         format!("rax = {call_str}")
                     }
                 }
             }
-        } else if self.dialect == RuntimeDialect::Rust
-            && (callee.contains("panicking::panic") || callee.contains("begin_panic"))
-        {
-            format!("panic!({});", arg_texts.join(", "))
+        } else if self.dialect == RuntimeDialect::Rust {
+            if callee.contains("panicking::panic") || callee.contains("begin_panic") {
+                format!("panic!({});", arg_texts.join(", "))
+            } else if callee.contains("unwrap_failed") {
+                format!(
+                    "panic!(\"called Option/Result::unwrap() on Err/None: {}\");",
+                    arg_texts.join(", ")
+                )
+            } else if callee.contains("drop_in_place") {
+                let targ = arg_texts.first().cloned().unwrap_or_else(|| "val".into());
+                format!("drop({targ}); // {callee}")
+            } else {
+                let call_str = format!("{callee}({})", arg_texts.join(", "));
+                if tail {
+                    format!("return {call_str};")
+                } else if next_rust_result_ret {
+                    let v = self.next_var("res");
+                    self.declared_vars.insert(v.clone());
+                    new_rax_var = Some(v.clone());
+                    format!("let {v} = {call_str};")
+                } else {
+                    format!("rax = {call_str};")
+                }
+            }
+        } else if self.dialect == RuntimeDialect::NativeCpp {
+            if callee.starts_with("operator new") {
+                let v = self.next_var("obj");
+                self.pending_alloc = Some((CanonReg::Rax, v.clone(), lines.len()));
+                new_rax_var = Some(v.clone());
+                format!("auto* {v} = operator new({});", arg_texts.join(", "))
+            } else if callee.starts_with("operator delete") {
+                let p = arg_texts.first().cloned().unwrap_or_else(|| "ptr".into());
+                format!("delete {p};")
+            } else if callee == "__cxa_throw" {
+                let e = arg_texts.first().cloned().unwrap_or_else(|| "err".into());
+                let ti = arg_texts.get(1).cloned().unwrap_or_default();
+                format!("throw /* {ti} */ {e};")
+            } else if let Some(ref virt) = resolved_indirect {
+                let obj_arg = arg_texts.first().cloned().unwrap_or_else(|| "this".into());
+                let rest = if arg_texts.len() > 1 {
+                    arg_texts[1..].join(", ")
+                } else {
+                    String::new()
+                };
+                let base_virt = virt.find('(').map(|idx| &virt[..idx]).unwrap_or(virt);
+                let short_method = base_virt.rsplit("::").next().unwrap_or(base_virt);
+                if tail {
+                    format!("return {obj_arg}->{short_method}({rest});")
+                } else {
+                    format!("rax = {obj_arg}->{short_method}({rest});")
+                }
+            } else if callee.contains("::") {
+                let base_callee = callee
+                    .find('(')
+                    .map(|idx| &callee[..idx])
+                    .unwrap_or(&callee);
+                if let Some((Some(cls), _)) = crate::code_idioms::parse_cpp_params(&callee) {
+                    new_rax_cpp_type = Some(cls.clone());
+                    let method_nm = base_callee.rsplit("::").next().unwrap_or("");
+                    if method_nm == cls {
+                        if let Some((_reg, alloc_var, alloc_idx)) = self.pending_alloc.take() {
+                            if arg_texts.first() == Some(&alloc_var) && alloc_idx < lines.len() {
+                                let rest = if arg_texts.len() > 1 {
+                                    arg_texts[1..].join(", ")
+                                } else {
+                                    String::new()
+                                };
+                                lines[alloc_idx].0 =
+                                    format!("{cls}* {alloc_var} = new {cls}({rest});");
+                                new_rax_var = Some(alloc_var);
+                            }
+                        }
+                    }
+                }
+                if new_rax_var.is_some() {
+                    String::new()
+                } else {
+                    let call_str = format!("{base_callee}({})", arg_texts.join(", "));
+                    if tail {
+                        format!("return {call_str};")
+                    } else {
+                        format!("rax = {call_str};")
+                    }
+                }
+            } else {
+                let call_str = format!("{callee}({})", arg_texts.join(", "));
+                if tail {
+                    format!("return {call_str};")
+                } else {
+                    format!("rax = {call_str};")
+                }
+            }
+        } else if let Some(cproto) = lookup_c_prototype(&callee) {
+            let mut fmt_args = arg_texts.clone();
+            if !cproto.arg_names.is_empty() && !cproto.arg_names.ends_with(&["..."]) {
+                fmt_args.truncate(cproto.arg_names.len());
+            }
+            for (idx, a) in fmt_args.iter_mut().enumerate() {
+                if let Some((fi, fkind)) = cproto.flag_arg {
+                    if idx == fi {
+                        if let Some(ann) = annotate_c_arg(fkind, a) {
+                            *a = ann;
+                        }
+                    }
+                }
+                if idx == 0 && a == "0" && (callee == "mmap" || callee == "fflush") {
+                    *a = "NULL".to_string();
+                }
+            }
+            let call_str = format!("{callee}({})", fmt_args.join(", "));
+            if tail {
+                format!("return {call_str};")
+            } else if cproto.ret_type == "void" || cproto.ret_name.is_empty() {
+                format!("{call_str};")
+            } else {
+                let v = self.next_var(cproto.ret_name);
+                new_rax_var = Some(v.clone());
+                format!("{} {v} = {call_str};", cproto.ret_type)
+            }
         } else {
             let call_str = format!("{callee}({})", arg_texts.join(", "));
             if tail {
@@ -2159,14 +2880,44 @@ impl<'a> LiftState<'a> {
             pc: format!("{pc:#x}"),
             caller: format!("{:#x}", self.fn_start),
             target: target_hex,
-            target_name,
+            target_name: target_name.or(resolved_indirect),
             args: arg_texts,
             tail,
         });
-        lines.push((stmt, vec![pc]));
+        if self.emit_text && !stmt.is_empty() {
+            lines.push((stmt, vec![pc]));
+        }
         self.clear_caller_saved();
+        if let Some(v) = new_rax_var {
+            self.env.insert(CanonReg::Rax, Expr::atom(v));
+        }
+        if let Some((bvar, is_err)) = new_rbx_var {
+            self.env.insert(CanonReg::Rbx, Expr::atom(bvar));
+            if is_err {
+                self.reg_error_role.insert(CanonReg::Rbx);
+            }
+        }
+        if let Some((m, k)) = new_map_slot {
+            self.env.insert(
+                CanonReg::Rax,
+                Expr {
+                    text: format!("&{m}[{k}]"),
+                    value: None,
+                    literal: None,
+                    go_type: None,
+                    cpp_type: None,
+                    vtable_of: None,
+                    map_slot: Some((m, k)),
+                    live_note: None,
+                    prec: 0,
+                },
+            );
+        }
         if let Some(gt) = new_rax_type {
             self.reg_go_types.insert(CanonReg::Rax, gt);
+        }
+        if let Some(ct) = new_rax_cpp_type {
+            self.reg_cpp_types.insert(CanonReg::Rax, ct);
         }
     }
 }
@@ -2195,6 +2946,27 @@ struct LiftedBlock {
     elided: bool,
 }
 
+#[derive(Clone, Default)]
+struct SavedBlockEnv {
+    env: BTreeMap<CanonReg, Expr>,
+    reg_go_types: BTreeMap<CanonReg, String>,
+    reg_cpp_types: BTreeMap<CanonReg, String>,
+    reg_vtable_of: BTreeMap<CanonReg, String>,
+    reg_error_role: BTreeSet<CanonReg>,
+}
+
+fn format_go_condition(cond: String) -> String {
+    match cond.as_str() {
+        "err != 0" => "err != nil".to_string(),
+        "err == 0" => "err == nil".to_string(),
+        "ok != 0" => "ok".to_string(),
+        "ok == 0" => "!ok".to_string(),
+        _ => cond
+            .replace("err != 0", "err != nil")
+            .replace("err == 0", "err == nil"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lift_and_render(
     core: &ElfCore,
@@ -2206,7 +2978,9 @@ fn lift_and_render(
     blocks: &[CfgBlock],
     dialect: RuntimeDialect,
     go_ctx: Option<&GoCodeContext>,
+    native_ctx: Option<&NativeCodeContext>,
     source_loc: Option<(&str, u32)>,
+    emit_text: bool,
 ) -> (Option<PseudocodeOutput>, Vec<CallSite>, Vec<LiteralRef>) {
     let mut b_starts: Vec<u64> = blocks
         .iter()
@@ -2376,23 +3150,71 @@ fn lift_and_render(
         fn_end,
         dialect,
         go_ctx,
+        native_ctx,
+        emit_text,
         env: BTreeMap::new(),
         reg_go_types: BTreeMap::new(),
+        reg_cpp_types: BTreeMap::new(),
+        reg_vtable_of: BTreeMap::new(),
+        reg_error_role: BTreeSet::new(),
         assigned: BTreeSet::new(),
         declared_vars: BTreeSet::new(),
         flags: None,
         literals: Vec::new(),
         calls: Vec::new(),
         slot_names: BTreeMap::new(),
+        emitted_notes: HashSet::new(),
         rsp_delta: 0,
         rbp_delta: None,
+        var_seq: 0,
+        pending_alloc: None,
     };
-    if dialect == RuntimeDialect::NativeCpp && display_name.contains("::") {
-        state.env.insert(CanonReg::Rdi, Expr::atom("this"));
+
+    let tag = match dialect {
+        RuntimeDialect::Go => DialectTag::Go,
+        RuntimeDialect::Rust => DialectTag::Rust,
+        RuntimeDialect::NativeCpp => DialectTag::NativeCpp,
+        RuntimeDialect::NativeC => DialectTag::NativeC,
+    };
+    let go_sig = go_ctx.and_then(|g| g.func_signatures.get(&fn_start));
+    let abi = analyze_function_abi(insns, ctx, fn_start, display_name, tag, go_sig);
+    for (rname, bname) in &abi.initial_bindings {
+        if let Some(reg) = LiftState::reg_from_name(rname) {
+            let mut expr = Expr::atom(bname.clone());
+            if let Some(gt) = abi
+                .initial_go_types
+                .get(rname)
+                .or_else(|| abi.initial_go_types.get(bname))
+            {
+                expr.go_type = Some(gt.clone());
+                state.reg_go_types.insert(reg.clone(), gt.clone());
+            }
+            if let Some(ct) = abi
+                .initial_cpp_types
+                .get(rname)
+                .or_else(|| abi.initial_cpp_types.get(bname))
+            {
+                expr.cpp_type = Some(ct.clone());
+                state.reg_cpp_types.insert(reg.clone(), ct.clone());
+            }
+            state.env.insert(reg, expr);
+        }
+    }
+    if dialect == RuntimeDialect::Rust
+        && abi.rust_sret_reg.as_deref() == Some("rdi")
+        && !state.env.contains_key(&CanonReg::Rdi)
+    {
+        state.env.insert(CanonReg::Rdi, Expr::atom("sret"));
     }
 
-    type OutgoingEnv = (BTreeMap<CanonReg, Expr>, BTreeMap<CanonReg, String>);
-    let mut outgoing_envs: Vec<Option<OutgoingEnv>> = vec![None; b_starts.len()];
+    let snapshot_env = |st: &LiftState<'_>| SavedBlockEnv {
+        env: st.env.clone(),
+        reg_go_types: st.reg_go_types.clone(),
+        reg_cpp_types: st.reg_cpp_types.clone(),
+        reg_vtable_of: st.reg_vtable_of.clone(),
+        reg_error_role: st.reg_error_role.clone(),
+    };
+    let mut outgoing_envs: Vec<Option<SavedBlockEnv>> = vec![None; b_starts.len()];
     let mut lifted_blocks: Vec<LiftedBlock> = Vec::with_capacity(b_starts.len());
 
     for (bi, &b_start) in b_starts.iter().enumerate() {
@@ -2408,19 +3230,29 @@ fn lift_and_render(
         if bi > 0 {
             if block_preds[bi].len() == 1 {
                 let pi = block_preds[bi][0];
-                if let Some((penv, ptypes)) = outgoing_envs[pi].clone() {
-                    state.env = penv;
-                    state.reg_go_types = ptypes;
+                if let Some(saved) = outgoing_envs[pi].clone() {
+                    state.env = saved.env;
+                    state.reg_go_types = saved.reg_go_types;
+                    state.reg_cpp_types = saved.reg_cpp_types;
+                    state.reg_vtable_of = saved.reg_vtable_of;
+                    state.reg_error_role = saved.reg_error_role;
                 } else {
                     state.env.clear();
                     state.reg_go_types.clear();
+                    state.reg_cpp_types.clear();
+                    state.reg_vtable_of.clear();
+                    state.reg_error_role.clear();
                 }
             } else {
                 state.env.clear();
                 state.reg_go_types.clear();
+                state.reg_cpp_types.clear();
+                state.reg_vtable_of.clear();
+                state.reg_error_role.clear();
             }
             state.assigned.clear();
             state.flags = None;
+            state.pending_alloc = None;
         }
         if let Some(d) = block_rsp_entry[bi] {
             state.rsp_delta = d;
@@ -2435,17 +3267,50 @@ fn lift_and_render(
         let mut stmts: Vec<(String, Vec<u64>)> = Vec::new();
         let mut term: Option<BlockTerm> = None;
 
-        for insn in &bin[..limit] {
+        for (ii, insn) in bin[..limit].iter().enumerate() {
             let pc = insn.ip();
+            let remaining = &bin[ii + 1..limit];
             match insn.flow_control() {
-                FlowControl::Call => {
-                    state.emit_call(insn, &mut stmts, false);
+                FlowControl::Call | FlowControl::IndirectCall => {
+                    let (_, tname) = resolve_insn_target(ctx, insn, fn_start, fn_end);
+                    if dialect == RuntimeDialect::Go
+                        && tname
+                            .as_deref()
+                            .is_some_and(|n| n.starts_with("runtime.gcWriteBarrier"))
+                    {
+                        continue;
+                    }
+                    state.emit_call(insn, remaining, &mut stmts, false);
                     continue;
                 }
                 FlowControl::Return => {
                     let s = state.semi();
                     let rv = state.read_reg(CanonReg::Rax);
-                    term = Some(BlockTerm::Return(format!("return {}{s}", rv.text)));
+                    if dialect == RuntimeDialect::Go
+                        && (abi.go_multi_return || state.reg_error_role.contains(&CanonReg::Rbx))
+                        && (state.env.contains_key(&CanonReg::Rbx)
+                            || state.assigned.contains(&CanonReg::Rbx))
+                    {
+                        let rb = state.read_reg(CanonReg::Rbx);
+                        let rb_txt = if rb.text == "0" {
+                            "nil"
+                        } else {
+                            rb.text.as_str()
+                        };
+                        let ra_txt = if rv.text == "0" && rb_txt != "nil" {
+                            "nil"
+                        } else {
+                            rv.text.as_str()
+                        };
+                        term = Some(BlockTerm::Return(format!("return {ra_txt}, {rb_txt}{s}")));
+                    } else if dialect == RuntimeDialect::Rust
+                        && abi.rust_sret_reg.is_some()
+                        && rv.text == "sret"
+                    {
+                        term = Some(BlockTerm::Return("return sret;".to_string()));
+                    } else {
+                        term = Some(BlockTerm::Return(format!("return {}{s}", rv.text)));
+                    }
                     break;
                 }
                 FlowControl::UnconditionalBranch => {
@@ -2455,7 +3320,7 @@ fn lift_and_render(
                     ) {
                         let t = insn.near_branch_target();
                         if t < fn_start || t >= fn_end {
-                            state.emit_call(insn, &mut stmts, true);
+                            state.emit_call(insn, &[], &mut stmts, true);
                             term = Some(BlockTerm::TailCall);
                         } else {
                             let ti = block_idx_by_start.get(&t).copied();
@@ -2472,11 +3337,15 @@ fn lift_and_render(
                     break;
                 }
                 FlowControl::ConditionalBranch => {
-                    let cond = format_condition(insn.mnemonic(), &state.flags);
-                    let inv_cond = format_condition(invert_jcc(insn.mnemonic()), &state.flags);
+                    state.flush_assigned(pc, &mut stmts);
+                    let mut cond = format_condition(insn.mnemonic(), &state.flags);
+                    let mut inv_cond = format_condition(invert_jcc(insn.mnemonic()), &state.flags);
+                    if dialect == RuntimeDialect::Go {
+                        cond = format_go_condition(cond);
+                        inv_cond = format_go_condition(inv_cond);
+                    }
                     let t = insn.near_branch_target();
                     let false_target = b_starts.get(bi + 1).copied();
-                    state.flush_assigned(pc, &mut stmts);
                     if matches!(
                         insn.op0_kind(),
                         OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
@@ -2569,12 +3438,27 @@ fn lift_and_render(
                     } else if insn.op0_kind() == OpKind::Memory {
                         let (slot, addr_e) = state.eval_mem_addr(insn, pc);
                         let rhs = state.eval_op(insn, 1, pc);
-                        if let Some(sl) = slot {
+                        let note = state.live_comment(addr_e.live_note.as_deref());
+                        if let Some((m, k)) = addr_e.map_slot {
+                            stmts.push((format!("{m}[{k}] = {}{s}{note}", rhs.text), vec![pc]));
+                        } else if let Some(sl) = slot {
                             let (pfx, assign_op) = state.bind_prefix(&sl);
-                            stmts
-                                .push((format!("{pfx}{sl} {assign_op} {}{s}", rhs.text), vec![pc]));
+                            stmts.push((
+                                format!("{pfx}{sl} {assign_op} {}{s}{note}", rhs.text),
+                                vec![pc],
+                            ));
+                        } else if matches!(
+                            dialect,
+                            RuntimeDialect::NativeC | RuntimeDialect::NativeCpp
+                        ) {
+                            let lhs = format_c_member_deref(&addr_e.text)
+                                .unwrap_or_else(|| format!("*({})", addr_e.text));
+                            stmts.push((format!("{lhs} = {}{s}{note}", rhs.text), vec![pc]));
                         } else {
-                            stmts.push((format!("*({}) = {}{s}", addr_e.text, rhs.text), vec![pc]));
+                            stmts.push((
+                                format!("*({}) = {}{s}{note}", addr_e.text, rhs.text),
+                                vec![pc],
+                            ));
                         }
                     }
                 }
@@ -2582,10 +3466,14 @@ fn lift_and_render(
                     if insn.op0_kind() == OpKind::Memory {
                         let (slot, addr_e) = state.eval_mem_addr(insn, pc);
                         let rhs = state.eval_op(insn, 1, pc);
+                        let note = state.live_comment(addr_e.live_note.as_deref());
                         if let Some(sl) = slot {
-                            stmts.push((format!("{sl} = {}{s}", rhs.text), vec![pc]));
+                            stmts.push((format!("{sl} = {}{s}{note}", rhs.text), vec![pc]));
                         } else {
-                            stmts.push((format!("*({}) = {}{s}", addr_e.text, rhs.text), vec![pc]));
+                            stmts.push((
+                                format!("*({}) = {}{s}{note}", addr_e.text, rhs.text),
+                                vec![pc],
+                            ));
                         }
                     }
                 }
@@ -2612,13 +3500,11 @@ fn lift_and_render(
                         if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
                             let a = state.read_reg(dreg.clone());
                             let b = state.eval_op(insn, 1, pc);
-                            let res = Expr {
-                                text: format!("{} ^ {}", a.paren(6), b.paren(6)),
-                                value: a.value.zip(b.value).map(|(x, y)| x ^ y),
-                                literal: None,
-                                go_type: None,
-                                prec: 6,
-                            };
+                            let res = Expr::op(
+                                format!("{} ^ {}", a.paren(6), b.paren(6)),
+                                a.value.zip(b.value).map(|(x, y)| x ^ y),
+                                6,
+                            );
                             state.flags = Some(("test".to_string(), res.clone(), res.clone()));
                             state.set_reg(dreg, res, pc, &mut stmts);
                         }
@@ -2670,13 +3556,11 @@ fn lift_and_render(
                                 Mnemonic::Or => a.value.zip(b.value).map(|(x, y)| x | y),
                                 _ => None,
                             };
-                            let res = Expr {
-                                text: format!("{} {op_sym} {}", a.paren(3), b.paren(3)),
-                                value: combined_val,
-                                literal: None,
-                                go_type: None,
-                                prec: 3,
-                            };
+                            let res = Expr::op(
+                                format!("{} {op_sym} {}", a.paren(3), b.paren(3)),
+                                combined_val,
+                                3,
+                            );
                             if insn.mnemonic() == Mnemonic::Imul {
                                 state.flags = None;
                             } else {
@@ -2695,19 +3579,17 @@ fn lift_and_render(
                     if insn.op0_kind() == OpKind::Register {
                         if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
                             let a = state.read_reg(dreg.clone());
-                            let res = Expr {
-                                text: format!("{} {op_sym} 1", a.paren(3)),
-                                value: a.value.map(|v| {
+                            let res = Expr::op(
+                                format!("{} {op_sym} 1", a.paren(3)),
+                                a.value.map(|v| {
                                     if op_sym == "+" {
                                         v.wrapping_add(1)
                                     } else {
                                         v.wrapping_sub(1)
                                     }
                                 }),
-                                literal: None,
-                                go_type: None,
-                                prec: 3,
-                            };
+                                3,
+                            );
                             state.flags = Some(("test".to_string(), res.clone(), res.clone()));
                             state.set_reg(dreg, res, pc, &mut stmts);
                         }
@@ -2730,19 +3612,17 @@ fn lift_and_render(
                     if insn.op0_kind() == OpKind::Register {
                         if let Some((dreg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
                             let a = state.read_reg(dreg.clone());
-                            let res = Expr {
-                                text: format!("{prefix_op}{}", a.paren(1)),
-                                value: a.value.map(|v| {
+                            let res = Expr::op(
+                                format!("{prefix_op}{}", a.paren(1)),
+                                a.value.map(|v| {
                                     if insn.mnemonic() == Mnemonic::Neg {
                                         v.wrapping_neg()
                                     } else {
                                         !v
                                     }
                                 }),
-                                literal: None,
-                                go_type: None,
-                                prec: 1,
-                            };
+                                1,
+                            );
                             state.flags = (insn.mnemonic() == Mnemonic::Neg)
                                 .then(|| ("test".to_string(), res.clone(), res.clone()));
                             state.set_reg(dreg, res, pc, &mut stmts);
@@ -2765,16 +3645,13 @@ fn lift_and_render(
                     if insn.op_count() >= 1 {
                         let rhs = state.eval_op(insn, 0, pc);
                         let lhs = state.read_reg(CanonReg::Rax);
-                        let res = Expr {
-                            text: format!("{} / {}", lhs.paren(2), rhs.paren(2)),
-                            value: lhs
-                                .value
+                        let res = Expr::op(
+                            format!("{} / {}", lhs.paren(2), rhs.paren(2)),
+                            lhs.value
                                 .zip(rhs.value)
                                 .and_then(|(x, y)| (y != 0).then(|| x / y)),
-                            literal: None,
-                            go_type: None,
-                            prec: 2,
-                        };
+                            2,
+                        );
                         state.set_reg(CanonReg::Rax, res, pc, &mut stmts);
                     }
                     state.flags = None;
@@ -2839,7 +3716,7 @@ fn lift_and_render(
                 let next_b = b_starts.get(bi + 1).copied();
                 if let Some(ni) = next_b.and_then(|s| block_idx_by_start.get(&s).copied()) {
                     if block_preds[ni].len() == 1 {
-                        outgoing_envs[bi] = Some((state.env.clone(), state.reg_go_types.clone()));
+                        outgoing_envs[bi] = Some(snapshot_env(&state));
                     } else if let Some(last) = bin.last() {
                         state.flush_assigned(last.ip(), &mut stmts);
                     }
@@ -2850,12 +3727,12 @@ fn lift_and_render(
         if let BlockTerm::UncondJump(t_va) = final_term {
             if let Some(&ti) = block_idx_by_start.get(&t_va) {
                 if block_preds[ti].len() == 1 {
-                    outgoing_envs[bi] = Some((state.env.clone(), state.reg_go_types.clone()));
+                    outgoing_envs[bi] = Some(snapshot_env(&state));
                 }
             }
         }
         if bi == 0 && skip_block0_stackcheck && !matches!(final_term, BlockTerm::Fallthrough(_)) {
-            outgoing_envs[0] = Some((state.env.clone(), state.reg_go_types.clone()));
+            outgoing_envs[0] = Some(snapshot_env(&state));
         }
 
         lifted_blocks.push(LiftedBlock {
@@ -2866,6 +3743,9 @@ fn lift_and_render(
         });
     }
 
+    if !emit_text {
+        return (None, state.calls, state.literals);
+    }
     let (mut body_lines, referenced_labels) =
         render_structured_blocks(&lifted_blocks, &block_idx_by_start, dialect);
     body_lines.retain(|(stmt, _)| {
@@ -2876,7 +3756,6 @@ fn lift_and_render(
         }
         true
     });
-
     let mut lines = Vec::new();
     let mut line_map = Vec::new();
     let push_line = |lines: &mut Vec<String>,
@@ -2897,7 +3776,7 @@ fn lift_and_render(
         );
     }
 
-    let sig_header = format_function_signature(ctx, fn_start, display_name, dialect);
+    let sig_header = format_function_signature_with_abi(ctx, fn_start, display_name, dialect, &abi);
     push_line(&mut lines, &mut line_map, sig_header, vec![fn_start]);
 
     if !state.slot_names.is_empty() {
@@ -2923,6 +3802,68 @@ fn lift_and_render(
         issues: Vec::new(),
     };
     (Some(pseudo), state.calls, state.literals)
+}
+
+fn format_function_signature_with_abi(
+    ctx: &ElfAnalysisContext,
+    fn_start: u64,
+    display_name: &str,
+    dialect: RuntimeDialect,
+    abi: &InferredAbi,
+) -> String {
+    if abi.params.is_empty() && abi.return_type.is_none() {
+        return format_function_signature(ctx, fn_start, display_name, dialect);
+    }
+    let has_parens = display_name.contains('(') && display_name.ends_with(')');
+    let params_str = abi.params.join(", ");
+    let ret_suffix = abi.return_type.as_deref().unwrap_or("");
+    match dialect {
+        RuntimeDialect::Go => {
+            if let Some((is_ptr, rtype)) =
+                crate::code_idioms::parse_go_receiver_from_name(display_name)
+            {
+                let short_method = display_name.rsplit('.').next().unwrap_or(display_name);
+                let recv_ty = if is_ptr { format!("*{rtype}") } else { rtype };
+                if ret_suffix.is_empty() {
+                    return format!("func (recv {recv_ty}) {short_method}({params_str}) {{");
+                }
+                return format!(
+                    "func (recv {recv_ty}) {short_method}({params_str}) {ret_suffix} {{"
+                );
+            }
+            let base = if has_parens {
+                display_name.to_string()
+            } else {
+                format!("{display_name}({params_str})")
+            };
+            if ret_suffix.is_empty() {
+                format!("func {base} {{")
+            } else {
+                format!("func {base} {ret_suffix} {{")
+            }
+        }
+        RuntimeDialect::Rust => {
+            let base = if has_parens {
+                display_name.to_string()
+            } else {
+                format!("{display_name}({params_str})")
+            };
+            if ret_suffix.is_empty() {
+                format!("fn {base} {{")
+            } else {
+                format!("fn {base} -> {ret_suffix} {{")
+            }
+        }
+        RuntimeDialect::NativeCpp | RuntimeDialect::NativeC => {
+            if has_parens {
+                format!("{display_name} {{")
+            } else if ret_suffix.is_empty() {
+                format!("{display_name}({params_str}) {{")
+            } else {
+                format!("{ret_suffix} {display_name}({params_str}) {{")
+            }
+        }
+    }
 }
 
 fn format_function_signature(
@@ -3507,6 +4448,300 @@ mod tests {
         assert_eq!(
             format_function_signature(&ctx, 0x401000, "app::run", RuntimeDialect::Rust),
             "fn app::run() {"
+        );
+    }
+
+    fn write_test_elf_core(segs: &[(u64, u32, &[u8])]) -> (tempfile::NamedTempFile, ElfCore) {
+        let phdr_off = 64u64;
+        let phdr_size = (segs.len() as u64) * 56;
+        let data_start = ((phdr_off + phdr_size + 0xfff) & !0xfff).max(0x1000);
+        let mut elf = vec![0u8; data_start as usize];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&4u16.to_le_bytes()); // ET_CORE
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&phdr_off.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&(segs.len() as u16).to_le_bytes());
+
+        let mut cur_off = data_start;
+        for (idx, (vaddr, flags, data)) in segs.iter().enumerate() {
+            let p = (phdr_off as usize) + idx * 56;
+            elf[p..p + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            elf[p + 4..p + 8].copy_from_slice(&flags.to_le_bytes());
+            elf[p + 8..p + 16].copy_from_slice(&cur_off.to_le_bytes());
+            elf[p + 16..p + 24].copy_from_slice(&vaddr.to_le_bytes());
+            elf[p + 24..p + 32].copy_from_slice(&vaddr.to_le_bytes());
+            elf[p + 32..p + 40].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            elf[p + 40..p + 48].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            elf[p + 48..p + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+            elf.extend_from_slice(data);
+            cur_off += data.len() as u64;
+        }
+        let f = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(f.path(), &elf).unwrap();
+        let core = ElfCore::open(f.path()).unwrap();
+        (f, core)
+    }
+
+    fn add_sym(ctx: &mut ElfAnalysisContext, addr: u64, size: u64, raw_name: &str) {
+        ctx.symbols_by_addr.insert(
+            addr,
+            SymbolInfo {
+                addr,
+                size,
+                name: demangle_symbol(raw_name),
+                raw_name: raw_name.to_string(),
+                image_path: "/app/bin".to_string(),
+                is_plt: false,
+                is_func: true,
+            },
+        );
+    }
+
+    fn base_test_ctx(fn_start: u64, fn_end: u64, name: &str) -> ElfAnalysisContext {
+        let mut ctx = ElfAnalysisContext {
+            images: Vec::new(),
+            symbols_by_addr: BTreeMap::new(),
+            got_slots: HashMap::new(),
+            functions: vec![(fn_start, fn_end, name.to_string(), "/app/bin".to_string())],
+            object_symbols: Vec::new(),
+            dwarf_index: Default::default(),
+        };
+        add_sym(&mut ctx, fn_start, fn_end - fn_start, name);
+        ctx
+    }
+
+    #[test]
+    fn non_destructive_cmp_before_reg_overwrite_snapshots_prev_rdi() {
+        // 0x400000: cmp rax, 0x10; mov rax, 0x20; je 0x400013; mov eax, 1; ret; xor eax, eax; ret
+        let code: Vec<u8> = vec![
+            0x48, 0x83, 0xf8, 0x10, 0x48, 0xc7, 0xc0, 0x20, 0x00, 0x00, 0x00, 0x74, 0x06, 0xb8,
+            0x01, 0x00, 0x00, 0x00, 0xc3, 0x31, 0xc0, 0xc3,
+        ];
+        let (_f, core) = write_test_elf_core(&[(0x400_000, 5, &code)]);
+        let ctx = base_test_ctx(0x400_000, 0x400_000 + code.len() as u64, "v6_ready_hook");
+        let rep = reconstruct_code_with_full_context(
+            &core,
+            &ctx,
+            RuntimeDialect::NativeC,
+            None,
+            None,
+            &[0x400_000],
+            None,
+        );
+        let txt = &rep.functions[0].pseudocode.as_ref().unwrap().text;
+        assert!(
+            txt.contains("prev_rax") && txt.contains("if (prev_rax == 0x10)"),
+            "expected prev_rax snapshot before overwrite:\n{txt}"
+        );
+        assert!(
+            !txt.contains("0x20 == 0x10") && !txt.contains("0x20 != 0x10"),
+            "clobbered immediate leaked into branch condition:\n{txt}"
+        );
+    }
+
+    #[test]
+    fn go_idioms_multi_return_err_nil_map_assign_and_live_global() {
+        // 0x400000: call 0x400100; test rbx, rbx; je 0x40000d; xor eax, eax; ret;
+        // 0x40000d: mov [rip + 0x1fec], rax; ret
+        let mut code = vec![
+            0xe8, 0xfb, 0x00, 0x00, 0x00, // call 0x400100
+            0x48, 0x85, 0xdb, // test rbx, rbx
+            0x74, 0x03, // je +3 -> 0x40000d
+            0x31, 0xc0, // xor eax, eax
+            0xc3, // ret
+            0x48, 0x89, 0x05, 0xec, 0x1f, 0x00, 0x00, // mov [0x402000], rax
+            0xc3, // ret
+        ];
+        code.resize(0x104, 0x90);
+        let rw = vec![0u8; 64];
+        let (_f, core) = write_test_elf_core(&[(0x400_000, 5, &code), (0x402_000, 6, &rw)]);
+        let mut ctx = base_test_ctx(0x400_000, 0x400_015, "main.(*Worker).Run");
+        add_sym(&mut ctx, 0x400_100, 4, "main.fetch");
+        let mut go_ctx = GoCodeContext::default();
+        go_ctx
+            .globals_by_addr
+            .insert(0x402_000, "main.endpointCfg".to_string());
+        go_ctx
+            .live_globals
+            .insert(0x402_000, "string = \"10.0.0.5:8443\"".to_string());
+        go_ctx.func_signatures.insert(
+            0x400_000,
+            GoFuncSig {
+                receiver: Some(("recv".into(), "*main.Worker".into())),
+                params: vec![("req".into(), "string".into())],
+                returns: vec!["int".into(), "error".into()],
+                variadic: false,
+            },
+        );
+        let rep = reconstruct_code_with_full_context(
+            &core,
+            &ctx,
+            RuntimeDialect::Go,
+            Some(&go_ctx),
+            None,
+            &[0x400_000],
+            None,
+        );
+        let txt = &rep.functions[0].pseudocode.as_ref().unwrap().text;
+        assert!(
+            txt.contains("func (recv *main.Worker) Run(req string) (int, error)"),
+            "missing typed Go method signature:\n{txt}"
+        );
+        assert!(
+            txt.contains(", err := main.fetch("),
+            "missing Go multi-return err capture:\n{txt}"
+        );
+        assert!(
+            txt.contains("err == nil") || txt.contains("err != nil"),
+            "missing Go nil error check:\n{txt}"
+        );
+        assert!(
+            txt.contains("// [memory] string = \"10.0.0.5:8443\""),
+            "missing live memory global note:\n{txt}"
+        );
+    }
+
+    #[test]
+    fn rust_fat_ptr_str_sret_and_panic_idioms() {
+        // 0x400000: mov qword ptr [rdi], 0; mov qword ptr [rdi+8], 1; mov rax, rdi; ret
+        let mut code = vec![
+            0x48, 0xc7, 0x07, 0x00, 0x00, 0x00, 0x00, // mov [rdi], 0
+            0x48, 0xc7, 0x47, 0x08, 0x01, 0x00, 0x00, 0x00, // mov [rdi+8], 1
+            0x48, 0x89, 0xf8, // mov rax, rdi
+            0xc3, // ret
+        ];
+        code.resize(0x20, 0x90);
+        // 0x400020: call 0x400100 (core::panicking::panic); ret
+        code.extend_from_slice(&[0xe8, 0xdb, 0x00, 0x00, 0x00, 0xc3]);
+        code.resize(0x104, 0x90);
+        let (_f, core) = write_test_elf_core(&[(0x400_000, 5, &code)]);
+        let mut ctx = base_test_ctx(0x400_000, 0x400_013, "app::Auth::check");
+        ctx.functions.push((
+            0x400_020,
+            0x400_026,
+            "app::fail".to_string(),
+            "/app/bin".into(),
+        ));
+        add_sym(&mut ctx, 0x400_100, 4, "core::panicking::panic");
+        let rep = reconstruct_code_with_full_context(
+            &core,
+            &ctx,
+            RuntimeDialect::Rust,
+            None,
+            None,
+            &[0x400_000, 0x400_020],
+            Some(&[0x400_000, 0x400_020].into_iter().collect()),
+        );
+        let t0 = &rep
+            .functions
+            .iter()
+            .find(|f| f.start == 0x400_000)
+            .unwrap()
+            .pseudocode
+            .as_ref()
+            .unwrap()
+            .text;
+        let t1 = &rep
+            .functions
+            .iter()
+            .find(|f| f.start == 0x400_020)
+            .unwrap()
+            .pseudocode
+            .as_ref()
+            .unwrap()
+            .text;
+        assert!(t0.contains("return sret;"), "missing Rust sret:\n{t0}");
+        assert!(t1.contains("panic!("), "missing Rust panic! macro:\n{t1}");
+    }
+
+    #[test]
+    fn cpp_new_coalescing_and_vtable_method_dispatch() {
+        // 0x400000: mov edi, 0x20; call 0x400100 (_Znwm); mov rdi, rax; call 0x400120 (Session::Session);
+        //           mov rdx, [rax]; mov rdi, rax; call [rdx + 8]; ret
+        let mut code = vec![
+            0xbf, 0x20, 0x00, 0x00, 0x00, // mov edi, 0x20
+            0xe8, 0xf6, 0x00, 0x00, 0x00, // call 0x400100
+            0x48, 0x89, 0xc7, // mov rdi, rax
+            0xe8, 0x0e, 0x01, 0x00, 0x00, // call 0x400120
+            0x48, 0x8b, 0x10, // mov rdx, [rax]
+            0x48, 0x89, 0xc7, // mov rdi, rax
+            0xff, 0x52, 0x08, // call [rdx + 8]
+            0xc3, // ret
+        ];
+        code.resize(0x130, 0x90);
+        let (_f, core) = write_test_elf_core(&[(0x400_000, 5, &code)]);
+        let mut ctx = base_test_ctx(0x400_000, 0x400_01c, "run_service()");
+        add_sym(&mut ctx, 0x400_100, 4, "_Znwm");
+        add_sym(&mut ctx, 0x400_120, 4, "_ZN7SessionC1Ev");
+        let mut nctx = NativeCodeContext::default();
+        nctx.vtables_by_addr.insert(
+            0x403_000,
+            VtableMethodMap {
+                owner_type: "Session".to_string(),
+                methods_by_offset: HashMap::from([(8u64, "Session::process()".to_string())]),
+            },
+        );
+        let rep = reconstruct_code_with_full_context(
+            &core,
+            &ctx,
+            RuntimeDialect::NativeCpp,
+            None,
+            Some(&nctx),
+            &[0x400_000],
+            None,
+        );
+        let txt = &rep.functions[0].pseudocode.as_ref().unwrap().text;
+        assert!(
+            txt.contains("Session* obj1 = new Session();"),
+            "missing C++ new coalescing:\n{txt}"
+        );
+        assert!(
+            txt.contains("->process"),
+            "missing C++ vtable method resolution:\n{txt}"
+        );
+    }
+
+    #[test]
+    fn c_posix_flags_and_struct_member_deref() {
+        // 0x400000: mov esi, 0x241; mov edx, 0x1a4; call open; mov rdi, [rbx+0x18]; mov edx, 3; call mmap; ret
+        let mut code = vec![
+            0xbe, 0x41, 0x02, 0x00, 0x00, // mov esi, 0x241
+            0xba, 0xa4, 0x01, 0x00, 0x00, // mov edx, 0x1a4
+            0xe8, 0xf1, 0x00, 0x00, 0x00, // call 0x400100 (open)
+            0x48, 0x8b, 0x7b, 0x18, // mov rdi, [rbx + 0x18]
+            0xba, 0x03, 0x00, 0x00, 0x00, // mov edx, 3
+            0xe8, 0x03, 0x01, 0x00, 0x00, // call 0x400120 (mmap)
+            0xc3, // ret
+        ];
+        code.resize(0x130, 0x90);
+        let (_f, core) = write_test_elf_core(&[(0x400_000, 5, &code)]);
+        let mut ctx = base_test_ctx(0x400_000, 0x400_01e, "c_io_probe");
+        add_sym(&mut ctx, 0x400_100, 4, "open");
+        add_sym(&mut ctx, 0x400_120, 4, "mmap");
+        let rep = reconstruct_code_with_full_context(
+            &core,
+            &ctx,
+            RuntimeDialect::NativeC,
+            None,
+            None,
+            &[0x400_000],
+            None,
+        );
+        let txt = &rep.functions[0].pseudocode.as_ref().unwrap().text;
+        assert!(
+            txt.contains("int fd1 = open(") && txt.contains("O_WRONLY | O_CREAT | O_TRUNC"),
+            "missing C open() prototype + flag decoding:\n{txt}"
+        );
+        assert!(
+            txt.contains("rbx->field_18"),
+            "missing C member deref ->field_18:\n{txt}"
+        );
+        assert!(
+            txt.contains("PROT_READ | PROT_WRITE"),
+            "missing C mmap() prot decoding:\n{txt}"
         );
     }
 }

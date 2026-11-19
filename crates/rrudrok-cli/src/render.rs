@@ -2865,6 +2865,20 @@ fn render_code_unit_detail(u: &CodeUnitView, max_disasm_lines: usize, col: &Colo
     }
 }
 
+fn primary_rust_body(detail: &Value) -> Option<(&str, bool)> {
+    let record = detail.get("rust_like")?;
+    let payload = record.get("payload").unwrap_or(record);
+    if payload.get("primary").and_then(Value::as_bool) != Some(true)
+        || payload.get("language").and_then(Value::as_str) != Some("rust")
+    {
+        return None;
+    }
+    Some((
+        payload.get("text")?.as_str()?,
+        payload.get("status")?.get("complete")?.as_bool()?,
+    ))
+}
+
 pub fn render_code(units: &[CodeUnitView], col: &Colorizer) {
     let rows: Vec<Vec<String>> = units
         .iter()
@@ -2896,6 +2910,21 @@ pub fn render_code(units: &[CodeUnitView], col: &Colorizer) {
     if col.detail {
         for u in units {
             render_code_unit_detail(u, 120, col);
+        }
+    }
+    for unit in units {
+        if let Some((text, complete)) = unit.detail.as_ref().and_then(primary_rust_body) {
+            println!();
+            println!(
+                "{}  Rust source ({})",
+                safe_text(&unit.name),
+                if complete { "modeled" } else { "partial" }
+            );
+            // Preserve source tokens when copying or redirecting the Rust body.
+            // The table renderer's hard wrapping can split identifiers mid-word.
+            for line in text.lines() {
+                std::println!("{}", safe_text(line));
+            }
         }
     }
 }
@@ -3774,12 +3803,14 @@ pub fn render_sessions(sessions: &[SessionBufferView], col: &Colorizer) {
 }
 
 pub fn render_requests(requests: &[SessionBufferView], col: &Colorizer) {
-    println!(
-        "{} ({} requests)",
-        col.bold("Go HTTP/1 Server Requests"),
-        requests.len()
-    );
-    println!("{}",col.dim("Current-response pointers and endpoint checks identify requests. Matching text is not used."));
+    let all_http1 = requests.iter().all(|r| r.source_kind == "go_http_request");
+    let hdr = if all_http1 {
+        "Go HTTP/1 Server Requests"
+    } else {
+        "Typed Runtime Requests (HTTP/1, HTTP/2, gRPC)"
+    };
+    println!("{} ({} requests)", col.bold(hdr), requests.len());
+    println!("{}",col.dim("Typed stream/response pointers and endpoint checks identify requests. Matching text is not used."));
     for r in requests {
         evidence_divider(
             &format!(
@@ -3799,6 +3830,9 @@ pub fn render_requests(requests: &[SessionBufferView], col: &Colorizer) {
             ),
             col,
         );
+        if r.source_kind != "go_http_request" {
+            println!("  PROTOCOL   {}  ({})", r.protocol, r.source_kind);
+        }
         let b = r.basis.as_ref();
         let get = |key: &str| {
             b.and_then(|v| v.get(key))
@@ -4021,9 +4055,11 @@ fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
 }
 
 fn render_drift_aead_decrypt(d: &DriftFileView, include_hex: bool, col: &Colorizer) {
-    if d.decrypted_status.as_deref() != Some("tag_verified") {
-        return;
-    }
+    let status = match d.decrypted_status.as_deref() {
+        Some("tag_verified") => "tag_verified",
+        Some("format_verified") => "format_verified",
+        _ => return,
+    };
     let b = d.decrypted_basis.as_ref();
     let cipher = b
         .and_then(|v| v.get("cipher"))
@@ -4049,12 +4085,25 @@ fn render_drift_aead_decrypt(d: &DriftFileView, include_hex: bool, col: &Coloriz
         .and_then(|v| v.get("key_owner_pod_uid"))
         .and_then(Value::as_str)
         .unwrap_or("-");
-    println!(
-        "  {}  file={}  {cipher}  layout={layout}  nonce={nonce}  key={key_label} ({key_sha})  owner_pod={owner_pod}  {}",
-        col.bold("AEAD DECRYPT"),
-        truncate_display(&safe_text(&d.path), 48),
-        col.green("tag=VERIFIED (128-bit)")
-    );
+    if status == "tag_verified" {
+        println!(
+            "  {}  file={}  {cipher}  layout={layout}  nonce={nonce}  key={key_label} ({key_sha})  owner_pod={owner_pod}  {}",
+            col.bold("AEAD DECRYPT"),
+            truncate_display(&safe_text(&d.path), 48),
+            col.green("tag=VERIFIED (128-bit)")
+        );
+    } else {
+        let verification = b
+            .and_then(|v| v.get("verification"))
+            .and_then(Value::as_str)
+            .unwrap_or("verified");
+        println!(
+            "  {}  file={}  {cipher}  layout={layout}  iv={nonce}  key={key_label} ({key_sha})  owner_pod={owner_pod}  {}",
+            col.bold("FILE DECRYPT"),
+            truncate_display(&safe_text(&d.path), 48),
+            col.green(&format!("verify={verification}"))
+        );
+    }
     if let Some(ref dprev) = d.decrypted_preview_utf8 {
         recovered_text("DECRYPTED FILE DATA", dprev, col);
     }
@@ -4798,6 +4847,20 @@ pub fn render_isolation_inspect(v: &Value, col: &Colorizer) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_primary_rust_source_is_rendered_as_a_body() {
+        use serde_json::json;
+        let c = json!({"pseudocode":{"text":"f() {}"}});
+        assert!(super::primary_rust_body(&c).is_none());
+        let old =
+            json!({"rust_like":{"language":"rust","text":"fn f() {}","status":{"complete":true}}});
+        assert!(super::primary_rust_body(&old).is_none());
+        let current = json!({"rust_like":{"payload":{"primary":true,"language":"rust","text":"fn f() {}","status":{"complete":false}}}});
+        assert_eq!(
+            super::primary_rust_body(&current),
+            Some(("fn f() {}", false))
+        );
+    }
     use super::*;
 
     #[test]

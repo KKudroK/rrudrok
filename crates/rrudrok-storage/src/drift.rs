@@ -25,6 +25,26 @@ struct ProcOwnerInfo {
     container_id: Option<String>,
 }
 
+fn is_kubelet_or_cgroup_pseudo_dir(path: &str) -> bool {
+    let p = path.trim();
+    if p.starts_with("/kubepods.slice") || (p.contains("/kubepods") && p.ends_with(".slice")) {
+        return true;
+    }
+    for marker in ["/var/lib/kubelet/pods/", "/kubelet/pods/"] {
+        if let Some(rest) = p.strip_prefix(marker) {
+            let trimmed = rest.trim_end_matches('/');
+            if !trimmed.contains('/')
+                || trimmed.ends_with("/volumeDevices")
+                || trimmed.ends_with("/userns")
+                || trimmed.ends_with("/._check_writable")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_projected_k8s_secret_or_log(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.contains("kubernetes.io~projected")
@@ -96,6 +116,21 @@ fn is_system_readonly_or_infra_path(path: &str) -> bool {
                 || p.ends_with(".gch")))
 }
 
+fn is_encrypted_artifact_ext(lower: &str) -> bool {
+    [
+        ".enc",
+        ".locked",
+        ".crypt",
+        ".encrypted",
+        ".ransom",
+        ".gpg",
+        ".age",
+        ".bak",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
 fn is_workload_dropped_path(path: &str) -> bool {
     let p = path.trim();
     let lower = p.to_ascii_lowercase();
@@ -103,21 +138,15 @@ fn is_workload_dropped_path(path: &str) -> bool {
         || lower.starts_with("/var/tmp/")
         || lower.starts_with("/dev/shm/")
         || lower.starts_with("/data/")
-        || lower.starts_with("/victim/")
+        || lower.starts_with("/mnt/")
+        || lower.starts_with("/srv/")
+        || lower.starts_with("/opt/")
+        || lower.starts_with("/home/")
     {
         return true;
     }
-    for kw in [
-        "stealth", "implant", "exploit", "stolen", "payload", "receipt", "ransom",
-    ] {
-        if lower.contains(kw) {
-            return true;
-        }
-    }
-    for ext in [".enc", ".locked", ".crypt", ".encrypted", ".ransom", ".bak"] {
-        if lower.ends_with(ext) {
-            return true;
-        }
+    if is_encrypted_artifact_ext(&lower) {
+        return true;
     }
     if p.starts_with('/') && !p[1..].contains('/') && p.len() > 2 {
         return lower.ends_with(".txt")
@@ -135,6 +164,7 @@ fn classify_drift_candidate(
     unlinked: i64,
     is_exec_anomaly: bool,
     has_pod_owner: bool,
+    from_overlay_upper: bool,
 ) -> Option<&'static str> {
     let p = path.trim();
     if p.starts_with("/memfd:dbus-broker-log")
@@ -160,19 +190,29 @@ fn classify_drift_candidate(
         return None;
     }
     let lower = p.to_ascii_lowercase();
+    let is_cache_or_wal = lower.ends_with(".log")
+        || lower.contains("/.cache/")
+        || lower.ends_with(".db-wal")
+        || lower.ends_with(".db-shm")
+        || lower.contains("sqlite");
     if unlinked != 0 {
-        if lower.ends_with(".log")
-            || lower.contains("/.cache/")
-            || lower.ends_with(".db-wal")
-            || lower.ends_with(".db-shm")
-            || lower.contains("sqlite")
-        {
+        if is_cache_or_wal && !is_encrypted_artifact_ext(&lower) {
             return None;
         }
-        if has_pod_owner || is_workload_dropped_path(p) || lower.ends_with(".bin") {
+        if has_pod_owner
+            || from_overlay_upper
+            || is_workload_dropped_path(p)
+            || lower.ends_with(".bin")
+        {
             return Some("unlinked_artifact");
         }
         return None;
+    }
+    if is_encrypted_artifact_ext(&lower) {
+        return Some("writable_container_artifact");
+    }
+    if from_overlay_upper && !is_cache_or_wal && !lower.ends_with(".log") {
+        return Some("writable_container_artifact");
     }
     if is_workload_dropped_path(p) && !lower.ends_with(".log") {
         return Some("writable_container_artifact");
@@ -497,6 +537,34 @@ pub(crate) fn populate_container_drift(
     )
 }
 
+fn prefer_dcache(existing: &DcacheFileRecord, cand: &DcacheFileRecord) -> bool {
+    (
+        !cand.extents.is_empty(),
+        cand.cached_bytes,
+        cand.extents.len(),
+    ) > (
+        !existing.extents.is_empty(),
+        existing.cached_bytes,
+        existing.extents.len(),
+    )
+}
+
+fn upgrade_dcache_rec<'a>(
+    rec: Option<&'a DcacheFileRecord>,
+    by_ino_size: &HashMap<(String, i64), &'a DcacheFileRecord>,
+) -> Option<&'a DcacheFileRecord> {
+    let dc = rec?;
+    if !dc.extents.is_empty() {
+        return Some(dc);
+    }
+    if !dc.inode_number.is_empty() && dc.size_bytes > 0 {
+        if let Some(&better) = by_ino_size.get(&(dc.inode_number.clone(), dc.size_bytes)) {
+            return Some(better);
+        }
+    }
+    Some(dc)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn populate_container_drift_with_targets(
     tx: &Transaction,
@@ -522,30 +590,61 @@ pub(crate) fn populate_container_drift_with_targets(
 
     let mut proc_by_pid: HashMap<i64, ProcOwnerInfo> = HashMap::new();
     let mut proc_by_pkey: HashMap<String, ProcOwnerInfo> = HashMap::new();
+    let mut proc_by_target: HashMap<String, ProcOwnerInfo> = HashMap::new();
     {
-        let mut s =
-            tx.prepare("SELECT process_key, host_pid, comm, pod_uid, container_id FROM processes")?;
+        let mut s = tx.prepare(
+            "SELECT process_key, target_id, host_pid, comm, pod_uid, container_id FROM processes",
+        )?;
         let mut rows = s.query([])?;
         while let Some(r) = rows.next()? {
             let pkey: String = r.get(0)?;
+            let target_id: Option<String> = r.get(1)?;
             let info = ProcOwnerInfo {
-                host_pid: r.get(1)?,
-                comm: r.get(2)?,
-                pod_uid: normalize_pod_uid(r.get::<_, Option<String>>(3)?.as_deref()),
-                container_id: normalize_container_id(r.get::<_, Option<String>>(4)?.as_deref()),
+                host_pid: r.get(2)?,
+                comm: r.get(3)?,
+                pod_uid: normalize_pod_uid(r.get::<_, Option<String>>(4)?.as_deref()),
+                container_id: normalize_container_id(r.get::<_, Option<String>>(5)?.as_deref()),
             };
             proc_by_pid
                 .entry(info.host_pid)
                 .or_insert_with(|| info.clone());
-            proc_by_pkey.insert(pkey, info);
+            proc_by_pkey.insert(pkey, info.clone());
+            if let Some(tid) = target_id {
+                proc_by_target.insert(tid, info);
+            }
         }
     }
 
     let mut dcache_by_inode: HashMap<String, &DcacheFileRecord> = HashMap::new();
     let mut dcache_by_path: HashMap<String, &DcacheFileRecord> = HashMap::new();
+    let mut dcache_extents_by_ino_size: HashMap<(String, i64), &DcacheFileRecord> = HashMap::new();
     for f in &kernel_report.dcache_files {
-        dcache_by_inode.entry(f.inode_address.clone()).or_insert(f);
-        dcache_by_path.entry(f.path.clone()).or_insert(f);
+        dcache_by_inode
+            .entry(f.inode_address.clone())
+            .and_modify(|cur| {
+                if prefer_dcache(cur, f) {
+                    *cur = f;
+                }
+            })
+            .or_insert(f);
+        dcache_by_path
+            .entry(f.path.clone())
+            .and_modify(|cur| {
+                if prefer_dcache(cur, f) {
+                    *cur = f;
+                }
+            })
+            .or_insert(f);
+        if !f.extents.is_empty() && !f.inode_number.is_empty() && f.size_bytes > 0 {
+            dcache_extents_by_ino_size
+                .entry((f.inode_number.clone(), f.size_bytes))
+                .and_modify(|cur| {
+                    if prefer_dcache(cur, f) {
+                        *cur = f;
+                    }
+                })
+                .or_insert(f);
+        }
     }
 
     // Track inode/path -> process owner hints from open FDs, VMAs, and process executables
@@ -621,6 +720,47 @@ pub(crate) fn populate_container_drift_with_targets(
                 owner_by_inode
                     .entry(ino.clone())
                     .or_insert_with(|| info.clone());
+            }
+        }
+    }
+    for rt in runtime_results {
+        let Some(info) = proc_by_target.get(rt.target_id.as_str()) else {
+            continue;
+        };
+        for rec in &rt.records {
+            let p_opt = match rec.kind.as_str() {
+                "go_object" => {
+                    let tname = rec
+                        .payload
+                        .get("type_name")
+                        .or_else(|| rec.payload.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if tname.ends_with("os.file") || tname.ends_with("os.File") {
+                        rec.payload
+                            .pointer("/fields/name")
+                            .or_else(|| rec.payload.pointer("/fields/file/fields/name"))
+                            .or_else(|| rec.payload.pointer("/fields/file/name"))
+                            .or_else(|| rec.payload.pointer("/value/name"))
+                            .or_else(|| rec.payload.pointer("/value/file/name"))
+                            .and_then(Value::as_str)
+                    } else {
+                        None
+                    }
+                }
+                "c_stdio_file" => rec
+                    .payload
+                    .get("path")
+                    .or_else(|| rec.payload.get("filename"))
+                    .and_then(Value::as_str),
+                "rust_process_child" => rec.payload.get("program").and_then(Value::as_str),
+                _ => None,
+            };
+            if let Some(p) = p_opt {
+                let p = p.trim();
+                if p.starts_with('/') && !is_system_readonly_or_infra_path(p) {
+                    insert_owner_path(p, info);
+                }
             }
         }
     }
@@ -1169,14 +1309,16 @@ pub(crate) fn populate_container_drift_with_targets(
         let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some()
             || parse_pod_path(&fd.path).and_then(|p| p.pod_uid).is_some();
         let unlinked = fd.unlinked.unwrap_or(0);
-        let Some(kind) = classify_drift_candidate(&fd.path, unlinked, false, has_pod) else {
+        let Some(kind) = classify_drift_candidate(&fd.path, unlinked, false, has_pod, false) else {
             continue;
         };
-        let dcache_rec = fd
-            .inode_address
-            .as_deref()
-            .and_then(|ino| dcache_by_inode.get(ino).copied())
-            .or_else(|| dcache_by_path.get(&fd.path).copied());
+        let dcache_rec = upgrade_dcache_rec(
+            fd.inode_address
+                .as_deref()
+                .and_then(|ino| dcache_by_inode.get(ino).copied())
+                .or_else(|| dcache_by_path.get(&fd.path).copied()),
+            &dcache_extents_by_ino_size,
+        );
         persist_drift(
             kind,
             "open_fd",
@@ -1211,15 +1353,18 @@ pub(crate) fn populate_container_drift_with_targets(
         } else {
             vma.file_path.clone()
         };
-        let Some(kind) = classify_drift_candidate(&path, unlinked, vma.is_anonymous_exec, has_pod)
+        let Some(kind) =
+            classify_drift_candidate(&path, unlinked, vma.is_anonymous_exec, has_pod, false)
         else {
             continue;
         };
-        let dcache_rec = vma
-            .inode_address
-            .as_deref()
-            .and_then(|ino| dcache_by_inode.get(ino).copied())
-            .or_else(|| dcache_by_path.get(&vma.file_path).copied());
+        let dcache_rec = upgrade_dcache_rec(
+            vma.inode_address
+                .as_deref()
+                .and_then(|ino| dcache_by_inode.get(ino).copied())
+                .or_else(|| dcache_by_path.get(&vma.file_path).copied()),
+            &dcache_extents_by_ino_size,
+        );
         persist_drift(
             kind,
             "task_vma",
@@ -1238,17 +1383,22 @@ pub(crate) fn populate_container_drift_with_targets(
 
     // 4. Dcache page-cache files (e.g. stealth_loader.bin, /exploit_plan.txt, /data/*, memfd:,
     // closed container OverlayFS upperdir files, and workload-mounted `.enc`/artifact files)
-    let is_ext_artifact = |p: &str| {
-        let lower = p.to_ascii_lowercase();
-        [".enc", ".locked", ".crypt", ".encrypted", ".ransom"]
-            .iter()
-            .any(|ext| lower.ends_with(ext))
-    };
-    for dc in &kernel_report.dcache_files {
-        let mut effective_path = dc.path.clone();
+    let is_ext_artifact = |p: &str| is_encrypted_artifact_ext(&p.to_ascii_lowercase());
+    let mut dcache_sorted: Vec<&DcacheFileRecord> = kernel_report.dcache_files.iter().collect();
+    dcache_sorted.sort_by(|a, b| {
+        (!b.extents.is_empty(), b.cached_bytes, b.extents.len()).cmp(&(
+            !a.extents.is_empty(),
+            a.cached_bytes,
+            a.extents.len(),
+        ))
+    });
+    for dc_raw in dcache_sorted {
+        let dc = upgrade_dcache_rec(Some(dc_raw), &dcache_extents_by_ino_size).unwrap_or(dc_raw);
+        let mut effective_path = dc_raw.path.clone();
         let mut mapped_owner: Option<&ProcOwnerInfo> = None;
+        let mut from_overlay_upper = false;
         for (upper_pfx, cpath, mnt_owner) in &overlay_upper_maps {
-            if let Some(rel) = dc.path.strip_prefix(upper_pfx.as_str()) {
+            if let Some(rel) = dc_raw.path.strip_prefix(upper_pfx.as_str()) {
                 if rel.is_empty() || rel.starts_with('/') {
                     let base = cpath.trim_end_matches('/');
                     effective_path = if base.is_empty() {
@@ -1261,21 +1411,23 @@ pub(crate) fn populate_container_drift_with_targets(
                         format!("{base}{rel}")
                     };
                     mapped_owner = mnt_owner.as_ref();
+                    from_overlay_upper = true;
                     break;
                 }
             }
         }
         // Fallback: recognize `/snapshots/<N>/fs/...` relative paths if host prefix was truncated on dentry walk
         if mapped_owner.is_none()
-            && (dc.path.starts_with("/var/lib/containerd/")
-                || dc
+            && (dc_raw.path.starts_with("/var/lib/containerd/")
+                || dc_raw
                     .path
                     .starts_with("/var/lib/rancher/k3s/agent/containerd/"))
         {
-            if let Some(pos) = dc.path.find("/snapshots/") {
-                let after_snap = &dc.path[pos + "/snapshots/".len()..];
+            if let Some(pos) = dc_raw.path.find("/snapshots/") {
+                let after_snap = &dc_raw.path[pos + "/snapshots/".len()..];
                 if let Some(fs_pos) = after_snap.find("/fs/") {
                     effective_path = after_snap[fs_pos + "/fs".len()..].to_string();
+                    from_overlay_upper = true;
                 }
             }
         }
@@ -1295,15 +1447,21 @@ pub(crate) fn populate_container_drift_with_targets(
         }
         let owner = owner_by_inode
             .get(&dc.inode_address)
+            .or_else(|| owner_by_inode.get(&dc_raw.inode_address))
             .or_else(|| lookup_owner_by_path(&owners_by_path, &effective_path))
-            .or_else(|| lookup_owner_by_path(&owners_by_path, &dc.path))
+            .or_else(|| lookup_owner_by_path(&owners_by_path, &dc_raw.path))
             .or(mapped_owner);
         let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some()
             || parse_pod_path(&effective_path)
                 .and_then(|p| p.pod_uid)
                 .is_some();
-        let Some(kind) = classify_drift_candidate(&effective_path, dc.unlinked, false, has_pod)
-        else {
+        let Some(kind) = classify_drift_candidate(
+            &effective_path,
+            dc.unlinked,
+            false,
+            has_pod,
+            from_overlay_upper,
+        ) else {
             continue;
         };
         persist_drift(
@@ -1321,7 +1479,7 @@ pub(crate) fn populate_container_drift_with_targets(
             json!({
                 "fs_type": dc.fs_type,
                 "status": dc.status,
-                "raw_dcache_path": (effective_path != dc.path).then_some(dc.path.as_str()),
+                "raw_dcache_path": (effective_path != dc_raw.path).then_some(dc_raw.path.as_str()),
             }),
         )?;
     }
@@ -1329,7 +1487,7 @@ pub(crate) fn populate_container_drift_with_targets(
     // 5. VFS residual files (unlinked tmpfs scripts/files)
     for vf in &kernel_report.slab.vfs_residuals {
         let p = vf.path.as_str();
-        if p.is_empty() {
+        if p.is_empty() || is_kubelet_or_cgroup_pseudo_dir(p) {
             continue;
         }
         let owner = owner_by_inode
@@ -1337,13 +1495,16 @@ pub(crate) fn populate_container_drift_with_targets(
             .or_else(|| lookup_owner_by_path(&owners_by_path, p));
         let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some()
             || parse_pod_path(p).and_then(|p| p.pod_uid).is_some();
-        let Some(kind) = classify_drift_candidate(p, vf.unlinked, false, has_pod) else {
+        let Some(kind) = classify_drift_candidate(p, vf.unlinked, false, has_pod, false) else {
             continue;
         };
-        let dcache_rec = dcache_by_inode
-            .get(&vf.inode_address)
-            .copied()
-            .or_else(|| dcache_by_path.get(p).copied());
+        let dcache_rec = upgrade_dcache_rec(
+            dcache_by_inode
+                .get(&vf.inode_address)
+                .copied()
+                .or_else(|| dcache_by_path.get(p).copied()),
+            &dcache_extents_by_ino_size,
+        );
         persist_drift(
             kind,
             "vfs_residual",

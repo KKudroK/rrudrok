@@ -123,12 +123,69 @@ pub fn analyze_go_with_progress(
     };
 
     stage.finish("complete");
+    let stage = progress.start("go", "heap objects / types / values");
+    // Go runtime type catalog & recursive object recovery runs before code lifting so
+    // live globals, method signatures, and struct field types enrich reconstructed Go code.
+    let go_recovery = if abi_mismatch.is_none() {
+        if let Some(ref cat) = type_catalog {
+            let stack_infos: Vec<GoGoroutineStackInfo> = goroutines
+                .iter()
+                .map(|g| {
+                    let active_sp = g
+                        .frames
+                        .iter()
+                        .map(|f| f.sp)
+                        .filter(|&sp| sp >= g.stack_lo && sp < g.stack_hi)
+                        .min()
+                        .unwrap_or(g.stack_hi);
+                    GoGoroutineStackInfo {
+                        goid: g.goid,
+                        g_addr: g.address,
+                        atomicstatus: g.atomicstatus,
+                        state_name: g.state_name.clone(),
+                        waitreason: g.waitreason_name.clone(),
+                        stack_lo: g.stack_lo,
+                        stack_hi: g.stack_hi,
+                        active_sp,
+                        tid: g.tid,
+                        thread_gprs: g.thread_gprs.clone(),
+                        frames: g
+                            .frames
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, f)| GoGoroutineFrameSummary {
+                                index: idx,
+                                pc: f.pc,
+                                sp: f.sp,
+                                fp: f.fp,
+                                func_name: f.func_name.clone(),
+                                stackmap_verified: f.stackmap_verified,
+                                gc_live_ptrs: f.gc_live_ptrs.clone(),
+                                gc_closure_ptrs: f.gc_closure_ptrs.clone(),
+                            })
+                            .collect(),
+                    }
+                })
+                .collect();
+            crate::go_objects::recover_go_objects_with_catalog(core, cat, &stack_infos, &ctx)
+        } else {
+            crate::go_objects::GoObjectRecovery::default()
+        }
+    } else {
+        crate::go_objects::GoObjectRecovery::default()
+    };
+
+    stage.finish("complete");
     let stage = progress.start("go", "functions / disassembly / pseudocode");
-    // 2. Reconstruct machine code for Go functions (prioritizing main + user module + observed stack functions).
+    // 2. Reconstruct machine code for Go functions with live globals and method signatures.
     let go_code_ctx = if abi_mismatch.is_none() {
-        Some(crate::go_objects::build_go_code_context(
+        Some(crate::go_objects::build_go_code_context_with_recovery(
             type_catalog.as_ref(),
             &ctx,
+            Some(core),
+            is_go127,
+            mod_meta.as_ref().map(|m| m.text_base),
+            Some(&go_recovery),
         ))
     } else {
         None
@@ -299,62 +356,8 @@ pub fn analyze_go_with_progress(
         });
     }
 
-    // Go runtime type catalog & recursive object recovery (structs, SwissMaps, channels, slices)
+    // Go runtime type catalog & recursive object recovery already computed prior to lifting.
     let mut runtime_objects: Vec<RuntimeObjectRecord> = Vec::new();
-    let stage = progress.start("go", "heap objects / types / values");
-    let go_recovery = if abi_mismatch.is_none() {
-        if let Some(cat) = type_catalog {
-            let stack_infos: Vec<GoGoroutineStackInfo> = goroutines
-                .iter()
-                .map(|g| {
-                    let active_sp = g
-                        .frames
-                        .iter()
-                        .map(|f| f.sp)
-                        .filter(|&sp| sp >= g.stack_lo && sp < g.stack_hi)
-                        .min()
-                        .unwrap_or(g.stack_hi);
-                    GoGoroutineStackInfo {
-                        goid: g.goid,
-                        g_addr: g.address,
-                        atomicstatus: g.atomicstatus,
-                        state_name: g.state_name.clone(),
-                        waitreason: g.waitreason_name.clone(),
-                        stack_lo: g.stack_lo,
-                        stack_hi: g.stack_hi,
-                        active_sp,
-                        tid: g.tid,
-                        thread_gprs: g.thread_gprs.clone(),
-                        frames: g
-                            .frames
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, f)| GoGoroutineFrameSummary {
-                                index: idx,
-                                pc: f.pc,
-                                sp: f.sp,
-                                fp: f.fp,
-                                func_name: f.func_name.clone(),
-                                stackmap_verified: f.stackmap_verified,
-                                gc_live_ptrs: f.gc_live_ptrs.clone(),
-                                gc_closure_ptrs: f.gc_closure_ptrs.clone(),
-                            })
-                            .collect(),
-                    }
-                })
-                .collect();
-            crate::go_objects::recover_go_objects_with_catalog(core, cat, &stack_infos, &ctx)
-        } else {
-            crate::go_objects::GoObjectRecovery::default()
-        }
-    } else {
-        crate::go_objects::GoObjectRecovery::default()
-    };
-
-    stage.finish("complete");
-    if go_recovery.truncated_values > 0 {
-        issues.push(format!("Go object decoding reached its bounded traversal budget; {} values explicitly marked truncated",go_recovery.truncated_values));
-    }
     for (t_idx, gty) in go_recovery.types.iter().enumerate() {
         let rec_id = format!("{prefix}:type:{t_idx}");
         records.push(EvidenceRecordItem {
@@ -438,6 +441,29 @@ pub fn analyze_go_with_progress(
             || obj.type_name.ends_with("CreateContainerRequest")
         {
             Some("cri")
+        } else if obj.type_name.ends_with("exec.Cmd") || obj.type_name == "os/exec.Cmd" {
+            Some("exec")
+        } else if obj.type_name.ends_with("rest.Config")
+            || obj.type_name.ends_with("cache.threadSafeMap")
+            || obj.type_name.ends_with("oauth2.Token")
+            || obj.type_name.ends_with("aws.Credentials")
+        {
+            Some("k8s")
+        } else if obj.type_name.ends_with("sql.DB")
+            || obj.type_name.ends_with("pgconn.PgConn")
+            || obj.type_name.ends_with("mysql.mysqlConn")
+            || obj.type_name.ends_with("redis.Options")
+            || obj.type_name.ends_with("clientv3.Config")
+        {
+            Some("db")
+        } else if obj.type_name.ends_with("ssh.connection")
+            || obj.type_name.ends_with("ssh.handshakeTransport")
+            || obj.type_name.ends_with("ssh.mux")
+        {
+            Some("ssh")
+        } else if obj.type_name.ends_with("bufio.Reader") || obj.type_name.ends_with("bufio.Writer")
+        {
+            Some("io")
         } else if obj.type_name.ends_with("ServeMux")
             || obj.type_name.to_ascii_lowercase().contains("config")
             || obj.type_name.to_ascii_lowercase().contains("route")
@@ -648,6 +674,43 @@ pub fn analyze_go_with_progress(
             json_pointer: None,
             payload: cri.clone(),
         });
+    }
+
+    for (idx, (lib_kind, lib_payload)) in go_recovery.lib_items.iter().enumerate() {
+        let rec_id = format!("{prefix}:lib:{idx}:{lib_kind}");
+        records.push(EvidenceRecordItem {
+            record_id: rec_id.clone(),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.clone(),
+            kind: lib_kind.clone(),
+            detail_file: None,
+            json_pointer: None,
+            payload: lib_payload.clone(),
+        });
+        let addr_opt = lib_payload
+            .get("address")
+            .or_else(|| lib_payload.get("stream_address"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok());
+        if lib_payload.get("category").is_some()
+            && !addr_opt.is_some_and(|a| obj_id_by_addr.contains_key(&a))
+        {
+            let tname = lib_payload
+                .get("type_name")
+                .or_else(|| lib_payload.get("driver"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(lib_kind)
+                .to_string();
+            runtime_objects.push(RuntimeObjectRecord {
+                object_id: format!("{prefix}:object:lib:{idx}:{lib_kind}"),
+                target_id: target.target_id.clone(),
+                input_id: core_input_id.clone(),
+                address: addr_opt,
+                type_name: tname,
+                object_kind: lib_kind.clone(),
+                status: "observed".to_string(),
+            });
+        }
     }
 
     // Extract stack argv + string/URL artifacts from RW segments + Go decoded objects

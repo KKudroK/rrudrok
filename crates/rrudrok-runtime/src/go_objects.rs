@@ -15,6 +15,9 @@ mod api;
 #[path = "go_http.rs"]
 mod http;
 
+#[path = "go_libs.rs"]
+mod libs;
+
 const KIND_MASK: u8 = 31;
 const KIND_DIRECT_IFACE: u8 = 1 << 5;
 const TFLAG_UNCOMMON: u8 = 1 << 0;
@@ -111,6 +114,7 @@ pub struct GoObjectRecovery {
     pub api_tokens: Vec<Value>,
     pub cri_objects: Vec<Value>,
     pub tls_sessions: Vec<Value>,
+    pub lib_items: Vec<(String, Value)>,
     pub truncated_values: usize,
 }
 
@@ -610,9 +614,13 @@ pub(crate) fn build_type_catalog_pub(
     build_type_catalog(core, mod_va, is_go127)
 }
 
-pub(crate) fn build_go_code_context(
+pub(crate) fn build_go_code_context_with_recovery(
     cat: Option<&TypeCatalog>,
     ctx: &ElfAnalysisContext,
+    core: Option<&ElfCore>,
+    is_go127: bool,
+    text_base: Option<u64>,
+    recovery: Option<&GoObjectRecovery>,
 ) -> crate::code_recon::GoCodeContext {
     let mut gctx = crate::code_recon::GoCodeContext::default();
     for sym in &ctx.object_symbols {
@@ -640,6 +648,145 @@ pub(crate) fn build_go_code_context(
                     })
                     .collect();
                 gctx.struct_fields.insert(ty.name.clone(), fields);
+            }
+        }
+        if let (Some(elf), Some(tb)) = (core, text_base) {
+            for ty in c.types.values() {
+                if (ty.tflag & TFLAG_UNCOMMON) == 0 {
+                    continue;
+                }
+                let base_sz: u64 = match ty.kind {
+                    KIND_STRUCT | KIND_INTERFACE => 80,
+                    KIND_PTR | KIND_SLICE => 56,
+                    KIND_CHAN => 64,
+                    KIND_ARRAY => 72,
+                    KIND_MAP => {
+                        if is_go127 {
+                            136
+                        } else {
+                            112
+                        }
+                    }
+                    _ => 48,
+                };
+                let uoff = ty.addr.saturating_add(base_sz);
+                let Some(mcount) = read_u16(elf, uoff + 4) else {
+                    continue;
+                };
+                let Some(moff) = elf.read_u32(uoff + 8) else {
+                    continue;
+                };
+                if mcount == 0 || mcount > 256 || !(16..=8192).contains(&moff) {
+                    continue;
+                }
+                let arr_va = uoff.saturating_add(moff as u64);
+                let Some(mbuf) = elf.read_virt(arr_va, (mcount as usize) * 16) else {
+                    continue;
+                };
+                for chunk in mbuf.chunks_exact(16) {
+                    let mtyp_off = i32::from_le_bytes(chunk[4..8].try_into().unwrap());
+                    let ifn_off = i32::from_le_bytes(chunk[8..12].try_into().unwrap());
+                    let tfn_off = i32::from_le_bytes(chunk[12..16].try_into().unwrap());
+                    if mtyp_off <= 0 {
+                        continue;
+                    }
+                    let mtyp_va = c.secs.types.saturating_add(mtyp_off as u64);
+                    if !c.types.get(&mtyp_va).is_some_and(|ft| ft.kind == KIND_FUNC) {
+                        continue;
+                    }
+                    let in_cnt = read_u16(elf, mtyp_va + 48).unwrap_or(0) as usize;
+                    let out_raw = read_u16(elf, mtyp_va + 50).unwrap_or(0);
+                    let variadic = (out_raw & 0x8000) != 0;
+                    let out_cnt = (out_raw & 0x7fff) as usize;
+                    if in_cnt + out_cnt > 24 {
+                        continue;
+                    }
+                    let type_name_at = |slot: usize| -> String {
+                        let ptr = elf.read_u64(mtyp_va + 56 + (slot as u64) * 8).unwrap_or(0);
+                        c.types
+                            .get(&ptr)
+                            .map(|t| t.name.clone())
+                            .unwrap_or_else(|| "uintptr".to_string())
+                    };
+                    let params = (0..in_cnt)
+                        .map(|i| {
+                            let mut pty = type_name_at(i);
+                            if variadic && i + 1 == in_cnt {
+                                if let Some(elem) = pty.strip_prefix("[]") {
+                                    pty = format!("...{elem}");
+                                }
+                            }
+                            (format!("arg{i}"), pty)
+                        })
+                        .collect();
+                    let returns = (0..out_cnt).map(|i| type_name_at(in_cnt + i)).collect();
+                    let sig = crate::code_recon::GoFuncSig {
+                        receiver: Some(("recv".to_string(), format!("*{}", ty.name))),
+                        params,
+                        returns,
+                        variadic,
+                    };
+                    if tfn_off > 0 {
+                        gctx.func_signatures
+                            .insert(tb.saturating_add(tfn_off as u64), sig.clone());
+                    }
+                    if ifn_off > 0 && ifn_off != tfn_off {
+                        gctx.func_signatures
+                            .insert(tb.saturating_add(ifn_off as u64), sig);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(rec) = recovery {
+        let mut preview_by_addr: HashMap<u64, String> = HashMap::new();
+        for obj in &rec.objects {
+            let val_preview = obj
+                .semantic_summary
+                .clone()
+                .or_else(|| match &obj.value {
+                    Value::String(s) => Some(format!("{s:?}")),
+                    Value::Object(map) => {
+                        let pairs: Vec<String> = map
+                            .iter()
+                            .take(3)
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect();
+                        (!pairs.is_empty()).then(|| pairs.join(", "))
+                    }
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(b) => Some(b.to_string()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let note = if val_preview.is_empty() {
+                obj.type_name.clone()
+            } else {
+                let compact: String = val_preview.chars().take(72).collect();
+                format!("{} = {compact}", obj.type_name)
+            };
+            preview_by_addr.insert(obj.address, note.clone());
+            if let Some(sym_name) = obj.holder.strip_prefix("global:") {
+                for sym in &ctx.object_symbols {
+                    if sym.name == sym_name {
+                        gctx.live_globals
+                            .entry(sym.addr)
+                            .or_insert_with(|| note.clone());
+                    }
+                }
+            }
+        }
+        for root in &rec.roots {
+            if root.kind == "global_var" {
+                let target_note = root
+                    .value_address
+                    .and_then(|va| preview_by_addr.get(&va))
+                    .or_else(|| preview_by_addr.get(&root.slot_address))
+                    .cloned();
+                if let Some(note) = target_note {
+                    gctx.live_globals.entry(root.slot_address).or_insert(note);
+                }
             }
         }
     }
@@ -1494,9 +1641,14 @@ fn build_semantic_summary(type_name: &str, kind: &str, val: &Value) -> Option<St
                 }
                 if type_name.contains("aes.Block")
                     || type_name.contains("aes.aesCipher")
+                    || type_name.ends_with("gcm.GCM")
+                    || type_name.ends_with("gcm.GCMWithCounterNonce")
                     || type_name.ends_with("cipher.gcm")
                     || type_name.ends_with("tls.halfConn")
                 {
+                    if let Some(kb) = obj.get("key_bits").and_then(|v| v.as_u64()) {
+                        return Some(format!("crypto state ({type_name} {kb}-bit key)"));
+                    }
                     let rounds = obj
                         .get("rounds")
                         .and_then(|v| v.as_i64())
@@ -1748,14 +1900,14 @@ struct ValidMspan {
     large_type: u64,
 }
 
-struct MspanSlotSeed {
-    span_va: u64,
-    slot_addr: u64,
-    payload_addr: u64,
-    type_va: u64,
-    is_cri_priority: bool,
-    is_user: bool,
-    large_or_malloc_hdr: bool,
+pub(super) struct MspanSlotSeed {
+    pub(super) span_va: u64,
+    pub(super) slot_addr: u64,
+    pub(super) payload_addr: u64,
+    pub(super) type_va: u64,
+    pub(super) is_cri_priority: bool,
+    pub(super) is_user: bool,
+    pub(super) large_or_malloc_hdr: bool,
 }
 
 struct MspanDiscovery {
@@ -1931,9 +2083,10 @@ fn discover_mspan_typed_slots(core: &ElfCore, cat: &TypeCatalog) -> MspanDiscove
                         let noscan = (ms.spanclass & 1) != 0;
                         if noscan {
                             if ms.elemsize >= 240
-                                && ms.elemsize <= 768
-                                && discovery.noscan_aes_slots.len() < 20_000
+                                && ms.elemsize <= 2048
+                                && discovery.noscan_aes_slots.len() < 32_000
                             {
+                                let scan_all_swept = ms.nelems <= 512;
                                 for slot_idx in 0..ms.nelems as usize {
                                     let bit_set = alloc_bitmap
                                         .as_ref()
@@ -1942,7 +2095,10 @@ fn discover_mspan_typed_slots(core: &ElfCore, cat: &TypeCatalog) -> MspanDiscove
                                                 .map(|b| (b & (1 << (slot_idx % 8))) != 0)
                                         })
                                         .unwrap_or(false);
-                                    if slot_idx >= ms.freeindex as usize && !bit_set {
+                                    if !scan_all_swept
+                                        && slot_idx >= ms.freeindex as usize
+                                        && !bit_set
+                                    {
                                         continue;
                                     }
                                     let slot_addr =
@@ -1952,7 +2108,7 @@ fn discover_mspan_typed_slots(core: &ElfCore, cat: &TypeCatalog) -> MspanDiscove
                                         slot_addr,
                                         ms.elemsize,
                                     ));
-                                    if discovery.noscan_aes_slots.len() >= 20_000 {
+                                    if discovery.noscan_aes_slots.len() >= 32_000 {
                                         break;
                                     }
                                 }
@@ -2848,6 +3004,91 @@ fn promote_struct_children(
     }
 }
 
+fn find_nested_i64_field(v: &Value, key: &str, depth: usize) -> Option<i64> {
+    if depth > 4 {
+        return None;
+    }
+    let map = v.as_object()?;
+    if let Some(n) = map.get(key).and_then(Value::as_i64) {
+        return Some(n);
+    }
+    for (k, sub) in map {
+        if k == key || !sub.is_object() {
+            continue;
+        }
+        if let Some(n) = find_nested_i64_field(sub, key, depth + 1) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn enrich_or_validate_go_crypto_object(
+    core: &ElfCore,
+    target_ty: &AbiTypeInfo,
+    target_addr: u64,
+    decoded: &mut Value,
+) -> bool {
+    let tname = target_ty.name.as_str();
+    let is_aes_like = tname == "aes.Block"
+        || tname.ends_with(".Block") && tname.contains("aes.")
+        || tname.ends_with(".aesCipher")
+        || tname.ends_with(".aesCipherGCM")
+        || tname.ends_with(".aesCipherAsm")
+        || tname.ends_with("aes.CTR")
+        || tname.ends_with("aes.CBCEncrypter")
+        || tname.ends_with("aes.CBCDecrypter");
+    let is_gcm_like = tname.ends_with("gcm.GCM")
+        || tname.ends_with("gcm.GCMWithCounterNonce")
+        || tname.ends_with("cipher.gcm")
+        || tname.ends_with("cipher.gcmFallback");
+    if !is_aes_like && !is_gcm_like {
+        return true;
+    }
+
+    let read_len = (target_ty.size as usize).clamp(240, 1024);
+    let key_hit = core.read_virt(target_addr, read_len).and_then(|raw| {
+        scan_aes_key_schedules(&raw)
+            .into_iter()
+            .find(|h| h.offset <= 512)
+    });
+
+    if let Some(ref hit) = key_hit {
+        if let Some(map) = decoded.as_object_mut() {
+            map.insert(
+                "Key".to_string(),
+                Value::String(format!("0x{}", hex::encode(&hit.key))),
+            );
+            map.insert("key_bits".to_string(), json!(hit.key.len() * 8));
+            map.insert("word_swapped".to_string(), json!(hit.word_swapped));
+            map.insert("schedule_offset".to_string(), json!(hit.offset));
+        }
+        return true;
+    }
+
+    if is_aes_like {
+        let rounds = find_nested_i64_field(decoded, "rounds", 0);
+        if tname.ends_with("Block") || tname.contains("aesCipher") {
+            return matches!(rounds, Some(10 | 12 | 14));
+        }
+        if let Some(r) = rounds {
+            if !matches!(r, 10 | 12 | 14) {
+                return false;
+            }
+        }
+    }
+    if is_gcm_like {
+        let nonce_sz = find_nested_i64_field(decoded, "nonceSize", 0);
+        let tag_sz = find_nested_i64_field(decoded, "tagSize", 0);
+        if nonce_sz.is_some_and(|n| !(8..=32).contains(&n))
+            || tag_sz.is_some_and(|t| !(12..=16).contains(&t))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_decoded_root(
     core: &ElfCore,
@@ -2885,7 +3126,7 @@ fn record_decoded_root(
     }
 
     visited_guard.clear();
-    let decoded = decode_go_value(
+    let mut decoded = decode_go_value(
         core,
         cat,
         target_ty_va,
@@ -2895,6 +3136,9 @@ fn record_decoded_root(
         visited_guard,
     );
     if decoded.is_null() {
+        return;
+    }
+    if !enrich_or_validate_go_crypto_object(core, target_ty, target_addr, &mut decoded) {
         return;
     }
     let obj_kind = kind_name(target_ty.kind).to_string();
@@ -2974,12 +3218,12 @@ pub fn recover_go_objects(
         )
         .collect();
     let ctx = ElfAnalysisContext::build(core);
-    recover_go_objects_with_catalog(core, cat, &stacks, &ctx)
+    recover_go_objects_with_catalog(core, &cat, &stacks, &ctx)
 }
 
 pub(crate) fn recover_go_objects_with_catalog(
     core: &ElfCore,
-    cat: TypeCatalog,
+    cat: &TypeCatalog,
     goroutines: &[GoGoroutineStackInfo],
     ctx: &ElfAnalysisContext,
 ) -> GoObjectRecovery {
@@ -3030,8 +3274,8 @@ pub(crate) fn recover_go_objects_with_catalog(
         })
         .collect();
 
-    let static_info = infer_go_static_types(core, &cat, ctx, types_base, types_hi);
-    let mspan_disc = discover_mspan_typed_slots(core, &cat);
+    let static_info = infer_go_static_types(core, cat, ctx, types_base, types_hi);
+    let mspan_disc = discover_mspan_typed_slots(core, cat);
     let mut collector = DecodeCollector::new();
     let mut visited_guard = DecodeGuard::new();
     let mut roots: Vec<GoRecoveredRoot> = Vec::new();
@@ -3132,7 +3376,7 @@ pub(crate) fn recover_go_objects_with_catalog(
                         }
                         record_decoded_root(
                             core,
-                            &cat,
+                            cat,
                             ttva,
                             tty,
                             taddr,
@@ -3151,12 +3395,12 @@ pub(crate) fn recover_go_objects_with_catalog(
                 if w0 >= 0x1_0000 && w0 % 8 == 0 {
                     if let Some(hit) = mspan_disc
                         .live_index
-                        .lookup(core, &cat, w0, types_base, types_hi)
+                        .lookup(core, cat, w0, types_base, types_hi)
                     {
                         let inferred_tva = hit.type_va.or_else(|| {
                             infer_small_slot_type(
                                 core,
-                                &cat,
+                                cat,
                                 hit.payload_addr,
                                 hit.payload_cap,
                                 &static_info.known_alloc_types,
@@ -3226,7 +3470,7 @@ pub(crate) fn recover_go_objects_with_catalog(
                                     }
                                     record_decoded_root(
                                         core,
-                                        &cat,
+                                        cat,
                                         ttva,
                                         tty,
                                         taddr,
@@ -3278,7 +3522,7 @@ pub(crate) fn recover_go_objects_with_catalog(
                         });
                         record_decoded_root(
                             core,
-                            &cat,
+                            cat,
                             ty.addr,
                             ty,
                             pv,
@@ -3313,7 +3557,7 @@ pub(crate) fn recover_go_objects_with_catalog(
                 });
                 record_decoded_root(
                     core,
-                    &cat,
+                    cat,
                     ty.addr,
                     ty,
                     g_va,
@@ -3340,12 +3584,12 @@ pub(crate) fn recover_go_objects_with_catalog(
             }
             if let Some(hit) = mspan_disc
                 .live_index
-                .lookup(core, &cat, reg_val, types_base, types_hi)
+                .lookup(core, cat, reg_val, types_base, types_hi)
             {
                 let inferred_tva = hit.type_va.or_else(|| {
                     infer_small_slot_type(
                         core,
-                        &cat,
+                        cat,
                         hit.payload_addr,
                         hit.payload_cap,
                         &static_info.known_alloc_types,
@@ -3392,7 +3636,7 @@ pub(crate) fn recover_go_objects_with_catalog(
                             }
                             record_decoded_root(
                                 core,
-                                &cat,
+                                cat,
                                 ttva,
                                 tty,
                                 taddr,
@@ -3422,12 +3666,12 @@ pub(crate) fn recover_go_objects_with_catalog(
                 }
                 if let Some(hit) = mspan_disc
                     .live_index
-                    .lookup(core, &cat, ptr_val, types_base, types_hi)
+                    .lookup(core, cat, ptr_val, types_base, types_hi)
                 {
                     let resolved_tva = hit.type_va.or_else(|| {
                         infer_small_slot_type(
                             core,
-                            &cat,
+                            cat,
                             hit.payload_addr,
                             hit.payload_cap,
                             &static_info.known_alloc_types,
@@ -3472,7 +3716,7 @@ pub(crate) fn recover_go_objects_with_catalog(
                             }
                             record_decoded_root(
                                 core,
-                                &cat,
+                                cat,
                                 target_tva,
                                 target_ty,
                                 target_addr,
@@ -3510,12 +3754,12 @@ pub(crate) fn recover_go_objects_with_catalog(
                         }
                         if let Some(hit) = mspan_disc
                             .live_index
-                            .lookup(core, &cat, word, types_base, types_hi)
+                            .lookup(core, cat, word, types_base, types_hi)
                         {
                             let inferred = hit.type_va.or_else(|| {
                                 infer_small_slot_type(
                                     core,
-                                    &cat,
+                                    cat,
                                     hit.payload_addr,
                                     hit.payload_cap,
                                     &static_info.known_alloc_types,
@@ -3565,7 +3809,7 @@ pub(crate) fn recover_go_objects_with_catalog(
                                         }
                                         record_decoded_root(
                                             core,
-                                            &cat,
+                                            cat,
                                             ttva,
                                             tty,
                                             taddr,
@@ -3613,7 +3857,7 @@ pub(crate) fn recover_go_objects_with_catalog(
         };
         record_decoded_root(
             core,
-            &cat,
+            cat,
             target_ty_va,
             target_ty,
             target_addr,
@@ -3652,7 +3896,7 @@ pub(crate) fn recover_go_objects_with_catalog(
                         && go_size_class(ty.size) == elemsize
                         && validate_small_slot_candidate(
                             core,
-                            &cat,
+                            cat,
                             ty,
                             &bytes,
                             types_base,
@@ -3674,7 +3918,7 @@ pub(crate) fn recover_go_objects_with_catalog(
                     {
                         record_decoded_root(
                             core,
-                            &cat,
+                            cat,
                             tva,
                             ty,
                             slot_addr,
@@ -3692,16 +3936,16 @@ pub(crate) fn recover_go_objects_with_catalog(
     }
 
     // 3c. Recover noscan heap slots containing AES key schedules (`crypto/aes.aesCipher*`).
-    for &(span_va, slot_addr, elemsize) in mspan_disc.noscan_aes_slots.iter().take(4000) {
+    for &(span_va, slot_addr, elemsize) in mspan_disc.noscan_aes_slots.iter().take(32_000) {
         if collector.is_full() {
             break;
         }
-        let Some(buf) = core.read_virt(slot_addr, elemsize as usize) else {
+        let Some(buf) = core.read_virt(slot_addr, (elemsize as usize).min(2048)) else {
             continue;
         };
         let hits = scan_aes_key_schedules(&buf);
         for hit in hits {
-            if hit.offset > 64 {
+            if hit.offset > 512 {
                 continue;
             }
             let key_hex = format!("0x{}", hex::encode(&hit.key));
@@ -3844,7 +4088,7 @@ pub(crate) fn recover_go_objects_with_catalog(
                         push_chan_object(
                             &mut collector,
                             core,
-                            &cat,
+                            cat,
                             w0,
                             holder.clone(),
                             None,
@@ -3897,7 +4141,7 @@ pub(crate) fn recover_go_objects_with_catalog(
                 {
                     record_decoded_root(
                         core,
-                        &cat,
+                        cat,
                         concrete_va,
                         ty,
                         word_va + 8,
@@ -3924,7 +4168,7 @@ pub(crate) fn recover_go_objects_with_catalog(
             };
             record_decoded_root(
                 core,
-                &cat,
+                cat,
                 target_ty_va,
                 target_ty,
                 target_addr,
@@ -3982,7 +4226,7 @@ pub(crate) fn recover_go_objects_with_catalog(
 
     let http_cri = http::recover_all_with_live_heap(
         core,
-        &cat,
+        cat,
         &collector.objects,
         goroutine_stacks,
         goroutines,
@@ -3991,7 +4235,8 @@ pub(crate) fn recover_go_objects_with_catalog(
     );
     let mut api_string_roots: Vec<_> = api_string_roots.into_iter().collect();
     api_string_roots.sort_unstable();
-    let api = api::recover_all(core, &cat, &collector.objects, &api_string_roots);
+    let api = api::recover_all(core, cat, &collector.objects, &api_string_roots);
+    let lib_items = libs::recover_all(core, cat, &collector.objects, &mspan_disc.seeds);
     GoObjectRecovery {
         truncated_values: visited_guard.truncated,
         http_requests: http_cri.requests,
@@ -4000,6 +4245,7 @@ pub(crate) fn recover_go_objects_with_catalog(
         api_tokens: api.tokens,
         cri_objects: http_cri.cri_objects,
         tls_sessions: http_cri.tls_sessions,
+        lib_items,
         types: types_summary,
         objects: collector.objects,
         roots,
