@@ -1,11 +1,12 @@
 //! Cross-layer semantic linking, plaintext HTTP/wire session recovery, and dead-pod peer reconstruction.
 
 use anyhow::Result;
+use rayon::prelude::*;
 use rrudrok_core::control_socket::{ControlConnection, ControlTrace};
 use rrudrok_core::elf_core::{ElfCore, PodTarget};
 use rrudrok_core::tls_crypto::{
-    carve_tls_ciphertext_records, decode_base64_flex, decrypt_tls_records_any_seq,
-    decrypt_tls_stream, invert_aes_dec_schedule_to_master_key,
+    carve_tls_ciphertext_records, chacha20_poly1305_open, decode_base64_flex,
+    decrypt_tls_records_any_seq, decrypt_tls_stream, invert_aes_dec_schedule_to_master_key,
     invert_aes_round_words_to_master_key, tls_version_label, try_decrypt_aead_blob_with_key,
     try_decrypt_aes_gcm_with_carved_key, try_decrypt_chacha_with_candidate,
     try_decrypt_openssl_salted_blob, try_decrypt_ransomware_blob, AesGcmPreparedKey,
@@ -4623,8 +4624,66 @@ pub(crate) fn populate_symmetric_aead_decryption_with_targets(
                 byte_offset, byte_length, sha256
              ) VALUES (?1, 'storage', ?2, 'virtual', ?3, 0, 'blobs/captured.bin', ?4, ?5, ?6)",
         )?;
-        let mut core_cache: HashMap<usize, Option<ElfCore>> = HashMap::new();
+        type CachedCoreChunks = (ElfCore, Vec<(u64, Vec<u8>)>);
+        let mut core_cache: HashMap<usize, Option<CachedCoreChunks>> = HashMap::new();
         let mut prepared_gcm_by_key: HashMap<Vec<u8>, Option<AesGcmPreparedKey>> = HashMap::new();
+        #[derive(Clone)]
+        struct CoreCipherOwnedHit {
+            ct_sha: String,
+            raw_ct: Vec<u8>,
+            hits: Vec<VerifiedSymmetricPlaintext>,
+            key_bytes: Vec<u8>,
+            key_label: String,
+            key_pod_uid: Option<String>,
+            src_target_id: String,
+            src_vaddr: u64,
+        }
+        let mut pass2_memo: HashMap<
+            (Option<i64>, Option<String>, usize),
+            Option<CoreCipherOwnedHit>,
+        > = HashMap::new();
+
+        let extract_nonzero_writable_chunks = |core: &ElfCore| -> Vec<(u64, Vec<u8>)> {
+            let mut chunks = Vec::new();
+            for seg in &core.segments {
+                if (seg.p_flags & 2) == 0 || seg.p_filesz < 16 || seg.p_filesz > 128 * 1024 * 1024 {
+                    continue;
+                }
+                let seg_cow: std::borrow::Cow<'_, [u8]> =
+                    if let Some(s) = core.slice_virt(seg.p_vaddr, seg.p_filesz as usize) {
+                        std::borrow::Cow::Borrowed(s)
+                    } else if let Some(v) = core.read_virt(seg.p_vaddr, seg.p_filesz as usize) {
+                        std::borrow::Cow::Owned(v)
+                    } else {
+                        continue;
+                    };
+                let seg_bytes = seg_cow.as_ref();
+                let mut pg = 0usize;
+                let mut run_start: Option<usize> = None;
+                while pg < seg_bytes.len() {
+                    let page_end = (pg + 4096).min(seg_bytes.len());
+                    let has_nz = seg_bytes[pg..page_end].iter().any(|&b| b != 0);
+                    if has_nz {
+                        if run_start.is_none() {
+                            run_start = Some(pg);
+                        }
+                    } else if let Some(st) = run_start.take() {
+                        chunks.push((
+                            seg.p_vaddr.saturating_add(st as u64),
+                            seg_bytes[st..pg].to_vec(),
+                        ));
+                    }
+                    pg = page_end;
+                }
+                if let Some(st) = run_start.take() {
+                    chunks.push((
+                        seg.p_vaddr.saturating_add(st as u64),
+                        seg_bytes[st..].to_vec(),
+                    ));
+                }
+            }
+            chunks
+        };
 
         for (drift_id, puid, hpid, path, fid, drift_size_bytes, prev_backing, prev_basis_json) in
             drift_rows
@@ -4695,30 +4754,19 @@ pub(crate) fn populate_symmetric_aead_decryption_with_targets(
                 if pod_targets.is_empty() {
                     continue;
                 }
-                let scoped_keys: Vec<&AeadKeyCandidate> = {
-                    let s: Vec<&AeadKeyCandidate> = ordered
-                        .iter()
-                        .copied()
-                        .filter(|kc| {
-                            (hpid.is_some() && kc.host_pid == hpid)
-                                || (puid.is_some() && kc.pod_uid == puid)
-                        })
-                        .collect();
-                    if s.is_empty() {
-                        ordered.clone()
-                    } else {
-                        s
-                    }
-                };
+                // Strict same-process / same-Pod key scoping (never scan foreign Pods' keys across PodDump cores)
+                let scoped_keys: Vec<&AeadKeyCandidate> = ordered
+                    .iter()
+                    .copied()
+                    .filter(|kc| {
+                        (hpid.is_some() && kc.host_pid == hpid)
+                            || (puid.is_some() && kc.pod_uid == puid)
+                    })
+                    .take(16)
+                    .collect();
                 if scoped_keys.is_empty() {
                     continue;
                 }
-                for kc in &scoped_keys {
-                    prepared_gcm_by_key
-                        .entry(kc.key.clone())
-                        .or_insert_with(|| AesGcmPreparedKey::new(&kc.key));
-                }
-
                 let mut target_indices: Vec<(u8, usize)> = Vec::new();
                 for (idx, t) in pod_targets.iter().enumerate() {
                     if hpid.is_some() && t.host_pid == hpid.unwrap() {
@@ -4731,91 +4779,107 @@ pub(crate) fn populate_symmetric_aead_decryption_with_targets(
                 if target_indices.is_empty() {
                     continue;
                 }
+                for kc in &scoped_keys {
+                    prepared_gcm_by_key
+                        .entry(kc.key.clone())
+                        .or_insert_with(|| AesGcmPreparedKey::new(&kc.key));
+                }
 
-                let is_aes_only_label = |lbl: &str| {
-                    let l = lbl.to_ascii_lowercase();
-                    (l.contains("aes") || l.contains("gcm")) && !l.contains("chacha")
+                let is_chacha_key = |kc: &AeadKeyCandidate| {
+                    kc.key.len() == 32 && kc.label.to_ascii_lowercase().contains("chacha")
                 };
-                let full_slice_decrypt = |slice: &[u8],
-                                          allow_hdr: bool|
-                 -> Option<(
-                    Vec<VerifiedSymmetricPlaintext>,
-                    &AeadKeyCandidate,
-                )> {
-                    if slice.len() != exp_sz || slice[exp_sz - 8..].iter().all(|&b| b == 0) {
-                        return None;
-                    }
-                    if slice.iter().filter(|&&b| b != 0).count() < (exp_sz / 2).max(12) {
-                        return None;
-                    }
-                    let u32_be =
-                        u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
-                    let u32_le =
-                        u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
-                    let len_prefix_match = u32_be + 4 == exp_sz || u32_le + 4 == exp_sz;
-                    for &kc in &scoped_keys {
-                        let gcm_hit = prepared_gcm_by_key
-                            .get(&kc.key)
-                            .and_then(|o| o.as_ref())
-                            .is_some_and(|g| g.verify_tag_nonce12(slice));
-                        if gcm_hit || allow_hdr || len_prefix_match {
-                            let hits = try_aead_decrypt_blob_any_cipher(&kc.key, slice);
-                            if !hits.is_empty()
-                                && (allow_hdr || hits.iter().all(|h| !h.layout.starts_with("hdr")))
-                            {
-                                return Some((hits, kc));
-                            }
-                        } else if kc.key.len() == 32 && !is_aes_only_label(&kc.label) {
-                            let hits = try_aead_decrypt_blob_any_cipher(&kc.key, slice);
-                            if !hits.is_empty() && hits.iter().all(|h| !h.layout.starts_with("hdr"))
-                            {
-                                return Some((hits, kc));
+                let fast_slice_decrypt =
+                    |slice: &[u8],
+                     allow_hdr: bool|
+                     -> Option<(Vec<VerifiedSymmetricPlaintext>, usize)> {
+                        if slice.len() != exp_sz {
+                            return None;
+                        }
+                        let tail0 =
+                            u64::from_le_bytes(slice[exp_sz - 16..exp_sz - 8].try_into().ok()?);
+                        let tail1 = u64::from_le_bytes(slice[exp_sz - 8..].try_into().ok()?);
+                        if tail0 == 0 && tail1 == 0 {
+                            return None;
+                        }
+                        let head0 = u64::from_le_bytes(slice[..8].try_into().ok()?);
+                        let head1 = u64::from_le_bytes(slice[8..16].try_into().ok()?);
+                        if head0 == 0 && head1 == 0 {
+                            return None;
+                        }
+                        let u32_be =
+                            u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+                        let u32_le =
+                            u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+                        let len_prefix_match = u32_be + 4 == exp_sz || u32_le + 4 == exp_sz;
+                        for (ki, &kc) in scoped_keys.iter().enumerate() {
+                            let gcm_hit = prepared_gcm_by_key
+                                .get(&kc.key)
+                                .and_then(|o| o.as_ref())
+                                .is_some_and(|g| g.verify_tag_nonce12(slice));
+                            if gcm_hit || (allow_hdr && len_prefix_match) {
+                                let hits = try_aead_decrypt_blob_any_cipher(&kc.key, slice);
+                                if !hits.is_empty()
+                                    && (allow_hdr
+                                        || hits.iter().all(|h| !h.layout.starts_with("hdr")))
+                                {
+                                    return Some((hits, ki));
+                                }
+                            } else if len_prefix_match {
+                                let hits = try_aead_decrypt_blob_any_cipher(&kc.key, slice);
+                                if !hits.is_empty()
+                                    && hits.iter().all(|h| !h.layout.starts_with("hdr"))
+                                {
+                                    return Some((hits, ki));
+                                }
+                            } else if is_chacha_key(kc) {
+                                let k32: &[u8; 32] = kc.key.as_slice().try_into().unwrap();
+                                let n12: [u8; 12] = slice[..12].try_into().unwrap();
+                                if let Some(pt) =
+                                    chacha20_poly1305_open(k32, &n12, &[], &slice[12..])
+                                {
+                                    return Some((
+                                        vec![VerifiedSymmetricPlaintext {
+                                            cipher: "ChaCha20-Poly1305".to_string(),
+                                            layout: "nonce12_ct_tag16".to_string(),
+                                            nonce: n12,
+                                            plaintext: pt,
+                                            tag_verified: true,
+                                        }],
+                                        ki,
+                                    ));
+                                }
                             }
                         }
-                    }
-                    None
-                };
+                        None
+                    };
 
-                type CoreCipherHit<'k> = (
-                    Vec<u8>,
-                    Vec<VerifiedSymmetricPlaintext>,
-                    &'k AeadKeyCandidate,
-                    String,
-                    u64,
-                );
-                let mut verified_by_sha: HashMap<String, CoreCipherHit<'_>> = HashMap::new();
+                let mut verified_by_sha: HashMap<String, CoreCipherOwnedHit> = HashMap::new();
 
-                // Pass 1: exact slice/string header `(ptr, len == exp_sz)` references in writable segments
+                // Ensure core + compacted non-zero writable chunks are loaded once per target
                 for &(_, idx) in &target_indices {
-                    let t = &pod_targets[idx];
-                    let core_opt = core_cache.entry(idx).or_insert_with(|| {
+                    core_cache.entry(idx).or_insert_with(|| {
+                        let t = &pod_targets[idx];
                         if t.core_path.is_file() {
-                            ElfCore::open_with_mappings(&t.core_path, &t.manifest_mappings).ok()
+                            ElfCore::open_with_mappings(&t.core_path, &t.manifest_mappings)
+                                .ok()
+                                .map(|core| {
+                                    let chunks = extract_nonzero_writable_chunks(&core);
+                                    (core, chunks)
+                                })
                         } else {
                             None
                         }
                     });
-                    let Some(core) = core_opt.as_ref() else {
+                }
+
+                // Pass 1: exact slice/string header `(ptr, len == exp_sz)` references over non-zero writable pages
+                for &(_, idx) in &target_indices {
+                    let t = &pod_targets[idx];
+                    let Some((core, chunks)) = core_cache.get(&idx).and_then(|o| o.as_ref()) else {
                         continue;
                     };
                     let mut ptr_checks = 0usize;
-                    for seg in &core.segments {
-                        if (seg.p_flags & 2) == 0
-                            || seg.p_filesz < 16
-                            || seg.p_filesz > 128 * 1024 * 1024
-                        {
-                            continue;
-                        }
-                        let seg_cow: std::borrow::Cow<'_, [u8]> = if let Some(s) =
-                            core.slice_virt(seg.p_vaddr, seg.p_filesz as usize)
-                        {
-                            std::borrow::Cow::Borrowed(s)
-                        } else if let Some(v) = core.read_virt(seg.p_vaddr, seg.p_filesz as usize) {
-                            std::borrow::Cow::Owned(v)
-                        } else {
-                            continue;
-                        };
-                        let seg_bytes = seg_cow.as_ref();
+                    for (_base_vaddr, seg_bytes) in chunks {
                         let mut off = 0usize;
                         while off + 16 <= seg_bytes.len() && ptr_checks < 4096 {
                             let ptr =
@@ -4826,10 +4890,20 @@ pub(crate) fn populate_symmetric_aead_decryption_with_targets(
                             if slen == exp_sz as u64 && ptr >= 0x10000 {
                                 ptr_checks += 1;
                                 if let Some(cand) = core.read_virt(ptr, exp_sz) {
-                                    if let Some((hits, kc)) = full_slice_decrypt(&cand, true) {
+                                    if let Some((hits, ki)) = fast_slice_decrypt(&cand, true) {
+                                        let kc = scoped_keys[ki];
                                         let sha = hex::encode(Sha256::digest(&cand));
-                                        verified_by_sha.entry(sha).or_insert_with(|| {
-                                            (cand, hits, kc, t.target_id.clone(), ptr)
+                                        verified_by_sha.entry(sha.clone()).or_insert_with(|| {
+                                            CoreCipherOwnedHit {
+                                                ct_sha: sha,
+                                                raw_ct: cand,
+                                                hits,
+                                                key_bytes: kc.key.clone(),
+                                                key_label: kc.label.clone(),
+                                                key_pod_uid: kc.pod_uid.clone(),
+                                                src_target_id: t.target_id.clone(),
+                                                src_vaddr: ptr,
+                                            }
                                         });
                                         if verified_by_sha.len() > 1 {
                                             break;
@@ -4848,64 +4922,188 @@ pub(crate) fn populate_symmetric_aead_decryption_with_targets(
                     }
                 }
 
-                // Pass 2: direct 8-byte aligned heap/writable segment scan when no slice header survived
-                if verified_by_sha.is_empty() {
-                    let has_tier0 = target_indices.iter().any(|&(tier, _)| tier == 0);
-                    for &(tier, idx) in &target_indices {
-                        if has_tier0 && tier > 0 && !verified_by_sha.is_empty() {
-                            break;
-                        }
-                        let t = &pod_targets[idx];
-                        let Some(core) = core_cache.get(&idx).and_then(|o| o.as_ref()) else {
-                            continue;
-                        };
-                        for seg in &core.segments {
-                            if (seg.p_flags & 2) == 0
-                                || seg.p_filesz < exp_sz as u64
-                                || seg.p_filesz > 128 * 1024 * 1024
-                            {
-                                continue;
-                            }
-                            let seg_cow: std::borrow::Cow<'_, [u8]> = if let Some(s) =
-                                core.slice_virt(seg.p_vaddr, seg.p_filesz as usize)
-                            {
-                                std::borrow::Cow::Borrowed(s)
-                            } else if let Some(v) =
-                                core.read_virt(seg.p_vaddr, seg.p_filesz as usize)
-                            {
-                                std::borrow::Cow::Owned(v)
-                            } else {
-                                continue;
-                            };
-                            let seg_bytes = seg_cow.as_ref();
-                            let mut off = 0usize;
-                            while off + exp_sz <= seg_bytes.len() {
-                                let window = &seg_bytes[off..off + exp_sz];
-                                if let Some((hits, kc)) = full_slice_decrypt(window, false) {
-                                    let vaddr = seg.p_vaddr.saturating_add(off as u64);
-                                    let sha = hex::encode(Sha256::digest(window));
-                                    verified_by_sha.entry(sha).or_insert_with(|| {
-                                        (window.to_vec(), hits, kc, t.target_id.clone(), vaddr)
-                                    });
-                                    if verified_by_sha.len() > 1 {
+                let chosen_hit: Option<CoreCipherOwnedHit> = if verified_by_sha.len() == 1 {
+                    verified_by_sha.into_values().next()
+                } else if verified_by_sha.is_empty() && exp_sz <= 65_536 {
+                    // Pass 2: fast parallel 8-byte aligned heap scan (only for <= 64 KiB, skip benign build/runtime caches)
+                    let skip_residual_cache = prev_backing == "vfs_residual"
+                        && (path.contains("/gocache/")
+                            || path.contains("/go-build")
+                            || path.starts_with("/usr/lib/")
+                            || path.starts_with("/lib/")
+                            || path.contains("/secrets/kubernetes.io/serviceaccount/"));
+                    if skip_residual_cache {
+                        None
+                    } else {
+                        let memo_key = (hpid, puid.clone(), exp_sz);
+                        if let Some(cached) = pass2_memo.get(&memo_key) {
+                            cached.clone()
+                        } else {
+                            let prepared_list: Vec<Option<&AesGcmPreparedKey>> = scoped_keys
+                                .iter()
+                                .map(|kc| prepared_gcm_by_key.get(&kc.key).and_then(|o| o.as_ref()))
+                                .collect();
+                            let chacha_flags: Vec<bool> =
+                                scoped_keys.iter().map(|kc| is_chacha_key(kc)).collect();
+                            let stride = if exp_sz <= 4096 { 8usize } else { 64usize };
+                            let has_tier0 = target_indices.iter().any(|&(tier, _)| tier == 0);
+                            let mut scan_map: HashMap<String, CoreCipherOwnedHit> = HashMap::new();
+                            for &(tier, idx) in &target_indices {
+                                if has_tier0 && tier > 0 && !scan_map.is_empty() {
+                                    break;
+                                }
+                                let t = &pod_targets[idx];
+                                let Some((_core, chunks)) =
+                                    core_cache.get(&idx).and_then(|o| o.as_ref())
+                                else {
+                                    continue;
+                                };
+                                let chunk_hits: Vec<Vec<CoreCipherOwnedHit>> = chunks
+                                    .par_iter()
+                                    .map(|(base_vaddr, seg_bytes)| {
+                                        let mut local = Vec::new();
+                                        let mut local_shas: HashSet<String> = HashSet::new();
+                                        let mut off = 0usize;
+                                        while off + exp_sz <= seg_bytes.len() {
+                                            let window = &seg_bytes[off..off + exp_sz];
+                                            let tail0 = u64::from_le_bytes(
+                                                window[exp_sz - 16..exp_sz - 8]
+                                                    .try_into()
+                                                    .unwrap(),
+                                            );
+                                            let tail1 = u64::from_le_bytes(
+                                                window[exp_sz - 8..].try_into().unwrap(),
+                                            );
+                                            if tail0 != 0 || tail1 != 0 {
+                                                let head0 = u64::from_le_bytes(
+                                                    window[..8].try_into().unwrap(),
+                                                );
+                                                let head1 = u64::from_le_bytes(
+                                                    window[8..16].try_into().unwrap(),
+                                                );
+                                                if head0 != 0 || head1 != 0 {
+                                                    let u32_be = u32::from_be_bytes([
+                                                        window[0], window[1], window[2], window[3],
+                                                    ])
+                                                        as usize;
+                                                    let u32_le = u32::from_le_bytes([
+                                                        window[0], window[1], window[2], window[3],
+                                                    ])
+                                                        as usize;
+                                                    let len_prefix = u32_be + 4 == exp_sz
+                                                        || u32_le + 4 == exp_sz;
+                                                    let mut matched = None;
+                                                    for (ki, &kc) in scoped_keys.iter().enumerate() {
+                                                        let gcm_hit = prepared_list[ki]
+                                                            .is_some_and(|g| {
+                                                                g.verify_tag_nonce12(window)
+                                                            });
+                                                        if gcm_hit || len_prefix {
+                                                            let hits =
+                                                                try_aead_decrypt_blob_any_cipher(
+                                                                    &kc.key, window,
+                                                                );
+                                                            if !hits.is_empty()
+                                                                && hits.iter().all(|h| {
+                                                                    !h.layout.starts_with("hdr")
+                                                                })
+                                                            {
+                                                                matched = Some((hits, ki));
+                                                                break;
+                                                            }
+                                                        } else if chacha_flags[ki] {
+                                                            let k32: &[u8; 32] =
+                                                                kc.key.as_slice().try_into().unwrap();
+                                                            let n12: [u8; 12] =
+                                                                window[..12].try_into().unwrap();
+                                                            if let Some(pt) =
+                                                                chacha20_poly1305_open(
+                                                                    k32,
+                                                                    &n12,
+                                                                    &[],
+                                                                    &window[12..],
+                                                                )
+                                                            {
+                                                                matched = Some((
+                                                                    vec![VerifiedSymmetricPlaintext {
+                                                                        cipher: "ChaCha20-Poly1305"
+                                                                            .to_string(),
+                                                                        layout: "nonce12_ct_tag16"
+                                                                            .to_string(),
+                                                                        nonce: n12,
+                                                                        plaintext: pt,
+                                                                        tag_verified: true,
+                                                                    }],
+                                                                    ki,
+                                                                ));
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                    if let Some((hits, ki)) = matched {
+                                                        let sha =
+                                                            hex::encode(Sha256::digest(window));
+                                                        if local_shas.insert(sha.clone()) {
+                                                            let kc = scoped_keys[ki];
+                                                            local.push(CoreCipherOwnedHit {
+                                                                ct_sha: sha,
+                                                                raw_ct: window.to_vec(),
+                                                                hits,
+                                                                key_bytes: kc.key.clone(),
+                                                                key_label: kc.label.clone(),
+                                                                key_pod_uid: kc.pod_uid.clone(),
+                                                                src_target_id: t.target_id.clone(),
+                                                                src_vaddr: base_vaddr
+                                                                    .saturating_add(off as u64),
+                                                            });
+                                                            if local_shas.len() > 1 {
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            off += stride;
+                                        }
+                                        local
+                                    })
+                                    .collect();
+                                for vec in chunk_hits {
+                                    for hit in vec {
+                                        scan_map.entry(hit.ct_sha.clone()).or_insert(hit);
+                                    }
+                                    if scan_map.len() > 1 {
                                         break;
                                     }
                                 }
-                                off += 8;
+                                if scan_map.len() > 1 {
+                                    break;
+                                }
                             }
-                            if verified_by_sha.len() > 1 {
-                                break;
-                            }
-                        }
-                        if verified_by_sha.len() > 1 {
-                            break;
+                            let res = if scan_map.len() == 1 {
+                                scan_map.into_values().next()
+                            } else {
+                                None
+                            };
+                            pass2_memo.insert(memo_key, res.clone());
+                            res
                         }
                     }
-                }
+                } else {
+                    None
+                };
 
-                if verified_by_sha.len() == 1 {
-                    let (ct_sha, (raw_ct, hits, kc, src_target_id, src_vaddr)) =
-                        verified_by_sha.into_iter().next().unwrap();
+                if let Some(CoreCipherOwnedHit {
+                    ct_sha,
+                    raw_ct,
+                    hits,
+                    key_bytes,
+                    key_label,
+                    key_pod_uid,
+                    src_target_id,
+                    src_vaddr,
+                }) = chosen_hit
+                {
                     let mut joined_plain = Vec::new();
                     for h in &hits {
                         joined_plain.extend_from_slice(&h.plaintext);
@@ -4975,10 +5173,10 @@ pub(crate) fn populate_symmetric_aead_decryption_with_targets(
                         "layout": hits[0].layout,
                         "nonce_hex": hex::encode(hits[0].nonce),
                         "record_count": hits.len(),
-                        "key_label": kc.label,
-                        "key_sha256_prefix": &hex::encode(Sha256::digest(&kc.key))[..12],
-                        "key_owner_pod_uid": kc.pod_uid,
-                        "cross_pod_key": kc.pod_uid.is_some() && puid.is_some() && kc.pod_uid != puid,
+                        "key_label": key_label,
+                        "key_sha256_prefix": &hex::encode(Sha256::digest(&key_bytes))[..12],
+                        "key_owner_pod_uid": key_pod_uid,
+                        "cross_pod_key": key_pod_uid.is_some() && puid.is_some() && key_pod_uid != puid,
                         "ciphertext_source": "pod_core_verified_buffer",
                         "core_target_id": src_target_id,
                         "core_vaddr": format!("{src_vaddr:#x}"),
