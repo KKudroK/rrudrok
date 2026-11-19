@@ -2425,11 +2425,13 @@ pub fn write_analysis_outputs_with_progress(
         &mut inserted_records,
     )?;
     record_count += crate::credentials::populate_credentials(&tx, p)?;
-    crate::cross_layer::populate_symmetric_aead_decryption(
+    crate::cross_layer::populate_symmetric_aead_decryption_with_targets(
         &tx,
         &node_name,
         p.kernel_report,
+        p.pod_targets,
         p.runtime_results,
+        Some(&mut blob_pack),
     )?;
     let control_summary = crate::control_socket::persist_control_trace(
         &tx,

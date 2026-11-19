@@ -125,6 +125,7 @@ pub struct ReconstructedFunction {
     pub edges: Vec<CfgEdge>,
     pub calls: Vec<CallSite>,
     pub pseudocode: Option<PseudocodeOutput>,
+    pub rust_view: Option<crate::rust_view::RustView>,
     pub literals: Vec<LiteralRef>,
     pub gaps: Vec<serde_json::Value>,
     pub complete: bool,
@@ -297,6 +298,33 @@ pub fn enrich_rust_signatures(
     }
 }
 
+// A Rust process may contain libc/loader frames. Do not switch those modules'
+// output merely because the main executable was identified as Rust.
+fn rust_output_for_function(
+    rust_target: bool,
+    main_image: &str,
+    image: &str,
+    name: &str,
+    ctx: &ElfAnalysisContext,
+    start: u64,
+) -> bool {
+    if !rust_target || ctx.symbols_by_addr.get(&start).is_some_and(|s| s.is_plt) {
+        return false;
+    }
+    if !main_image.is_empty() && clean_image_path(image) == main_image {
+        return true;
+    }
+    // Frame lookup returns a display name; use the original symbol for language detection.
+    let name = ctx
+        .symbols_by_addr
+        .get(&start)
+        .map(|symbol| symbol.raw_name.as_str())
+        .unwrap_or(name);
+    let rust_symbol = name.starts_with("_R")
+        || (name.starts_with("_ZN") && name.contains("17h") && name.ends_with('E'));
+    rust_symbol && rustc_demangle::try_demangle(name).is_ok()
+}
+
 pub fn reconstruct_code(
     core: &ElfCore,
     ctx: &ElfAnalysisContext,
@@ -356,6 +384,7 @@ pub fn reconstruct_code_with_full_context(
 ) -> CodeReport {
     let main_path = core.main_image_path().unwrap_or("");
     let main_base = main_path.strip_suffix(" (deleted)").unwrap_or(main_path);
+    let rust_abi = dialect == RuntimeDialect::Rust;
 
     let mut worklist: Vec<(u64, u64, String, String, String, String)> = Vec::new();
     let mut seen_starts: HashSet<u64> = HashSet::new();
@@ -477,6 +506,27 @@ pub fn reconstruct_code_with_full_context(
     }
 
     if let Some(selected) = selected_starts {
+        if rust_abi {
+            // Rust's explicit scope can include otherwise undiscovered shared-library ranges.
+            let mut present: HashSet<_> = worklist.iter().map(|f| f.0).collect();
+            for (start, end, name, path) in &ctx.functions {
+                if selected.contains(start) && end > start && present.insert(*start) {
+                    worklist.push((
+                        *start,
+                        *end,
+                        name.clone(),
+                        path.clone(),
+                        "selected_range".into(),
+                        if name.starts_with("sub_") {
+                            "eh_frame"
+                        } else {
+                            "dynsym"
+                        }
+                        .into(),
+                    ));
+                }
+            }
+        }
         worklist.retain(|f| selected.contains(&f.0));
     }
     worklist.truncate(MAX_DECODED_FUNCTIONS);
@@ -491,11 +541,13 @@ pub fn reconstruct_code_with_full_context(
                 *end,
                 raw_name,
                 img_path,
+                main_base,
                 boundary,
                 name_source,
                 dialect,
                 go_ctx,
                 native_ctx,
+                rust_output_for_function(rust_abi, main_base, img_path, raw_name, ctx, *start),
             )
         })
         .collect();
@@ -508,11 +560,6 @@ pub fn reconstruct_code_with_full_context(
     }
 
     let mut issues = Vec::new();
-    if worklist.len() >= MAX_DECODED_FUNCTIONS {
-        issues.push(format!(
-            "function decode budget reached ({MAX_DECODED_FUNCTIONS})"
-        ));
-    }
     if functions.is_empty() {
         issues.push("no functions reconstructed from executable images".to_string());
     }
@@ -975,11 +1022,13 @@ fn reconstruct_one(
     end: u64,
     raw_name: &str,
     img_path: &str,
+    main_base: &str,
     boundary: &str,
     name_source: &str,
     dialect: RuntimeDialect,
     go_ctx: Option<&GoCodeContext>,
     native_ctx: Option<&NativeCodeContext>,
+    rust_source: bool,
 ) -> ReconstructedFunction {
     let span = ((end - start) as usize).min(MAX_FUNCTION_SPAN);
     let bytes_opt = core.read_virt(start, span);
@@ -1121,8 +1170,42 @@ fn reconstruct_one(
     };
 
     let (blocks, edges, cfg_closed) = build_cfg(&raw_insns, start, end);
+    let external_native = dialect == RuntimeDialect::Rust
+        && !rust_source
+        && !main_base.is_empty()
+        && !img_path.is_empty()
+        && clean_image_path(img_path) != main_base;
+    let fn_dialect = if external_native {
+        RuntimeDialect::NativeC
+    } else {
+        dialect
+    };
     let (pseudocode, calls, literals) = if raw_insns.is_empty() {
         (None, Vec::new(), Vec::new())
+    } else if rust_source {
+        if raw_insns.len() > MAX_PSEUDOCODE_INSTRUCTIONS {
+            (
+                None,
+                extract_basic_calls(&raw_insns, ctx, start),
+                Vec::new(),
+            )
+        } else {
+            // Retain call/literal evidence without producing a C-style source body.
+            lift_and_render(
+                core,
+                ctx,
+                start,
+                end,
+                &display_name,
+                &raw_insns,
+                &blocks,
+                fn_dialect,
+                go_ctx,
+                native_ctx,
+                source_file.as_deref().zip(source_line),
+                false,
+            )
+        }
     } else if raw_insns.len() > MAX_PSEUDOCODE_INSTRUCTIONS {
         let lines: Vec<String> = std::iter::once(
             "// machine listing only: function is larger than the pseudocode budget".to_string(),
@@ -1152,10 +1235,11 @@ fn reconstruct_one(
             &display_name,
             &raw_insns,
             &blocks,
-            dialect,
+            fn_dialect,
             go_ctx,
             native_ctx,
             source_file.as_deref().zip(source_line),
+            true,
         )
     };
 
@@ -1166,6 +1250,14 @@ fn reconstruct_one(
         Vec::new()
     };
 
+    let rust_view = rust_source.then(|| {
+        crate::rust_view::render(
+            start,
+            end,
+            &raw_insns,
+            complete && raw_insns.last().is_some_and(|i| i.next_ip() == end),
+        )
+    });
     ReconstructedFunction {
         start,
         end,
@@ -1176,7 +1268,7 @@ fn reconstruct_one(
         module_path: (!img_path.is_empty()).then(|| img_path.to_string()),
         source_file,
         source_line,
-        dialect: Some(dialect.as_str().to_string()),
+        dialect: Some(fn_dialect.as_str().to_string()),
         boundary: boundary.to_string(),
         reasons: Vec::new(),
         instructions: decoded,
@@ -1185,6 +1277,7 @@ fn reconstruct_one(
         edges,
         calls,
         pseudocode,
+        rust_view,
         literals,
         gaps,
         complete,
@@ -1694,6 +1787,7 @@ struct LiftState<'a> {
     dialect: RuntimeDialect,
     go_ctx: Option<&'a GoCodeContext>,
     native_ctx: Option<&'a NativeCodeContext>,
+    emit_text: bool,
     env: BTreeMap<CanonReg, Expr>,
     reg_go_types: BTreeMap<CanonReg, String>,
     reg_cpp_types: BTreeMap<CanonReg, String>,
@@ -1915,11 +2009,13 @@ impl<'a> LiftState<'a> {
             self.reg_vtable_of.remove(&reg);
         }
         if val.literal.is_none() && val.text.len() > MAX_INLINE_EXPR_LEN {
-            let s = self.semi();
             let reg_nm = reg.name();
-            let note = self.live_comment(val.live_note.take().as_deref());
-            self.snapshot_flag_dependencies(reg_nm, Some(&mut val.text), pc, body_lines);
-            body_lines.push((format!("{reg_nm} = {}{s}{note}", val.text), vec![pc]));
+            if self.emit_text {
+                let s = self.semi();
+                let note = self.live_comment(val.live_note.take().as_deref());
+                self.snapshot_flag_dependencies(reg_nm, Some(&mut val.text), pc, body_lines);
+                body_lines.push((format!("{reg_nm} = {}{s}{note}", val.text), vec![pc]));
+            }
             self.env.insert(
                 reg.clone(),
                 Expr {
@@ -2788,7 +2884,7 @@ impl<'a> LiftState<'a> {
             args: arg_texts,
             tail,
         });
-        if !stmt.is_empty() {
+        if self.emit_text && !stmt.is_empty() {
             lines.push((stmt, vec![pc]));
         }
         self.clear_caller_saved();
@@ -2884,6 +2980,7 @@ fn lift_and_render(
     go_ctx: Option<&GoCodeContext>,
     native_ctx: Option<&NativeCodeContext>,
     source_loc: Option<(&str, u32)>,
+    emit_text: bool,
 ) -> (Option<PseudocodeOutput>, Vec<CallSite>, Vec<LiteralRef>) {
     let mut b_starts: Vec<u64> = blocks
         .iter()
@@ -3054,6 +3151,7 @@ fn lift_and_render(
         dialect,
         go_ctx,
         native_ctx,
+        emit_text,
         env: BTreeMap::new(),
         reg_go_types: BTreeMap::new(),
         reg_cpp_types: BTreeMap::new(),
@@ -3645,6 +3743,9 @@ fn lift_and_render(
         });
     }
 
+    if !emit_text {
+        return (None, state.calls, state.literals);
+    }
     let (mut body_lines, referenced_labels) =
         render_structured_blocks(&lifted_blocks, &block_idx_by_start, dialect);
     body_lines.retain(|(stmt, _)| {
@@ -3655,7 +3756,6 @@ fn lift_and_render(
         }
         true
     });
-
     let mut lines = Vec::new();
     let mut line_map = Vec::new();
     let push_line = |lines: &mut Vec<String>,

@@ -3038,18 +3038,19 @@ impl AnalysisReader {
                             let ruid: String = rr.get(0).unwrap_or_default();
                             let rk: String = rr.get(1).unwrap_or_default();
                             let st: String = rr.get(2).unwrap_or_default();
-                            let loc = if filter.detail {
-                                match (
-                                    rr.get::<_, Option<String>>(3),
-                                    rr.get::<_, Option<i64>>(4),
-                                    rr.get::<_, Option<i64>>(5),
-                                ) {
-                                    (Ok(Some(p)), Ok(Some(o)), Ok(Some(l))) => Some((p, o, l)),
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            };
+                            let loc =
+                                if filter.detail || (rk == "rust_like" && filter.query.is_some()) {
+                                    match (
+                                        rr.get::<_, Option<String>>(3),
+                                        rr.get::<_, Option<i64>>(4),
+                                        rr.get::<_, Option<i64>>(5),
+                                    ) {
+                                        (Ok(Some(p)), Ok(Some(o)), Ok(Some(l))) => Some((p, o, l)),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
                             reps_by_uid.entry(ruid).or_default().push((rk, st, loc));
                         }
                     }
@@ -3106,7 +3107,15 @@ impl AnalysisReader {
                     let mut det_map = serde_json::Map::new();
                     for (rk, st, loc) in rep_list {
                         reps.push(format!("{rk}:{st}"));
-                        if filter.detail {
+                        // Selecting a Rust function opens its primary source body.
+                        // Other runtime representations retain their existing loading behavior.
+                        if filter.detail
+                            || (rk == "rust_like"
+                                && filter.query.is_some()
+                                && out.len() >= filter.offset
+                                && out.len().saturating_sub(filter.offset)
+                                    < filter.effective_limit())
+                        {
                             if let Some((p, o, l)) = loc {
                                 if let Some(val) = read_record_at(base_dir, p, Some(*o), Some(*l)) {
                                     det_map.insert(rk.clone(), val);

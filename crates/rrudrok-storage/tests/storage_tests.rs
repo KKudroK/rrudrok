@@ -52,6 +52,55 @@ fn open_initialized_v4_db(path: &std::path::Path) -> Connection {
 }
 
 #[test]
+fn code_query_loads_primary_rust_source_without_changing_native_or_go_details() {
+    let td = TestDir::new("rust_source_query");
+    let conn = open_initialized_v4_db(&td.path.join("analysis.db"));
+    conn.execute_batch("INSERT INTO analysis_runs VALUES ('run','0','1','complete','boot','node','6.8','{}',0,'summary.json');
+        INSERT INTO inputs(input_id,run_id,input_kind,file_path,sha256,size_bytes,capture_status)
+        VALUES ('core','run','core','core','unused',0,'complete');").unwrap();
+    let rust = json!({"text":"pub unsafe fn recovered() -> u64 { 7 }","primary":true,"language":"rust","status":{"complete":true}});
+    let native = json!({"text":"native_entry() { return 7; }"});
+    for (id, kind, payload) in [
+        ("rust_entry", "rust_like", &rust),
+        ("native_entry", "pseudocode", &native),
+        ("go_entry", "pseudocode", &native),
+    ] {
+        let bytes = serde_json::to_vec(payload).unwrap();
+        fs::write(td.path.join(format!("{id}.json")), &bytes).unwrap();
+        conn.execute("INSERT INTO record_refs(record_id,kind,engine,target_id,path,byte_offset,byte_length,sha256)
+            VALUES (?1,?2,'runtime',?1,?3,0,?4,'unused')",params![id,kind,format!("{id}.json"),bytes.len() as i64]).unwrap();
+        conn.execute("INSERT INTO code_units(unit_id,engine,target_id,input_id,module_id,name,kind,record_id)
+            VALUES (?1,'runtime',?1,'core','main',?1,'function',?1)",params![id]).unwrap();
+        conn.execute("INSERT INTO code_representations(representation_id,unit_id,kind,producer,producer_version,status,record_id)
+            VALUES (?1,?1,?2,'test','1','complete',?1)",params![id,kind]).unwrap();
+    }
+    drop(conn);
+    let reader = AnalysisReader::open(&td.path).unwrap();
+    for id in ["rust_entry", "native_entry", "go_entry"] {
+        let rows = reader
+            .code(&QueryFilter {
+                query: Some(id.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        if id == "rust_entry" {
+            assert_eq!(
+                rows[0].detail.as_ref().unwrap()["rust_like"]["text"],
+                rust["text"]
+            );
+        } else {
+            assert!(rows[0].detail.is_none());
+        }
+    }
+    assert!(reader
+        .code(&QueryFilter::default())
+        .unwrap()
+        .iter()
+        .all(|r| r.detail.is_none()));
+}
+
+#[test]
 fn typed_request_view_paginates_separately_from_plaintext_buffers() {
     let td = TestDir::new("typed_requests");
     let conn = open_initialized_v4_db(&td.path.join("analysis.db"));
@@ -2533,4 +2582,383 @@ fn ingests_known_library_streams_residuals_exec_k8s_db_ssh_end_to_end() {
         .any(|c| c.chain_kind == "exec_subprocess_chain"));
     assert!(chains.iter().any(|c| c.chain_kind == "db_session_chain"));
     assert!(chains.iter().any(|c| c.chain_kind == "ssh_tunnel_chain"));
+}
+
+#[allow(clippy::arc_with_non_send_sync)]
+#[test]
+fn pod_core_verified_ciphertext_recovers_locked_file_when_dcache_extents_empty() {
+    use rrudrok_core::capture::DumpCase;
+    use rrudrok_core::control_socket::ControlTrace;
+    use rrudrok_core::elf_core::{PodManifestLoaded, PodTarget};
+    use rrudrok_core::isf::Isf;
+    use rrudrok_core::isolation::IsolationSnapshot;
+    use rrudrok_core::linux::LinuxKernel;
+    use rrudrok_core::paging::PageTable;
+    use rrudrok_core::tls_crypto::seal_aes_gcm;
+    use rrudrok_kernel::carve::CapturePolicySummary;
+    use rrudrok_kernel::dcache::DcacheFileRecord;
+    use rrudrok_kernel::network::NetworkScanResult;
+    use rrudrok_kernel::processes::{KernelFdRecord, ProcessRecord};
+    use rrudrok_kernel::slab::SlabScanResult;
+    use rrudrok_kernel::KernelAnalysisReport;
+    use rrudrok_runtime::{EvidenceRecordItem, RuntimeObjectRecord, TargetAnalysisResult};
+    use rrudrok_storage::{write_analysis_outputs, WriteParams};
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    let td = TestDir::new("pod_core_verified_ciphertext");
+    let kdump_dir = td.path.join("kdump");
+    let out_dir = td.path.join("out");
+    fs::create_dir_all(&kdump_dir).unwrap();
+
+    let phys_ram = vec![0u8; 4096];
+    let mut lime = vec![0u8; 32];
+    lime[0..4].copy_from_slice(&0x4c69_4d45u32.to_le_bytes());
+    lime.extend_from_slice(&phys_ram);
+    fs::write(kdump_dir.join("memory.lime"), &lime).unwrap();
+    let ram_len = phys_ram.len() as u64;
+    fs::write(
+        kdump_dir.join("ranges.jsonl"),
+        format!("{{\"physical_start\":0,\"bytes\":{ram_len},\"status\":\"selected\",\"file_offset\":0}}\n"),
+    )
+    .unwrap();
+    fs::write(
+        kdump_dir.join("manifest.json"),
+        serde_json::to_vec(&json!({
+            "schema": 2,
+            "tool": "kerneldump",
+            "artifact": "memory.lime",
+            "ram_ranges": [[0u64, ram_len]],
+            "source": {
+                "node": "node-t2",
+                "boot_id": "boot-t2",
+                "kernel_release": "6.8.0-test",
+                "page_offset_base": 0xffff_8880_0000_0000u64
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let isf_path = td.path.join("isf.json");
+    fs::write(
+        &isf_path,
+        r#"{"symbols":{},"user_types":{},"base_types":{},"enums":{}}"#,
+    )
+    .unwrap();
+    let case = Arc::new(DumpCase::open(&kdump_dir, false).unwrap());
+    let isf = Arc::new(Isf::load(&isf_path).unwrap());
+    let kernel = Arc::new(LinuxKernel {
+        case: Arc::clone(&case),
+        isf,
+        layer: PageTable::new(case, 0),
+        relocation: 0,
+        root_pgt_physical: 0,
+        banner_physical: 0,
+        direct_base: 0xffff_8880_0000_0000,
+        vmemmap_base: 0xffff_ea00_0000_0000,
+    });
+
+    let key: [u8; 32] = *b"rrudrok-t2-aes256-canary-key-01!";
+    let nonce: [u8; 12] = *b"nonce-012345";
+    let plain = b"RRUDROK_CANARY_V1\nDisposable PVC-backed report for the forensic lab.\n";
+    assert_eq!(plain.len(), 69);
+    let ct_tag = seal_aes_gcm(&key, &nonce, &[], plain).unwrap();
+    let mut sealed = nonce.to_vec();
+    sealed.extend_from_slice(&ct_tag);
+    assert_eq!(sealed.len(), 97);
+    let expected_sha = hex::encode(Sha256::digest(&sealed));
+
+    // Build minimal ELF64 ET_CORE with one RW PT_LOAD segment containing the sealed ciphertext at 8-byte aligned 0x200
+    let mut seg_data = vec![0u8; 2048];
+    seg_data[0x200..0x200 + sealed.len()].copy_from_slice(&sealed);
+    let seg_off = 128u64;
+    let mut core_bytes = vec![0u8; seg_off as usize + seg_data.len()];
+    core_bytes[0..4].copy_from_slice(b"\x7fELF");
+    core_bytes[4] = 2;
+    core_bytes[5] = 1;
+    core_bytes[6] = 1;
+    core_bytes[16..18].copy_from_slice(&4u16.to_le_bytes()); // ET_CORE
+    core_bytes[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    core_bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+    core_bytes[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    core_bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
+    core_bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+    core_bytes[56..58].copy_from_slice(&1u16.to_le_bytes());
+    core_bytes[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    core_bytes[68..72].copy_from_slice(&6u32.to_le_bytes()); // PF_R | PF_W
+    core_bytes[72..80].copy_from_slice(&seg_off.to_le_bytes());
+    core_bytes[80..88].copy_from_slice(&0x100_000u64.to_le_bytes());
+    core_bytes[88..96].copy_from_slice(&0u64.to_le_bytes());
+    core_bytes[96..104].copy_from_slice(&(seg_data.len() as u64).to_le_bytes());
+    core_bytes[104..112].copy_from_slice(&(seg_data.len() as u64).to_le_bytes());
+    core_bytes[112..120].copy_from_slice(&4096u64.to_le_bytes());
+    core_bytes[seg_off as usize..].copy_from_slice(&seg_data);
+
+    let core_path = td.path.join("100_10.core");
+    fs::write(&core_path, &core_bytes).unwrap();
+    let manifest_path = td.path.join("pod_manifest.json");
+    fs::write(&manifest_path, b"{}").unwrap();
+
+    let pod_uid = "35f45153-efea-4f5f-9643-09f20499bd30".to_string();
+    let pod_target = PodTarget {
+        target_id: "100:10".into(),
+        host_pid: 100,
+        starttime_ticks: 10,
+        pod_uid: Some(pod_uid.clone()),
+        pod_name: Some("report-api-6b595c46ff-bs6n8".into()),
+        pod_namespace: Some("forensics-lab".into()),
+        container_id: Some("cid-target".into()),
+        container_name: Some("report-api".into()),
+        cgroup: None,
+        executable: Some("/memfd:fixture-go-child".into()),
+        args: vec!["/memfd:fixture-go-child".into()],
+        capture_status: "complete".into(),
+        core_sha256: Some("0000".into()),
+        begin_ns: None,
+        end_ns: None,
+        core_path,
+        manifest_path: manifest_path.clone(),
+        manifest_mappings: vec![],
+    };
+    let manifest = PodManifestLoaded {
+        manifest_path,
+        manifest_sha256: "0000".into(),
+        schema: Some(2),
+        node: Some("node-t2".into()),
+        boot_id: Some("boot-t2".into()),
+        pod_uid: Some(pod_uid.clone()),
+        pod_name: Some("report-api-6b595c46ff-bs6n8".into()),
+        pod_namespace: Some("forensics-lab".into()),
+        begin_ns: None,
+        end_ns: None,
+        status: Some("complete".into()),
+        targets: vec![pod_target.clone()],
+        warnings: vec![],
+    };
+
+    let mut rt = TargetAnalysisResult {
+        target_id: "100:10".into(),
+        engine: "runtime".into(),
+        runtime: "go".into(),
+        status: "complete".into(),
+        ..Default::default()
+    };
+    let key_hex = hex::encode(key);
+    rt.records.push(EvidenceRecordItem {
+        record_id: "runtime:core:100:10:object:carved_crypto:0".into(),
+        target_id: "100:10".into(),
+        input_id: "core:100:10".into(),
+        kind: "carved_crypto_material".into(),
+        detail_file: None,
+        json_pointer: None,
+        payload: json!({
+            "kind": "carved_crypto_material",
+            "category": "crypto",
+            "type_name": "crypto.key_schedule.AES-256",
+            "key_hex": key_hex,
+        }),
+    });
+    rt.runtime_objects.push(RuntimeObjectRecord {
+        object_id: "runtime:core:100:10:object:carved_crypto:0".into(),
+        target_id: "100:10".into(),
+        input_id: "core:100:10".into(),
+        address: None,
+        type_name: "crypto.key_schedule.AES-256".into(),
+        object_kind: "carved_crypto_material".into(),
+        status: "observed".into(),
+    });
+
+    let locked_path = "/var/lib/rancher/k3s/storage/pvc-1_forensics-lab/report-api-6b595c46ff-bs6n8/rrudrok-canary/report.txt.locked";
+    let kp = ProcessRecord {
+        process_key: "100:10".into(),
+        task_address: "0xffff888000010000".into(),
+        host_pid: 100,
+        host_tgid: 100,
+        ppid: 1,
+        comm: "memfd:fixture-g".into(),
+        starttime_ticks: 10,
+        cgroup_path: Some(format!("/kubepods/pod{pod_uid}/cid-target")),
+        pod_uid: Some(pod_uid),
+        container_id: Some("cid-target".into()),
+        mm_address: 0xffff_8880_0002_0000,
+        mm_pgd_phys: None,
+        exe_path: Some("/memfd:fixture-go-child".into()),
+        exe_inode_addr: None,
+        exe_unlinked: true,
+        spoofed_comm: false,
+        argv: vec!["/memfd:fixture-go-child".into()],
+        environ: vec![],
+        uts_nodename: Some("report-api-6b595c46ff-bs6n8".into()),
+        netns_inum: Some(4000),
+        mntns_inum: Some(4001),
+        parent_comm: Some("fixture-loader".into()),
+        is_shim_exec_child: false,
+        delta_ticks_after_sandbox: None,
+        host_mounts: vec![],
+    };
+    let kfd = KernelFdRecord {
+        process_key: "100:10".into(),
+        host_pid: 100,
+        fd: 5,
+        file_address: "0xffff888000030000".into(),
+        kind: "file".into(),
+        path: locked_path.into(),
+        inode_address: Some("0xffff888000040000".into()),
+        inode_number: Some("592317".into()),
+        sk_address: None,
+        filesystem_magic: None,
+        unlinked: Some(0),
+        superblock_address: None,
+        mapping_address: None,
+    };
+    let kdc = DcacheFileRecord {
+        file_id: "6608".into(),
+        path: locked_path.into(),
+        inode_address: "0xffff888000040000".into(),
+        inode_number: "592317".into(),
+        size_bytes: 97,
+        cached_pages: 0,
+        cached_bytes: 0,
+        unlinked: 0,
+        status: "cache_unavailable".into(),
+        fs_type: "ext4".into(),
+        issues: vec!["payload_not_captured".into()],
+        extents: vec![],
+    };
+    let kernel_report = KernelAnalysisReport {
+        kernel,
+        node_name: "node-t2".into(),
+        boot_id: "boot-t2".into(),
+        kernel_release: "6.8.0-test".into(),
+        capture_policy: "kernel-focused".into(),
+        policy_summary: CapturePolicySummary::default(),
+        root_pgt_physical: 0,
+        kaslr_slide: 0,
+        processes: vec![kp],
+        fds: vec![kfd],
+        threads: vec![],
+        thread_activities: vec![],
+        syscall_buffers: vec![],
+        vmas: vec![],
+        code_anomalies: vec![],
+        dcache_files: vec![kdc],
+        network: NetworkScanResult::default(),
+        control_trace: ControlTrace::default(),
+        slab: SlabScanResult::default(),
+        tty_buffers: vec![],
+        printk_events: vec![],
+        carved_artifacts: vec![],
+        isolation: IsolationSnapshot::default(),
+        scan_warnings: vec![],
+    };
+
+    write_analysis_outputs(&WriteParams {
+        out_dir: &out_dir,
+        run_id: "run-t2-core-cipher",
+        kernel_report: &kernel_report,
+        isf_path: &isf_path,
+        pod_manifests: &[manifest],
+        pod_targets: &[pod_target],
+        pod_core_dirs: &[],
+        runtime_results: &[rt],
+        verify_hashes: false,
+        started_at: "2026-11-19T00:00:00Z",
+        finished_at: "2026-11-19T00:00:05Z",
+    })
+    .unwrap();
+
+    let reader = AnalysisReader::open(&out_dir).unwrap();
+    let drifts = reader.drift(&QueryFilter::default()).unwrap();
+    let locked = drifts
+        .iter()
+        .find(|d| d.path.ends_with("report.txt.locked"))
+        .expect("locked drift entry");
+    assert_eq!(locked.recovered_bytes, Some(97));
+    assert_eq!(locked.sha256.as_deref(), Some(expected_sha.as_str()));
+    assert_eq!(locked.backing_source, "open_fd+pod_core_verified_buffer");
+    assert_eq!(locked.decrypted_status.as_deref(), Some("tag_verified"));
+    assert!(locked
+        .decrypted_preview_utf8
+        .as_deref()
+        .unwrap_or("")
+        .contains("RRUDROK_CANARY_V1"));
+    assert_eq!(
+        locked.basis.as_ref().unwrap()["core_vma_supplement_blobs"][0]["length"],
+        json!(97)
+    );
+}
+
+#[test]
+fn replica_diff_selects_clean_baseline_despite_vfs_residuals_and_carved_uid_suffix() {
+    use rrudrok_storage::diff::{compute_diff, DiffOptions};
+
+    assert_eq!(
+        normalize_pod_uid(Some("35f45153-efea-4f5f-9643-09f20499bd30s")).as_deref(),
+        Some("35f45153-efea-4f5f-9643-09f20499bd30")
+    );
+    assert_eq!(
+        normalize_pod_uid(Some("1cd34be2-3366-4efe-b521-d93b81ca38a8\x02")).as_deref(),
+        Some("1cd34be2-3366-4efe-b521-d93b81ca38a8")
+    );
+
+    let td = TestDir::new("diff_replica_baseline");
+    let db_path = td.path.join("analysis.db");
+    let conn = open_initialized_v4_db(&db_path);
+    conn.execute_batch(
+        "INSERT INTO analysis_runs VALUES ('run','0','1','complete','boot','node-1','6.8','{}',0,'summary.json');
+         INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, state, live_proc_count, target_dump_count, confidence, basis_json) VALUES
+           ('node-1', '84cde22e-9499-4a7f-b249-bafe3fb870d2', 'report-api-6b595c46ff-ptz7h', 'forensics-lab', 'target', 2, 2, 'HIGH', '{\"sources\":[\"poddump\"]}'),
+           ('node-1', '35f45153-efea-4f5f-9643-09f20499bd30', 'report-api-6b595c46ff-bs6n8', 'forensics-lab', 'target', 4, 4, 'HIGH', '{\"sources\":[\"poddump\"]}'),
+           ('node-1', 'aaaaaaaa-1111-2222-3333-444444444444', 'report-api-6b595c46ff-bs6n8', 'forensics-lab', 'dead', 0, 0, 'MEDIUM', '{\"sources\":[\"slab_path_hint\"]}');",
+    )
+    .unwrap();
+
+    // Clean replica gets 15 benign vfs_residual gocache entries and 2 [vdso] anon_exec rows
+    for i in 0..15 {
+        conn.execute(
+            "INSERT INTO container_drift_files(drift_id, node_name, pod_uid, pod_name, pod_namespace, drift_kind, backing_source, path, unlinked, is_executable)
+             VALUES (?1, 'node-1', '84cde22e-9499-4a7f-b249-bafe3fb870d2', 'report-api-6b595c46ff-ptz7h', 'forensics-lab', 'unlinked_artifact', 'vfs_residual', ?2, 1, 0)",
+            params![
+                format!("clean_vfs_{i}"),
+                format!("/var/lib/kubelet/pods/84cde22e-9499-4a7f-b249-bafe3fb870d2/volumes/empty-dir/gocache/{i}.a"),
+            ],
+        )
+        .unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO container_drift_files(drift_id, node_name, pod_uid, pod_name, pod_namespace, drift_kind, backing_source, path, unlinked, is_executable) VALUES
+           ('clean_vdso', 'node-1', '84cde22e-9499-4a7f-b249-bafe3fb870d2', 'report-api-6b595c46ff-ptz7h', 'forensics-lab', 'modified_exec_vma', 'task_vma', 'anon_exec:0x7ff000-0x7ff002', 0, 1),
+           ('vic_memfd', 'node-1', '35f45153-efea-4f5f-9643-09f20499bd30', 'report-api-6b595c46ff-bs6n8', 'forensics-lab', 'memfd_fileless', 'task_vma', '/memfd:fixture-go-child (deleted)', 1, 1),
+           ('vic_locked', 'node-1', '35f45153-efea-4f5f-9643-09f20499bd30', 'report-api-6b595c46ff-bs6n8', 'forensics-lab', 'writable_container_artifact', 'open_fd', '/data/rrudrok-canary/report.txt.locked', 0, 0);",
+    )
+    .unwrap();
+    drop(conn);
+
+    let reader = AnalysisReader::open(&td.path).unwrap();
+    let auto_diff = compute_diff(&reader, &DiffOptions::default()).unwrap();
+    assert_eq!(auto_diff.pairs.len(), 1);
+    assert_eq!(
+        auto_diff.pairs[0].baseline.pod_name.as_deref(),
+        Some("report-api-6b595c46ff-ptz7h")
+    );
+    assert_eq!(
+        auto_diff.pairs[0].target.pod_name.as_deref(),
+        Some("report-api-6b595c46ff-bs6n8")
+    );
+
+    // Explicit comparison must succeed cleanly despite dead pod sharing bs6n8's pod_name
+    let explicit = compute_diff(
+        &reader,
+        &DiffOptions {
+            left: Some("report-api-6b595c46ff-ptz7h".into()),
+            right: Some("report-api-6b595c46ff-bs6n8".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(explicit.pairs.len(), 1);
+    assert_eq!(
+        explicit.pairs[0].target.pod_uid,
+        "35f45153-efea-4f5f-9643-09f20499bd30"
+    );
 }

@@ -1104,8 +1104,12 @@ fn recover_cipher_contexts<F>(
             inst.type_name == "crypto/cipher.cfb" || inst.type_name.ends_with("cipher.cfb");
         let is_ofb =
             inst.type_name == "crypto/cipher.ofb" || inst.type_name.ends_with("cipher.ofb");
-        let is_xchacha = inst.type_name.ends_with("chacha20poly1305.chacha20poly1305")
-            || inst.type_name.ends_with("chacha20poly1305.xchacha20poly1305");
+        let is_xchacha = inst
+            .type_name
+            .ends_with("chacha20poly1305.chacha20poly1305")
+            || inst
+                .type_name
+                .ends_with("chacha20poly1305.xchacha20poly1305");
         let c = Cursor {
             addr: inst.addr,
             typ: inst.type_va,

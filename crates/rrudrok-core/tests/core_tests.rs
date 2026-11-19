@@ -154,6 +154,7 @@ fn manifest_mappings_overlay_preserves_far_aslr_heap_and_stack() {
     bytes[5] = 1;
     bytes[6] = 1;
     bytes[16..18].copy_from_slice(&4u16.to_le_bytes()); // ET_CORE
+    bytes[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
     bytes[32..40].copy_from_slice(&(ehdr_sz as u64).to_le_bytes());
     bytes[54..56].copy_from_slice(&(phdr_sz as u16).to_le_bytes());
     bytes[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());

@@ -46,11 +46,31 @@ pub fn norm_hex(addr: u64) -> String {
     format!("{addr:#x}")
 }
 
+fn is_canonical_uuid36(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &ch) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Normalize a Kubernetes Pod UID (`_` -> `-`, lowercase, canonical 8-4-4-4-12 hyphenation).
 pub fn normalize_pod_uid(raw: Option<&str>) -> Option<String> {
     let cleaned = raw?.trim().replace('_', "-").to_ascii_lowercase();
     if cleaned.is_empty() {
         return None;
+    }
+    if cleaned.len() > 36 && cleaned.is_char_boundary(36) && is_canonical_uuid36(&cleaned[..36]) {
+        return Some(cleaned[..36].to_string());
     }
     if cleaned.len() == 32
         && !cleaned.contains('-')

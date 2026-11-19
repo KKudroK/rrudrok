@@ -2536,8 +2536,19 @@ fn analyze_host_daemons(
                 vma_avail.policy_excluded_bytes,
                 vma_avail.unmapped_bytes,
             );
+            let runtime_issues = if vma_avail.policy_excluded_bytes > 0 {
+                Vec::new()
+            } else {
+                vec![rrudrok_runtime::RuntimeIssueRecord {
+                    code: "daemon_lime_vma_unavailable".to_string(),
+                    severity: "warning".to_string(),
+                    target_id: target_id.clone(),
+                    runtime: "go".to_string(),
+                    message: msg,
+                }]
+            };
             out.push(rrudrok_runtime::TargetAnalysisResult {
-                target_id: target_id.clone(),
+                target_id,
                 engine: "runtime".to_string(),
                 runtime: "go".to_string(),
                 version: None,
@@ -2550,13 +2561,7 @@ fn analyze_host_daemons(
                 runtime_objects: Vec::new(),
                 goroutines: Vec::new(),
                 capabilities: Vec::new(),
-                runtime_issues: vec![rrudrok_runtime::RuntimeIssueRecord {
-                    code: "daemon_lime_vma_unavailable".to_string(),
-                    severity: "warning".to_string(),
-                    target_id,
-                    runtime: "go".to_string(),
-                    message: msg,
-                }],
+                runtime_issues,
                 ..Default::default()
             });
             continue;

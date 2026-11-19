@@ -1641,9 +1641,14 @@ fn build_semantic_summary(type_name: &str, kind: &str, val: &Value) -> Option<St
                 }
                 if type_name.contains("aes.Block")
                     || type_name.contains("aes.aesCipher")
+                    || type_name.ends_with("gcm.GCM")
+                    || type_name.ends_with("gcm.GCMWithCounterNonce")
                     || type_name.ends_with("cipher.gcm")
                     || type_name.ends_with("tls.halfConn")
                 {
+                    if let Some(kb) = obj.get("key_bits").and_then(|v| v.as_u64()) {
+                        return Some(format!("crypto state ({type_name} {kb}-bit key)"));
+                    }
                     let rounds = obj
                         .get("rounds")
                         .and_then(|v| v.as_i64())
@@ -2078,9 +2083,10 @@ fn discover_mspan_typed_slots(core: &ElfCore, cat: &TypeCatalog) -> MspanDiscove
                         let noscan = (ms.spanclass & 1) != 0;
                         if noscan {
                             if ms.elemsize >= 240
-                                && ms.elemsize <= 768
-                                && discovery.noscan_aes_slots.len() < 20_000
+                                && ms.elemsize <= 2048
+                                && discovery.noscan_aes_slots.len() < 32_000
                             {
+                                let scan_all_swept = ms.nelems <= 512;
                                 for slot_idx in 0..ms.nelems as usize {
                                     let bit_set = alloc_bitmap
                                         .as_ref()
@@ -2089,7 +2095,10 @@ fn discover_mspan_typed_slots(core: &ElfCore, cat: &TypeCatalog) -> MspanDiscove
                                                 .map(|b| (b & (1 << (slot_idx % 8))) != 0)
                                         })
                                         .unwrap_or(false);
-                                    if slot_idx >= ms.freeindex as usize && !bit_set {
+                                    if !scan_all_swept
+                                        && slot_idx >= ms.freeindex as usize
+                                        && !bit_set
+                                    {
                                         continue;
                                     }
                                     let slot_addr =
@@ -2099,7 +2108,7 @@ fn discover_mspan_typed_slots(core: &ElfCore, cat: &TypeCatalog) -> MspanDiscove
                                         slot_addr,
                                         ms.elemsize,
                                     ));
-                                    if discovery.noscan_aes_slots.len() >= 20_000 {
+                                    if discovery.noscan_aes_slots.len() >= 32_000 {
                                         break;
                                     }
                                 }
@@ -2995,6 +3004,91 @@ fn promote_struct_children(
     }
 }
 
+fn find_nested_i64_field(v: &Value, key: &str, depth: usize) -> Option<i64> {
+    if depth > 4 {
+        return None;
+    }
+    let map = v.as_object()?;
+    if let Some(n) = map.get(key).and_then(Value::as_i64) {
+        return Some(n);
+    }
+    for (k, sub) in map {
+        if k == key || !sub.is_object() {
+            continue;
+        }
+        if let Some(n) = find_nested_i64_field(sub, key, depth + 1) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn enrich_or_validate_go_crypto_object(
+    core: &ElfCore,
+    target_ty: &AbiTypeInfo,
+    target_addr: u64,
+    decoded: &mut Value,
+) -> bool {
+    let tname = target_ty.name.as_str();
+    let is_aes_like = tname == "aes.Block"
+        || tname.ends_with(".Block") && tname.contains("aes.")
+        || tname.ends_with(".aesCipher")
+        || tname.ends_with(".aesCipherGCM")
+        || tname.ends_with(".aesCipherAsm")
+        || tname.ends_with("aes.CTR")
+        || tname.ends_with("aes.CBCEncrypter")
+        || tname.ends_with("aes.CBCDecrypter");
+    let is_gcm_like = tname.ends_with("gcm.GCM")
+        || tname.ends_with("gcm.GCMWithCounterNonce")
+        || tname.ends_with("cipher.gcm")
+        || tname.ends_with("cipher.gcmFallback");
+    if !is_aes_like && !is_gcm_like {
+        return true;
+    }
+
+    let read_len = (target_ty.size as usize).clamp(240, 1024);
+    let key_hit = core.read_virt(target_addr, read_len).and_then(|raw| {
+        scan_aes_key_schedules(&raw)
+            .into_iter()
+            .find(|h| h.offset <= 512)
+    });
+
+    if let Some(ref hit) = key_hit {
+        if let Some(map) = decoded.as_object_mut() {
+            map.insert(
+                "Key".to_string(),
+                Value::String(format!("0x{}", hex::encode(&hit.key))),
+            );
+            map.insert("key_bits".to_string(), json!(hit.key.len() * 8));
+            map.insert("word_swapped".to_string(), json!(hit.word_swapped));
+            map.insert("schedule_offset".to_string(), json!(hit.offset));
+        }
+        return true;
+    }
+
+    if is_aes_like {
+        let rounds = find_nested_i64_field(decoded, "rounds", 0);
+        if tname.ends_with("Block") || tname.contains("aesCipher") {
+            return matches!(rounds, Some(10 | 12 | 14));
+        }
+        if let Some(r) = rounds {
+            if !matches!(r, 10 | 12 | 14) {
+                return false;
+            }
+        }
+    }
+    if is_gcm_like {
+        let nonce_sz = find_nested_i64_field(decoded, "nonceSize", 0);
+        let tag_sz = find_nested_i64_field(decoded, "tagSize", 0);
+        if nonce_sz.is_some_and(|n| !(8..=32).contains(&n))
+            || tag_sz.is_some_and(|t| !(12..=16).contains(&t))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_decoded_root(
     core: &ElfCore,
@@ -3032,7 +3126,7 @@ fn record_decoded_root(
     }
 
     visited_guard.clear();
-    let decoded = decode_go_value(
+    let mut decoded = decode_go_value(
         core,
         cat,
         target_ty_va,
@@ -3042,6 +3136,9 @@ fn record_decoded_root(
         visited_guard,
     );
     if decoded.is_null() {
+        return;
+    }
+    if !enrich_or_validate_go_crypto_object(core, target_ty, target_addr, &mut decoded) {
         return;
     }
     let obj_kind = kind_name(target_ty.kind).to_string();
@@ -3839,16 +3936,16 @@ pub(crate) fn recover_go_objects_with_catalog(
     }
 
     // 3c. Recover noscan heap slots containing AES key schedules (`crypto/aes.aesCipher*`).
-    for &(span_va, slot_addr, elemsize) in mspan_disc.noscan_aes_slots.iter().take(4000) {
+    for &(span_va, slot_addr, elemsize) in mspan_disc.noscan_aes_slots.iter().take(32_000) {
         if collector.is_full() {
             break;
         }
-        let Some(buf) = core.read_virt(slot_addr, elemsize as usize) else {
+        let Some(buf) = core.read_virt(slot_addr, (elemsize as usize).min(2048)) else {
             continue;
         };
         let hits = scan_aes_key_schedules(&buf);
         for hit in hits {
-            if hit.offset > 64 {
+            if hit.offset > 512 {
                 continue;
             }
             let key_hex = format!("0x{}", hex::encode(&hit.key));

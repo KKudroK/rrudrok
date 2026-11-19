@@ -564,6 +564,7 @@ pub fn scan_aes_key_schedules(buf: &[u8]) -> Vec<CarvedAesSchedule> {
         // 1. AES-256 (240 B)
         if off + 240 <= buf.len() {
             // BE forward
+            let mut found_be256 = false;
             let w1 = read_u32_be_at(buf, off + 4);
             let w8 = read_u32_be_at(buf, off + 32);
             let w9 = read_u32_be_at(buf, off + 36);
@@ -574,8 +575,10 @@ pub fn scan_aes_key_schedules(buf: &[u8]) -> Vec<CarvedAesSchedule> {
                     && verify_aes_schedule_words(8, 14, |i| read_u32_be_at(buf, off + i * 4))
                 {
                     push_hit(off, buf[off..off + 32].to_vec(), false);
+                    found_be256 = true;
                 }
-            } else {
+            }
+            if !found_be256 {
                 // Zeroed-head forward AES-256 BE: check W[9]^W[16] == W[17]
                 let w9 = read_u32_be_at(buf, off + 36);
                 let w16 = read_u32_be_at(buf, off + 64);
@@ -585,11 +588,32 @@ pub fn scan_aes_key_schedules(buf: &[u8]) -> Vec<CarvedAesSchedule> {
                         (8..60).map(|i| read_u32_be_at(buf, off + i * 4)).collect();
                     if let Some(k) = invert_aes_round_words_to_master_key(&words, 8, 8) {
                         push_hit(off, k, false);
+                        found_be256 = true;
+                    }
+                }
+            }
+            if !found_be256 {
+                // Tail round-key inversion for partially overwritten heads: W[44..60]
+                let w45 = read_u32_be_at(buf, off + 45 * 4);
+                let w52 = read_u32_be_at(buf, off + 52 * 4);
+                let w53 = read_u32_be_at(buf, off + 53 * 4);
+                if (w45 ^ w52) == w53 && w53 != 0 {
+                    let w46 = read_u32_be_at(buf, off + 46 * 4);
+                    let w54 = read_u32_be_at(buf, off + 54 * 4);
+                    if (w46 ^ w53) == w54 {
+                        let words: Vec<u32> =
+                            (44..60).map(|i| read_u32_be_at(buf, off + i * 4)).collect();
+                        if let Some(k) = invert_aes_round_words_to_master_key(&words, 44, 8) {
+                            if AesKey::new(&k).is_some_and(|a| a.rk[44..60] == words[..]) {
+                                push_hit(off, k, false);
+                            }
+                        }
                     }
                 }
             }
 
             // LE word-swapped forward
+            let mut found_le256 = false;
             let lw1 = read_u32_le_at(buf, off + 4);
             let lw8 = read_u32_le_at(buf, off + 32);
             let lw9 = read_u32_le_at(buf, off + 36);
@@ -604,8 +628,10 @@ pub fn scan_aes_key_schedules(buf: &[u8]) -> Vec<CarvedAesSchedule> {
                         k.extend_from_slice(&read_u32_le_at(buf, off + i * 4).to_be_bytes());
                     }
                     push_hit(off, k, true);
+                    found_le256 = true;
                 }
-            } else {
+            }
+            if !found_le256 {
                 let lw9 = read_u32_le_at(buf, off + 36);
                 let lw16 = read_u32_le_at(buf, off + 64);
                 let lw17 = read_u32_le_at(buf, off + 68);
@@ -614,6 +640,25 @@ pub fn scan_aes_key_schedules(buf: &[u8]) -> Vec<CarvedAesSchedule> {
                         (8..60).map(|i| read_u32_le_at(buf, off + i * 4)).collect();
                     if let Some(k) = invert_aes_round_words_to_master_key(&words, 8, 8) {
                         push_hit(off, k, true);
+                        found_le256 = true;
+                    }
+                }
+            }
+            if !found_le256 {
+                let lw45 = read_u32_le_at(buf, off + 45 * 4);
+                let lw52 = read_u32_le_at(buf, off + 52 * 4);
+                let lw53 = read_u32_le_at(buf, off + 53 * 4);
+                if (lw45 ^ lw52) == lw53 && lw53 != 0 {
+                    let lw46 = read_u32_le_at(buf, off + 46 * 4);
+                    let lw54 = read_u32_le_at(buf, off + 54 * 4);
+                    if (lw46 ^ lw53) == lw54 {
+                        let words: Vec<u32> =
+                            (44..60).map(|i| read_u32_le_at(buf, off + i * 4)).collect();
+                        if let Some(k) = invert_aes_round_words_to_master_key(&words, 44, 8) {
+                            if AesKey::new(&k).is_some_and(|a| a.rk[44..60] == words[..]) {
+                                push_hit(off, k, true);
+                            }
+                        }
                     }
                 }
             }
@@ -676,6 +721,7 @@ pub fn scan_aes_key_schedules(buf: &[u8]) -> Vec<CarvedAesSchedule> {
         }
 
         // 3. AES-128 (176 B)
+        let mut found_be128 = false;
         let w1 = read_u32_be_at(buf, off + 4);
         let w4 = read_u32_be_at(buf, off + 16);
         let w5 = read_u32_be_at(buf, off + 20);
@@ -686,8 +732,10 @@ pub fn scan_aes_key_schedules(buf: &[u8]) -> Vec<CarvedAesSchedule> {
                 && verify_aes_schedule_words(4, 10, |i| read_u32_be_at(buf, off + i * 4))
             {
                 push_hit(off, buf[off..off + 16].to_vec(), false);
+                found_be128 = true;
             }
-        } else {
+        }
+        if !found_be128 {
             // Zeroed-head forward AES-128 BE: W[5]^W[8] == W[9]
             let w5 = read_u32_be_at(buf, off + 20);
             let w8 = read_u32_be_at(buf, off + 32);
@@ -696,10 +744,31 @@ pub fn scan_aes_key_schedules(buf: &[u8]) -> Vec<CarvedAesSchedule> {
                 let words: Vec<u32> = (4..44).map(|i| read_u32_be_at(buf, off + i * 4)).collect();
                 if let Some(k) = invert_aes_round_words_to_master_key(&words, 4, 4) {
                     push_hit(off, k, false);
+                    found_be128 = true;
+                }
+            }
+        }
+        if !found_be128 {
+            // Tail round-key inversion for partially overwritten heads: W[28..44]
+            let w29 = read_u32_be_at(buf, off + 29 * 4);
+            let w32 = read_u32_be_at(buf, off + 32 * 4);
+            let w33 = read_u32_be_at(buf, off + 33 * 4);
+            if (w29 ^ w32) == w33 && w33 != 0 {
+                let w30 = read_u32_be_at(buf, off + 30 * 4);
+                let w34 = read_u32_be_at(buf, off + 34 * 4);
+                if (w30 ^ w33) == w34 {
+                    let words: Vec<u32> =
+                        (28..44).map(|i| read_u32_be_at(buf, off + i * 4)).collect();
+                    if let Some(k) = invert_aes_round_words_to_master_key(&words, 28, 4) {
+                        if AesKey::new(&k).is_some_and(|a| a.rk[28..44] == words[..]) {
+                            push_hit(off, k, false);
+                        }
+                    }
                 }
             }
         }
 
+        let mut found_le128 = false;
         let lw1 = read_u32_le_at(buf, off + 4);
         let lw4 = read_u32_le_at(buf, off + 16);
         let lw5 = read_u32_le_at(buf, off + 20);
@@ -714,8 +783,10 @@ pub fn scan_aes_key_schedules(buf: &[u8]) -> Vec<CarvedAesSchedule> {
                     k.extend_from_slice(&read_u32_le_at(buf, off + i * 4).to_be_bytes());
                 }
                 push_hit(off, k, true);
+                found_le128 = true;
             }
-        } else {
+        }
+        if !found_le128 {
             let lw5 = read_u32_le_at(buf, off + 20);
             let lw8 = read_u32_le_at(buf, off + 32);
             let lw9 = read_u32_le_at(buf, off + 36);
@@ -723,6 +794,25 @@ pub fn scan_aes_key_schedules(buf: &[u8]) -> Vec<CarvedAesSchedule> {
                 let words: Vec<u32> = (4..44).map(|i| read_u32_le_at(buf, off + i * 4)).collect();
                 if let Some(k) = invert_aes_round_words_to_master_key(&words, 4, 4) {
                     push_hit(off, k, true);
+                    found_le128 = true;
+                }
+            }
+        }
+        if !found_le128 {
+            let lw29 = read_u32_le_at(buf, off + 29 * 4);
+            let lw32 = read_u32_le_at(buf, off + 32 * 4);
+            let lw33 = read_u32_le_at(buf, off + 33 * 4);
+            if (lw29 ^ lw32) == lw33 && lw33 != 0 {
+                let lw30 = read_u32_le_at(buf, off + 30 * 4);
+                let lw34 = read_u32_le_at(buf, off + 34 * 4);
+                if (lw30 ^ lw33) == lw34 {
+                    let words: Vec<u32> =
+                        (28..44).map(|i| read_u32_le_at(buf, off + i * 4)).collect();
+                    if let Some(k) = invert_aes_round_words_to_master_key(&words, 28, 4) {
+                        if AesKey::new(&k).is_some_and(|a| a.rk[28..44] == words[..]) {
+                            push_hit(off, k, true);
+                        }
+                    }
                 }
             }
         }
@@ -934,7 +1024,7 @@ pub fn try_decrypt_aead_blob_with_key(
 // ---------------------------------------------------------------------------
 
 pub fn aes_cbc_pkcs7_open(key: &[u8], iv: &[u8; 16], ciphertext: &[u8]) -> Option<Vec<u8>> {
-    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
+    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
         return None;
     }
     let aes = AesKey::new(key)?;
@@ -1116,8 +1206,7 @@ pub fn hsalsa20(key: &[u8; 32], nonce16: &[u8; 16]) -> [u8; 32] {
     }
     for i in 0..4 {
         let b = i * 4;
-        x[6 + i] =
-            u32::from_le_bytes([nonce16[b], nonce16[b + 1], nonce16[b + 2], nonce16[b + 3]]);
+        x[6 + i] = u32::from_le_bytes([nonce16[b], nonce16[b + 1], nonce16[b + 2], nonce16[b + 3]]);
     }
     salsa20_permute(&mut x);
     let mut subkey = [0u8; 32];
@@ -1356,7 +1445,7 @@ fn fernet_open_with_iv(key32: &[u8; 32], raw_or_b64: &[u8]) -> Option<([u8; 16],
         raw_or_b64
     };
     // Fernet wire layout: 0x80 || ts[8] || iv[16] || ct[16*k >= 16] || hmac_sha256[32]
-    if tok.len() < 73 || tok[0] != 0x80 || !(tok.len() - 57).is_multiple_of(16) {
+    if tok.len() < 73 || tok[0] != 0x80 || (tok.len() - 57) % 16 != 0 {
         return None;
     }
     let msg_end = tok.len() - 32;
@@ -1413,7 +1502,7 @@ pub fn aes_ofb_xcrypt(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Option<Vec<u8>>
 }
 
 pub fn aes_ecb_pkcs7_open(key: &[u8], ciphertext: &[u8]) -> Option<Vec<u8>> {
-    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
+    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
         return None;
     }
     let aes = AesKey::new(key)?;
@@ -1686,7 +1775,7 @@ pub fn try_decrypt_ransomware_blob(
         (cbc_name, ctr_name, cfb_name, ofb_name, ecb_name)
     {
         // 1a. AES-CBC with explicitly paired IV from runtime struct / EVP_CIPHER_CTX
-        if raw.len() >= 16 && raw.len().is_multiple_of(16) {
+        if raw.len() >= 16 && raw.len() % 16 == 0 {
             for iv in paired_ivs_16 {
                 if let Some(pt) = aes_cbc_pkcs7_open(key, iv, raw) {
                     if let Some(ver) = verify_recovered_file_content(&pt, false) {
@@ -1741,7 +1830,7 @@ pub fn try_decrypt_ransomware_blob(
         }
 
         // 2a. Prepended IV: `iv[16] || ciphertext` (plus optional fixed header) for AES-CBC
-        if raw.len() >= 32 && (raw.len() - 16).is_multiple_of(16) {
+        if raw.len() >= 32 && (raw.len() - 16) % 16 == 0 {
             if let Ok(iv) = <[u8; 16]>::try_from(&raw[..16]) {
                 if let Some(pt) = aes_cbc_pkcs7_open(key, &iv, &raw[16..]) {
                     if let Some(ver) = verify_recovered_file_content(&pt, false) {
@@ -1757,7 +1846,7 @@ pub fn try_decrypt_ransomware_blob(
             }
         }
         for hdr_len in [4usize, 8, 12, 16] {
-            if raw.len() >= hdr_len + 32 && (raw.len() - hdr_len - 16).is_multiple_of(16) {
+            if raw.len() >= hdr_len + 32 && (raw.len() - hdr_len - 16) % 16 == 0 {
                 if let Ok(iv) = <[u8; 16]>::try_from(&raw[hdr_len..hdr_len + 16]) {
                     if let Some(pt) = aes_cbc_pkcs7_open(key, &iv, &raw[hdr_len + 16..]) {
                         if let Some(ver) = verify_recovered_file_content(&pt, false) {
@@ -1798,7 +1887,7 @@ pub fn try_decrypt_ransomware_blob(
         }
 
         // 2c. AES-ECB (PKCS#7 padded)
-        if raw.len() >= 16 && raw.len().is_multiple_of(16) {
+        if raw.len() >= 16 && raw.len() % 16 == 0 {
             if let Some(pt) = aes_ecb_pkcs7_open(key, raw) {
                 if let Some(ver) = verify_recovered_file_content(&pt, false) {
                     return Some(VerifiedFilePlaintext {
@@ -1930,7 +2019,7 @@ pub fn try_decrypt_openssl_salted_blob(
         let dk = pbkdf2_hmac_sha256(pass.as_bytes(), &salt, 10_000, 48);
         let iv256: [u8; 16] = dk[32..48].try_into().ok()?;
         let iv128: [u8; 16] = dk[16..32].try_into().ok()?;
-        if ct.len().is_multiple_of(16) {
+        if ct.len() % 16 == 0 {
             if let Some(pt) = aes_cbc_pkcs7_open(&dk[..32], &iv256, ct) {
                 if let Some(ver) = verify_recovered_file_content(&pt, false) {
                     return Some((
@@ -1979,7 +2068,7 @@ pub fn try_decrypt_openssl_salted_blob(
         // 2. Legacy `EVP_BytesToKey` (SHA-256 and MD5)
         for use_sha256 in [true, false] {
             let (k, iv) = evp_bytes_to_key(pass.as_bytes(), &salt, use_sha256);
-            if ct.len().is_multiple_of(16) {
+            if ct.len() % 16 == 0 {
                 if let Some(pt) = aes_cbc_pkcs7_open(&k, &iv, ct) {
                     if let Some(ver) = verify_recovered_file_content(&pt, false) {
                         return Some((
@@ -2044,6 +2133,37 @@ fn ghash(h: u128, aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
     len_blk[8..16].copy_from_slice(&((ciphertext.len() as u64) * 8).to_be_bytes());
     y = gf128_mul(y ^ u128::from_be_bytes(len_blk), h);
     y.to_be_bytes()
+}
+
+pub struct AesGcmPreparedKey {
+    aes: AesKey,
+    h: u128,
+}
+
+impl AesGcmPreparedKey {
+    pub fn new(key: &[u8]) -> Option<Self> {
+        let aes = AesKey::new(key)?;
+        let h = u128::from_be_bytes(aes.encrypt_block(&[0u8; 16]));
+        Some(Self { aes, h })
+    }
+
+    pub fn verify_tag_nonce12(&self, raw: &[u8]) -> bool {
+        if raw.len() < 28 {
+            return false;
+        }
+        let mut j0 = [0u8; 16];
+        j0[..12].copy_from_slice(&raw[..12]);
+        j0[15] = 1;
+        let tag_mask = self.aes.encrypt_block(&j0);
+        let ct_len = raw.len() - 12 - 16;
+        let expected = ghash(self.h, &[], &raw[12..12 + ct_len]);
+        let tag = &raw[12 + ct_len..];
+        let mut diff = 0u8;
+        for i in 0..16 {
+            diff |= expected[i] ^ tag_mask[i] ^ tag[i];
+        }
+        diff == 0
+    }
 }
 
 pub fn aes_gcm_open(
@@ -3500,7 +3620,9 @@ mod tests {
         assert_eq!(dec_ctr.plaintext, pt);
 
         // 3. Raw ChaCha20 (`nonce[12] || ct`)
-        let nonce12: [u8; 12] = [0x91, 0x82, 0x73, 0x64, 0x55, 0x46, 0x37, 0x28, 0x19, 0xaa, 0xbb, 0xcc];
+        let nonce12: [u8; 12] = [
+            0x91, 0x82, 0x73, 0x64, 0x55, 0x46, 0x37, 0x28, 0x19, 0xaa, 0xbb, 0xcc,
+        ];
         let k32: [u8; 32] = key256.clone().try_into().unwrap();
         let cc_ct = chacha20_stream_xcrypt(&k32, 0, &nonce12, pt);
         let mut cc_blob = nonce12.to_vec();
@@ -3529,9 +3651,8 @@ mod tests {
         let mut salted = b"Salted__".to_vec();
         salted.extend_from_slice(&salt);
         salted.extend_from_slice(&o_ct);
-        let (dec_salted, derived_k) =
-            try_decrypt_openssl_salted_blob(&[pass.to_string()], &salted)
-                .expect("OpenSSL Salted__ must decrypt");
+        let (dec_salted, derived_k) = try_decrypt_openssl_salted_blob(&[pass.to_string()], &salted)
+            .expect("OpenSSL Salted__ must decrypt");
         assert_eq!(dec_salted.layout, "openssl_salted_pbkdf2_sha256");
         assert_eq!(dec_salted.plaintext, pt);
         assert_eq!(derived_k, dk[..32]);
@@ -3547,9 +3668,12 @@ mod tests {
         let xc_ct = seal_chacha_poly1305_for_test(&subk_xc, &subn_xc, &[], pt);
         let mut xc_blob = xnonce.to_vec();
         xc_blob.extend_from_slice(&xc_ct);
-        let dec_xc =
-            try_decrypt_aead_blob_with_key(&key256, SymmetricCipherKind::XChaCha20Poly1305, &xc_blob)
-                .expect("XChaCha20-Poly1305 must decrypt");
+        let dec_xc = try_decrypt_aead_blob_with_key(
+            &key256,
+            SymmetricCipherKind::XChaCha20Poly1305,
+            &xc_blob,
+        )
+        .expect("XChaCha20-Poly1305 must decrypt");
         assert!(dec_xc.tag_verified);
         assert_eq!(dec_xc.plaintext, pt);
 
@@ -3557,14 +3681,22 @@ mod tests {
         let subk_xs = hsalsa20(&k32, xnonce[..16].try_into().unwrap());
         let blk0 = salsa20_block(&subk_xs, xnonce[16..24].try_into().unwrap(), 0);
         let otk_xs: [u8; 32] = blk0[..32].try_into().unwrap();
-        let xs_ct = xsalsa20_stream_xcrypt_body_after_blk0(&subk_xs, &blk0, xnonce[16..24].try_into().unwrap(), pt);
+        let xs_ct = xsalsa20_stream_xcrypt_body_after_blk0(
+            &subk_xs,
+            &blk0,
+            xnonce[16..24].try_into().unwrap(),
+            pt,
+        );
         let xs_tag = poly1305_mac_nacl_raw(&otk_xs, &xs_ct);
         let mut xs_blob = xnonce.to_vec();
         xs_blob.extend_from_slice(&xs_tag);
         xs_blob.extend_from_slice(&xs_ct);
-        let dec_xs =
-            try_decrypt_aead_blob_with_key(&key256, SymmetricCipherKind::XSalsa20Poly1305, &xs_blob)
-                .expect("XSalsa20-Poly1305 secretbox must decrypt");
+        let dec_xs = try_decrypt_aead_blob_with_key(
+            &key256,
+            SymmetricCipherKind::XSalsa20Poly1305,
+            &xs_blob,
+        )
+        .expect("XSalsa20-Poly1305 secretbox must decrypt");
         assert!(dec_xs.tag_verified);
         assert_eq!(dec_xs.plaintext, pt);
 
@@ -3587,8 +3719,9 @@ mod tests {
         f_tok.extend_from_slice(&f_ct);
         let f_mac = hmac_sha256(&key256[..16], &f_tok);
         f_tok.extend_from_slice(&f_mac);
-        let dec_fernet = try_decrypt_aead_blob_with_key(&key256, SymmetricCipherKind::Fernet, &f_tok)
-            .expect("Fernet token must verify HMAC and decrypt");
+        let dec_fernet =
+            try_decrypt_aead_blob_with_key(&key256, SymmetricCipherKind::Fernet, &f_tok)
+                .expect("Fernet token must verify HMAC and decrypt");
         assert!(dec_fernet.tag_verified);
         assert_eq!(dec_fernet.plaintext, pt);
 
@@ -3625,8 +3758,7 @@ mod tests {
         for blk in padded.chunks_exact(16) {
             ecb_ct.extend_from_slice(&aes.encrypt_block(blk.try_into().unwrap()));
         }
-        let dec_ecb =
-            try_decrypt_ransomware_blob(&key256, &[], &[], &ecb_ct).expect("AES-256-ECB");
+        let dec_ecb = try_decrypt_ransomware_blob(&key256, &[], &[], &ecb_ct).expect("AES-256-ECB");
         assert_eq!(dec_ecb.cipher, "AES-256-ECB");
         assert_eq!(dec_ecb.plaintext, pt);
 
@@ -3661,5 +3793,47 @@ mod tests {
             out.extend_from_slice(&salsa20_stream_xcrypt(subkey, 1, nonce8, &data[32..]));
         }
         out
+    }
+
+    #[test]
+    fn scan_aes_key_schedules_recovers_tail_only_aes256_schedule() {
+        let key256 =
+            hex::decode("88544eb379e606aa3b3bf383fcb8526c9ee44f2c940c5d2935425e3d86f302a7")
+                .unwrap();
+        let aes256 = AesKey::new(&key256).unwrap();
+
+        // Both BE and LE word-swapped with W[0..44] overwritten (only W[44..60] intact)
+        for le in [false, true] {
+            let mut buf = vec![0xaa; 256];
+            for (idx, &w) in aes256.rk.iter().enumerate() {
+                let bytes = if le { w.to_le_bytes() } else { w.to_be_bytes() };
+                buf[16 + idx * 4..16 + idx * 4 + 4].copy_from_slice(&bytes);
+            }
+            // Clobber W[0..44] leaving only tail W[44..60]
+            for b in &mut buf[16..16 + 44 * 4] {
+                *b = 0;
+            }
+            let hits = scan_aes_key_schedules(&buf);
+            assert!(
+                hits.iter()
+                    .any(|h| h.offset == 16 && h.key == key256 && h.word_swapped == le),
+                "expected tail-only AES-256 recovery (le={le}), got {hits:?}"
+            );
+        }
+
+        // AES-128 BE tail-only W[28..44]
+        let key128 = hex::decode("00112233445566778899aabbccddeeff").unwrap();
+        let aes128 = AesKey::new(&key128).unwrap();
+        let mut buf128 = vec![0u8; 200];
+        for (idx, &w) in aes128.rk[..44].iter().enumerate() {
+            if idx >= 28 {
+                buf128[8 + idx * 4..8 + idx * 4 + 4].copy_from_slice(&w.to_be_bytes());
+            }
+        }
+        let hits128 = scan_aes_key_schedules(&buf128);
+        assert!(
+            hits128.iter().any(|h| h.offset == 8 && h.key == key128),
+            "expected tail-only AES-128 recovery, got {hits128:?}"
+        );
     }
 }

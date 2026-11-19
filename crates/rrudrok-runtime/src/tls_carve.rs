@@ -319,8 +319,7 @@ fn scan_salsa20_state_blocks_in_slice(
             key[16..32].copy_from_slice(&slice[off + 44..off + 60]);
             let ctr = read_u32_le(slice, off + 32).unwrap_or(u32::MAX);
             let nonce8 = &slice[off + 24..off + 32];
-            if ctr <= 1_048_576 && looks_high_entropy_key(&key) && nonce8.iter().any(|&b| b != 0)
-            {
+            if ctr <= 1_048_576 && looks_high_entropy_key(&key) && nonce8.iter().any(|&b| b != 0) {
                 let mut nonce12 = [0u8; 12];
                 nonce12[..8].copy_from_slice(nonce8);
                 if seen_pairs.insert((key, nonce12)) {
@@ -490,9 +489,15 @@ pub fn scan_core_tls_material_raw(target_id: &str, core: &ElfCore) -> Option<Run
             break;
         }
         let want = (seg.p_filesz as usize).min(remain);
-        let Some(slice) = core.slice_virt(seg.p_vaddr, want) else {
-            continue;
-        };
+        let slice_cow: std::borrow::Cow<'_, [u8]> =
+            if let Some(s) = core.slice_virt(seg.p_vaddr, want) {
+                std::borrow::Cow::Borrowed(s)
+            } else if let Some(v) = core.read_virt(seg.p_vaddr, want) {
+                std::borrow::Cow::Owned(v)
+            } else {
+                continue;
+            };
+        let slice: &[u8] = slice_cow.as_ref();
         scanned_bytes += slice.len();
 
         // 1. AES key schedules (BE & word-swapped LE, forward & Equivalent Inverse Cipher)

@@ -355,8 +355,10 @@ impl ElfCore {
         let mut auxv = Vec::new();
 
         for i in 0..e_phnum {
-            let off = e_phoff + i * e_phentsize;
-            if off + 56 > map.len() {
+            let Some(off) = e_phoff.checked_add(i * e_phentsize) else {
+                break;
+            };
+            if off > map.len() - 56 {
                 break;
             }
             let p_type = read_u32_le(&map, off)?;
@@ -365,9 +367,13 @@ impl ElfCore {
             let p_vaddr = read_u64_le(&map, off + 16)?;
             let p_filesz = read_u64_le(&map, off + 32)?;
             let p_memsz = read_u64_le(&map, off + 40)?;
-
             if p_type == 1 && p_filesz > 0 {
                 // PT_LOAD
+                if p_offset.checked_add(p_filesz).is_none()
+                    || p_vaddr.checked_add(p_memsz.max(p_filesz)).is_none()
+                {
+                    continue;
+                }
                 segments.push(PtLoadSegment {
                     p_offset,
                     p_vaddr,
@@ -377,11 +383,12 @@ impl ElfCore {
                 });
             } else if p_type == 4 && p_filesz > 0 {
                 // PT_NOTE
-                let note_start = p_offset as usize;
-                let note_end = (p_offset + p_filesz) as usize;
-                if note_end <= map.len() {
+                if let Some(note_end) = p_offset
+                    .checked_add(p_filesz)
+                    .filter(|&end| end <= map.len() as u64)
+                {
                     Self::parse_notes(
-                        &map[note_start..note_end],
+                        &map[p_offset as usize..note_end as usize],
                         &mut prstatus,
                         &mut prpsinfo,
                         &mut mapped_files,
@@ -419,6 +426,45 @@ impl ElfCore {
             auxv,
             covered_file_ranges,
         })
+    }
+
+    /// Validate the complete ELF layout before interpreting a runtime that requires it.
+    pub fn validate_x86_64_layout(&self) -> Result<()> {
+        let data = &self.map;
+        if read_u16_le(data, 16)? != 4 || read_u16_le(data, 18)? != 62 {
+            bail!("Expected x86-64 ET_CORE: {}", self.path.display());
+        }
+        let table = read_u64_le(data, 32)?;
+        let entry_size = u64::from(read_u16_le(data, 54)?);
+        let count = u64::from(read_u16_le(data, 56)?);
+        let file_size = data.len() as u64;
+        if entry_size < 56
+            || count == 0
+            || table
+                .checked_add(entry_size * count)
+                .filter(|&end| end <= file_size)
+                .is_none()
+        {
+            bail!("Invalid or truncated ELF program header table");
+        }
+        for i in 0..count {
+            let off = (table + i * entry_size) as usize;
+            let kind = read_u32_le(data, off)?;
+            let file_offset = read_u64_le(data, off + 8)?;
+            let address = read_u64_le(data, off + 16)?;
+            let file_bytes = read_u64_le(data, off + 32)?;
+            let memory_bytes = read_u64_le(data, off + 40)?;
+            if file_offset
+                .checked_add(file_bytes)
+                .filter(|&end| end <= file_size)
+                .is_none()
+                || address.checked_add(memory_bytes).is_none()
+                || (kind == 1 && file_bytes > memory_bytes)
+            {
+                bail!("Invalid or truncated ELF segment {i}");
+            }
+        }
+        Ok(())
     }
 
     /// Build a synthetic in-memory `ElfCore` view from recovered ELF64 executable/shared-object

@@ -389,6 +389,14 @@ fn fastbin_frees(core: &ElfCore, arena_base: u64, chunk_set: &HashSet<u64>) -> H
 }
 
 pub fn recover_heap(core: &ElfCore) -> HeapReport {
+    recover_heap_with_policy(core, false)
+}
+
+pub(crate) fn recover_rust_heap(core: &ElfCore) -> HeapReport {
+    recover_heap_with_policy(core, true)
+}
+
+fn recover_heap_with_policy(core: &ElfCore, rust_policy: bool) -> HeapReport {
     let mut report = HeapReport {
         allocations: Vec::new(),
         free: Vec::new(),
@@ -406,24 +414,45 @@ pub fn recover_heap(core: &ElfCore) -> HeapReport {
         report.issues.push(format!(
             "foreign allocator detected ({foreign}); glibc heap census skipped"
         ));
+        if rust_policy {
+            report.status = "unsupported".to_string();
+            return report;
+        }
     }
 
-    let mut regions: Vec<(String, u64, u64)> = Vec::new();
-    if let Some(main) = core.mappings.iter().find(|m| m.path == "[heap]") {
-        let start = (main.start + 15) & !15;
-        regions.push(("main".to_string(), start, main.end));
-    } else {
-        report
-            .issues
-            .push("no [heap] mapping (brk heap unused or not captured)".to_string());
-    }
-
-    // Thread arena heaps live in anonymous RW segments aligned to HEAP_MAX (64 MiB).
+    let has_writable = core
+        .segments
+        .iter()
+        .any(|s| (s.p_flags & 2) != 0 && s.p_filesz > 0);
     let rw_anon: Vec<&MappingInfo> = core
         .mappings
         .iter()
         .filter(|m| (m.path.is_empty() || m.path == "[anon]") && m.is_writable() && m.is_readable())
         .collect();
+    let mut regions: Vec<(String, u64, u64)> = Vec::new();
+    let named_main = core.mappings.iter().find(|m| m.path == "[heap]");
+    // ELF cores often omit the [heap] label. Only infer a main heap when the
+    // anonymous mapping contains a complete, coherent glibc chunk chain.
+    let inferred_main = if rust_policy && named_main.is_none() {
+        rw_anon.iter().copied().find(|m| {
+            let (chunks, complete) = walk_chunks(core, m.start, m.end);
+            complete && chunks.len() >= 3
+        })
+    } else {
+        None
+    };
+    if let Some(main) = named_main.or(inferred_main) {
+        let start = (main.start + 15) & !15;
+        regions.push(("main".to_string(), start, main.end));
+    } else if !has_writable {
+        report
+            .issues
+            .push("no [heap] mapping (brk heap unused or not captured)".to_string());
+    } else {
+        report.main_allocator = "brk_unused".to_string();
+    }
+
+    // Thread arena heaps live in anonymous RW segments aligned to HEAP_MAX (64 MiB).
     for m in &rw_anon {
         let mut sub = m.start.div_ceil(HEAP_MAX) * HEAP_MAX;
         while sub + 64 <= m.end {
@@ -471,10 +500,14 @@ pub fn recover_heap(core: &ElfCore) -> HeapReport {
     for (arena, start, end) in &regions {
         let (chunks, ok) = walk_chunks(core, *start, *end);
         if arena == "main" && !ok && chunks.is_empty() {
-            report.issues.push(
-                "main heap headers unavailable or not recognized as glibc; raw scan only"
-                    .to_string(),
-            );
+            if !has_writable {
+                report.issues.push(
+                    "main heap headers unavailable or not recognized as glibc; raw scan only"
+                        .to_string(),
+                );
+            } else {
+                report.main_allocator = "unused_or_non_glibc".to_string();
+            }
             continue;
         }
         if !ok {

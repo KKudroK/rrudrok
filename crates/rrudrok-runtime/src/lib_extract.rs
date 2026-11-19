@@ -431,7 +431,7 @@ where
                 let pipe_fds = [fd1, fd2, fd3];
                 let ascii_cnt = bytes[0..16]
                     .iter()
-                    .filter(|b| (0x20..=0x7e).contains(b))
+                    .filter(|&&b| (0x20..=0x7e).contains(&b))
                     .count();
                 if (100..4_194_304).contains(&pid)
                     && ascii_cnt < 12

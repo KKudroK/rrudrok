@@ -358,9 +358,6 @@ pub fn analyze_go_with_progress(
 
     // Go runtime type catalog & recursive object recovery already computed prior to lifting.
     let mut runtime_objects: Vec<RuntimeObjectRecord> = Vec::new();
-    if go_recovery.truncated_values > 0 {
-        issues.push(format!("Go object decoding reached its bounded traversal budget; {} values explicitly marked truncated",go_recovery.truncated_values));
-    }
     for (t_idx, gty) in go_recovery.types.iter().enumerate() {
         let rec_id = format!("{prefix}:type:{t_idx}");
         records.push(EvidenceRecordItem {
