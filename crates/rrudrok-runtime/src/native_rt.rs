@@ -83,8 +83,60 @@ pub fn analyze_native_with_progress(
     }
 
     stage.finish("complete");
+    let stage = progress.start("native", "heap / typed objects");
+    // 3. glibc heap census + C++ RTTI / vptr discovery before code lifting.
+    let heap = recover_heap(core);
+    issues.extend(heap.issues.iter().map(|s| format!("heap: {s}")));
+    let (cpp_objects, rtti_issues) = discover_cpp_objects(core, &ctx, &heap);
+    issues.extend(rtti_issues);
+
+    let mut native_ctx = crate::code_recon::NativeCodeContext::default();
+    let mut cpp_slot_type: HashMap<u64, String> = HashMap::new();
+    for co in &cpp_objects {
+        cpp_slot_type
+            .entry(co.slot_va)
+            .or_insert_with(|| co.type_name.clone());
+        native_ctx
+            .vtables_by_addr
+            .entry(co.vtable_address_point)
+            .or_insert_with(|| {
+                let mut methods_by_offset = HashMap::new();
+                for k in 0..16u64 {
+                    if let Some(mptr) = core.read_u64(co.vtable_address_point + k * 8) {
+                        if let Some(mname) = ctx.resolve_call_target(mptr) {
+                            methods_by_offset.insert(k * 8, mname);
+                        }
+                    }
+                }
+                crate::code_recon::VtableMethodMap {
+                    owner_type: co.type_name.clone(),
+                    methods_by_offset,
+                }
+            });
+    }
+    let rw_refs = crate::code_recon::discover_main_rw_global_refs(core, &ctx);
+    for sym in &ctx.object_symbols {
+        if let Some(pt) = core.read_u64(sym.addr) {
+            if let Some(cls) = cpp_slot_type.get(&pt) {
+                native_ctx.ptr_types_by_global.insert(sym.addr, cls.clone());
+            }
+        }
+    }
+    for &(va, _) in &rw_refs {
+        if let Some(pt) = core.read_u64(va) {
+            if let Some(cls) = cpp_slot_type.get(&pt) {
+                native_ctx
+                    .ptr_types_by_global
+                    .entry(va)
+                    .or_insert_with(|| cls.clone());
+            }
+        }
+    }
+    crate::code_idioms::populate_native_live_globals(core, &ctx, &rw_refs, &mut native_ctx);
+
+    stage.finish("complete");
     let stage = progress.start("native", "functions / disassembly / pseudocode");
-    // 2. Machine code reconstruction (disassembly, CFG, pseudocode, byte blobs).
+    // 2. Machine code reconstruction with C++/C vtable & live global annotations.
     let is_cpp = identity.language_hint.contains("cpp")
         || ctx
             .symbols_by_addr
@@ -95,23 +147,16 @@ pub fn analyze_native_with_progress(
     } else {
         crate::code_recon::RuntimeDialect::NativeC
     };
-    let code = crate::code_recon::reconstruct_code_with_dialect(
+    let code = crate::code_recon::reconstruct_code_with_full_context(
         core,
         &ctx,
         dialect,
         None,
+        Some(&native_ctx),
         &frame_seed_pcs,
         None,
     );
     issues.extend(code.issues.clone());
-
-    stage.finish("complete");
-    let stage = progress.start("native", "heap / typed objects");
-    // 3. glibc heap census + C++ RTTI / vptr discovery.
-    let heap = recover_heap(core);
-    issues.extend(heap.issues.iter().map(|s| format!("heap: {s}")));
-    let (cpp_objects, rtti_issues) = discover_cpp_objects(core, &ctx, &heap);
-    issues.extend(rtti_issues);
 
     stage.finish("complete");
     let stage = progress.start("native", "values / evidence records");
@@ -715,7 +760,32 @@ fn build_native_result(
         }
     }
 
-    // Native stack initial argv vector + artifacts & relations
+    // Native stack initial argv vector + known library structures + artifacts & relations
+    for (idx, item) in
+        crate::lib_extract::extract_native_and_rust_libraries(_core, ctx, &heap, false)
+            .into_iter()
+            .enumerate()
+    {
+        let rec_id = format!("{prefix}:lib:{idx}:{}", item.kind);
+        records.push(EvidenceRecordItem {
+            record_id: rec_id,
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            kind: item.kind.clone(),
+            detail_file: None,
+            json_pointer: None,
+            payload: item.payload,
+        });
+        runtime_objects.push(RuntimeObjectRecord {
+            object_id: format!("{prefix}:object:lib:{idx}:{:x}", item.address),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.to_string(),
+            address: Some(item.address),
+            type_name: item.type_name,
+            object_kind: item.kind,
+            status: "observed".to_string(),
+        });
+    }
     if let Some(pvec) = extract_initial_stack_argv(_core) {
         records.push(EvidenceRecordItem {
             record_id: format!("{prefix}:process_vector"),

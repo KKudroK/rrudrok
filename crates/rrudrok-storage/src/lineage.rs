@@ -93,8 +93,8 @@ fn secret_kind_rank(kind: &str) -> u8 {
     match kind {
         "k8s_sa_jwt" => 6,
         "jwt" => 5,
-        "tls_private_key" => 4,
-        "bearer_token" => 3,
+        "tls_private_key" | "k8s_client_cert" | "symmetric_key" => 4,
+        "bearer_token" | "k8s_bearer_token" | "cloud_credential" | "db_credential" => 3,
         "env_secret" => 2,
         "runtime_credential" => 1,
         _ => 0,
@@ -271,10 +271,19 @@ fn is_credential_file_path(path: &str) -> bool {
     }
     lower.ends_with("/token")
         || lower.ends_with("/.env")
+        || lower.contains("/.env.")
         || lower.contains("serviceaccount")
         || lower.contains("credential")
         || lower.contains("secret")
-        || lower.contains("stolen")
+        || lower.contains("kubeconfig")
+        || lower.ends_with("/.kube/config")
+        || lower.ends_with("/.docker/config.json")
+        || lower.ends_with("/.pgpass")
+        || lower.ends_with("/.netrc")
+        || lower.ends_with("/id_rsa")
+        || lower.ends_with("/id_ed25519")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
 }
 
 fn extract_secret_needle(raw: &str, kind: &str) -> Option<String> {
@@ -292,6 +301,17 @@ fn contains_secret(text: &str, raw: &str, kind: &str) -> bool {
         (i == 0 || !jwt_byte(text.as_bytes()[i - 1]))
             && (i + raw.len() == text.len() || !jwt_byte(text.as_bytes()[i + raw.len()]))
     })
+}
+
+fn payload_contains_secret(val: &serde_json::Value, raw: &str, kind: &str) -> bool {
+    match val {
+        serde_json::Value::String(s) => contains_secret(s, raw, kind),
+        serde_json::Value::Array(arr) => arr.iter().any(|v| payload_contains_secret(v, raw, kind)),
+        serde_json::Value::Object(map) => {
+            map.values().any(|v| payload_contains_secret(v, raw, kind))
+        }
+        _ => false,
+    }
 }
 
 fn clean_preview(s: &str, max_len: usize) -> String {
@@ -905,13 +925,137 @@ pub(crate) fn populate_secret_lineage_with_inputs(
                 }
             }
         }
-        // Also scan Go objects and Go HTTP client/request records directly for JWTs and credentials
+        // Also scan Go objects, HTTP/2/gRPC streams, HPACK dynamic tables, K8s/cloud configs, and DB credentials
         for rec in &rt.records {
             if !matches!(
                 rec.kind.as_str(),
-                "go_object" | "go_http_request" | "go_http_client"
+                "go_object"
+                    | "go_http_request"
+                    | "go_http_client"
+                    | "go_k8s_config"
+                    | "go_cloud_credential"
+                    | "go_db_client"
+                    | "native_pg_conn"
+                    | "go_http2_hpack_table"
+                    | "go_http2_stream"
+                    | "go_grpc_stream"
             ) {
                 continue;
+            }
+            if rec.kind == "go_k8s_config" {
+                if let Some(bt) = rec
+                    .payload
+                    .get("bearer_token")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(jwt) =
+                        try_decode_jwt(bt, "go_k8s_config", None, "rest.Config.BearerToken")
+                    {
+                        register_jwt(&jwt, puid.clone(), pname.clone(), &mut upsert_secret);
+                    } else {
+                        upsert_secret(SecretCandidate {
+                            secret_kind: "k8s_bearer_token".to_string(),
+                            key_or_label: "rest.Config.BearerToken".to_string(),
+                            sha256_prefix: sha256_prefix_8(bt),
+                            raw_value: bt.to_string(),
+                            jwt_issuer: None,
+                            jwt_namespace: None,
+                            jwt_service_account: None,
+                            jwt_pod_name: None,
+                            jwt_pod_uid: None,
+                            jwt_exp: None,
+                            origin_pod_uid: puid.clone(),
+                            origin_pod_name: pname.clone(),
+                            origin_source: Some(format!("go_k8s_config:{}", rec.record_id)),
+                        });
+                    }
+                }
+                for (fld, lbl) in [
+                    ("key_data", "rest.Config.KeyData"),
+                    ("cert_data", "rest.Config.CertData"),
+                ] {
+                    if let Some(pem) = rec
+                        .payload
+                        .get(fld)
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        upsert_secret(SecretCandidate {
+                            secret_kind: "k8s_client_cert".to_string(),
+                            key_or_label: lbl.to_string(),
+                            sha256_prefix: sha256_prefix_8(pem),
+                            raw_value: pem.to_string(),
+                            jwt_issuer: None,
+                            jwt_namespace: None,
+                            jwt_service_account: None,
+                            jwt_pod_name: None,
+                            jwt_pod_uid: None,
+                            jwt_exp: None,
+                            origin_pod_uid: puid.clone(),
+                            origin_pod_name: pname.clone(),
+                            origin_source: Some(format!("go_k8s_config:{}", rec.record_id)),
+                        });
+                    }
+                }
+            } else if rec.kind == "go_cloud_credential" {
+                for (fld, lbl) in [
+                    ("access_token", "oauth2.AccessToken"),
+                    ("refresh_token", "oauth2.RefreshToken"),
+                    ("secret_access_key", "aws.SecretAccessKey"),
+                    ("session_token", "aws.SessionToken"),
+                ] {
+                    if let Some(val) = rec
+                        .payload
+                        .get(fld)
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        upsert_secret(SecretCandidate {
+                            secret_kind: "cloud_credential".to_string(),
+                            key_or_label: lbl.to_string(),
+                            sha256_prefix: sha256_prefix_8(val),
+                            raw_value: val.to_string(),
+                            jwt_issuer: None,
+                            jwt_namespace: None,
+                            jwt_service_account: None,
+                            jwt_pod_name: None,
+                            jwt_pod_uid: None,
+                            jwt_exp: None,
+                            origin_pod_uid: puid.clone(),
+                            origin_pod_name: pname.clone(),
+                            origin_source: Some(format!("go_cloud_credential:{}", rec.record_id)),
+                        });
+                    }
+                }
+            } else if matches!(rec.kind.as_str(), "go_db_client" | "native_pg_conn") {
+                if let Some(pw) = rec
+                    .payload
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    let drv = rec
+                        .payload
+                        .get("driver")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("db");
+                    upsert_secret(SecretCandidate {
+                        secret_kind: "db_credential".to_string(),
+                        key_or_label: format!("{drv}.password"),
+                        sha256_prefix: sha256_prefix_8(pw),
+                        raw_value: pw.to_string(),
+                        jwt_issuer: None,
+                        jwt_namespace: None,
+                        jwt_service_account: None,
+                        jwt_pod_name: None,
+                        jwt_pod_uid: None,
+                        jwt_exp: None,
+                        origin_pod_uid: puid.clone(),
+                        origin_pod_name: pname.clone(),
+                        origin_source: Some(format!("{}:{}", rec.kind, rec.record_id)),
+                    });
+                }
             }
             let s = rec.payload.to_string();
             if s.contains("eyJ") {
@@ -1119,6 +1263,7 @@ pub(crate) fn populate_secret_lineage_with_inputs(
         for rec in &rt.records {
             if rec.kind != "runtime_tls_material"
                 && rec.kind != "go_object"
+                && rec.kind != "go_cipher_context"
                 && !rec.kind.starts_with("rust_")
                 && !rec.kind.starts_with("native_")
             {
@@ -1284,6 +1429,15 @@ pub(crate) fn populate_secret_lineage_with_inputs(
                         | "go_object"
                         | "go_http_request"
                         | "go_http_client"
+                        | "go_k8s_config"
+                        | "go_cloud_credential"
+                        | "go_db_client"
+                        | "go_http2_hpack_table"
+                        | "go_http2_stream"
+                        | "go_grpc_stream"
+                        | "go_ssh_session"
+                        | "go_cipher_context"
+                        | "native_pg_conn"
                         | "runtime_tls_material"
                 ) && !rec.kind.starts_with("rust_")
                     && !rec.kind.starts_with("native_")
@@ -1295,7 +1449,8 @@ pub(crate) fn populate_secret_lineage_with_inputs(
                 let s_lower = s.to_ascii_lowercase();
                 let needle_lower = needle.to_ascii_lowercase();
                 let needle_no_prefix = needle_lower.strip_prefix("0x").unwrap_or(&needle_lower);
-                if !contains_secret(&s, &needle, &cand.secret_kind)
+                if !payload_contains_secret(&rec.payload, &needle, &cand.secret_kind)
+                    && !contains_secret(&s, &needle, &cand.secret_kind)
                     && !(cand.secret_kind == "symmetric_key"
                         && (s_lower.contains(&needle_lower) || s_lower.contains(needle_no_prefix)))
                 {
@@ -1305,7 +1460,10 @@ pub(crate) fn populate_secret_lineage_with_inputs(
                     || rec
                         .payload
                         .get("headers")
-                        .map(|h| contains_secret(&h.to_string(), &needle, &cand.secret_kind))
+                        .map(|h| {
+                            payload_contains_secret(h, &needle, &cand.secret_kind)
+                                || contains_secret(&h.to_string(), &needle, &cand.secret_kind)
+                        })
                         .unwrap_or(false);
                 let loc_kind = if in_headers {
                     "go_http_header"

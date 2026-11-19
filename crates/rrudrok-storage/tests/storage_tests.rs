@@ -2083,3 +2083,454 @@ fn cluster_peer_key_cross_node_aead_decryption() {
         .unwrap_or("")
         .contains("CROSS_NODE_SECRET_PAYLOAD"));
 }
+
+#[allow(clippy::arc_with_non_send_sync)]
+#[test]
+fn ingests_known_library_streams_residuals_exec_k8s_db_ssh_end_to_end() {
+    use rrudrok_core::capture::DumpCase;
+    use rrudrok_core::control_socket::ControlTrace;
+    use rrudrok_core::elf_core::{PodManifestLoaded, PodTarget};
+    use rrudrok_core::isf::Isf;
+    use rrudrok_core::isolation::IsolationSnapshot;
+    use rrudrok_core::linux::LinuxKernel;
+    use rrudrok_core::paging::PageTable;
+    use rrudrok_kernel::carve::CapturePolicySummary;
+    use rrudrok_kernel::network::{KernelSocketRecord, NetworkScanResult};
+    use rrudrok_kernel::processes::{KernelFdRecord, ProcessRecord};
+    use rrudrok_kernel::slab::SlabScanResult;
+    use rrudrok_kernel::KernelAnalysisReport;
+    use rrudrok_runtime::{EvidenceRecordItem, RuntimeObjectRecord, TargetAnalysisResult};
+    use rrudrok_storage::{write_analysis_outputs, WriteParams};
+    use std::sync::Arc;
+
+    let td = TestDir::new("known_lib_integration");
+    let kdump_dir = td.path.join("kdump");
+    let out_dir = td.path.join("out");
+    fs::create_dir_all(&kdump_dir).unwrap();
+
+    let phys_ram = vec![0u8; 4096];
+    let mut lime = vec![0u8; 32];
+    lime[0..4].copy_from_slice(&0x4c69_4d45u32.to_le_bytes());
+    lime.extend_from_slice(&phys_ram);
+    fs::write(kdump_dir.join("memory.lime"), &lime).unwrap();
+    let ram_len = phys_ram.len() as u64;
+    fs::write(
+        kdump_dir.join("ranges.jsonl"),
+        format!("{{\"physical_start\":0,\"bytes\":{ram_len},\"status\":\"selected\",\"file_offset\":0}}\n"),
+    )
+    .unwrap();
+    fs::write(
+        kdump_dir.join("manifest.json"),
+        serde_json::to_vec(&json!({
+            "schema": 2,
+            "tool": "kerneldump",
+            "artifact": "memory.lime",
+            "ram_ranges": [[0u64, ram_len]],
+            "source": {
+                "node": "node-v7",
+                "boot_id": "boot-v7",
+                "kernel_release": "6.8.0-test",
+                "page_offset_base": 0xffff_8880_0000_0000u64
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let isf_path = td.path.join("isf.json");
+    fs::write(
+        &isf_path,
+        r#"{"symbols":{},"user_types":{},"base_types":{},"enums":{}}"#,
+    )
+    .unwrap();
+
+    let case = Arc::new(DumpCase::open(&kdump_dir, false).unwrap());
+    let isf = Arc::new(Isf::load(&isf_path).unwrap());
+    let kernel = Arc::new(LinuxKernel {
+        case: Arc::clone(&case),
+        isf,
+        layer: PageTable::new(case, 0),
+        relocation: 0,
+        root_pgt_physical: 0,
+        banner_physical: 0,
+        direct_base: 0xffff_8880_0000_0000,
+        vmemmap_base: 0xffff_ea00_0000_0000,
+    });
+
+    let pod_uid = "11111111-2222-3333-4444-555555555555".to_string();
+    let mut rt = TargetAnalysisResult {
+        target_id: "100:10".into(),
+        engine: "runtime".into(),
+        runtime: "go".into(),
+        status: "complete".into(),
+        ..Default::default()
+    };
+    rt.records.extend([
+        EvidenceRecordItem {
+            record_id: "h2_1".into(),
+            target_id: "100:10".into(),
+            input_id: "core:100:10".into(),
+            kind: "go_http2_stream".into(),
+            detail_file: None,
+            json_pointer: None,
+            payload: json!({
+                "stream_address": "0x200010",
+                "protocol": "http2",
+                "method": "POST",
+                "path": "/v2/token",
+                "host": "api.cluster.local",
+                "active": true,
+                "fd": 9,
+                "local_endpoint": "10.0.0.5:443",
+                "remote_endpoint": "10.0.0.8:52000",
+                "unread_preview": "grant_type=client_credentials"
+            }),
+        },
+        EvidenceRecordItem {
+            record_id: "grpc_1".into(),
+            target_id: "100:10".into(),
+            input_id: "core:100:10".into(),
+            kind: "go_grpc_stream".into(),
+            detail_file: None,
+            json_pointer: None,
+            payload: json!({
+                "stream_address": "0x200040",
+                "protocol": "grpc",
+                "method": "/runtime.v1.RuntimeService/ExecSync",
+                "path": "/runtime.v1.RuntimeService/ExecSync",
+                "host": "unix://containerd.sock",
+                "active": true,
+                "fd": 9,
+                "local_endpoint": "10.0.0.5:443",
+                "remote_endpoint": "10.0.0.8:52000"
+            }),
+        },
+        EvidenceRecordItem {
+            record_id: "hpack_1".into(),
+            target_id: "100:10".into(),
+            input_id: "core:100:10".into(),
+            kind: "go_http2_hpack_table".into(),
+            detail_file: None,
+            json_pointer: None,
+            payload: json!({
+                "address": "0x200080",
+                "active": false,
+                "residual_kind": "hpack_dynamic_table_residual",
+                "headers": [
+                    {"name": "authorization", "value": "Bearer hpack-res-secret-v7", "sensitive": true}
+                ]
+            }),
+        },
+        EvidenceRecordItem {
+            record_id: "bufio_1".into(),
+            target_id: "100:10".into(),
+            input_id: "core:100:10".into(),
+            kind: "go_bufio_buffer".into(),
+            detail_file: None,
+            json_pointer: None,
+            payload: json!({
+                "address": "0x2000c0",
+                "role": "bufio.Reader",
+                "fd": 9,
+                "unread_bytes": 12,
+                "unread_text": "LIVE_UNREAD!",
+                "consumed_residual_bytes": 10,
+                "consumed_residual_text": "OLD_READ!!"
+            }),
+        },
+        EvidenceRecordItem {
+            record_id: "exec_1".into(),
+            target_id: "100:10".into(),
+            input_id: "core:100:10".into(),
+            kind: "go_exec_cmd".into(),
+            detail_file: None,
+            json_pointer: None,
+            payload: json!({
+                "address": "0x200100",
+                "category": "exec",
+                "path": "/usr/bin/curl",
+                "args": ["curl", "https://10.0.0.8/ex"],
+                "child_pid": 202,
+                "pipes": [{"stream": "stdin", "fd": 9}]
+            }),
+        },
+        EvidenceRecordItem {
+            record_id: "k8s_1".into(),
+            target_id: "100:10".into(),
+            input_id: "core:100:10".into(),
+            kind: "go_k8s_config".into(),
+            detail_file: None,
+            json_pointer: None,
+            payload: json!({
+                "address": "0x200200",
+                "category": "k8s",
+                "host": "https://10.96.0.1:443",
+                "bearer_token": "k8s-restcfg-bearer-v7-tok",
+                "key_data": "-----BEGIN EC PRIVATE KEY-----\nv7key"
+            }),
+        },
+        EvidenceRecordItem {
+            record_id: "db_1".into(),
+            target_id: "100:10".into(),
+            input_id: "core:100:10".into(),
+            kind: "go_db_client".into(),
+            detail_file: None,
+            json_pointer: None,
+            payload: json!({
+                "address": "0x200300",
+                "category": "db",
+                "driver": "pgx",
+                "host": "10.0.0.9",
+                "database": "prod",
+                "user": "app",
+                "password": "pgx-db-password-v7",
+                "fd": 9,
+                "local_endpoint": "10.0.0.5:443",
+                "remote_endpoint": "10.0.0.8:52000"
+            }),
+        },
+        EvidenceRecordItem {
+            record_id: "ssh_1".into(),
+            target_id: "100:10".into(),
+            input_id: "core:100:10".into(),
+            kind: "go_ssh_session".into(),
+            detail_file: None,
+            json_pointer: None,
+            payload: json!({
+                "address": "0x200400",
+                "category": "ssh",
+                "user": "deploy",
+                "session_id": "deadbeef01",
+                "fd": 9,
+                "local_endpoint": "10.0.0.5:443",
+                "remote_endpoint": "10.0.0.8:52000"
+            }),
+        },
+    ]);
+    rt.runtime_objects.extend([
+        RuntimeObjectRecord {
+            object_id: "obj:k8s:1".into(),
+            target_id: "100:10".into(),
+            input_id: "core:100:10".into(),
+            address: Some(0x200200),
+            type_name: "k8s.io/client-go/rest.Config".into(),
+            object_kind: "go_k8s_config".into(),
+            status: "observed".into(),
+        },
+        RuntimeObjectRecord {
+            object_id: "obj:db:1".into(),
+            target_id: "100:10".into(),
+            input_id: "core:100:10".into(),
+            address: Some(0x200300),
+            type_name: "pgconn.PgConn".into(),
+            object_kind: "go_db_client".into(),
+            status: "observed".into(),
+        },
+    ]);
+
+    let kp_parent = ProcessRecord {
+        process_key: "100:10".into(),
+        task_address: "0xffff888000010000".into(),
+        host_pid: 100,
+        host_tgid: 100,
+        ppid: 1,
+        comm: "srv".into(),
+        starttime_ticks: 10,
+        cgroup_path: Some(format!("/kubepods/pod{pod_uid}/ctr1234567890abcdef")),
+        pod_uid: Some(pod_uid.clone()),
+        container_id: Some("ctr1234567890abcdef".into()),
+        mm_address: 0xffff_8880_0002_0000,
+        mm_pgd_phys: None,
+        exe_path: Some("/app/srv".into()),
+        exe_inode_addr: None,
+        exe_unlinked: false,
+        spoofed_comm: false,
+        argv: vec!["/app/srv".into()],
+        environ: vec![],
+        uts_nodename: Some("srv-pod".into()),
+        netns_inum: Some(4000),
+        mntns_inum: Some(4001),
+        parent_comm: Some("containerd-shim".into()),
+        is_shim_exec_child: false,
+        delta_ticks_after_sandbox: None,
+        host_mounts: vec![],
+    };
+    let kp_child = ProcessRecord {
+        process_key: "202:20".into(),
+        task_address: "0xffff888000020000".into(),
+        host_pid: 202,
+        host_tgid: 202,
+        ppid: 100,
+        comm: "curl".into(),
+        starttime_ticks: 20,
+        cgroup_path: Some(format!("/kubepods/pod{pod_uid}/ctr1234567890abcdef")),
+        pod_uid: Some(pod_uid.clone()),
+        container_id: Some("ctr1234567890abcdef".into()),
+        mm_address: 0xffff_8880_0003_0000,
+        mm_pgd_phys: None,
+        exe_path: Some("/usr/bin/curl".into()),
+        exe_inode_addr: None,
+        exe_unlinked: false,
+        spoofed_comm: false,
+        argv: vec!["/usr/bin/curl".into()],
+        environ: vec![],
+        uts_nodename: Some("srv-pod".into()),
+        netns_inum: Some(4000),
+        mntns_inum: Some(4001),
+        parent_comm: Some("srv".into()),
+        is_shim_exec_child: false,
+        delta_ticks_after_sandbox: None,
+        host_mounts: vec![],
+    };
+    let kfd = KernelFdRecord {
+        process_key: "100:10".into(),
+        host_pid: 100,
+        fd: 9,
+        file_address: "0xffff888000030000".into(),
+        kind: "socket".into(),
+        path: "socket:[99]".into(),
+        inode_address: Some("0xffff888000040000".into()),
+        inode_number: Some("99".into()),
+        sk_address: Some("0xsock9".into()),
+        filesystem_magic: None,
+        unlinked: Some(0),
+        superblock_address: None,
+        mapping_address: None,
+    };
+    let mut knet = NetworkScanResult::default();
+    knet.sockets.push(KernelSocketRecord {
+        sock_address: "0xsock9".into(),
+        protocol: "TCP".into(),
+        state: "ESTABLISHED".into(),
+        src_ip: Some("10.0.0.5".into()),
+        src_port: Some(443),
+        dst_ip: Some("10.0.0.8".into()),
+        dst_port: Some(52000),
+        owner_pids: vec![100],
+        netns_inum: Some(4000),
+        ..Default::default()
+    });
+
+    let kernel_report = KernelAnalysisReport {
+        kernel,
+        node_name: "node-v7".into(),
+        boot_id: "boot-v7".into(),
+        kernel_release: "6.8.0-test".into(),
+        capture_policy: "targeted".into(),
+        policy_summary: CapturePolicySummary::default(),
+        root_pgt_physical: 0,
+        kaslr_slide: 0,
+        processes: vec![kp_parent, kp_child],
+        fds: vec![kfd],
+        threads: vec![],
+        thread_activities: vec![],
+        syscall_buffers: vec![],
+        vmas: vec![],
+        code_anomalies: vec![],
+        dcache_files: vec![],
+        network: knet,
+        control_trace: ControlTrace::default(),
+        slab: SlabScanResult::default(),
+        tty_buffers: vec![],
+        printk_events: vec![],
+        carved_artifacts: vec![],
+        isolation: IsolationSnapshot::default(),
+        scan_warnings: vec![],
+    };
+
+    let manifest_path = td.path.join("pod_manifest.json");
+    fs::write(&manifest_path, b"{}").unwrap();
+    let core_path = td.path.join("core.100.10");
+    fs::write(&core_path, b"CORE_PLACEHOLDER").unwrap();
+    let pod_target = PodTarget {
+        target_id: "100:10".into(),
+        host_pid: 100,
+        starttime_ticks: 10,
+        pod_uid: Some(pod_uid.clone()),
+        pod_name: Some("srv-pod".into()),
+        pod_namespace: Some("default".into()),
+        container_id: Some("ctr1234567890abcdef".into()),
+        container_name: Some("srv".into()),
+        cgroup: None,
+        executable: Some("/app/srv".into()),
+        args: vec!["/app/srv".into()],
+        capture_status: "complete".into(),
+        core_sha256: Some("0000".into()),
+        begin_ns: None,
+        end_ns: None,
+        core_path,
+        manifest_path: manifest_path.clone(),
+        manifest_mappings: vec![],
+    };
+    let manifest = PodManifestLoaded {
+        manifest_path,
+        manifest_sha256: "0000".into(),
+        schema: Some(2),
+        node: Some("node-v7".into()),
+        boot_id: Some("boot-v7".into()),
+        pod_uid: Some(pod_uid),
+        pod_name: Some("srv-pod".into()),
+        pod_namespace: Some("default".into()),
+        begin_ns: None,
+        end_ns: None,
+        status: Some("complete".into()),
+        targets: vec![pod_target.clone()],
+        warnings: vec![],
+    };
+
+    write_analysis_outputs(&WriteParams {
+        out_dir: &out_dir,
+        run_id: "run-v7-libs",
+        kernel_report: &kernel_report,
+        isf_path: &isf_path,
+        pod_manifests: &[manifest],
+        pod_targets: &[pod_target],
+        pod_core_dirs: &[],
+        runtime_results: &[rt],
+        verify_hashes: false,
+        started_at: "2026-11-19T00:00:00Z",
+        finished_at: "2026-11-19T00:00:05Z",
+    })
+    .unwrap();
+
+    let reader = AnalysisReader::open(&out_dir).unwrap();
+    let reqs = reader.requests(&QueryFilter::default()).unwrap();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "expected http2 + grpc in requests(): {reqs:?}"
+    );
+    let h2_only = reader
+        .requests(&QueryFilter {
+            protocol: Some("http2".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(h2_only.len(), 1);
+    assert_eq!(h2_only[0].path_or_uri.as_deref(), Some("/v2/token"));
+
+    let sess = reader.sessions(&QueryFilter::default()).unwrap();
+    assert!(sess.iter().any(|s| s.source_kind == "go_http2_hpack_table"));
+    assert!(sess
+        .iter()
+        .any(|s| s.source_kind == "bufio_consumed_residual"));
+
+    let k8s_objs = reader
+        .objects(&QueryFilter {
+            category: Some("k8s".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(k8s_objs.len(), 1);
+
+    let secrets = reader.secrets(&QueryFilter::default()).unwrap();
+    assert!(secrets.iter().any(|s| s.secret_kind == "k8s_client_cert"));
+    assert!(secrets.iter().any(|s| s.secret_kind == "db_credential"));
+    assert!(secrets.iter().any(|s| s.secret_kind == "k8s_bearer_token"));
+
+    let chains = reader.chains(&QueryFilter::default()).unwrap();
+    assert!(chains
+        .iter()
+        .any(|c| c.chain_kind == "exec_subprocess_chain"));
+    assert!(chains.iter().any(|c| c.chain_kind == "db_session_chain"));
+    assert!(chains.iter().any(|c| c.chain_kind == "ssh_tunnel_chain"));
+}

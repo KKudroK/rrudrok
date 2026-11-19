@@ -21,6 +21,8 @@ pub struct CarvedAesKeyEntry {
     pub key_hex: String,
     pub word_swapped: bool,
     pub neighborhoods_hex: Vec<String>,
+    #[serde(default)]
+    pub iv_candidates_hex: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +234,110 @@ fn scan_openssl_chacha_in_slice(
     }
 }
 
+fn looks_plausible_iv_16(b: &[u8]) -> bool {
+    if b.len() != 16 {
+        return false;
+    }
+    let mut seen = [false; 256];
+    let mut distinct = 0usize;
+    let mut zeros = 0usize;
+    let mut ffs = 0usize;
+    let mut ascii_cnt = 0usize;
+    for &x in b {
+        if !seen[x as usize] {
+            seen[x as usize] = true;
+            distinct += 1;
+        }
+        if x == 0 {
+            zeros += 1;
+        } else if x == 0xff {
+            ffs += 1;
+        }
+        if (0x20..=0x7e).contains(&x) || x == b'\n' || x == b'\r' || x == b'\t' {
+            ascii_cnt += 1;
+        }
+    }
+    zeros <= 2 && ffs <= 2 && distinct >= 8 && ascii_cnt <= 10
+}
+
+fn scan_chacha20_state_blocks_in_slice(
+    slice: &[u8],
+    seen_pairs: &mut HashSet<([u8; 32], [u8; 12])>,
+    out: &mut Vec<CarvedChaChaCandidate>,
+) {
+    const SIGMA: &[u8; 16] = b"expand 32-byte k";
+    if slice.len() < 64 || out.len() >= MAX_CHACHA_PER_CORE {
+        return;
+    }
+    let mut off = 0usize;
+    while off + 64 <= slice.len() && out.len() < MAX_CHACHA_PER_CORE {
+        if &slice[off..off + 16] == SIGMA {
+            let key_slice = &slice[off + 16..off + 48];
+            let ctr = read_u32_le(slice, off + 48).unwrap_or(u32::MAX);
+            let nonce_slice = &slice[off + 52..off + 64];
+            if ctr <= 1_048_576
+                && looks_high_entropy_key(key_slice)
+                && nonce_slice.iter().any(|&b| b != 0)
+            {
+                if let (Ok(k), Ok(n)) = (
+                    <[u8; 32]>::try_from(key_slice),
+                    <[u8; 12]>::try_from(nonce_slice),
+                ) {
+                    if seen_pairs.insert((k, n)) {
+                        out.push(CarvedChaChaCandidate {
+                            key: k,
+                            nonce_sample: n,
+                            basis: "chacha20_state_matrix".to_string(),
+                        });
+                    }
+                    off += 64;
+                    continue;
+                }
+            }
+        }
+        off += 4;
+    }
+}
+
+fn scan_salsa20_state_blocks_in_slice(
+    slice: &[u8],
+    seen_pairs: &mut HashSet<([u8; 32], [u8; 12])>,
+    out: &mut Vec<CarvedChaChaCandidate>,
+) {
+    if slice.len() < 64 || out.len() >= MAX_CHACHA_PER_CORE {
+        return;
+    }
+    let mut off = 0usize;
+    while off + 64 <= slice.len() && out.len() < MAX_CHACHA_PER_CORE {
+        if &slice[off..off + 4] == b"expa"
+            && &slice[off + 20..off + 24] == b"nd 3"
+            && &slice[off + 40..off + 44] == b"2-by"
+            && &slice[off + 60..off + 64] == b"te k"
+        {
+            let mut key = [0u8; 32];
+            key[..16].copy_from_slice(&slice[off + 4..off + 20]);
+            key[16..32].copy_from_slice(&slice[off + 44..off + 60]);
+            let ctr = read_u32_le(slice, off + 32).unwrap_or(u32::MAX);
+            let nonce8 = &slice[off + 24..off + 32];
+            if ctr <= 1_048_576 && looks_high_entropy_key(&key) && nonce8.iter().any(|&b| b != 0)
+            {
+                let mut nonce12 = [0u8; 12];
+                nonce12[..8].copy_from_slice(nonce8);
+                if seen_pairs.insert((key, nonce12)) {
+                    out.push(CarvedChaChaCandidate {
+                        key,
+                        nonce_sample: nonce12,
+                        basis: "salsa20_state_matrix".to_string(),
+                    });
+                }
+                off += 64;
+                continue;
+            }
+        }
+        off += 4;
+    }
+}
+
 fn scan_rustls_chacha_in_slice(
     core: &ElfCore,
     slice: &[u8],
@@ -363,6 +469,8 @@ pub fn scan_core_tls_material_raw(target_id: &str, core: &ElfCore) -> Option<Run
     }
 
     let mut aes_map: HashMap<(String, bool), Vec<String>> = HashMap::new();
+    let mut aes_iv_map: HashMap<(String, bool), Vec<String>> = HashMap::new();
+    let mut aes_sched_addrs: Vec<(u64, String, bool)> = Vec::new();
     let mut aes_order: Vec<(String, bool)> = Vec::new();
     let mut chacha_candidates: Vec<CarvedChaChaCandidate> = Vec::new();
     let mut seen_chacha: HashSet<([u8; 32], [u8; 12])> = HashSet::new();
@@ -394,9 +502,30 @@ pub fn scan_core_tls_material_raw(target_id: &str, core: &ElfCore) -> Option<Run
                 24 => 208,
                 _ => 176,
             };
+            let sched_va = seg.p_vaddr.saturating_add(hit.offset as u64);
             let nb_start = hit.offset.saturating_sub(768);
             let nb_end = (hit.offset + sched_len + 512).min(slice.len());
             let nb_hex = hex::encode(&slice[nb_start..nb_end]);
+
+            let mut local_ivs: Vec<String> = Vec::new();
+            let iv_windows = [
+                hit.offset.saturating_sub(128)..hit.offset,
+                (hit.offset + sched_len)..(hit.offset + sched_len + 128).min(slice.len()),
+            ];
+            for range in iv_windows {
+                if range.end.saturating_sub(range.start) >= 16 {
+                    let mut p = range.start;
+                    while p + 16 <= range.end && local_ivs.len() < 4 {
+                        if looks_plausible_iv_16(&slice[p..p + 16]) {
+                            let h = hex::encode(&slice[p..p + 16]);
+                            if !local_ivs.contains(&h) {
+                                local_ivs.push(h);
+                            }
+                        }
+                        p += 8;
+                    }
+                }
+            }
 
             let mut variants = Vec::with_capacity(2);
             variants.push((hex::encode(&hit.key), hit.word_swapped));
@@ -414,16 +543,29 @@ pub fn scan_core_tls_material_raw(target_id: &str, core: &ElfCore) -> Option<Run
                     }
                     aes_order.push(pair.clone());
                     aes_map.insert(pair.clone(), Vec::new());
+                    aes_iv_map.insert(pair.clone(), Vec::new());
+                }
+                if aes_sched_addrs.len() < 128 {
+                    aes_sched_addrs.push((sched_va, pair.0.clone(), pair.1));
                 }
                 if let Some(nbs) = aes_map.get_mut(&pair) {
                     if nbs.len() < MAX_NEIGHBORHOODS_PER_KEY && !nbs.contains(&nb_hex) {
                         nbs.push(nb_hex.clone());
                     }
                 }
+                if let Some(ivs) = aes_iv_map.get_mut(&pair) {
+                    for h in &local_ivs {
+                        if ivs.len() < 8 && !ivs.contains(h) {
+                            ivs.push(h.clone());
+                        }
+                    }
+                }
             }
         }
 
-        // 2. ChaCha20-Poly1305 OpenSSL/BoringSSL structs (active + pre-SSL_read RX) + standalone OpenSSL IV chunks + rustls Box<dyn> objects
+        // 2. ChaCha20/Salsa20 state matrices & TLS OpenSSL/BoringSSL/rustls ChaCha structs
+        scan_chacha20_state_blocks_in_slice(slice, &mut seen_chacha, &mut chacha_candidates);
+        scan_salsa20_state_blocks_in_slice(slice, &mut seen_chacha, &mut chacha_candidates);
         scan_openssl_chacha_in_slice(
             slice,
             &crypto_ptr_ranges,
@@ -452,6 +594,51 @@ pub fn scan_core_tls_material_raw(target_id: &str, core: &ElfCore) -> Option<Run
                 if looks_like_ciphertext(&rec[5..]) && seen_records.insert(rec.to_vec()) {
                     residual_records_hex.push(hex::encode(rec));
                 }
+            }
+        }
+    }
+
+    // Attach OpenSSL `EVP_CIPHER_CTX` `oiv`/`iv` 16B buffers when `cipher_data` points near a carved AES key schedule
+    if !aes_sched_addrs.is_empty() {
+        let mut ptr_scanned = 0usize;
+        for seg in &core.segments {
+            if (seg.p_flags & 2) == 0 || seg.p_filesz < 96 {
+                continue;
+            }
+            let remain = MAX_WRITABLE_SCAN_BYTES.saturating_sub(ptr_scanned);
+            if remain < 96 {
+                break;
+            }
+            let want = (seg.p_filesz as usize).min(remain);
+            let Some(slice) = core.slice_virt(seg.p_vaddr, want) else {
+                continue;
+            };
+            ptr_scanned += slice.len();
+            let mut off = 80usize;
+            while off + 8 <= slice.len() {
+                if let Some(ptr) = read_u64_le(slice, off) {
+                    for (sched_va, khex, swapped) in &aes_sched_addrs {
+                        if ptr >= sched_va.saturating_sub(32) && ptr <= *sched_va {
+                            for rel in [0x50usize, 0x40, 0x38] {
+                                if let Some(iv_slice) =
+                                    off.checked_sub(rel).and_then(|s| slice.get(s..s + 16))
+                                {
+                                    if looks_plausible_iv_16(iv_slice) {
+                                        if let Some(ivs) =
+                                            aes_iv_map.get_mut(&(khex.clone(), *swapped))
+                                        {
+                                            let h = hex::encode(iv_slice);
+                                            if ivs.len() < 8 && !ivs.contains(&h) {
+                                                ivs.push(h);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                off += 8;
             }
         }
     }
@@ -492,6 +679,9 @@ pub fn scan_core_tls_material_raw(target_id: &str, core: &ElfCore) -> Option<Run
         .into_iter()
         .filter_map(|(key_hex, word_swapped)| {
             let mut neighborhoods_hex = aes_map.remove(&(key_hex.clone(), word_swapped))?;
+            let iv_candidates_hex = aes_iv_map
+                .remove(&(key_hex.clone(), word_swapped))
+                .unwrap_or_default();
             if let Some(ref pool) = iv_pool_hex {
                 if !neighborhoods_hex.contains(pool) {
                     neighborhoods_hex.push(pool.clone());
@@ -501,6 +691,7 @@ pub fn scan_core_tls_material_raw(target_id: &str, core: &ElfCore) -> Option<Run
                 key_hex,
                 word_swapped,
                 neighborhoods_hex,
+                iv_candidates_hex,
             })
         })
         .collect();
@@ -610,5 +801,19 @@ mod tests {
         assert!(out.iter().any(|c| c.key == key
             && c.nonce_sample == nonce
             && c.basis == "rustls_dyn_fixed_base_iv"));
+
+        // 3. ChaCha20 `"expand 32-byte k"` state block matrix carving
+        let mut cc_state = vec![0u8; 80];
+        cc_state[8..24].copy_from_slice(b"expand 32-byte k");
+        cc_state[24..56].copy_from_slice(&key);
+        cc_state[56..60].copy_from_slice(&2u32.to_le_bytes());
+        cc_state[60..72].copy_from_slice(&nonce);
+        seen.clear();
+        out.clear();
+        scan_chacha20_state_blocks_in_slice(&cc_state, &mut seen, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].key, key);
+        assert_eq!(out[0].nonce_sample, nonce);
+        assert_eq!(out[0].basis, "chacha20_state_matrix");
     }
 }

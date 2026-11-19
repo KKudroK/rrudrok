@@ -3,11 +3,12 @@
 use anyhow::Result;
 use rrudrok_core::control_socket::{ControlConnection, ControlTrace};
 use rrudrok_core::tls_crypto::{
-    carve_tls_ciphertext_records, decrypt_tls_records_any_seq, decrypt_tls_stream,
-    invert_aes_dec_schedule_to_master_key, invert_aes_round_words_to_master_key, tls_version_label,
-    try_decrypt_aead_blob_with_key, try_decrypt_aes_gcm_with_carved_key,
-    try_decrypt_chacha_with_candidate, CarvedChaChaCandidate, DecryptedTlsRecord,
-    SymmetricCipherKind, TlsHalfConnState, VerifiedSymmetricPlaintext,
+    carve_tls_ciphertext_records, decode_base64_flex, decrypt_tls_records_any_seq,
+    decrypt_tls_stream, invert_aes_dec_schedule_to_master_key,
+    invert_aes_round_words_to_master_key, tls_version_label, try_decrypt_aead_blob_with_key,
+    try_decrypt_aes_gcm_with_carved_key, try_decrypt_chacha_with_candidate,
+    try_decrypt_openssl_salted_blob, try_decrypt_ransomware_blob, CarvedChaChaCandidate,
+    DecryptedTlsRecord, SymmetricCipherKind, TlsHalfConnState, VerifiedSymmetricPlaintext,
 };
 use rrudrok_kernel::cri_wire::{decode_http2_plain_streams, is_cri_socket_path};
 use rrudrok_kernel::network::{KernelSocketRecord, NetworkScanResult};
@@ -1459,6 +1460,561 @@ pub(crate) fn populate_handles_and_sessions(
                         "Outbound Go HTTP/TLS client handle on fd={} -> {}",
                         f, s.sock_address
                     ),
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    rid,
+                ])?;
+                bound_keys.insert((p.process_key.clone(), f));
+            }
+        }
+
+        // Ingest known-library runtime structures (HTTP/2, gRPC, HPACK residuals, bufio/glibc buffers,
+        // subprocess pipes, DB clients, SSH, and WebSocket/curl) with strict kernel FD/PID cross-checks.
+        for rec in &rt.records {
+            let v = &rec.payload;
+            let k = rec.kind.as_str();
+            let fd_primary = v.get("fd").and_then(Value::as_i64);
+            let fi_primary = pmeta
+                .zip(fd_primary)
+                .and_then(|(p, f)| fd_by_pkey_fd.get(&(p.process_key.clone(), f)));
+            let sk_primary = fi_primary
+                .and_then(|f| f.sk_address.as_ref())
+                .and_then(|a| sock_by_addr.get(a))
+                .map(|&i| &socks[i]);
+            let v_local = v.get("local_endpoint").and_then(Value::as_str);
+            let v_remote = v.get("remote_endpoint").and_then(Value::as_str);
+            let matched_sock = sk_primary.filter(|s| {
+                pmeta.is_some_and(|p| s.owner_pids.contains(&p.host_pid))
+                    && v_local.is_none_or(|ep| {
+                        endpoint_matches(Some(ep), s.src_ip.as_deref(), s.src_port)
+                    })
+                    && v_remote.is_none_or(|ep| {
+                        endpoint_matches(Some(ep), s.dst_ip.as_deref(), s.dst_port)
+                    })
+            });
+            let local_ep = v_local
+                .map(str::to_string)
+                .or_else(|| matched_sock.and_then(|s| format_ep(s.src_ip.as_deref(), s.src_port)));
+            let remote_ep = v_remote
+                .map(str::to_string)
+                .or_else(|| matched_sock.and_then(|s| format_ep(s.dst_ip.as_deref(), s.dst_port)));
+            let peer_pod = find_peer_pod_for_sock(
+                matched_sock,
+                remote_ep.as_deref(),
+                &socks,
+                &proc_by_pid,
+                &pod_by_uid,
+                &ip_to_pod,
+            );
+
+            let mut pending_binds: Vec<(Option<i64>, &str, String)> = Vec::new();
+
+            match k {
+                "go_http2_stream" | "go_grpc_stream" | "rust_h2_stream" => {
+                    let proto = if k == "go_grpc_stream" {
+                        "grpc"
+                    } else {
+                        "http2"
+                    };
+                    let preview_raw = v
+                        .get("unread_preview")
+                        .or_else(|| v.get("header_preview"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let mut basis = v.clone();
+                    basis["socket_status"] = json!(if matched_sock.is_some() {
+                        "linked"
+                    } else if sk_primary.is_some() {
+                        "fd_endpoint_mismatch"
+                    } else {
+                        "unresolved"
+                    });
+                    sess_seq += 1;
+                    stmt_sess.execute(params![
+                        format!("sess:{sess_seq}:{k}"),
+                        node_name,
+                        pmeta.and_then(|p| p.pod_uid.as_deref()),
+                        pmeta.and_then(|p| p.pod_name.as_deref()),
+                        pmeta.and_then(|p| p.pod_namespace.as_deref()),
+                        pmeta.map(|p| p.process_key.as_str()),
+                        tid,
+                        pmeta.map(|p| p.host_pid),
+                        pmeta.map(|p| p.comm.as_str()),
+                        proto,
+                        "stream",
+                        k,
+                        fd_primary,
+                        matched_sock.map(|s| s.sock_address.as_str()),
+                        local_ep.as_deref(),
+                        remote_ep.as_deref(),
+                        peer_pod.map(|_| node_name),
+                        peer_pod.map(|p| p.pod_uid.as_str()),
+                        peer_pod.and_then(|p| p.pod_name.as_deref()),
+                        v.get("method").and_then(Value::as_str),
+                        v.get("path")
+                            .or_else(|| v.get("method"))
+                            .and_then(Value::as_str),
+                        v.get("host").and_then(Value::as_str),
+                        "[]",
+                        preview_raw.len() as i64,
+                        v.get("stream_address")
+                            .or_else(|| v.get("address"))
+                            .and_then(Value::as_str),
+                        (!preview_raw.is_empty()).then(|| clean_preview(preview_raw, 800)),
+                        v.get("unread_hex").and_then(Value::as_str),
+                        basis.to_string(),
+                    ])?;
+                    if let Some(sk) = matched_sock {
+                        let bk = if k == "go_grpc_stream" {
+                            "go_grpc_stream_socket"
+                        } else {
+                            "go_http2_stream_socket"
+                        };
+                        pending_binds.push((
+                            fd_primary,
+                            bk,
+                            format!(
+                                "{proto} stream linked via fd={:?} -> {}",
+                                fd_primary, sk.sock_address
+                            ),
+                        ));
+                    }
+                }
+                "go_http2_hpack_table" => {
+                    let hdr_lines: Vec<String> = v
+                        .get("headers")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|h| {
+                                    Some(format!(
+                                        "{}: {}",
+                                        h.get("name")?.as_str()?,
+                                        h.get("value").and_then(Value::as_str).unwrap_or("")
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let preview_raw = hdr_lines.join("\n");
+                    sess_seq += 1;
+                    stmt_sess.execute(params![
+                        format!("sess:{sess_seq}:hpack_residual"),
+                        node_name,
+                        pmeta.and_then(|p| p.pod_uid.as_deref()),
+                        pmeta.and_then(|p| p.pod_name.as_deref()),
+                        pmeta.and_then(|p| p.pod_namespace.as_deref()),
+                        pmeta.map(|p| p.process_key.as_str()),
+                        tid,
+                        pmeta.map(|p| p.host_pid),
+                        pmeta.map(|p| p.comm.as_str()),
+                        "http2",
+                        "residual",
+                        "go_http2_hpack_table",
+                        fd_primary,
+                        matched_sock.map(|s| s.sock_address.as_str()),
+                        local_ep.as_deref(),
+                        remote_ep.as_deref(),
+                        peer_pod.map(|_| node_name),
+                        peer_pod.map(|p| p.pod_uid.as_str()),
+                        peer_pod.and_then(|p| p.pod_name.as_deref()),
+                        Some("HPACK_DYNAMIC_TABLE"),
+                        Option::<String>::None,
+                        Option::<String>::None,
+                        "[]",
+                        preview_raw.len() as i64,
+                        v.get("address").and_then(Value::as_str),
+                        (!preview_raw.is_empty()).then(|| clean_preview(&preview_raw, 800)),
+                        Option::<String>::None,
+                        v.to_string(),
+                    ])?;
+                }
+                "go_bufio_buffer" | "glibc_stdio_stream" => {
+                    let proto = if k == "glibc_stdio_stream" {
+                        "stdio_buffer"
+                    } else {
+                        "bufio"
+                    };
+                    if let Some((dir, active_txt, active_hex, active_len)) = v
+                        .get("unflushed_write_text")
+                        .or_else(|| v.get("unflushed_text"))
+                        .and_then(Value::as_str)
+                        .map(|t| {
+                            (
+                                "write_buffer",
+                                t,
+                                v.get("unflushed_write_hex")
+                                    .or_else(|| v.get("unflushed_hex"))
+                                    .and_then(Value::as_str),
+                                v.get("unflushed_write_bytes")
+                                    .or_else(|| v.get("unflushed_bytes"))
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(t.len() as i64),
+                            )
+                        })
+                        .or_else(|| {
+                            v.get("unread_text").and_then(Value::as_str).map(|t| {
+                                (
+                                    "read_buffer",
+                                    t,
+                                    v.get("unread_hex").and_then(Value::as_str),
+                                    v.get("unread_bytes")
+                                        .and_then(Value::as_i64)
+                                        .unwrap_or(t.len() as i64),
+                                )
+                            })
+                        })
+                    {
+                        sess_seq += 1;
+                        stmt_sess.execute(params![
+                            format!("sess:{sess_seq}:{k}_active"),
+                            node_name,
+                            pmeta.and_then(|p| p.pod_uid.as_deref()),
+                            pmeta.and_then(|p| p.pod_name.as_deref()),
+                            pmeta.and_then(|p| p.pod_namespace.as_deref()),
+                            pmeta.map(|p| p.process_key.as_str()),
+                            tid,
+                            pmeta.map(|p| p.host_pid),
+                            pmeta.map(|p| p.comm.as_str()),
+                            proto,
+                            dir,
+                            k,
+                            fd_primary,
+                            sk_primary.map(|s| s.sock_address.as_str()),
+                            local_ep.as_deref(),
+                            remote_ep.as_deref(),
+                            peer_pod.map(|_| node_name),
+                            peer_pod.map(|p| p.pod_uid.as_str()),
+                            peer_pod.and_then(|p| p.pod_name.as_deref()),
+                            v.get("role").and_then(Value::as_str).or(Some("FILE*")),
+                            fi_primary.map(|f| f.path.as_str()),
+                            Option::<String>::None,
+                            "[]",
+                            active_len,
+                            v.get("address").and_then(Value::as_str),
+                            Some(clean_preview(active_txt, 800)),
+                            active_hex,
+                            v.to_string(),
+                        ])?;
+                    }
+                    if let Some(res_txt) = v.get("consumed_residual_text").and_then(Value::as_str) {
+                        let res_sk = if k == "glibc_stdio_stream" {
+                            "glibc_stdio_residual"
+                        } else {
+                            "bufio_consumed_residual"
+                        };
+                        let mut rbasis = v.clone();
+                        rbasis["active"] = json!(false);
+                        rbasis["residual_kind"] = json!("consumed_buffer_residual");
+                        sess_seq += 1;
+                        stmt_sess.execute(params![
+                            format!("sess:{sess_seq}:{res_sk}"),
+                            node_name,
+                            pmeta.and_then(|p| p.pod_uid.as_deref()),
+                            pmeta.and_then(|p| p.pod_name.as_deref()),
+                            pmeta.and_then(|p| p.pod_namespace.as_deref()),
+                            pmeta.map(|p| p.process_key.as_str()),
+                            tid,
+                            pmeta.map(|p| p.host_pid),
+                            pmeta.map(|p| p.comm.as_str()),
+                            proto,
+                            "residual",
+                            res_sk,
+                            fd_primary,
+                            sk_primary.map(|s| s.sock_address.as_str()),
+                            local_ep.as_deref(),
+                            remote_ep.as_deref(),
+                            peer_pod.map(|_| node_name),
+                            peer_pod.map(|p| p.pod_uid.as_str()),
+                            peer_pod.and_then(|p| p.pod_name.as_deref()),
+                            Some("CONSUMED_RESIDUAL"),
+                            fi_primary.map(|f| f.path.as_str()),
+                            Option::<String>::None,
+                            "[]",
+                            v.get("consumed_residual_bytes")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(res_txt.len() as i64),
+                            v.get("address").and_then(Value::as_str),
+                            Some(clean_preview(res_txt, 800)),
+                            v.get("consumed_residual_hex").and_then(Value::as_str),
+                            rbasis.to_string(),
+                        ])?;
+                    }
+                    pending_binds.push((
+                        fd_primary,
+                        "stdio_fd",
+                        format!("Buffered I/O ({k}) bound to kernel fd={:?}", fd_primary),
+                    ));
+                }
+                "go_db_client" | "native_sqlite_db" | "native_pg_conn" => {
+                    let drv = v.get("driver").and_then(Value::as_str).unwrap_or("db");
+                    let preview_raw = v
+                        .get("active_sql")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(" ; ")
+                        })
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| v.get("dsn").and_then(Value::as_str).map(str::to_string))
+                        .or_else(|| {
+                            v.get("database")
+                                .or_else(|| v.get("addr"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| drv.to_string());
+                    sess_seq += 1;
+                    stmt_sess.execute(params![
+                        format!("sess:{sess_seq}:{k}"),
+                        node_name,
+                        pmeta.and_then(|p| p.pod_uid.as_deref()),
+                        pmeta.and_then(|p| p.pod_name.as_deref()),
+                        pmeta.and_then(|p| p.pod_namespace.as_deref()),
+                        pmeta.map(|p| p.process_key.as_str()),
+                        tid,
+                        pmeta.map(|p| p.host_pid),
+                        pmeta.map(|p| p.comm.as_str()),
+                        drv,
+                        "client",
+                        k,
+                        fd_primary,
+                        matched_sock.map(|s| s.sock_address.as_str()),
+                        local_ep.as_deref(),
+                        remote_ep
+                            .as_deref()
+                            .or_else(|| v.get("addr").and_then(Value::as_str)),
+                        peer_pod.map(|_| node_name),
+                        peer_pod.map(|p| p.pod_uid.as_str()),
+                        peer_pod.and_then(|p| p.pod_name.as_deref()),
+                        v.get("user").and_then(Value::as_str).or(Some(drv)),
+                        v.get("database")
+                            .and_then(Value::as_str)
+                            .or_else(|| fi_primary.map(|f| f.path.as_str())),
+                        v.get("host")
+                            .or_else(|| v.get("addr"))
+                            .and_then(Value::as_str),
+                        "[]",
+                        preview_raw.len() as i64,
+                        v.get("address").and_then(Value::as_str),
+                        Some(clean_preview(&preview_raw, 800)),
+                        Option::<String>::None,
+                        v.to_string(),
+                    ])?;
+                    pending_binds.push((
+                        fd_primary,
+                        "db_client_resource",
+                        format!("Database handle ({drv}) linked on fd={:?}", fd_primary),
+                    ));
+                }
+                "go_ssh_session" => {
+                    let preview_raw = format!(
+                        "user={} sid={} {} -> {} ciphers={}",
+                        v.get("user").and_then(Value::as_str).unwrap_or("-"),
+                        v.get("session_id").and_then(Value::as_str).unwrap_or("-"),
+                        v.get("client_version")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-"),
+                        v.get("server_version")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-"),
+                        v.get("ciphers")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len())
+                            .unwrap_or(0)
+                    );
+                    sess_seq += 1;
+                    stmt_sess.execute(params![
+                        format!("sess:{sess_seq}:go_ssh_session"),
+                        node_name,
+                        pmeta.and_then(|p| p.pod_uid.as_deref()),
+                        pmeta.and_then(|p| p.pod_name.as_deref()),
+                        pmeta.and_then(|p| p.pod_namespace.as_deref()),
+                        pmeta.map(|p| p.process_key.as_str()),
+                        tid,
+                        pmeta.map(|p| p.host_pid),
+                        pmeta.map(|p| p.comm.as_str()),
+                        "ssh",
+                        "session",
+                        k,
+                        fd_primary,
+                        matched_sock.map(|s| s.sock_address.as_str()),
+                        local_ep.as_deref(),
+                        remote_ep.as_deref(),
+                        peer_pod.map(|_| node_name),
+                        peer_pod.map(|p| p.pod_uid.as_str()),
+                        peer_pod.and_then(|p| p.pod_name.as_deref()),
+                        v.get("user").and_then(Value::as_str),
+                        v.get("session_id").and_then(Value::as_str),
+                        v.get("server_version").and_then(Value::as_str),
+                        "[]",
+                        preview_raw.len() as i64,
+                        v.get("address").and_then(Value::as_str),
+                        Some(clean_preview(&preview_raw, 800)),
+                        Option::<String>::None,
+                        v.to_string(),
+                    ])?;
+                    pending_binds.push((
+                        fd_primary,
+                        "go_ssh_socket",
+                        format!("SSH session linked to fd={:?}", fd_primary),
+                    ));
+                }
+                "go_websocket_conn" | "native_curl_easy" => {
+                    let proto = if k == "go_websocket_conn" {
+                        "websocket"
+                    } else {
+                        "http"
+                    };
+                    let url_str = v
+                        .get("urls")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_str)
+                        .or_else(|| v.get("subprotocol").and_then(Value::as_str));
+                    let preview_raw = v
+                        .get("write_buf_text")
+                        .and_then(Value::as_str)
+                        .or(url_str)
+                        .unwrap_or("");
+                    sess_seq += 1;
+                    stmt_sess.execute(params![
+                        format!("sess:{sess_seq}:{k}"),
+                        node_name,
+                        pmeta.and_then(|p| p.pod_uid.as_deref()),
+                        pmeta.and_then(|p| p.pod_name.as_deref()),
+                        pmeta.and_then(|p| p.pod_namespace.as_deref()),
+                        pmeta.map(|p| p.process_key.as_str()),
+                        tid,
+                        pmeta.map(|p| p.host_pid),
+                        pmeta.map(|p| p.comm.as_str()),
+                        proto,
+                        "outbound",
+                        k,
+                        fd_primary,
+                        matched_sock.map(|s| s.sock_address.as_str()),
+                        local_ep.as_deref(),
+                        remote_ep.as_deref(),
+                        peer_pod.map(|_| node_name),
+                        peer_pod.map(|p| p.pod_uid.as_str()),
+                        peer_pod.and_then(|p| p.pod_name.as_deref()),
+                        Some(proto),
+                        url_str,
+                        Option::<String>::None,
+                        "[]",
+                        preview_raw.len() as i64,
+                        v.get("address").and_then(Value::as_str),
+                        (!preview_raw.is_empty()).then(|| clean_preview(preview_raw, 800)),
+                        v.get("write_buf_hex").and_then(Value::as_str),
+                        v.to_string(),
+                    ])?;
+                    pending_binds.push((
+                        fd_primary,
+                        "websocket_or_curl_socket",
+                        format!("{k} handle linked via fd={:?}", fd_primary),
+                    ));
+                }
+                "go_exec_cmd" | "rust_process_child" => {
+                    art_seq += 1;
+                    let aid = format!("rart:{art_seq}");
+                    let rid = format!("rref:{aid}");
+                    append_rec(
+                        &rid,
+                        "runtime_artifact",
+                        &rt.engine,
+                        Some(tid),
+                        Some(input_id),
+                        &format!("/{k}"),
+                        v,
+                    )?;
+                    let cpath = v.get("path").and_then(Value::as_str);
+                    let args_s = v
+                        .get("args")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default();
+                    let cpid = v.get("child_pid").and_then(Value::as_i64);
+                    let summary = format!(
+                        "{} {} child_pid={}",
+                        cpath.unwrap_or(k),
+                        args_s,
+                        cpid.map(|p| p.to_string()).unwrap_or_else(|| "-".into())
+                    );
+                    stmt_art.execute(params![
+                        aid,
+                        &rt.engine,
+                        tid,
+                        input_id,
+                        "exec_cmd",
+                        Option::<String>::None,
+                        "observed",
+                        summary.trim(),
+                        1i64,
+                        Option::<i64>::None,
+                        v.get("address").and_then(Value::as_str),
+                        Option::<String>::None,
+                        cpath,
+                        cpid.map(|p| p.to_string()),
+                        Option::<String>::None,
+                        rid,
+                    ])?;
+                    if let Some(pipes) = v.get("pipes").and_then(Value::as_array) {
+                        for pf in pipes {
+                            pending_binds.push((
+                                pf.get("fd").and_then(Value::as_i64),
+                                "exec_pipe_fd",
+                                format!("Subprocess pipe FD ({k})"),
+                            ));
+                        }
+                    } else if fd_primary.is_some() {
+                        pending_binds.push((
+                            fd_primary,
+                            "exec_pipe_fd",
+                            format!("Subprocess stdio pipe FD ({k})"),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+
+            for (f_val, bkind, summary) in pending_binds {
+                let (Some(p), Some(f)) = (pmeta, f_val) else {
+                    continue;
+                };
+                let Some(fi) = fd_by_pkey_fd.get(&(p.process_key.clone(), f)) else {
+                    continue;
+                };
+                bind_seq += 1;
+                let rid = format!("rref:rbin:{bind_seq}");
+                append_rec(
+                    &rid,
+                    "runtime_resource_binding",
+                    &rt.engine,
+                    Some(tid),
+                    Some(input_id),
+                    &format!("/{k}"),
+                    v,
+                )?;
+                stmt_bind.execute(params![
+                    format!("rbin:{bind_seq}:{}", p.host_pid),
+                    rt.engine,
+                    tid,
+                    p.process_key,
+                    fi.resource_id
+                        .as_deref()
+                        .filter(|id| valid_resources.contains(*id)),
+                    f,
+                    bkind,
+                    "linked",
+                    "HIGH",
+                    summary,
                     Option::<String>::None,
                     Option::<String>::None,
                     rid,
@@ -3412,6 +3968,9 @@ fn try_aead_decrypt_blob_any_cipher(key: &[u8], raw: &[u8]) -> Vec<VerifiedSymme
         32 => &[
             SymmetricCipherKind::Aes256Gcm,
             SymmetricCipherKind::ChaCha20Poly1305,
+            SymmetricCipherKind::XChaCha20Poly1305,
+            SymmetricCipherKind::XSalsa20Poly1305,
+            SymmetricCipherKind::Fernet,
         ],
         _ => return Vec::new(),
     };
@@ -3471,6 +4030,8 @@ struct AeadKeyCandidate {
     label: String,
     pod_uid: Option<String>,
     host_pid: Option<i64>,
+    paired_ivs_16: Vec<[u8; 16]>,
+    paired_nonces_12: Vec<(u32, [u8; 12])>,
 }
 
 fn order_aead_keys_for_scope<'a>(
@@ -3601,20 +4162,46 @@ pub(crate) fn populate_symmetric_aead_decryption(
     }
 
     let mut keys: Vec<AeadKeyCandidate> = Vec::new();
-    let mut seen_keys: HashSet<Vec<u8>> = HashSet::new();
+    let mut key_idx_by_bytes: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut push_key_with_ctx = |raw_key: Vec<u8>,
+                                 label: String,
+                                 pod_uid: Option<String>,
+                                 host_pid: Option<i64>,
+                                 ivs_16: &[[u8; 16]],
+                                 nonces_12: &[(u32, [u8; 12])]| {
+        if !matches!(raw_key.len(), 16 | 24 | 32) {
+            return;
+        }
+        let idx = if let Some(&existing) = key_idx_by_bytes.get(&raw_key) {
+            existing
+        } else {
+            let new_idx = keys.len();
+            key_idx_by_bytes.insert(raw_key.clone(), new_idx);
+            keys.push(AeadKeyCandidate {
+                key: raw_key,
+                label,
+                pod_uid,
+                host_pid,
+                paired_ivs_16: Vec::new(),
+                paired_nonces_12: Vec::new(),
+            });
+            new_idx
+        };
+        let entry = &mut keys[idx];
+        for iv in ivs_16 {
+            if entry.paired_ivs_16.len() < 16 && !entry.paired_ivs_16.contains(iv) {
+                entry.paired_ivs_16.push(*iv);
+            }
+        }
+        for n in nonces_12 {
+            if entry.paired_nonces_12.len() < 16 && !entry.paired_nonces_12.contains(n) {
+                entry.paired_nonces_12.push(*n);
+            }
+        }
+    };
     let mut push_key =
         |raw_key: Vec<u8>, label: String, pod_uid: Option<String>, host_pid: Option<i64>| {
-            if !matches!(raw_key.len(), 16 | 24 | 32) {
-                return;
-            }
-            if seen_keys.insert(raw_key.clone()) {
-                keys.push(AeadKeyCandidate {
-                    key: raw_key,
-                    label,
-                    pod_uid,
-                    host_pid,
-                });
-            }
+            push_key_with_ctx(raw_key, label, pod_uid, host_pid, &[], &[]);
         };
 
     #[derive(Clone)]
@@ -3727,10 +4314,111 @@ pub(crate) fn populate_symmetric_aead_decryption(
         for rec in &rt.records {
             if rec.kind != "runtime_tls_material"
                 && rec.kind != "go_object"
+                && rec.kind != "go_cipher_context"
                 && !rec.kind.starts_with("rust_")
                 && !rec.kind.starts_with("native_")
             {
                 continue;
+            }
+            if rec.kind == "runtime_tls_material" {
+                if let Some(scheds) = rec.payload.get("aes_schedules").and_then(Value::as_array) {
+                    for (si, entry) in scheds.iter().enumerate() {
+                        if let Some(khex) = entry.get("key_hex").and_then(Value::as_str) {
+                            if let Some(k) = decode_exact_hex_sym_key(khex, true) {
+                                let ivs: Vec<[u8; 16]> = entry
+                                    .get("iv_candidates_hex")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|x| x.as_str())
+                                            .filter_map(|h| hex::decode(h).ok())
+                                            .filter_map(|b| <[u8; 16]>::try_from(b).ok())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                push_key_with_ctx(
+                                    k,
+                                    format!("{}.aes_schedule[{si}]", rec.kind),
+                                    puid.clone(),
+                                    hpid,
+                                    &ivs,
+                                    &[],
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(cands) = rec.payload.get("chacha_candidates").and_then(Value::as_array)
+                {
+                    for (ci, entry) in cands.iter().enumerate() {
+                        let k_opt = entry
+                            .get("key_hex")
+                            .and_then(Value::as_str)
+                            .and_then(|h| decode_exact_hex_sym_key(h, true))
+                            .or_else(|| {
+                                entry.get("key").and_then(Value::as_array).and_then(|arr| {
+                                    (arr.len() == 32)
+                                        .then(|| {
+                                            arr.iter()
+                                                .map(|x| {
+                                                    x.as_u64().and_then(|n| u8::try_from(n).ok())
+                                                })
+                                                .collect::<Option<Vec<u8>>>()
+                                        })
+                                        .flatten()
+                                })
+                            });
+                        let n_opt = entry
+                            .get("nonce_sample")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| {
+                                (arr.len() == 12)
+                                    .then(|| {
+                                        arr.iter()
+                                            .map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok()))
+                                            .collect::<Option<Vec<u8>>>()
+                                    })
+                                    .flatten()
+                            })
+                            .and_then(|b| <[u8; 12]>::try_from(b).ok());
+                        if let Some(k) = k_opt {
+                            let ns = n_opt.map(|n| vec![(0u32, n)]).unwrap_or_default();
+                            push_key_with_ctx(
+                                k,
+                                format!("{}.chacha[{ci}]", rec.kind),
+                                puid.clone(),
+                                hpid,
+                                &[],
+                                &ns,
+                            );
+                        }
+                    }
+                }
+            } else if rec.kind == "go_cipher_context" {
+                let ivs: Vec<[u8; 16]> = rec
+                    .payload
+                    .get("iv_hex")
+                    .and_then(Value::as_str)
+                    .and_then(|h| hex::decode(h).ok())
+                    .and_then(|b| <[u8; 16]>::try_from(b).ok())
+                    .into_iter()
+                    .collect();
+                if let Some(karr) = rec.payload.get("keys_hex").and_then(Value::as_array) {
+                    for (ki, kv) in karr.iter().enumerate() {
+                        if let Some(kh) = kv.as_str() {
+                            if let Some(kb) = decode_exact_hex_sym_key(kh, true) {
+                                push_key_with_ctx(
+                                    kb,
+                                    format!("go_cipher_context.key[{ki}]"),
+                                    puid.clone(),
+                                    hpid,
+                                    &ivs,
+                                    &[],
+                                );
+                            }
+                        }
+                    }
+                }
             }
             let mut found_k = Vec::new();
             let mut found_f = Vec::new();
@@ -3764,24 +4452,54 @@ pub(crate) fn populate_symmetric_aead_decryption(
         }
     }
 
-    // Also pull symmetric keys persisted in `secret_lineage`
+    // Also pull symmetric keys (hex + 44-char URL-safe Base64 Fernet keys) and passphrase candidates persisted in `secret_lineage`
+    let mut passphrases: Vec<String> = Vec::new();
+    let mut seen_passphrases: HashSet<String> = HashSet::new();
     {
         let mut s = tx.prepare(
-            "SELECT key_or_label, raw_value, origin_pod_uid FROM secret_lineage
-             WHERE raw_value IS NOT NULL AND (secret_kind = 'symmetric_key' OR raw_value LIKE '0x%')",
+            "SELECT secret_kind, key_or_label, raw_value, origin_pod_uid FROM secret_lineage
+             WHERE raw_value IS NOT NULL",
         )?;
         let mut rows = s.query([])?;
         while let Some(r) = rows.next()? {
-            let lbl: String = r.get(0)?;
-            let raw: String = r.get(1)?;
-            let puid = normalize_pod_uid(r.get::<_, Option<String>>(2)?.as_deref());
-            if let Some(bytes) = decode_exact_hex_sym_key(&raw, true) {
-                push_key(bytes, lbl, puid, None);
+            let skind: String = r.get(0)?;
+            let lbl: String = r.get(1)?;
+            let raw: String = r.get(2)?;
+            let puid = normalize_pod_uid(r.get::<_, Option<String>>(3)?.as_deref());
+            if skind == "symmetric_key" || raw.starts_with("0x") {
+                if let Some(bytes) = decode_exact_hex_sym_key(&raw, true) {
+                    push_key(bytes, lbl, puid, None);
+                    continue;
+                }
+            }
+            let trimmed = raw.trim();
+            if trimmed.len() == 44 {
+                if let Some(bytes) = decode_base64_flex(trimmed) {
+                    if bytes.len() == 32 {
+                        push_key(bytes, format!("{lbl} (fernet)"), puid.clone(), None);
+                    }
+                }
+            }
+            if !trimmed.is_empty()
+                && trimmed.len() <= 128
+                && !trimmed.starts_with("eyJ")
+                && matches!(
+                    skind.as_str(),
+                    "env_secret"
+                        | "runtime_credential"
+                        | "bearer_token"
+                        | "db_credential"
+                        | "cloud_credential"
+                )
+                && passphrases.len() < 32
+                && seen_passphrases.insert(trimmed.to_string())
+            {
+                passphrases.push(trimmed.to_string());
             }
         }
     }
 
-    if keys.is_empty() {
+    if keys.is_empty() && passphrases.is_empty() {
         return Ok(());
     }
 
@@ -3845,7 +4563,7 @@ pub(crate) fn populate_symmetric_aead_decryption(
             let Some(dc) = dc else {
                 continue;
             };
-            if dc.extents.is_empty() || dc.size_bytes < 28 || dc.size_bytes > 4 * 1024 * 1024 {
+            if dc.extents.is_empty() || dc.size_bytes < 16 || dc.size_bytes > 4 * 1024 * 1024 {
                 continue;
             }
             let expected = dc.size_bytes as usize;
@@ -3873,12 +4591,13 @@ pub(crate) fn populate_symmetric_aead_decryption(
                     contiguous_end = contiguous_end.max(e);
                 }
             }
-            if contiguous_end < 28 {
+            if contiguous_end < 16 {
                 continue;
             }
             let ordered = order_aead_keys_for_scope(&keys, puid.as_deref(), hpid, &peer_pods);
             let candidate_slice = &buf[..contiguous_end];
-            'key_loop: for kc in ordered {
+            let mut decrypted_hit = false;
+            for kc in &ordered {
                 let hits = try_aead_decrypt_blob_any_cipher(&kc.key, candidate_slice);
                 if !hits.is_empty() {
                     let mut joined_plain = Vec::new();
@@ -3907,7 +4626,72 @@ pub(crate) fn populate_symmetric_aead_decryption(
                         prev_hex,
                         basis.to_string(),
                     ])?;
-                    break 'key_loop;
+                    decrypted_hit = true;
+                    break;
+                }
+            }
+            if !decrypted_hit {
+                for kc in &ordered {
+                    if let Some(fpt) = try_decrypt_ransomware_blob(
+                        &kc.key,
+                        &kc.paired_ivs_16,
+                        &kc.paired_nonces_12,
+                        candidate_slice,
+                    ) {
+                        let prev_utf8 =
+                            clean_preview(&String::from_utf8_lossy(&fpt.plaintext), 1200);
+                        let prev_hex = hex::encode(&fpt.plaintext[..fpt.plaintext.len().min(512)]);
+                        let basis = json!({
+                            "tag_verified": false,
+                            "verification": fpt.verification,
+                            "cipher": fpt.cipher,
+                            "layout": fpt.layout,
+                            "nonce_hex": fpt.iv_or_nonce_hex,
+                            "key_label": kc.label,
+                            "key_sha256_prefix": &hex::encode(Sha256::digest(&kc.key))[..12],
+                            "key_owner_pod_uid": kc.pod_uid,
+                            "cross_pod_key": kc.pod_uid.is_some() && puid.is_some() && kc.pod_uid != puid,
+                            "encrypted_bytes": contiguous_end,
+                            "plaintext_bytes": fpt.plaintext.len(),
+                        });
+                        stmt_upd_drift.execute(params![
+                            drift_id,
+                            "format_verified",
+                            prev_utf8,
+                            prev_hex,
+                            basis.to_string(),
+                        ])?;
+                        decrypted_hit = true;
+                        break;
+                    }
+                }
+            }
+            if !decrypted_hit && candidate_slice.starts_with(b"Salted__") {
+                if let Some((fpt, derived_key)) =
+                    try_decrypt_openssl_salted_blob(&passphrases, candidate_slice)
+                {
+                    let prev_utf8 = clean_preview(&String::from_utf8_lossy(&fpt.plaintext), 1200);
+                    let prev_hex = hex::encode(&fpt.plaintext[..fpt.plaintext.len().min(512)]);
+                    let basis = json!({
+                        "tag_verified": false,
+                        "verification": fpt.verification,
+                        "cipher": fpt.cipher,
+                        "layout": fpt.layout,
+                        "nonce_hex": fpt.iv_or_nonce_hex,
+                        "key_label": "openssl_salted_passphrase",
+                        "key_sha256_prefix": &hex::encode(Sha256::digest(&derived_key))[..12],
+                        "key_owner_pod_uid": puid,
+                        "cross_pod_key": false,
+                        "encrypted_bytes": contiguous_end,
+                        "plaintext_bytes": fpt.plaintext.len(),
+                    });
+                    stmt_upd_drift.execute(params![
+                        drift_id,
+                        "format_verified",
+                        prev_utf8,
+                        prev_hex,
+                        basis.to_string(),
+                    ])?;
                 }
             }
         }
@@ -4702,6 +5486,15 @@ pub(crate) fn populate_cross_layer_chains_with_runtime(
         &pod_by_uid,
         &actor_by_pod,
         kernel_network,
+        &mut stmt_chain,
+        &mut chain_seq,
+    )?;
+    emit_library_resource_chains(
+        tx,
+        node_name,
+        &pod_by_uid,
+        &proc_by_pid,
+        &actor_by_pod,
         &mut stmt_chain,
         &mut chain_seq,
     )?;
@@ -6043,7 +6836,7 @@ fn emit_cri_chains(
             return (Vec::new(), Vec::new());
         };
         #[derive(Clone)]
-        struct VictimCandidate {
+        struct ImpactedFileCandidate {
             path: String,
             norm_path: String,
             inode_address: Option<String>,
@@ -6053,7 +6846,7 @@ fn emit_cri_chains(
             drift_id: Option<String>,
             file_id: Option<String>,
         }
-        let mut by_norm_path: BTreeMap<String, VictimCandidate> = BTreeMap::new();
+        let mut by_norm_path: BTreeMap<String, ImpactedFileCandidate> = BTreeMap::new();
         for d in &drift_rows {
             if d.pod_uid.as_deref() != Some(uid)
                 || d.drift_kind == "memfd_fileless"
@@ -6066,7 +6859,7 @@ fn emit_cri_chains(
             let np = norm_exec_path(&d.path).to_string();
             by_norm_path
                 .entry(np.clone())
-                .or_insert_with(|| VictimCandidate {
+                .or_insert_with(|| ImpactedFileCandidate {
                     path: d.path.clone(),
                     norm_path: np,
                     inode_address: d.inode_address.clone(),
@@ -6092,7 +6885,7 @@ fn emit_cri_chains(
                     let np = norm_exec_path(p).to_string();
                     by_norm_path
                         .entry(np.clone())
-                        .or_insert_with(|| VictimCandidate {
+                        .or_insert_with(|| ImpactedFileCandidate {
                             path: p.clone(),
                             norm_path: np,
                             inode_address: ino.clone(),
@@ -9450,6 +10243,156 @@ fn populate_cluster_peer_aead_decryption(
     Ok(())
 }
 
+fn emit_library_resource_chains(
+    tx: &Transaction,
+    node_name: &str,
+    pod_by_uid: &HashMap<String, PodInfo>,
+    proc_by_pid: &HashMap<i64, ProcInfo>,
+    actor_by_pod: &HashMap<String, String>,
+    stmt_chain: &mut Statement<'_>,
+    chain_seq: &mut usize,
+) -> Result<()> {
+    // 1. Subprocess exec chains from os/exec.Cmd / std::process::Child -> kernel child PID
+    {
+        let mut s = tx.prepare(
+            "SELECT ra.target_id, ra.value_summary, ra.laddr, ra.path, ra.url,
+                    p.pod_uid, p.pod_name, p.host_pid, p.comm
+             FROM runtime_artifacts ra
+             LEFT JOIN processes p ON p.target_id = ra.target_id
+             WHERE ra.artifact_kind = 'exec_cmd'",
+        )?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            let summary: Option<String> = r.get(1)?;
+            let addr: Option<String> = r.get(2)?;
+            let path: Option<String> = r.get(3)?;
+            let related_pid_str: Option<String> = r.get(4)?;
+            let child_pid = related_pid_str
+                .as_deref()
+                .and_then(|s| s.parse::<i64>().ok());
+            let src_puid = normalize_pod_uid(r.get::<_, Option<String>>(5)?.as_deref());
+            let src_pname: Option<String> = r.get(6)?;
+            let src_pid: Option<i64> = r.get(7)?;
+            let src_comm: Option<String> = r.get(8)?;
+            let child_proc = child_pid.and_then(|pid| proc_by_pid.get(&pid));
+            *chain_seq += 1;
+            stmt_chain.execute(params![
+                format!("chain:node:{chain_seq}"),
+                "single_node",
+                "exec_subprocess_chain",
+                node_name,
+                src_puid.as_deref(),
+                src_pname.as_deref(),
+                src_puid
+                    .as_deref()
+                    .and_then(|u| pod_by_uid.get(u))
+                    .map(|p| p.state.as_str())
+                    .unwrap_or("active"),
+                src_pid,
+                src_comm.as_deref(),
+                addr,
+                Option::<i64>::None,
+                path.as_deref(),
+                Option::<String>::None,
+                child_proc.map(|_| node_name),
+                child_proc.and_then(|cp| cp.pod_uid.as_deref()),
+                child_proc.and_then(|cp| cp.pod_name.as_deref()),
+                child_proc.map(|_| "active").unwrap_or("child_process"),
+                child_pid,
+                child_proc.map(|cp| cp.comm.as_str()),
+                Option::<String>::None,
+                Option::<i64>::None,
+                Option::<String>::None,
+                "[]",
+                "[]",
+                summary.unwrap_or_else(|| "Subprocess spawn structure".into()),
+                if child_proc.is_some() {
+                    "HIGH"
+                } else {
+                    "MEDIUM"
+                },
+                json!({ "basis": "runtime_exec_cmd_to_process", "child_pid": child_pid })
+                    .to_string(),
+            ])?;
+        }
+    }
+
+    // 2. Database & SSH session chains from session_buffers
+    {
+        let mut s = tx.prepare(
+            "SELECT source_kind, pod_uid, pod_name, host_pid, comm, fd, sock_address,
+                    local_endpoint, remote_endpoint, peer_pod_uid, peer_pod_name, path_or_uri, preview_utf8
+             FROM session_buffers
+             WHERE source_kind IN ('go_db_client','native_sqlite_db','native_pg_conn','go_ssh_session')
+               AND (sock_address IS NOT NULL OR remote_endpoint IS NOT NULL OR path_or_uri IS NOT NULL)",
+        )?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            let skind: String = r.get(0)?;
+            let src_puid = normalize_pod_uid(r.get::<_, Option<String>>(1)?.as_deref());
+            let src_pname: Option<String> = r.get(2)?;
+            let src_pid: Option<i64> = r.get(3)?;
+            let src_comm: Option<String> = r.get(4)?;
+            let fd: Option<i64> = r.get(5)?;
+            let sock_addr: Option<String> = r.get(6)?;
+            let local_ep: Option<String> = r.get(7)?;
+            let remote_ep: Option<String> = r.get(8)?;
+            let peer_puid = normalize_pod_uid(r.get::<_, Option<String>>(9)?.as_deref());
+            let peer_pname: Option<String> = r.get(10)?;
+            let uri_or_db: Option<String> = r.get(11)?;
+            let preview: Option<String> = r.get(12)?;
+            let ckind = if skind == "go_ssh_session" {
+                "ssh_tunnel_chain"
+            } else {
+                "db_session_chain"
+            };
+            *chain_seq += 1;
+            stmt_chain.execute(params![
+                format!("chain:node:{chain_seq}"),
+                "single_node",
+                ckind,
+                node_name,
+                src_puid.as_deref(),
+                src_pname.as_deref(),
+                src_puid
+                    .as_deref()
+                    .and_then(|u| pod_by_uid.get(u))
+                    .map(|p| p.state.as_str())
+                    .unwrap_or("active"),
+                src_pid,
+                src_comm.as_deref(),
+                src_puid.as_deref().and_then(|u| actor_by_pod.get(u)),
+                fd,
+                local_ep.as_deref(),
+                Option::<String>::None,
+                peer_puid.as_deref().map(|_| node_name),
+                peer_puid.as_deref(),
+                peer_pname.as_deref(),
+                if peer_puid.is_some() {
+                    "active"
+                } else {
+                    "endpoint_or_file"
+                },
+                Option::<i64>::None,
+                Option::<String>::None,
+                peer_puid.as_deref().and_then(|u| actor_by_pod.get(u)),
+                Option::<i64>::None,
+                remote_ep.or(uri_or_db),
+                "[]",
+                "[]",
+                preview.unwrap_or_else(|| skind.clone()),
+                if sock_addr.is_some() {
+                    "HIGH"
+                } else {
+                    "MEDIUM"
+                },
+                json!({ "source_kind": skind, "sock_address": sock_addr }).to_string(),
+            ])?;
+        }
+    }
+    Ok(())
+}
+
 fn populate_typed_request_chains(tx: &Transaction) -> Result<()> {
     tx.execute(
         "INSERT OR REPLACE INTO cross_layer_chains(
@@ -9462,6 +10405,22 @@ fn populate_typed_request_chains(tx: &Transaction) -> Result<()> {
             method_or_status || ' ' || path_or_uri,'MEDIUM',json_set(basis_json,'$.direction_confirmed',json('false'))
          FROM session_buffers WHERE source_kind='go_http_request' AND sock_address IS NOT NULL
             AND peer_pod_uid IS NOT NULL AND json_extract(basis_json,'$.goid') IS NOT NULL",
+        [],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO cross_layer_chains(
+            chain_id,scope,chain_kind,src_node,src_pod_uid,src_pod_name,src_pid,src_comm,
+            src_runtime_actor,src_fd,src_endpoint,dst_node,dst_pod_uid,dst_pod_name,dst_endpoint,
+            data_artifacts_json,correlation_ids_json,payload_summary,confidence,basis_json)
+         SELECT 'request:' || session_id,'intra_node',
+            CASE WHEN source_kind='go_grpc_stream' THEN 'go_grpc_request_association' ELSE 'go_http2_request_association' END,
+            node_name,pod_uid,pod_name,host_pid,comm,
+            source_kind || ' ' || COALESCE(address_or_offset,''),
+            fd,local_endpoint,peer_node,peer_pod_uid,peer_pod_name,remote_endpoint,'[]','[]',
+            COALESCE(method_or_status,'') || ' ' || COALESCE(path_or_uri,''),'MEDIUM',basis_json
+         FROM session_buffers
+         WHERE source_kind IN ('go_http2_stream','go_grpc_stream','rust_h2_stream')
+           AND (sock_address IS NOT NULL OR remote_endpoint IS NOT NULL)",
         [],
     )?;
     Ok(())

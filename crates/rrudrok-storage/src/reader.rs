@@ -1236,7 +1236,7 @@ impl AnalysisReader {
         }
         self.conn
             .query_row(
-                "SELECT count(*) FROM session_buffers WHERE (source_kind='go_http_request') = ?1",
+                "SELECT count(*) FROM session_buffers WHERE (source_kind IN ('go_http_request','go_http2_stream','go_grpc_stream','rust_h2_stream')) = ?1",
                 [typed],
                 |r| r.get::<_, i64>(0),
             )
@@ -3268,24 +3268,31 @@ impl AnalysisReader {
             .and_then(|v| v.as_str())
         {
             let lc = raw_cat.to_ascii_lowercase();
-            if lc == "tls" {
-                return "tls";
-            }
-            if lc == "crypto" {
-                return "crypto";
-            }
-            if lc == "cri" {
-                return "cri";
-            }
-            if lc == "config" {
-                return "config";
-            }
-            if lc == "net" || lc == "http" {
-                return "net";
+            match lc.as_str() {
+                "tls" => return "tls",
+                "crypto" => return "crypto",
+                "cri" => return "cri",
+                "exec" => return "exec",
+                "k8s" => return "k8s",
+                "db" => return "db",
+                "ssh" => return "ssh",
+                "io" => return "io",
+                "config" => return "config",
+                "net" | "http" => return "net",
+                _ => {}
             }
         }
-        if okind == "go_cri_object" {
-            return "cri";
+        match okind {
+            "go_cri_object" => return "cri",
+            "go_exec_cmd" | "rust_process_child" => return "exec",
+            "go_k8s_config" | "go_cloud_credential" => return "k8s",
+            "go_db_client" | "native_sqlite_db" | "native_pg_conn" => return "db",
+            "go_ssh_session" => return "ssh",
+            "go_bufio_buffer" | "glibc_stdio_stream" => return "io",
+            "go_websocket_conn" | "native_curl_easy" | "go_http2_stream" | "go_grpc_stream" => {
+                return "net";
+            }
+            _ => {}
         }
         let tl = tname.unwrap_or_default().to_ascii_lowercase();
         if tl.contains("crypto/tls") || tl.contains("*tls.") || tl.starts_with("tls.") {
@@ -3899,12 +3906,20 @@ impl AnalysisReader {
             let protocol: String = r.get(9)?;
             let direction: Option<String> = r.get(10)?;
             let source_kind: String = r.get(11)?;
-            if (source_kind == "go_http_request") != typed_only {
+            let is_typed_req = matches!(
+                source_kind.as_str(),
+                "go_http_request" | "go_http2_stream" | "go_grpc_stream" | "rust_h2_stream"
+            );
+            if is_typed_req != typed_only {
                 continue;
             }
             if let Some(ref want_proto) = filter.protocol {
                 let proto_ok = if want_proto.eq_ignore_ascii_case("tls") {
                     protocol.eq_ignore_ascii_case("tls") || protocol.eq_ignore_ascii_case("https")
+                } else if want_proto.eq_ignore_ascii_case("http1") {
+                    protocol.eq_ignore_ascii_case("http1")
+                        || protocol.eq_ignore_ascii_case("http")
+                        || protocol.eq_ignore_ascii_case("https")
                 } else {
                     protocol.eq_ignore_ascii_case(want_proto)
                 };

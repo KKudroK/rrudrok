@@ -96,6 +96,21 @@ fn is_system_readonly_or_infra_path(path: &str) -> bool {
                 || p.ends_with(".gch")))
 }
 
+fn is_encrypted_artifact_ext(lower: &str) -> bool {
+    [
+        ".enc",
+        ".locked",
+        ".crypt",
+        ".encrypted",
+        ".ransom",
+        ".gpg",
+        ".age",
+        ".bak",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
 fn is_workload_dropped_path(path: &str) -> bool {
     let p = path.trim();
     let lower = p.to_ascii_lowercase();
@@ -103,21 +118,15 @@ fn is_workload_dropped_path(path: &str) -> bool {
         || lower.starts_with("/var/tmp/")
         || lower.starts_with("/dev/shm/")
         || lower.starts_with("/data/")
-        || lower.starts_with("/victim/")
+        || lower.starts_with("/mnt/")
+        || lower.starts_with("/srv/")
+        || lower.starts_with("/opt/")
+        || lower.starts_with("/home/")
     {
         return true;
     }
-    for kw in [
-        "stealth", "implant", "exploit", "stolen", "payload", "receipt", "ransom",
-    ] {
-        if lower.contains(kw) {
-            return true;
-        }
-    }
-    for ext in [".enc", ".locked", ".crypt", ".encrypted", ".ransom", ".bak"] {
-        if lower.ends_with(ext) {
-            return true;
-        }
+    if is_encrypted_artifact_ext(&lower) {
+        return true;
     }
     if p.starts_with('/') && !p[1..].contains('/') && p.len() > 2 {
         return lower.ends_with(".txt")
@@ -135,6 +144,7 @@ fn classify_drift_candidate(
     unlinked: i64,
     is_exec_anomaly: bool,
     has_pod_owner: bool,
+    from_overlay_upper: bool,
 ) -> Option<&'static str> {
     let p = path.trim();
     if p.starts_with("/memfd:dbus-broker-log")
@@ -160,19 +170,25 @@ fn classify_drift_candidate(
         return None;
     }
     let lower = p.to_ascii_lowercase();
+    let is_cache_or_wal = lower.ends_with(".log")
+        || lower.contains("/.cache/")
+        || lower.ends_with(".db-wal")
+        || lower.ends_with(".db-shm")
+        || lower.contains("sqlite");
     if unlinked != 0 {
-        if lower.ends_with(".log")
-            || lower.contains("/.cache/")
-            || lower.ends_with(".db-wal")
-            || lower.ends_with(".db-shm")
-            || lower.contains("sqlite")
-        {
+        if is_cache_or_wal && !is_encrypted_artifact_ext(&lower) {
             return None;
         }
-        if has_pod_owner || is_workload_dropped_path(p) || lower.ends_with(".bin") {
+        if has_pod_owner || from_overlay_upper || is_workload_dropped_path(p) || lower.ends_with(".bin") {
             return Some("unlinked_artifact");
         }
         return None;
+    }
+    if is_encrypted_artifact_ext(&lower) {
+        return Some("writable_container_artifact");
+    }
+    if from_overlay_upper && !is_cache_or_wal && !lower.ends_with(".log") {
+        return Some("writable_container_artifact");
     }
     if is_workload_dropped_path(p) && !lower.ends_with(".log") {
         return Some("writable_container_artifact");
@@ -1169,7 +1185,7 @@ pub(crate) fn populate_container_drift_with_targets(
         let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some()
             || parse_pod_path(&fd.path).and_then(|p| p.pod_uid).is_some();
         let unlinked = fd.unlinked.unwrap_or(0);
-        let Some(kind) = classify_drift_candidate(&fd.path, unlinked, false, has_pod) else {
+        let Some(kind) = classify_drift_candidate(&fd.path, unlinked, false, has_pod, false) else {
             continue;
         };
         let dcache_rec = fd
@@ -1211,7 +1227,8 @@ pub(crate) fn populate_container_drift_with_targets(
         } else {
             vma.file_path.clone()
         };
-        let Some(kind) = classify_drift_candidate(&path, unlinked, vma.is_anonymous_exec, has_pod)
+        let Some(kind) =
+            classify_drift_candidate(&path, unlinked, vma.is_anonymous_exec, has_pod, false)
         else {
             continue;
         };
@@ -1238,15 +1255,11 @@ pub(crate) fn populate_container_drift_with_targets(
 
     // 4. Dcache page-cache files (e.g. stealth_loader.bin, /exploit_plan.txt, /data/*, memfd:,
     // closed container OverlayFS upperdir files, and workload-mounted `.enc`/artifact files)
-    let is_ext_artifact = |p: &str| {
-        let lower = p.to_ascii_lowercase();
-        [".enc", ".locked", ".crypt", ".encrypted", ".ransom"]
-            .iter()
-            .any(|ext| lower.ends_with(ext))
-    };
+    let is_ext_artifact = |p: &str| is_encrypted_artifact_ext(&p.to_ascii_lowercase());
     for dc in &kernel_report.dcache_files {
         let mut effective_path = dc.path.clone();
         let mut mapped_owner: Option<&ProcOwnerInfo> = None;
+        let mut from_overlay_upper = false;
         for (upper_pfx, cpath, mnt_owner) in &overlay_upper_maps {
             if let Some(rel) = dc.path.strip_prefix(upper_pfx.as_str()) {
                 if rel.is_empty() || rel.starts_with('/') {
@@ -1261,6 +1274,7 @@ pub(crate) fn populate_container_drift_with_targets(
                         format!("{base}{rel}")
                     };
                     mapped_owner = mnt_owner.as_ref();
+                    from_overlay_upper = true;
                     break;
                 }
             }
@@ -1276,6 +1290,7 @@ pub(crate) fn populate_container_drift_with_targets(
                 let after_snap = &dc.path[pos + "/snapshots/".len()..];
                 if let Some(fs_pos) = after_snap.find("/fs/") {
                     effective_path = after_snap[fs_pos + "/fs".len()..].to_string();
+                    from_overlay_upper = true;
                 }
             }
         }
@@ -1302,7 +1317,8 @@ pub(crate) fn populate_container_drift_with_targets(
             || parse_pod_path(&effective_path)
                 .and_then(|p| p.pod_uid)
                 .is_some();
-        let Some(kind) = classify_drift_candidate(&effective_path, dc.unlinked, false, has_pod)
+        let Some(kind) =
+            classify_drift_candidate(&effective_path, dc.unlinked, false, has_pod, from_overlay_upper)
         else {
             continue;
         };
@@ -1337,7 +1353,7 @@ pub(crate) fn populate_container_drift_with_targets(
             .or_else(|| lookup_owner_by_path(&owners_by_path, p));
         let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some()
             || parse_pod_path(p).and_then(|p| p.pod_uid).is_some();
-        let Some(kind) = classify_drift_candidate(p, vf.unlinked, false, has_pod) else {
+        let Some(kind) = classify_drift_candidate(p, vf.unlinked, false, has_pod, false) else {
             continue;
         };
         let dcache_rec = dcache_by_inode

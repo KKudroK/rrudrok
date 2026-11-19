@@ -3774,12 +3774,14 @@ pub fn render_sessions(sessions: &[SessionBufferView], col: &Colorizer) {
 }
 
 pub fn render_requests(requests: &[SessionBufferView], col: &Colorizer) {
-    println!(
-        "{} ({} requests)",
-        col.bold("Go HTTP/1 Server Requests"),
-        requests.len()
-    );
-    println!("{}",col.dim("Current-response pointers and endpoint checks identify requests. Matching text is not used."));
+    let all_http1 = requests.iter().all(|r| r.source_kind == "go_http_request");
+    let hdr = if all_http1 {
+        "Go HTTP/1 Server Requests"
+    } else {
+        "Typed Runtime Requests (HTTP/1, HTTP/2, gRPC)"
+    };
+    println!("{} ({} requests)", col.bold(hdr), requests.len());
+    println!("{}",col.dim("Typed stream/response pointers and endpoint checks identify requests. Matching text is not used."));
     for r in requests {
         evidence_divider(
             &format!(
@@ -3799,6 +3801,9 @@ pub fn render_requests(requests: &[SessionBufferView], col: &Colorizer) {
             ),
             col,
         );
+        if r.source_kind != "go_http_request" {
+            println!("  PROTOCOL   {}  ({})", r.protocol, r.source_kind);
+        }
         let b = r.basis.as_ref();
         let get = |key: &str| {
             b.and_then(|v| v.get(key))
@@ -4021,9 +4026,11 @@ fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
 }
 
 fn render_drift_aead_decrypt(d: &DriftFileView, include_hex: bool, col: &Colorizer) {
-    if d.decrypted_status.as_deref() != Some("tag_verified") {
-        return;
-    }
+    let status = match d.decrypted_status.as_deref() {
+        Some("tag_verified") => "tag_verified",
+        Some("format_verified") => "format_verified",
+        _ => return,
+    };
     let b = d.decrypted_basis.as_ref();
     let cipher = b
         .and_then(|v| v.get("cipher"))
@@ -4049,12 +4056,25 @@ fn render_drift_aead_decrypt(d: &DriftFileView, include_hex: bool, col: &Coloriz
         .and_then(|v| v.get("key_owner_pod_uid"))
         .and_then(Value::as_str)
         .unwrap_or("-");
-    println!(
-        "  {}  file={}  {cipher}  layout={layout}  nonce={nonce}  key={key_label} ({key_sha})  owner_pod={owner_pod}  {}",
-        col.bold("AEAD DECRYPT"),
-        truncate_display(&safe_text(&d.path), 48),
-        col.green("tag=VERIFIED (128-bit)")
-    );
+    if status == "tag_verified" {
+        println!(
+            "  {}  file={}  {cipher}  layout={layout}  nonce={nonce}  key={key_label} ({key_sha})  owner_pod={owner_pod}  {}",
+            col.bold("AEAD DECRYPT"),
+            truncate_display(&safe_text(&d.path), 48),
+            col.green("tag=VERIFIED (128-bit)")
+        );
+    } else {
+        let verification = b
+            .and_then(|v| v.get("verification"))
+            .and_then(Value::as_str)
+            .unwrap_or("verified");
+        println!(
+            "  {}  file={}  {cipher}  layout={layout}  iv={nonce}  key={key_label} ({key_sha})  owner_pod={owner_pod}  {}",
+            col.bold("FILE DECRYPT"),
+            truncate_display(&safe_text(&d.path), 48),
+            col.green(&format!("verify={verification}"))
+        );
+    }
     if let Some(ref dprev) = d.decrypted_preview_utf8 {
         recovered_text("DECRYPTED FILE DATA", dprev, col);
     }

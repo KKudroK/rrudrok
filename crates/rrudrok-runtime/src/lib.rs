@@ -1,12 +1,14 @@
 //! Runtime analysis engine: identifies Go / Rust / Native / Managed runtimes and
 //! produces unified TargetAnalysisResult outputs (`engine = "runtime"`).
 
+pub mod code_idioms;
 pub mod code_recon;
 pub mod core_scan;
 pub mod go_objects;
 pub mod go_rt;
 pub mod heap_glibc;
 pub mod identify;
+pub mod lib_extract;
 pub mod native_rt;
 pub mod rust_rt;
 pub mod tls_carve;

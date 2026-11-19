@@ -5,6 +5,7 @@
 //! nonce/IV, sequence number, and TLS AAD are returned.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const MAX_TLS_CIPHERTEXT_RECORD_LEN: usize = 18_432; // Go crypto/tls maxCiphertext = 16384 + 2048
 const MAX_STREAM_SCAN_BYTES: usize = 256 * 1024;
@@ -332,6 +333,9 @@ pub enum SymmetricCipherKind {
     Aes192Gcm,
     Aes256Gcm,
     ChaCha20Poly1305,
+    XChaCha20Poly1305,
+    XSalsa20Poly1305,
+    Fernet,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,6 +345,15 @@ pub struct VerifiedSymmetricPlaintext {
     pub nonce: [u8; 12],
     pub plaintext: Vec<u8>,
     pub tag_verified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedFilePlaintext {
+    pub cipher: String,
+    pub layout: String,
+    pub iv_or_nonce_hex: String,
+    pub verification: String,
+    pub plaintext: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -750,9 +763,86 @@ pub fn try_decrypt_aead_blob_with_key(
     let expected_key_len = match cipher_kind {
         SymmetricCipherKind::Aes128Gcm => 16,
         SymmetricCipherKind::Aes192Gcm => 24,
-        SymmetricCipherKind::Aes256Gcm | SymmetricCipherKind::ChaCha20Poly1305 => 32,
+        SymmetricCipherKind::Aes256Gcm
+        | SymmetricCipherKind::ChaCha20Poly1305
+        | SymmetricCipherKind::XChaCha20Poly1305
+        | SymmetricCipherKind::XSalsa20Poly1305
+        | SymmetricCipherKind::Fernet => 32,
     };
-    if key.len() != expected_key_len || raw.len() < 12 + 16 {
+    if key.len() != expected_key_len {
+        return None;
+    }
+
+    if cipher_kind == SymmetricCipherKind::Fernet {
+        let k32: &[u8; 32] = key.try_into().ok()?;
+        let (iv, pt) = fernet_open_with_iv(k32, raw)?;
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&iv[..12]);
+        return Some(VerifiedSymmetricPlaintext {
+            cipher: "Fernet (AES-128-CBC+HMAC-SHA256)".to_string(),
+            layout: "fernet_v0x80".to_string(),
+            nonce,
+            plaintext: pt,
+            tag_verified: true,
+        });
+    }
+
+    if matches!(
+        cipher_kind,
+        SymmetricCipherKind::XChaCha20Poly1305 | SymmetricCipherKind::XSalsa20Poly1305
+    ) {
+        let k32: &[u8; 32] = key.try_into().ok()?;
+        if raw.len() < 24 + 16 {
+            return None;
+        }
+        let nonce24: [u8; 24] = raw[..24].try_into().ok()?;
+        let mut nonce12 = [0u8; 12];
+        nonce12.copy_from_slice(&nonce24[..12]);
+        if cipher_kind == SymmetricCipherKind::XChaCha20Poly1305 {
+            if let Some(pt) = xchacha20_poly1305_open(k32, &nonce24, &[], &raw[24..]) {
+                return Some(VerifiedSymmetricPlaintext {
+                    cipher: "XChaCha20-Poly1305".to_string(),
+                    layout: "nonce24_ct_tag16".to_string(),
+                    nonce: nonce12,
+                    plaintext: pt,
+                    tag_verified: true,
+                });
+            }
+            for hdr_len in [4usize, 8, 12, 16] {
+                if raw.len() < hdr_len + 24 + 16 {
+                    continue;
+                }
+                let Ok(n24) = <[u8; 24]>::try_from(&raw[hdr_len..hdr_len + 24]) else {
+                    continue;
+                };
+                let mut n12 = [0u8; 12];
+                n12.copy_from_slice(&n24[..12]);
+                let ct_tag = &raw[hdr_len + 24..];
+                for aad in [&[][..], &raw[..hdr_len]] {
+                    if let Some(pt) = xchacha20_poly1305_open(k32, &n24, aad, ct_tag) {
+                        return Some(VerifiedSymmetricPlaintext {
+                            cipher: "XChaCha20-Poly1305".to_string(),
+                            layout: format!("hdr{hdr_len}_nonce24_ct_tag16"),
+                            nonce: n12,
+                            plaintext: pt,
+                            tag_verified: true,
+                        });
+                    }
+                }
+            }
+        } else if let Some((layout, pt)) = xsalsa20_poly1305_open(k32, &nonce24, &raw[24..]) {
+            return Some(VerifiedSymmetricPlaintext {
+                cipher: "XSalsa20-Poly1305".to_string(),
+                layout: layout.to_string(),
+                nonce: nonce12,
+                plaintext: pt,
+                tag_verified: true,
+            });
+        }
+        return None;
+    }
+
+    if raw.len() < 12 + 16 {
         return None;
     }
     let cipher_name = match cipher_kind {
@@ -760,6 +850,7 @@ pub fn try_decrypt_aead_blob_with_key(
         SymmetricCipherKind::Aes192Gcm => "AES-192-GCM",
         SymmetricCipherKind::Aes256Gcm => "AES-256-GCM",
         SymmetricCipherKind::ChaCha20Poly1305 => "ChaCha20-Poly1305",
+        _ => unreachable!(),
     };
 
     let open_payload = |nonce: &[u8; 12], aad: &[u8], ct_tag: &[u8]| -> Option<Vec<u8>> {
@@ -771,6 +862,7 @@ pub fn try_decrypt_aead_blob_with_key(
                 let k32: &[u8; 32] = key.try_into().ok()?;
                 chacha20_poly1305_open(k32, nonce, aad, ct_tag)
             }
+            _ => None,
         }
     };
 
@@ -834,6 +926,1082 @@ pub fn try_decrypt_aead_blob_with_key(
         }
     }
 
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Non-AEAD File / Ransomware Decryption (`AES-CBC`, `AES-CTR`, `ChaCha20`, OpenSSL `Salted__`)
+// ---------------------------------------------------------------------------
+
+pub fn aes_cbc_pkcs7_open(key: &[u8], iv: &[u8; 16], ciphertext: &[u8]) -> Option<Vec<u8>> {
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
+        return None;
+    }
+    let aes = AesKey::new(key)?;
+    let mut out = Vec::with_capacity(ciphertext.len());
+    let mut prev = *iv;
+    for chunk in ciphertext.chunks_exact(16) {
+        let mut blk: [u8; 16] = chunk.try_into().ok()?;
+        let dec = aes.decrypt_block(&blk);
+        for (i, d) in dec.iter().enumerate() {
+            blk[i] = d ^ prev[i];
+        }
+        out.extend_from_slice(&blk);
+        prev.copy_from_slice(chunk);
+    }
+    let pad = *out.last()? as usize;
+    if pad == 0 || pad > 16 || pad > out.len() {
+        return None;
+    }
+    if !out[out.len() - pad..].iter().all(|&b| b as usize == pad) {
+        return None;
+    }
+    out.truncate(out.len() - pad);
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+pub fn aes_ctr_xcrypt(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
+    if data.is_empty() {
+        return None;
+    }
+    let aes = AesKey::new(key)?;
+    let mut out = Vec::with_capacity(data.len());
+    let mut ctr = u128::from_be_bytes(*iv);
+    for chunk in data.chunks(16) {
+        let ks = aes.encrypt_block(&ctr.to_be_bytes());
+        ctr = ctr.wrapping_add(1);
+        for (i, &b) in chunk.iter().enumerate() {
+            out.push(b ^ ks[i]);
+        }
+    }
+    Some(out)
+}
+
+pub fn chacha20_stream_xcrypt(
+    key: &[u8; 32],
+    initial_counter: u32,
+    nonce: &[u8; 12],
+    data: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut ctr = initial_counter;
+    for chunk in data.chunks(64) {
+        let ks = chacha20_block(key, ctr, nonce);
+        ctr = ctr.wrapping_add(1);
+        for (i, &b) in chunk.iter().enumerate() {
+            out.push(b ^ ks[i]);
+        }
+    }
+    out
+}
+
+pub fn hchacha20(key: &[u8; 32], nonce16: &[u8; 16]) -> [u8; 32] {
+    let mut x = [0u32; 16];
+    x[0] = 0x6170_7865;
+    x[1] = 0x3320_646e;
+    x[2] = 0x7962_2d32;
+    x[3] = 0x6b20_6574;
+    for i in 0..8 {
+        let b = i * 4;
+        x[4 + i] = u32::from_le_bytes([key[b], key[b + 1], key[b + 2], key[b + 3]]);
+    }
+    for i in 0..4 {
+        let b = i * 4;
+        x[12 + i] =
+            u32::from_le_bytes([nonce16[b], nonce16[b + 1], nonce16[b + 2], nonce16[b + 3]]);
+    }
+    for _ in 0..10 {
+        quarter_round(&mut x, 0, 4, 8, 12);
+        quarter_round(&mut x, 1, 5, 9, 13);
+        quarter_round(&mut x, 2, 6, 10, 14);
+        quarter_round(&mut x, 3, 7, 11, 15);
+        quarter_round(&mut x, 0, 5, 10, 15);
+        quarter_round(&mut x, 1, 6, 11, 12);
+        quarter_round(&mut x, 2, 7, 8, 13);
+        quarter_round(&mut x, 3, 4, 9, 14);
+    }
+    let mut subkey = [0u8; 32];
+    for (idx, word_idx) in [0usize, 1, 2, 3, 12, 13, 14, 15].iter().enumerate() {
+        subkey[idx * 4..idx * 4 + 4].copy_from_slice(&x[*word_idx].to_le_bytes());
+    }
+    subkey
+}
+
+pub fn xchacha20_poly1305_open(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    ciphertext_and_tag: &[u8],
+) -> Option<Vec<u8>> {
+    let subkey = hchacha20(key, nonce[..16].try_into().ok()?);
+    let mut subnonce = [0u8; 12];
+    subnonce[4..12].copy_from_slice(&nonce[16..24]);
+    chacha20_poly1305_open(&subkey, &subnonce, aad, ciphertext_and_tag)
+}
+
+pub fn xchacha20_stream_xcrypt(
+    key: &[u8; 32],
+    initial_counter: u32,
+    nonce: &[u8; 24],
+    data: &[u8],
+) -> Vec<u8> {
+    let subkey = hchacha20(key, nonce[..16].try_into().unwrap());
+    let mut subnonce = [0u8; 12];
+    subnonce[4..12].copy_from_slice(&nonce[16..24]);
+    chacha20_stream_xcrypt(&subkey, initial_counter, &subnonce, data)
+}
+
+#[inline]
+fn salsa_quarter_round(st: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    st[b] ^= st[a].wrapping_add(st[d]).rotate_left(7);
+    st[c] ^= st[b].wrapping_add(st[a]).rotate_left(9);
+    st[d] ^= st[c].wrapping_add(st[b]).rotate_left(13);
+    st[a] ^= st[d].wrapping_add(st[c]).rotate_left(18);
+}
+
+fn salsa20_permute(x: &mut [u32; 16]) {
+    for _ in 0..10 {
+        salsa_quarter_round(x, 0, 4, 8, 12);
+        salsa_quarter_round(x, 5, 9, 13, 1);
+        salsa_quarter_round(x, 10, 14, 2, 6);
+        salsa_quarter_round(x, 15, 3, 7, 11);
+        salsa_quarter_round(x, 0, 1, 2, 3);
+        salsa_quarter_round(x, 5, 6, 7, 4);
+        salsa_quarter_round(x, 10, 11, 8, 9);
+        salsa_quarter_round(x, 15, 12, 13, 14);
+    }
+}
+
+fn salsa20_block(key: &[u8; 32], nonce: &[u8; 8], counter: u64) -> [u8; 64] {
+    let mut init = [0u32; 16];
+    init[0] = 0x6170_7865;
+    init[5] = 0x3320_646e;
+    init[10] = 0x7962_2d32;
+    init[15] = 0x6b20_6574;
+    for i in 0..4 {
+        let b0 = i * 4;
+        init[1 + i] = u32::from_le_bytes([key[b0], key[b0 + 1], key[b0 + 2], key[b0 + 3]]);
+        let b1 = 16 + i * 4;
+        init[11 + i] = u32::from_le_bytes([key[b1], key[b1 + 1], key[b1 + 2], key[b1 + 3]]);
+    }
+    init[6] = u32::from_le_bytes(nonce[0..4].try_into().unwrap());
+    init[7] = u32::from_le_bytes(nonce[4..8].try_into().unwrap());
+    init[8] = (counter & 0xffff_ffff) as u32;
+    init[9] = (counter >> 32) as u32;
+
+    let mut x = init;
+    salsa20_permute(&mut x);
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let w = x[i].wrapping_add(init[i]).to_le_bytes();
+        out[i * 4..i * 4 + 4].copy_from_slice(&w);
+    }
+    out
+}
+
+pub fn hsalsa20(key: &[u8; 32], nonce16: &[u8; 16]) -> [u8; 32] {
+    let mut x = [0u32; 16];
+    x[0] = 0x6170_7865;
+    x[5] = 0x3320_646e;
+    x[10] = 0x7962_2d32;
+    x[15] = 0x6b20_6574;
+    for i in 0..4 {
+        let b0 = i * 4;
+        x[1 + i] = u32::from_le_bytes([key[b0], key[b0 + 1], key[b0 + 2], key[b0 + 3]]);
+        let b1 = 16 + i * 4;
+        x[11 + i] = u32::from_le_bytes([key[b1], key[b1 + 1], key[b1 + 2], key[b1 + 3]]);
+    }
+    for i in 0..4 {
+        let b = i * 4;
+        x[6 + i] =
+            u32::from_le_bytes([nonce16[b], nonce16[b + 1], nonce16[b + 2], nonce16[b + 3]]);
+    }
+    salsa20_permute(&mut x);
+    let mut subkey = [0u8; 32];
+    for (idx, word_idx) in [0usize, 5, 10, 15, 6, 7, 8, 9].iter().enumerate() {
+        subkey[idx * 4..idx * 4 + 4].copy_from_slice(&x[*word_idx].to_le_bytes());
+    }
+    subkey
+}
+
+pub fn salsa20_stream_xcrypt(
+    key: &[u8; 32],
+    initial_counter: u64,
+    nonce: &[u8; 8],
+    data: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut ctr = initial_counter;
+    for chunk in data.chunks(64) {
+        let ks = salsa20_block(key, nonce, ctr);
+        ctr = ctr.wrapping_add(1);
+        for (i, &b) in chunk.iter().enumerate() {
+            out.push(b ^ ks[i]);
+        }
+    }
+    out
+}
+
+pub fn xsalsa20_stream_xcrypt(
+    key: &[u8; 32],
+    initial_counter: u64,
+    nonce: &[u8; 24],
+    data: &[u8],
+) -> Vec<u8> {
+    let subkey = hsalsa20(key, nonce[..16].try_into().unwrap());
+    let nonce8: &[u8; 8] = nonce[16..24].try_into().unwrap();
+    salsa20_stream_xcrypt(&subkey, initial_counter, nonce8, data)
+}
+
+fn poly1305_mac_nacl_raw(otk: &[u8; 32], msg: &[u8]) -> [u8; 16] {
+    const M44: u128 = (1u128 << 44) - 1;
+    const M42: u128 = (1u128 << 42) - 1;
+
+    let mut r_bytes = [0u8; 16];
+    r_bytes.copy_from_slice(&otk[0..16]);
+    r_bytes[3] &= 15;
+    r_bytes[7] &= 15;
+    r_bytes[11] &= 15;
+    r_bytes[15] &= 15;
+    r_bytes[4] &= 252;
+    r_bytes[8] &= 252;
+    r_bytes[12] &= 252;
+
+    let r_raw = u128::from_le_bytes(r_bytes);
+    let r0 = r_raw & M44;
+    let r1 = (r_raw >> 44) & M44;
+    let r2 = r_raw >> 88;
+    let s1 = r1 * 20;
+    let s2 = r2 * 20;
+
+    let mut h0 = 0u128;
+    let mut h1 = 0u128;
+    let mut h2 = 0u128;
+
+    for chunk in msg.chunks(16) {
+        let mut padded = [0u8; 17];
+        padded[..chunk.len()].copy_from_slice(chunk);
+        padded[chunk.len()] = 1;
+        let lo = u128::from_le_bytes(padded[..16].try_into().unwrap());
+        let hi_bit = (padded[16] as u128) << 40;
+
+        let t0 = h0 + (lo & M44);
+        let t1 = h1 + ((lo >> 44) & M44);
+        let t2 = h2 + (lo >> 88) + hi_bit;
+
+        let d0 = t0 * r0 + t1 * s2 + t2 * s1;
+        let mut d1 = t0 * r1 + t1 * r0 + t2 * s2;
+        let mut d2 = t0 * r2 + t1 * r1 + t2 * r0;
+
+        let mut c = d0 >> 44;
+        h0 = d0 & M44;
+        d1 += c;
+        c = d1 >> 44;
+        h1 = d1 & M44;
+        d2 += c;
+        c = d2 >> 42;
+        h2 = d2 & M42;
+        h0 += c * 5;
+        c = h0 >> 44;
+        h0 &= M44;
+        h1 += c;
+    }
+
+    let mut c = h1 >> 44;
+    h1 &= M44;
+    h2 += c;
+    c = h2 >> 42;
+    h2 &= M42;
+    h0 += c * 5;
+    c = h0 >> 44;
+    h0 &= M44;
+    h1 += c;
+    c = h1 >> 44;
+    h1 &= M44;
+    h2 += c;
+    c = h2 >> 42;
+    h2 &= M42;
+    h0 += c * 5;
+    c = h0 >> 44;
+    h0 &= M44;
+    h1 += c;
+
+    let mut g0 = h0 + 5;
+    c = g0 >> 44;
+    g0 &= M44;
+    let mut g1 = h1 + c;
+    c = g1 >> 44;
+    g1 &= M44;
+    let g2 = h2 + c;
+    if (g2 >> 42) != 0 {
+        h0 = g0;
+        h1 = g1;
+        h2 = g2 & M42;
+    }
+
+    let h_u128 = h0 | (h1 << 44) | (h2 << 88);
+    let s_u128 = u128::from_le_bytes(otk[16..32].try_into().unwrap());
+    h_u128.wrapping_add(s_u128).to_le_bytes()
+}
+
+pub fn xsalsa20_poly1305_open(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    body: &[u8],
+) -> Option<(&'static str, Vec<u8>)> {
+    if body.len() < 16 {
+        return None;
+    }
+    let subkey = hsalsa20(key, nonce[..16].try_into().ok()?);
+    let nonce8: &[u8; 8] = nonce[16..24].try_into().ok()?;
+    let blk0 = salsa20_block(&subkey, nonce8, 0);
+    let otk: &[u8; 32] = blk0[..32].try_into().ok()?;
+
+    let decrypt_after_mac = |ct: &[u8]| -> Vec<u8> {
+        let mut pt = Vec::with_capacity(ct.len());
+        let first = ct.len().min(32);
+        for i in 0..first {
+            pt.push(ct[i] ^ blk0[32 + i]);
+        }
+        if ct.len() > 32 {
+            pt.extend_from_slice(&salsa20_stream_xcrypt(&subkey, 1, nonce8, &ct[32..]));
+        }
+        pt
+    };
+
+    // Layout 1: NaCl `crypto_secretbox_easy` -> `tag[16] || ciphertext`
+    let tag1 = &body[..16];
+    let ct1 = &body[16..];
+    if ct_eq_16(&poly1305_mac_nacl_raw(otk, ct1), tag1) {
+        return Some(("nonce24_tag16_ct_secretbox", decrypt_after_mac(ct1)));
+    }
+    // Layout 2: trailing tag -> `ciphertext || tag[16]`
+    let split = body.len() - 16;
+    let ct2 = &body[..split];
+    let tag2 = &body[split..];
+    if ct_eq_16(&poly1305_mac_nacl_raw(otk, ct2), tag2) {
+        return Some(("nonce24_ct_tag16_secretbox", decrypt_after_mac(ct2)));
+    }
+    None
+}
+
+pub fn decode_base64_flex(input: &str) -> Option<Vec<u8>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val_of = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let clean: Vec<u8> = trimmed
+        .bytes()
+        .filter(|b| !matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+        .collect();
+    let pad = clean.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 {
+        return None;
+    }
+    let body = &clean[..clean.len() - pad];
+    if body.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(body.len() * 3 / 4);
+    let mut i = 0usize;
+    while i + 4 <= body.len() {
+        let a = val_of(body[i])?;
+        let b = val_of(body[i + 1])?;
+        let c = val_of(body[i + 2])?;
+        let d = val_of(body[i + 3])?;
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+        i += 4;
+    }
+    match body.len() - i {
+        2 => {
+            let a = val_of(body[i])?;
+            let b = val_of(body[i + 1])?;
+            out.push((a << 2) | (b >> 4));
+        }
+        3 => {
+            let a = val_of(body[i])?;
+            let b = val_of(body[i + 1])?;
+            let c = val_of(body[i + 2])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        }
+        0 => {}
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn fernet_open_with_iv(key32: &[u8; 32], raw_or_b64: &[u8]) -> Option<([u8; 16], Vec<u8>)> {
+    let owned: Vec<u8>;
+    let tok = if raw_or_b64.starts_with(b"gAAAAA") {
+        let s = std::str::from_utf8(raw_or_b64).ok()?;
+        owned = decode_base64_flex(s)?;
+        owned.as_slice()
+    } else {
+        raw_or_b64
+    };
+    // Fernet wire layout: 0x80 || ts[8] || iv[16] || ct[16*k >= 16] || hmac_sha256[32]
+    if tok.len() < 73 || tok[0] != 0x80 || !(tok.len() - 57).is_multiple_of(16) {
+        return None;
+    }
+    let msg_end = tok.len() - 32;
+    let computed = hmac_sha256(&key32[..16], &tok[..msg_end]);
+    let mut diff = 0u8;
+    for (a, b) in computed.iter().zip(&tok[msg_end..]) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return None;
+    }
+    let iv: [u8; 16] = tok[9..25].try_into().ok()?;
+    let pt = aes_cbc_pkcs7_open(&key32[16..32], &iv, &tok[25..msg_end])?;
+    Some((iv, pt))
+}
+
+pub fn fernet_open(key32: &[u8; 32], raw_or_b64: &[u8]) -> Option<Vec<u8>> {
+    fernet_open_with_iv(key32, raw_or_b64).map(|(_, pt)| pt)
+}
+
+pub fn aes_cfb128_open(key: &[u8], iv: &[u8; 16], ciphertext: &[u8]) -> Option<Vec<u8>> {
+    if ciphertext.is_empty() {
+        return None;
+    }
+    let aes = AesKey::new(key)?;
+    let mut out = Vec::with_capacity(ciphertext.len());
+    let mut prev = *iv;
+    for chunk in ciphertext.chunks(16) {
+        let ks = aes.encrypt_block(&prev);
+        for (i, &b) in chunk.iter().enumerate() {
+            out.push(b ^ ks[i]);
+        }
+        if chunk.len() == 16 {
+            prev.copy_from_slice(chunk);
+        }
+    }
+    Some(out)
+}
+
+pub fn aes_ofb_xcrypt(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
+    if data.is_empty() {
+        return None;
+    }
+    let aes = AesKey::new(key)?;
+    let mut out = Vec::with_capacity(data.len());
+    let mut state = *iv;
+    for chunk in data.chunks(16) {
+        state = aes.encrypt_block(&state);
+        for (i, &b) in chunk.iter().enumerate() {
+            out.push(b ^ state[i]);
+        }
+    }
+    Some(out)
+}
+
+pub fn aes_ecb_pkcs7_open(key: &[u8], ciphertext: &[u8]) -> Option<Vec<u8>> {
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
+        return None;
+    }
+    let aes = AesKey::new(key)?;
+    let mut out = Vec::with_capacity(ciphertext.len());
+    for chunk in ciphertext.chunks_exact(16) {
+        let blk: [u8; 16] = chunk.try_into().ok()?;
+        out.extend_from_slice(&aes.decrypt_block(&blk));
+    }
+    let pad = *out.last()? as usize;
+    if pad == 0 || pad > 16 || pad > out.len() {
+        return None;
+    }
+    if !out[out.len() - pad..].iter().all(|&b| b as usize == pad) {
+        return None;
+    }
+    out.truncate(out.len() - pad);
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+fn md5_digest(input: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut a0: u32 = 0x6745_2301;
+    let mut b0: u32 = 0xefcd_ab89;
+    let mut c0: u32 = 0x98ba_dcfe;
+    let mut d0: u32 = 0x1032_5476;
+
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            m[i] = u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(
+                a.wrapping_add(f)
+                    .wrapping_add(K[i])
+                    .wrapping_add(m[g])
+                    .rotate_left(S[i]),
+            );
+            a = tmp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let kh = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&kh);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, dk_len: usize) -> Vec<u8> {
+    let mut dk = Vec::with_capacity(dk_len);
+    let blocks = dk_len.div_ceil(32);
+    for blk_idx in 1..=(blocks as u32) {
+        let mut msg = Vec::with_capacity(salt.len() + 4);
+        msg.extend_from_slice(salt);
+        msg.extend_from_slice(&blk_idx.to_be_bytes());
+        let mut u = hmac_sha256(password, &msg);
+        let mut t = u;
+        for _ in 1..iterations {
+            u = hmac_sha256(password, &u);
+            for i in 0..32 {
+                t[i] ^= u[i];
+            }
+        }
+        dk.extend_from_slice(&t);
+    }
+    dk.truncate(dk_len);
+    dk
+}
+
+fn evp_bytes_to_key(password: &[u8], salt: &[u8; 8], use_sha256: bool) -> ([u8; 32], [u8; 16]) {
+    let mut derived = Vec::with_capacity(64);
+    let mut prev: Vec<u8> = Vec::new();
+    while derived.len() < 48 {
+        let mut buf = Vec::with_capacity(prev.len() + password.len() + 8);
+        buf.extend_from_slice(&prev);
+        buf.extend_from_slice(password);
+        buf.extend_from_slice(salt);
+        if use_sha256 {
+            let h: [u8; 32] = Sha256::digest(&buf).into();
+            prev = h.to_vec();
+        } else {
+            prev = md5_digest(&buf).to_vec();
+        }
+        derived.extend_from_slice(&prev);
+    }
+    let mut key = [0u8; 32];
+    let mut iv = [0u8; 16];
+    key.copy_from_slice(&derived[..32]);
+    iv.copy_from_slice(&derived[32..48]);
+    (key, iv)
+}
+
+pub fn verify_recovered_file_content(pt: &[u8], strict_stream: bool) -> Option<&'static str> {
+    if pt.starts_with(b"%PDF-") {
+        return Some("magic_pdf");
+    }
+    if pt.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("magic_png");
+    }
+    if pt.starts_with(b"PK\x03\x04") && pt.len() >= 30 {
+        return Some("magic_zip");
+    }
+    if pt.starts_with(b"SQLite format 3\0") {
+        return Some("magic_sqlite");
+    }
+    if pt.starts_with(&[0x1f, 0x8b, 0x08]) && pt.len() >= 18 {
+        return Some("magic_gzip");
+    }
+    if pt.starts_with(b"\x7fELF") && pt.len() >= 64 {
+        return Some("magic_elf");
+    }
+    if pt.starts_with(b"-----BEGIN ") {
+        return Some("pem_header");
+    }
+
+    let min_len = if strict_stream { 24 } else { 12 };
+    if pt.len() < min_len || pt.contains(&0) {
+        return None;
+    }
+    let s = std::str::from_utf8(pt).ok()?;
+    let sample: String = s.chars().take(1024).collect();
+    let total = sample.chars().count();
+    if total < min_len {
+        return None;
+    }
+    let printable = sample
+        .chars()
+        .filter(|&c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        .count();
+    let alnum = sample.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+    let threshold = if strict_stream { 98 } else { 95 };
+    if printable * 100 >= total * threshold && alnum >= 4 {
+        if strict_stream {
+            return Some("utf8_strict");
+        }
+        return Some("pkcs7_and_utf8");
+    }
+    None
+}
+
+fn looks_high_entropy_iv_or_nonce(b: &[u8]) -> bool {
+    if b.len() < 12 {
+        return false;
+    }
+    let mut seen = [false; 256];
+    let mut distinct = 0usize;
+    let mut zeros = 0usize;
+    for &x in b {
+        if !seen[x as usize] {
+            seen[x as usize] = true;
+            distinct += 1;
+        }
+        if x == 0 {
+            zeros += 1;
+        }
+    }
+    distinct >= 6 && zeros <= b.len() / 3
+}
+
+/// Attempts non-AEAD ransomware / CLI file decryption (`AES-CBC` with PKCS#7, `AES-CTR`,
+/// `ChaCha20` stream) using recovered raw symmetric keys and optional paired IVs/nonces.
+/// Plaintext is emitted only when padding/magic/UTF-8 structure gates verify cleanly.
+pub fn try_decrypt_ransomware_blob(
+    key: &[u8],
+    paired_ivs_16: &[[u8; 16]],
+    paired_nonces_12: &[(u32, [u8; 12])],
+    raw: &[u8],
+) -> Option<VerifiedFilePlaintext> {
+    let key_bits = key.len() * 8;
+    let cbc_name = match key.len() {
+        16 => Some("AES-128-CBC"),
+        24 => Some("AES-192-CBC"),
+        32 => Some("AES-256-CBC"),
+        _ => None,
+    };
+    let ctr_name = match key.len() {
+        16 => Some("AES-128-CTR"),
+        24 => Some("AES-192-CTR"),
+        32 => Some("AES-256-CTR"),
+        _ => None,
+    };
+    let cfb_name = match key.len() {
+        16 => Some("AES-128-CFB"),
+        24 => Some("AES-192-CFB"),
+        32 => Some("AES-256-CFB"),
+        _ => None,
+    };
+    let ofb_name = match key.len() {
+        16 => Some("AES-128-OFB"),
+        24 => Some("AES-192-OFB"),
+        32 => Some("AES-256-OFB"),
+        _ => None,
+    };
+    let ecb_name = match key.len() {
+        16 => Some("AES-128-ECB"),
+        24 => Some("AES-192-ECB"),
+        32 => Some("AES-256-ECB"),
+        _ => None,
+    };
+
+    if let (Some(cname), Some(ctr_n), Some(cfb_n), Some(ofb_n), Some(ecb_n)) =
+        (cbc_name, ctr_name, cfb_name, ofb_name, ecb_name)
+    {
+        // 1a. AES-CBC with explicitly paired IV from runtime struct / EVP_CIPHER_CTX
+        if raw.len() >= 16 && raw.len().is_multiple_of(16) {
+            for iv in paired_ivs_16 {
+                if let Some(pt) = aes_cbc_pkcs7_open(key, iv, raw) {
+                    if let Some(ver) = verify_recovered_file_content(&pt, false) {
+                        return Some(VerifiedFilePlaintext {
+                            cipher: cname.to_string(),
+                            layout: "paired_iv_raw_cbc".to_string(),
+                            iv_or_nonce_hex: hex::encode(iv),
+                            verification: ver.to_string(),
+                            plaintext: pt,
+                        });
+                    }
+                }
+            }
+        }
+        // 1b. AES-CTR / AES-CFB / AES-OFB with explicitly paired IV
+        if raw.len() >= 24 {
+            for iv in paired_ivs_16 {
+                if let Some(pt) = aes_ctr_xcrypt(key, iv, raw) {
+                    if let Some(ver) = verify_recovered_file_content(&pt, true) {
+                        return Some(VerifiedFilePlaintext {
+                            cipher: ctr_n.to_string(),
+                            layout: "paired_iv_raw_ctr".to_string(),
+                            iv_or_nonce_hex: hex::encode(iv),
+                            verification: ver.to_string(),
+                            plaintext: pt,
+                        });
+                    }
+                }
+                if let Some(pt) = aes_cfb128_open(key, iv, raw) {
+                    if let Some(ver) = verify_recovered_file_content(&pt, true) {
+                        return Some(VerifiedFilePlaintext {
+                            cipher: cfb_n.to_string(),
+                            layout: "paired_iv_raw_cfb".to_string(),
+                            iv_or_nonce_hex: hex::encode(iv),
+                            verification: ver.to_string(),
+                            plaintext: pt,
+                        });
+                    }
+                }
+                if let Some(pt) = aes_ofb_xcrypt(key, iv, raw) {
+                    if let Some(ver) = verify_recovered_file_content(&pt, true) {
+                        return Some(VerifiedFilePlaintext {
+                            cipher: ofb_n.to_string(),
+                            layout: "paired_iv_raw_ofb".to_string(),
+                            iv_or_nonce_hex: hex::encode(iv),
+                            verification: ver.to_string(),
+                            plaintext: pt,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2a. Prepended IV: `iv[16] || ciphertext` (plus optional fixed header) for AES-CBC
+        if raw.len() >= 32 && (raw.len() - 16).is_multiple_of(16) {
+            if let Ok(iv) = <[u8; 16]>::try_from(&raw[..16]) {
+                if let Some(pt) = aes_cbc_pkcs7_open(key, &iv, &raw[16..]) {
+                    if let Some(ver) = verify_recovered_file_content(&pt, false) {
+                        return Some(VerifiedFilePlaintext {
+                            cipher: cname.to_string(),
+                            layout: "iv16_ct_cbc".to_string(),
+                            iv_or_nonce_hex: hex::encode(iv),
+                            verification: ver.to_string(),
+                            plaintext: pt,
+                        });
+                    }
+                }
+            }
+        }
+        for hdr_len in [4usize, 8, 12, 16] {
+            if raw.len() >= hdr_len + 32 && (raw.len() - hdr_len - 16).is_multiple_of(16) {
+                if let Ok(iv) = <[u8; 16]>::try_from(&raw[hdr_len..hdr_len + 16]) {
+                    if let Some(pt) = aes_cbc_pkcs7_open(key, &iv, &raw[hdr_len + 16..]) {
+                        if let Some(ver) = verify_recovered_file_content(&pt, false) {
+                            return Some(VerifiedFilePlaintext {
+                                cipher: cname.to_string(),
+                                layout: format!("hdr{hdr_len}_iv16_ct_cbc"),
+                                iv_or_nonce_hex: hex::encode(iv),
+                                verification: ver.to_string(),
+                                plaintext: pt,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2b. Prepended IV: `iv[16] || ciphertext` for AES-CTR, AES-CFB, AES-OFB (high-entropy IV + strict verify)
+        if raw.len() >= 40 && looks_high_entropy_iv_or_nonce(&raw[..16]) {
+            if let Ok(iv) = <[u8; 16]>::try_from(&raw[..16]) {
+                for (name, layout, dec) in [
+                    (ctr_n, "iv16_ct_ctr", aes_ctr_xcrypt(key, &iv, &raw[16..])),
+                    (cfb_n, "iv16_ct_cfb", aes_cfb128_open(key, &iv, &raw[16..])),
+                    (ofb_n, "iv16_ct_ofb", aes_ofb_xcrypt(key, &iv, &raw[16..])),
+                ] {
+                    if let Some(pt) = dec {
+                        if let Some(ver) = verify_recovered_file_content(&pt, true) {
+                            return Some(VerifiedFilePlaintext {
+                                cipher: name.to_string(),
+                                layout: layout.to_string(),
+                                iv_or_nonce_hex: hex::encode(iv),
+                                verification: ver.to_string(),
+                                plaintext: pt,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2c. AES-ECB (PKCS#7 padded)
+        if raw.len() >= 16 && raw.len().is_multiple_of(16) {
+            if let Some(pt) = aes_ecb_pkcs7_open(key, raw) {
+                if let Some(ver) = verify_recovered_file_content(&pt, false) {
+                    return Some(VerifiedFilePlaintext {
+                        cipher: ecb_n.to_string(),
+                        layout: "raw_ecb_pkcs7".to_string(),
+                        iv_or_nonce_hex: String::new(),
+                        verification: ver.to_string(),
+                        plaintext: pt,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. ChaCha20, XChaCha20, Salsa20, XSalsa20 stream ciphers (`key[32]`)
+    if key_bits == 256 && raw.len() >= 24 {
+        if let Ok(k32) = <[u8; 32]>::try_from(key) {
+            for &(ctr_hint, ref nonce) in paired_nonces_12 {
+                for ctr in [0u32, 1u32, ctr_hint] {
+                    let pt = chacha20_stream_xcrypt(&k32, ctr, nonce, raw);
+                    if let Some(ver) = verify_recovered_file_content(&pt, true) {
+                        return Some(VerifiedFilePlaintext {
+                            cipher: "ChaCha20".to_string(),
+                            layout: "paired_nonce_raw_chacha20".to_string(),
+                            iv_or_nonce_hex: hex::encode(nonce),
+                            verification: ver.to_string(),
+                            plaintext: pt,
+                        });
+                    }
+                }
+                if let Ok(n8) = <[u8; 8]>::try_from(&nonce[..8]) {
+                    for ctr in [0u64, 1u64, ctr_hint as u64] {
+                        let pt = salsa20_stream_xcrypt(&k32, ctr, &n8, raw);
+                        if let Some(ver) = verify_recovered_file_content(&pt, true) {
+                            return Some(VerifiedFilePlaintext {
+                                cipher: "Salsa20".to_string(),
+                                layout: "paired_nonce8_raw_salsa20".to_string(),
+                                iv_or_nonce_hex: hex::encode(n8),
+                                verification: ver.to_string(),
+                                plaintext: pt,
+                            });
+                        }
+                    }
+                }
+            }
+            if raw.len() >= 36 && looks_high_entropy_iv_or_nonce(&raw[..12]) {
+                if let Ok(nonce) = <[u8; 12]>::try_from(&raw[..12]) {
+                    for ctr in [0u32, 1u32] {
+                        let pt = chacha20_stream_xcrypt(&k32, ctr, &nonce, &raw[12..]);
+                        if let Some(ver) = verify_recovered_file_content(&pt, true) {
+                            return Some(VerifiedFilePlaintext {
+                                cipher: "ChaCha20".to_string(),
+                                layout: "nonce12_ct_chacha20".to_string(),
+                                iv_or_nonce_hex: hex::encode(nonce),
+                                verification: ver.to_string(),
+                                plaintext: pt,
+                            });
+                        }
+                    }
+                }
+            }
+            if raw.len() >= 32 && looks_high_entropy_iv_or_nonce(&raw[..12]) {
+                if let Ok(n8) = <[u8; 8]>::try_from(&raw[..8]) {
+                    for ctr in [0u64, 1u64] {
+                        let pt = salsa20_stream_xcrypt(&k32, ctr, &n8, &raw[8..]);
+                        if let Some(ver) = verify_recovered_file_content(&pt, true) {
+                            return Some(VerifiedFilePlaintext {
+                                cipher: "Salsa20".to_string(),
+                                layout: "nonce8_ct_salsa20".to_string(),
+                                iv_or_nonce_hex: hex::encode(n8),
+                                verification: ver.to_string(),
+                                plaintext: pt,
+                            });
+                        }
+                    }
+                }
+            }
+            if raw.len() >= 48 && looks_high_entropy_iv_or_nonce(&raw[..24]) {
+                if let Ok(n24) = <[u8; 24]>::try_from(&raw[..24]) {
+                    for ctr in [0u32, 1u32] {
+                        let pt = xchacha20_stream_xcrypt(&k32, ctr, &n24, &raw[24..]);
+                        if let Some(ver) = verify_recovered_file_content(&pt, true) {
+                            return Some(VerifiedFilePlaintext {
+                                cipher: "XChaCha20".to_string(),
+                                layout: "nonce24_ct_xchacha20".to_string(),
+                                iv_or_nonce_hex: hex::encode(n24),
+                                verification: ver.to_string(),
+                                plaintext: pt,
+                            });
+                        }
+                    }
+                    for ctr in [0u64, 1u64] {
+                        let pt = xsalsa20_stream_xcrypt(&k32, ctr, &n24, &raw[24..]);
+                        if let Some(ver) = verify_recovered_file_content(&pt, true) {
+                            return Some(VerifiedFilePlaintext {
+                                cipher: "XSalsa20".to_string(),
+                                layout: "nonce24_ct_xsalsa20".to_string(),
+                                iv_or_nonce_hex: hex::encode(n24),
+                                verification: ver.to_string(),
+                                plaintext: pt,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Attempts OpenSSL `enc` `"Salted__" + salt[8] + ciphertext` decryption using candidate
+/// passphrases recovered from memory (testing PBKDF2-HMAC-SHA256 10k iters and legacy EVP_BytesToKey
+/// across AES-256-CBC, AES-128-CBC, and AES-256-CTR).
+pub fn try_decrypt_openssl_salted_blob(
+    passphrases: &[String],
+    raw: &[u8],
+) -> Option<(VerifiedFilePlaintext, Vec<u8>)> {
+    if raw.len() < 32 || !raw.starts_with(b"Salted__") {
+        return None;
+    }
+    let salt: [u8; 8] = raw[8..16].try_into().ok()?;
+    let ct = &raw[16..];
+    for pass in passphrases.iter().take(32) {
+        if pass.is_empty() || pass.len() > 256 {
+            continue;
+        }
+        // 1. OpenSSL 3 `-pbkdf2` default (SHA-256, 10000 iterations)
+        let dk = pbkdf2_hmac_sha256(pass.as_bytes(), &salt, 10_000, 48);
+        let iv256: [u8; 16] = dk[32..48].try_into().ok()?;
+        let iv128: [u8; 16] = dk[16..32].try_into().ok()?;
+        if ct.len().is_multiple_of(16) {
+            if let Some(pt) = aes_cbc_pkcs7_open(&dk[..32], &iv256, ct) {
+                if let Some(ver) = verify_recovered_file_content(&pt, false) {
+                    return Some((
+                        VerifiedFilePlaintext {
+                            cipher: "AES-256-CBC".to_string(),
+                            layout: "openssl_salted_pbkdf2_sha256".to_string(),
+                            iv_or_nonce_hex: hex::encode(iv256),
+                            verification: ver.to_string(),
+                            plaintext: pt,
+                        },
+                        dk[..32].to_vec(),
+                    ));
+                }
+            }
+            if let Some(pt) = aes_cbc_pkcs7_open(&dk[..16], &iv128, ct) {
+                if let Some(ver) = verify_recovered_file_content(&pt, false) {
+                    return Some((
+                        VerifiedFilePlaintext {
+                            cipher: "AES-128-CBC".to_string(),
+                            layout: "openssl_salted_pbkdf2_sha256".to_string(),
+                            iv_or_nonce_hex: hex::encode(iv128),
+                            verification: ver.to_string(),
+                            plaintext: pt,
+                        },
+                        dk[..16].to_vec(),
+                    ));
+                }
+            }
+        }
+        if ct.len() >= 24 {
+            if let Some(pt) = aes_ctr_xcrypt(&dk[..32], &iv256, ct) {
+                if let Some(ver) = verify_recovered_file_content(&pt, true) {
+                    return Some((
+                        VerifiedFilePlaintext {
+                            cipher: "AES-256-CTR".to_string(),
+                            layout: "openssl_salted_pbkdf2_sha256".to_string(),
+                            iv_or_nonce_hex: hex::encode(iv256),
+                            verification: ver.to_string(),
+                            plaintext: pt,
+                        },
+                        dk[..32].to_vec(),
+                    ));
+                }
+            }
+        }
+        // 2. Legacy `EVP_BytesToKey` (SHA-256 and MD5)
+        for use_sha256 in [true, false] {
+            let (k, iv) = evp_bytes_to_key(pass.as_bytes(), &salt, use_sha256);
+            if ct.len().is_multiple_of(16) {
+                if let Some(pt) = aes_cbc_pkcs7_open(&k, &iv, ct) {
+                    if let Some(ver) = verify_recovered_file_content(&pt, false) {
+                        return Some((
+                            VerifiedFilePlaintext {
+                                cipher: "AES-256-CBC".to_string(),
+                                layout: if use_sha256 {
+                                    "openssl_salted_evp_sha256"
+                                } else {
+                                    "openssl_salted_evp_md5"
+                                }
+                                .to_string(),
+                                iv_or_nonce_hex: hex::encode(iv),
+                                verification: ver.to_string(),
+                                plaintext: pt,
+                            },
+                            k.to_vec(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
     None
 }
 
@@ -2280,5 +3448,218 @@ mod tests {
         assert!(
             try_decrypt_aead_blob_with_key(&key, SymmetricCipherKind::Aes256Gcm, &bad).is_none()
         );
+    }
+
+    #[test]
+    fn ransomware_aes_cbc_ctr_chacha20_and_openssl_salted_decrypt_and_reject_noise() {
+        let key256 =
+            hex::decode("6eb54675234690b002dc9c5d07b6b8d980b7d239d0f8e3d9e3cb30108c835a98")
+                .unwrap();
+        let iv16: [u8; 16] = [
+            0x10, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff, 0x01,
+        ];
+        let pt = b"CONFIDENTIAL_DB_DUMP_USER=admin;SECRET=prod-token-99182\n";
+
+        // 1. AES-256-CBC with PKCS#7 padding (`iv[16] || ct` and paired IV)
+        let aes = AesKey::new(&key256).unwrap();
+        let pad_len = 16 - (pt.len() % 16);
+        let mut padded = pt.to_vec();
+        padded.resize(pt.len() + pad_len, pad_len as u8);
+        let mut cbc_ct = Vec::new();
+        let mut prev = iv16;
+        for blk in padded.chunks_exact(16) {
+            let mut x = [0u8; 16];
+            for i in 0..16 {
+                x[i] = blk[i] ^ prev[i];
+            }
+            let enc = aes.encrypt_block(&x);
+            cbc_ct.extend_from_slice(&enc);
+            prev = enc;
+        }
+        let mut iv_cbc_blob = iv16.to_vec();
+        iv_cbc_blob.extend_from_slice(&cbc_ct);
+
+        let dec_cbc_paired =
+            try_decrypt_ransomware_blob(&key256, &[iv16], &[], &cbc_ct).expect("paired AES-CBC");
+        assert_eq!(dec_cbc_paired.cipher, "AES-256-CBC");
+        assert_eq!(dec_cbc_paired.plaintext, pt);
+
+        let dec_cbc_prepended =
+            try_decrypt_ransomware_blob(&key256, &[], &[], &iv_cbc_blob).expect("iv16 AES-CBC");
+        assert_eq!(dec_cbc_prepended.layout, "iv16_ct_cbc");
+        assert_eq!(dec_cbc_prepended.plaintext, pt);
+
+        // 2. AES-256-CTR (`iv[16] || ct`)
+        let ctr_ct = aes_ctr_xcrypt(&key256, &iv16, pt).unwrap();
+        let mut iv_ctr_blob = iv16.to_vec();
+        iv_ctr_blob.extend_from_slice(&ctr_ct);
+        let dec_ctr =
+            try_decrypt_ransomware_blob(&key256, &[], &[], &iv_ctr_blob).expect("iv16 AES-CTR");
+        assert_eq!(dec_ctr.cipher, "AES-256-CTR");
+        assert_eq!(dec_ctr.plaintext, pt);
+
+        // 3. Raw ChaCha20 (`nonce[12] || ct`)
+        let nonce12: [u8; 12] = [0x91, 0x82, 0x73, 0x64, 0x55, 0x46, 0x37, 0x28, 0x19, 0xaa, 0xbb, 0xcc];
+        let k32: [u8; 32] = key256.clone().try_into().unwrap();
+        let cc_ct = chacha20_stream_xcrypt(&k32, 0, &nonce12, pt);
+        let mut cc_blob = nonce12.to_vec();
+        cc_blob.extend_from_slice(&cc_ct);
+        let dec_cc =
+            try_decrypt_ransomware_blob(&key256, &[], &[], &cc_blob).expect("ChaCha20 stream");
+        assert_eq!(dec_cc.cipher, "ChaCha20");
+        assert_eq!(dec_cc.plaintext, pt);
+
+        // 4. OpenSSL `Salted__` + PBKDF2-HMAC-SHA256
+        let pass = "ransom-passphrase-2026";
+        let salt: [u8; 8] = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+        let dk = pbkdf2_hmac_sha256(pass.as_bytes(), &salt, 10_000, 48);
+        let o_aes = AesKey::new(&dk[..32]).unwrap();
+        let mut o_ct = Vec::new();
+        let mut o_prev: [u8; 16] = dk[32..48].try_into().unwrap();
+        for blk in padded.chunks_exact(16) {
+            let mut x = [0u8; 16];
+            for i in 0..16 {
+                x[i] = blk[i] ^ o_prev[i];
+            }
+            let enc = o_aes.encrypt_block(&x);
+            o_ct.extend_from_slice(&enc);
+            o_prev = enc;
+        }
+        let mut salted = b"Salted__".to_vec();
+        salted.extend_from_slice(&salt);
+        salted.extend_from_slice(&o_ct);
+        let (dec_salted, derived_k) =
+            try_decrypt_openssl_salted_blob(&[pass.to_string()], &salted)
+                .expect("OpenSSL Salted__ must decrypt");
+        assert_eq!(dec_salted.layout, "openssl_salted_pbkdf2_sha256");
+        assert_eq!(dec_salted.plaintext, pt);
+        assert_eq!(derived_k, dk[..32]);
+
+        // 5. Universal ciphers: XChaCha20-Poly1305, XSalsa20-Poly1305, Fernet, AES-CFB, AES-OFB, AES-ECB, Salsa20
+        // XChaCha20-Poly1305 (`nonce[24] || ct || tag[16]`)
+        let xnonce: [u8; 24] = [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        ];
+        let subk_xc = hchacha20(&k32, xnonce[..16].try_into().unwrap());
+        let mut subn_xc = [0u8; 12];
+        subn_xc[4..12].copy_from_slice(&xnonce[16..24]);
+        let xc_ct = seal_chacha_poly1305_for_test(&subk_xc, &subn_xc, &[], pt);
+        let mut xc_blob = xnonce.to_vec();
+        xc_blob.extend_from_slice(&xc_ct);
+        let dec_xc =
+            try_decrypt_aead_blob_with_key(&key256, SymmetricCipherKind::XChaCha20Poly1305, &xc_blob)
+                .expect("XChaCha20-Poly1305 must decrypt");
+        assert!(dec_xc.tag_verified);
+        assert_eq!(dec_xc.plaintext, pt);
+
+        // XSalsa20-Poly1305 (`secretbox`: `nonce[24] || tag[16] || ct`)
+        let subk_xs = hsalsa20(&k32, xnonce[..16].try_into().unwrap());
+        let blk0 = salsa20_block(&subk_xs, xnonce[16..24].try_into().unwrap(), 0);
+        let otk_xs: [u8; 32] = blk0[..32].try_into().unwrap();
+        let xs_ct = xsalsa20_stream_xcrypt_body_after_blk0(&subk_xs, &blk0, xnonce[16..24].try_into().unwrap(), pt);
+        let xs_tag = poly1305_mac_nacl_raw(&otk_xs, &xs_ct);
+        let mut xs_blob = xnonce.to_vec();
+        xs_blob.extend_from_slice(&xs_tag);
+        xs_blob.extend_from_slice(&xs_ct);
+        let dec_xs =
+            try_decrypt_aead_blob_with_key(&key256, SymmetricCipherKind::XSalsa20Poly1305, &xs_blob)
+                .expect("XSalsa20-Poly1305 secretbox must decrypt");
+        assert!(dec_xs.tag_verified);
+        assert_eq!(dec_xs.plaintext, pt);
+
+        // Fernet (`0x80 || ts[8] || iv[16] || aes128_cbc(pt) || hmac_sha256[32]`)
+        let fernet_aes = AesKey::new(&key256[16..32]).unwrap();
+        let mut f_ct = Vec::new();
+        let mut f_prev = iv16;
+        for blk in padded.chunks_exact(16) {
+            let mut x = [0u8; 16];
+            for i in 0..16 {
+                x[i] = blk[i] ^ f_prev[i];
+            }
+            let enc = fernet_aes.encrypt_block(&x);
+            f_ct.extend_from_slice(&enc);
+            f_prev = enc;
+        }
+        let mut f_tok = vec![0x80u8];
+        f_tok.extend_from_slice(&1_700_000_000u64.to_be_bytes());
+        f_tok.extend_from_slice(&iv16);
+        f_tok.extend_from_slice(&f_ct);
+        let f_mac = hmac_sha256(&key256[..16], &f_tok);
+        f_tok.extend_from_slice(&f_mac);
+        let dec_fernet = try_decrypt_aead_blob_with_key(&key256, SymmetricCipherKind::Fernet, &f_tok)
+            .expect("Fernet token must verify HMAC and decrypt");
+        assert!(dec_fernet.tag_verified);
+        assert_eq!(dec_fernet.plaintext, pt);
+
+        // AES-256-CFB, AES-256-OFB, AES-256-ECB
+        let mut cfb_ct = Vec::new();
+        let mut cfb_prev = iv16;
+        for ch in pt.chunks(16) {
+            let ks = aes.encrypt_block(&cfb_prev);
+            let mut cblk = Vec::with_capacity(ch.len());
+            for (i, &b) in ch.iter().enumerate() {
+                cblk.push(b ^ ks[i]);
+            }
+            if cblk.len() == 16 {
+                cfb_prev.copy_from_slice(&cblk);
+            }
+            cfb_ct.extend_from_slice(&cblk);
+        }
+        let mut cfb_blob = iv16.to_vec();
+        cfb_blob.extend_from_slice(&cfb_ct);
+        let dec_cfb =
+            try_decrypt_ransomware_blob(&key256, &[], &[], &cfb_blob).expect("AES-256-CFB");
+        assert_eq!(dec_cfb.cipher, "AES-256-CFB");
+        assert_eq!(dec_cfb.plaintext, pt);
+
+        let ofb_ct = aes_ofb_xcrypt(&key256, &iv16, pt).unwrap();
+        let mut ofb_blob = iv16.to_vec();
+        ofb_blob.extend_from_slice(&ofb_ct);
+        let dec_ofb =
+            try_decrypt_ransomware_blob(&key256, &[], &[], &ofb_blob).expect("AES-256-OFB");
+        assert_eq!(dec_ofb.cipher, "AES-256-OFB");
+        assert_eq!(dec_ofb.plaintext, pt);
+
+        let mut ecb_ct = Vec::new();
+        for blk in padded.chunks_exact(16) {
+            ecb_ct.extend_from_slice(&aes.encrypt_block(blk.try_into().unwrap()));
+        }
+        let dec_ecb =
+            try_decrypt_ransomware_blob(&key256, &[], &[], &ecb_ct).expect("AES-256-ECB");
+        assert_eq!(dec_ecb.cipher, "AES-256-ECB");
+        assert_eq!(dec_ecb.plaintext, pt);
+
+        // Salsa20 stream (`nonce[8] || ct`)
+        let nonce8: [u8; 8] = [0x91, 0x82, 0x73, 0x64, 0x55, 0x46, 0x37, 0x28];
+        let s20_ct = salsa20_stream_xcrypt(&k32, 0, &nonce8, pt);
+        let mut s20_blob = nonce8.to_vec();
+        s20_blob.extend_from_slice(&s20_ct);
+        let dec_s20 =
+            try_decrypt_ransomware_blob(&key256, &[], &[], &s20_blob).expect("Salsa20 stream");
+        assert_eq!(dec_s20.cipher, "Salsa20");
+        assert_eq!(dec_s20.plaintext, pt);
+
+        // 6. Wrong key must fail cleanly on all paths
+        let wrong = vec![0x42u8; 32];
+        assert!(try_decrypt_ransomware_blob(&wrong, &[iv16], &[], &iv_cbc_blob).is_none());
+        assert!(try_decrypt_openssl_salted_blob(&["wrong".to_string()], &salted).is_none());
+    }
+
+    fn xsalsa20_stream_xcrypt_body_after_blk0(
+        subkey: &[u8; 32],
+        blk0: &[u8; 64],
+        nonce8: &[u8; 8],
+        data: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len());
+        let first = data.len().min(32);
+        for i in 0..first {
+            out.push(data[i] ^ blk0[32 + i]);
+        }
+        if data.len() > 32 {
+            out.extend_from_slice(&salsa20_stream_xcrypt(subkey, 1, nonce8, &data[32..]));
+        }
+        out
     }
 }

@@ -90,14 +90,34 @@ pub fn analyze_rust_with_progress(
     stage.finish("complete");
     let fn_starts: HashSet<u64> = ctx.functions.iter().map(|f| f.0).collect();
     let vtables = find_dyn_vtables(core, &ctx, &fn_starts);
+    let mut native_ctx = crate::code_recon::NativeCodeContext::default();
+    for vt in &vtables {
+        let mut methods_by_offset = HashMap::new();
+        if let Some(ref dn) = vt.drop_name {
+            methods_by_offset.insert(0, dn.clone());
+        }
+        for (idx, mname) in vt.method_names.iter().enumerate() {
+            methods_by_offset.insert(0x18 + (idx as u64) * 8, mname.clone());
+        }
+        native_ctx.vtables_by_addr.insert(
+            vt.address,
+            crate::code_recon::VtableMethodMap {
+                owner_type: dyn_trait_label(vt),
+                methods_by_offset,
+            },
+        );
+    }
+    let rw_refs = crate::code_recon::discover_main_rw_global_refs(core, &ctx);
+    crate::code_idioms::populate_native_live_globals(core, &ctx, &rw_refs, &mut native_ctx);
 
     let stage = progress.start("rust", "functions / disassembly / pseudocode");
-    // 2. Machine code reconstruction with Rust (ptr, len) &str ABI handling + vtable hints.
-    let code = crate::code_recon::reconstruct_code_with_dialect(
+    // 2. Machine code reconstruction with Rust (ptr, len) &str ABI handling + vtable + live globals.
+    let code = crate::code_recon::reconstruct_code_with_full_context(
         core,
         &ctx,
         crate::code_recon::RuntimeDialect::Rust,
         None,
+        Some(&native_ctx),
         &frame_seed_pcs,
         None,
     );
@@ -451,6 +471,33 @@ pub fn analyze_rust_with_progress(
             section: "types".to_string(),
             record_id: rec_id,
             status: "available".to_string(),
+        });
+    }
+
+    // Known Native/Rust library structures (glibc FILE*, sqlite3, Curl_easy, std::process::Child, h2)
+    for (idx, item) in
+        crate::lib_extract::extract_native_and_rust_libraries(core, &ctx, &heap, true)
+            .into_iter()
+            .enumerate()
+    {
+        let rec_id = format!("{prefix}:lib:{idx}:{}", item.kind);
+        records.push(EvidenceRecordItem {
+            record_id: rec_id,
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.clone(),
+            kind: item.kind.clone(),
+            detail_file: None,
+            json_pointer: None,
+            payload: item.payload,
+        });
+        runtime_objects.push(RuntimeObjectRecord {
+            object_id: format!("{prefix}:object:lib:{idx}:{:x}", item.address),
+            target_id: target.target_id.clone(),
+            input_id: core_input_id.clone(),
+            address: Some(item.address),
+            type_name: item.type_name,
+            object_kind: item.kind,
+            status: "observed".to_string(),
         });
     }
 

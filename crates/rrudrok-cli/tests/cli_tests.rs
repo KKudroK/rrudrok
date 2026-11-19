@@ -421,7 +421,11 @@ fn show_help_lists_v070_diff_and_grouped_views() {
             &["show", "net", "--help"],
             &["--protocol", "--external-only"],
         ),
-        (&["show", "objects", "--help"], &["--category"]),
+        (
+            &["show", "objects", "--help"],
+            &["--category", "k8s", "db", "exec"],
+        ),
+        (&["show", "requests", "--help"], &["--protocol"]),
         (&["show", "timeline", "--help"], &["--kind"]),
     ];
     for (args, expected_flags) in checks {
@@ -625,6 +629,136 @@ fn show_diff_and_orthogonal_filters_work_end_to_end() {
     let socks = net_json["sockets"].as_array().unwrap();
     assert_eq!(socks.len(), 1);
     assert_eq!(socks[0]["dst_ip"], "1.1.1.1");
+}
+
+#[test]
+fn requests_protocol_filter_and_k8s_object_render() {
+    use rrudrok_storage::writer::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V4};
+    use rusqlite::params;
+    use serde_json::json;
+
+    let td = tempfile::tempdir().unwrap();
+    let out_dir = td.path().join("res");
+    fs::create_dir_all(out_dir.join("records")).unwrap();
+
+    let rec_path = out_dir.join("records/details.jsonl");
+    let mut rec_bytes = Vec::new();
+    let mut push_rec = |conn: &rusqlite::Connection,
+                        rec_id: &str,
+                        kind: &str,
+                        target_id: &str,
+                        val: &serde_json::Value| {
+        let off = rec_bytes.len() as i64;
+        let line = serde_json::to_vec(val).unwrap();
+        let len = line.len() as i64;
+        rec_bytes.extend_from_slice(&line);
+        rec_bytes.push(b'\n');
+        conn.execute(
+            "INSERT INTO record_refs(record_id, kind, engine, target_id, input_id, path, byte_offset, byte_length, sha256, source_file, source_pointer, schema_version)
+             VALUES (?1, ?2, 'runtime', ?3, 'core:a', 'records/details.jsonl', ?4, ?5, 'deadbeef', 'records/details.jsonl', '/0', 4)",
+            params![rec_id, kind, target_id, off, len],
+        )
+        .unwrap();
+    };
+
+    let conn = rusqlite::Connection::open(out_dir.join("analysis.db")).unwrap();
+    for s in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4] {
+        conn.execute_batch(s).unwrap();
+    }
+    conn.execute_batch("PRAGMA user_version = 4;").unwrap();
+    conn.execute(
+        "INSERT INTO analysis_runs(run_id, started_at, ended_at, overall_status, boot_id, node_name, kernel_release, translation_json, post_analysis_hash_verified, summary_json_path)
+         VALUES ('run-req', '2026-11-19T00:00:00Z', '2026-11-19T00:00:05Z', 'complete', 'boot-1', 'n1', '6.8.0', '{}', 0, 'details/result.json')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO capture_nodes(node_id, node_name, boot_id, kernel_release, capture_started_utc, capture_finished_utc, capture_policy, atomic, poddump_count, sub_output_dir)
+         VALUES ('n1', 'n1', 'boot-1', '6.8.0', '2026-11-19T00:00:00Z', '2026-11-19T00:00:01Z', 'standard', 0, 1, NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, capture_status)
+         VALUES ('core:a', 'run-req', 'poddump_core', '/tmp/a.core', '', 100, 'complete')",
+        [],
+    )
+    .unwrap();
+    let uid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1";
+    conn.execute(
+        "INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, pod_ip, state, netns_inum, confidence, basis_json)
+         VALUES ('n1', ?1, 'api-gw', 'prod', '10.42.0.10', 'active', 4026532001, 'HIGH', '{}')",
+        params![uid],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO processes(process_key, target_id, host_pid, ppid, comm, pod_name, pod_namespace, pod_uid, match_status, runtime_family, runtime_version, detail_file, json_pointer, node_name, runtime_kind)
+         VALUES ('k:100', 't:a', 100, 1, 'api-gw', 'api-gw', 'prod', ?1, 'matched', 'go', 'go1.26.8', 'details/summary.json', '/p/0', 'n1', 'go')",
+        params![uid],
+    )
+    .unwrap();
+    push_rec(
+        &conn,
+        "rec:k8s:1",
+        "go_k8s_config",
+        "t:a",
+        &json!({
+            "address": "0xc000200000",
+            "category": "k8s",
+            "host": "https://10.96.0.1:443"
+        }),
+    );
+    conn.execute(
+        "INSERT INTO runtime_objects(object_id, engine, target_id, input_id, address, type_name, object_kind, status, record_id)
+         VALUES ('obj:k8s:1', 'go', 't:a', 'core:a', ?1, 'k8s.io/client-go/rest.Config', 'go_k8s_config', 'recovered', 'rec:k8s:1')",
+        params![0xc000200000u64.to_be_bytes().as_slice()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_buffers(session_id, node_name, pod_uid, pod_name, pod_namespace, process_key, target_id, host_pid, comm, protocol, direction, source_kind, fd, local_endpoint, remote_endpoint, method_or_status, path_or_uri, host_header, correlation_ids_json, byte_length, address_or_offset, preview_utf8, preview_hex, basis_json)
+         VALUES ('sess:h1', 'n1', ?1, 'api-gw', 'prod', 'k:100', 't:a', 100, 'api-gw', 'http', 'inbound', 'go_http_request', 8, '10.42.0.10:8080', '10.42.0.9:51000', 'GET', '/v1/health', 'api-gw.local', '[]', 64, '0xc000300000', 'GET /v1/health', '474554', '{}'),
+                ('sess:h2', 'n1', ?1, 'api-gw', 'prod', 'k:100', 't:a', 100, 'api-gw', 'http2', 'inbound', 'go_http2_stream', 9, '10.42.0.10:8443', '10.42.0.9:51001', 'POST', '/v2/token', 'api-gw.local', '[]', 128, '0xc000400000', 'POST /v2/token', '504f5354', '{}')",
+        params![uid],
+    )
+    .unwrap();
+    fs::write(&rec_path, &rec_bytes).unwrap();
+    drop(conn);
+
+    let run = |args: &[&str]| {
+        let o = Command::new(bin())
+            .arg("--color")
+            .arg("never")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "cmd {args:?} failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+
+    let out_s = out_dir.to_str().unwrap();
+    let h1_text = run(&["show", "-o", out_s, "requests", "--protocol", "http1"]);
+    assert!(h1_text.contains("Go HTTP/1 Server Requests"), "{h1_text}");
+    assert!(h1_text.contains("/v1/health"), "{h1_text}");
+    assert!(!h1_text.contains("/v2/token"), "{h1_text}");
+
+    let h2_text = run(&["show", "-o", out_s, "requests", "--protocol", "http2"]);
+    assert!(
+        h2_text.contains("Typed Runtime Requests (HTTP/1, HTTP/2, gRPC)"),
+        "{h2_text}"
+    );
+    assert!(
+        h2_text.contains("PROTOCOL   http2  (go_http2_stream)"),
+        "{h2_text}"
+    );
+    assert!(h2_text.contains("/v2/token"), "{h2_text}");
+    assert!(!h2_text.contains("/v1/health"), "{h2_text}");
+
+    let k8s_text = run(&["show", "-o", out_s, "objects", "--category", "k8s"]);
+    assert!(k8s_text.contains("rest.Config"), "{k8s_text}");
 }
 
 #[test]
