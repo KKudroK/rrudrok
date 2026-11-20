@@ -105,9 +105,17 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 pub fn line(args: std::fmt::Arguments<'_>) {
+    write_lines(wrap(&args.to_string(), width()));
+}
+
+pub fn code_line(args: std::fmt::Arguments<'_>) {
+    write_lines([display_safe(&args.to_string())]);
+}
+
+fn write_lines(lines: impl IntoIterator<Item = String>) {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    for line in wrap(&args.to_string(), width()) {
+    for line in lines {
         if let Err(error) = writeln!(out, "{line}") {
             if error.kind() == std::io::ErrorKind::BrokenPipe {
                 std::process::exit(0);

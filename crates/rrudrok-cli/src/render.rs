@@ -20,6 +20,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::read_mem::ReadMemoryResult;
 
+mod code_display;
+
 pub struct Colorizer {
     enabled: bool,
     pub detail: bool,
@@ -2740,6 +2742,12 @@ fn format_code_source(u: &CodeUnitView) -> String {
     }
 }
 
+fn render_code_text(text: &str, col: &Colorizer) {
+    for line in code_display::lines(text, crate::terminal::width(), col) {
+        crate::terminal::code_line(format_args!("{line}"));
+    }
+}
+
 fn render_code_unit_detail(u: &CodeUnitView, max_disasm_lines: usize, col: &Colorizer) {
     println!();
     println!(
@@ -2784,9 +2792,7 @@ fn render_code_unit_detail(u: &CodeUnitView, max_disasm_lines: usize, col: &Colo
                 .unwrap_or_else(|| "-".into())
         );
         if let Some(text) = pseudo.get("text").and_then(Value::as_str) {
-            for line in text.lines() {
-                println!("    {}", safe_text(line));
-            }
+            render_code_text(text, col);
         }
         if let Some(lits) = pseudo.get("literals").and_then(Value::as_array) {
             if !lits.is_empty() {
@@ -2920,11 +2926,7 @@ pub fn render_code(units: &[CodeUnitView], col: &Colorizer) {
                 safe_text(&unit.name),
                 if complete { "modeled" } else { "partial" }
             );
-            // Preserve source tokens when copying or redirecting the Rust body.
-            // The table renderer's hard wrapping can split identifiers mid-word.
-            for line in text.lines() {
-                std::println!("{}", safe_text(line));
-            }
+            render_code_text(text, col);
         }
     }
 }
