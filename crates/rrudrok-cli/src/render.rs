@@ -4294,12 +4294,13 @@ pub fn render_diff(v: &DiffView, col: &Colorizer) {
             .len()
             .saturating_sub(key_go_diffs.len());
         println!(
-            "  Summary     : processes {} | drift {} | network {} | credentials {} | key objects {}",
+            "  Summary     : processes {} | drift {} | network {} | credentials {} | key objects {} | path UID conflicts {}",
             pair.process_diffs.len(),
             pair.drift_diffs.len(),
             pair.network_diffs.len(),
             pair.credential_diffs.len(),
             key_go_diffs.len(),
+            pair.process_path_uid_conflicts.len(),
         );
         if !pair.process_diffs.is_empty() {
             let rows: Vec<Vec<String>> = pair
@@ -4321,6 +4322,28 @@ pub fn render_diff(v: &DiffView, col: &Colorizer) {
             println!("\n  [Process Differences]");
             print_table(
                 &["SIDE", "KIND", "PID", "COMM", "EXE", "GO_MODULE"],
+                &rows,
+                col,
+            );
+        }
+        if !pair.process_path_uid_conflicts.is_empty() {
+            println!("\n  [Process EXE Path UID Conflicts]");
+            println!("  EXE path references a different Pod UID than the stored process assignment. Side labels use the stored assignment.");
+            let rows: Vec<Vec<String>> = pair
+                .process_path_uid_conflicts
+                .iter()
+                .map(|p| {
+                    vec![
+                        p.side.clone(),
+                        p.host_pid.to_string(),
+                        safe_text(&p.assigned_pod_uid),
+                        safe_text(&p.exe_path_pod_uid),
+                        safe_text(&p.exe_path),
+                    ]
+                })
+                .collect();
+            print_table(
+                &["SIDE", "PID", "PROCESS_POD_UID", "EXE_PATH_POD_UID", "EXE"],
                 &rows,
                 col,
             );

@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::net::normalize_ip;
+use crate::net::{normalize_ip, normalize_pod_uid, parse_pod_path};
 use crate::reader::{
     is_runtime_boilerplate_object, AnalysisReader, ChainView, DriftFileView, PodView, ProcessView,
     QueryFilter, RuntimeObjectView, SecretLineageView, SessionBufferView,
@@ -44,6 +44,16 @@ pub struct ProcessDiffItem {
     pub exe_path: Option<String>,
     pub go_module_path: Option<String>,
     pub details: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcessPathUidConflict {
+    pub side: String,
+    pub host_pid: i64,
+    pub process_key: String,
+    pub assigned_pod_uid: String,
+    pub exe_path_pod_uid: String,
+    pub exe_path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,6 +108,7 @@ pub struct PodDiffPair {
     pub target: PodRefSummary,
     pub total_differences: usize,
     pub process_diffs: Vec<ProcessDiffItem>,
+    pub process_path_uid_conflicts: Vec<ProcessPathUidConflict>,
     pub drift_diffs: Vec<DriftDiffItem>,
     pub go_object_diffs: Vec<GoObjectFieldDiff>,
     pub goroutine_diffs: GoroutineDiffSummary,
@@ -443,7 +454,9 @@ fn anomaly_score(reader: &AnalysisReader, pod: &PodView) -> Result<usize> {
 
 #[derive(Clone, Debug)]
 struct ProcSig {
+    process_key: String,
     host_pid: i64,
+    pod_uid: Option<String>,
     comm: String,
     exe_path: Option<String>,
     argv0: Option<String>,
@@ -454,18 +467,27 @@ struct ProcSig {
 }
 
 fn collect_proc_sigs(reader: &AnalysisReader, pod: &PodView) -> Result<Vec<ProcSig>> {
-    let procs: Vec<ProcessView> = reader.processes(&QueryFilter {
-        all: true,
-        pod: Some(pod.pod_uid.clone()),
-        ..Default::default()
-    })?;
+    let pod_uid = normalize_pod_uid(Some(&pod.pod_uid));
+    let procs: Vec<ProcessView> = reader
+        .processes(&QueryFilter {
+            all: true,
+            node: Some(pod.node_name.clone()),
+            ..Default::default()
+        })?
+        .into_iter()
+        .filter(|p| {
+            p.node_name == pod.node_name && normalize_pod_uid(p.pod_uid.as_deref()) == pod_uid
+        })
+        .collect();
     let mut out = Vec::new();
     for p in procs {
         if p.comm.eq_ignore_ascii_case("pause") {
             continue;
         }
         let mut sig = ProcSig {
+            process_key: p.process_key.clone(),
             host_pid: p.host_pid,
+            pod_uid: p.pod_uid.clone(),
             comm: p.comm.clone(),
             exe_path: None,
             argv0: None,
@@ -511,6 +533,50 @@ fn collect_proc_sigs(reader: &AnalysisReader, pod: &PodView) -> Result<Vec<ProcS
     Ok(out)
 }
 
+fn normalized_exe_for_comparison(path: Option<&str>, pod_uid: Option<&str>) -> String {
+    let Some(path) = path else {
+        return String::new();
+    };
+    let Some(path_uid) = parse_pod_path(path).and_then(|p| p.pod_uid) else {
+        return path.to_string();
+    };
+    if normalize_pod_uid(Some(&path_uid)) != normalize_pod_uid(pod_uid) {
+        return path.to_string();
+    }
+    for marker in ["/var/lib/kubelet/pods/", "/kubelet/pods/"] {
+        if let Some((prefix, rest)) = path.split_once(marker) {
+            if let Some((_, suffix)) = rest.split_once('/') {
+                return format!("{prefix}{marker}<own-pod-uid>/{suffix}");
+            }
+        }
+    }
+    path.to_string()
+}
+
+fn path_uid_conflicts(procs: &[ProcSig], side: &str) -> Vec<ProcessPathUidConflict> {
+    procs
+        .iter()
+        .filter_map(|p| {
+            let exe_path = p.exe_path.as_deref()?;
+            let exe_path_pod_uid = parse_pod_path(exe_path)?.pod_uid?;
+            let assigned_pod_uid = p.pod_uid.as_deref()?;
+            if normalize_pod_uid(Some(&exe_path_pod_uid))
+                == normalize_pod_uid(Some(assigned_pod_uid))
+            {
+                return None;
+            }
+            Some(ProcessPathUidConflict {
+                side: side.to_string(),
+                host_pid: p.host_pid,
+                process_key: p.process_key.clone(),
+                assigned_pod_uid: assigned_pod_uid.to_string(),
+                exe_path_pod_uid,
+                exe_path: exe_path.to_string(),
+            })
+        })
+        .collect()
+}
+
 fn pod_ref(p: &PodView) -> PodRefSummary {
     PodRefSummary {
         node_name: p.node_name.clone(),
@@ -527,7 +593,11 @@ fn diff_two_pods(
     left: &PodView,
     right: &PodView,
 ) -> Result<PodDiffPair> {
-    let process_diffs = diff_processes(reader, left, right)?;
+    let left_procs = collect_proc_sigs(reader, left)?;
+    let right_procs = collect_proc_sigs(reader, right)?;
+    let process_diffs = diff_processes(&left_procs, &right_procs);
+    let mut process_path_uid_conflicts = path_uid_conflicts(&left_procs, "baseline");
+    process_path_uid_conflicts.extend(path_uid_conflicts(&right_procs, "target"));
     let drift_diffs = diff_drift(reader, left, right)?;
     let go_object_diffs = diff_go_objects(reader, left, right)?;
     let goroutine_diffs = diff_goroutines(reader, left, right)?;
@@ -548,6 +618,7 @@ fn diff_two_pods(
         target: pod_ref(right),
         total_differences,
         process_diffs,
+        process_path_uid_conflicts,
         drift_diffs,
         go_object_diffs,
         goroutine_diffs,
@@ -556,24 +627,18 @@ fn diff_two_pods(
     })
 }
 
-fn diff_processes(
-    reader: &AnalysisReader,
-    left: &PodView,
-    right: &PodView,
-) -> Result<Vec<ProcessDiffItem>> {
-    let lprocs = collect_proc_sigs(reader, left)?;
-    let rprocs = collect_proc_sigs(reader, right)?;
+fn diff_processes(lprocs: &[ProcSig], rprocs: &[ProcSig]) -> Vec<ProcessDiffItem> {
     let mut diffs = Vec::new();
     let proc_key = |p: &ProcSig| -> (String, String, bool, Option<String>) {
         (
             p.comm.clone(),
-            p.exe_path.clone().unwrap_or_default(),
+            normalized_exe_for_comparison(p.exe_path.as_deref(), p.pod_uid.as_deref()),
             p.is_shim_exec_child,
             p.go_module_path.clone(),
         )
     };
     let mut r_matched = vec![false; rprocs.len()];
-    for lp in &lprocs {
+    for lp in lprocs {
         let lk = proc_key(lp);
         if let Some((idx, _)) = rprocs
             .iter()
@@ -627,7 +692,7 @@ fn diff_processes(
             ),
         });
     }
-    Ok(diffs)
+    diffs
 }
 
 fn diff_drift(

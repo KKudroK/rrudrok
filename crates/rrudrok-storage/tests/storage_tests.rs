@@ -2962,3 +2962,107 @@ fn replica_diff_selects_clean_baseline_despite_vfs_residuals_and_carved_uid_suff
         "35f45153-efea-4f5f-9643-09f20499bd30"
     );
 }
+
+#[test]
+fn replica_diff_matches_own_pod_paths_and_flags_cross_pod_exe_paths() {
+    use rrudrok_storage::diff::DiffOptions;
+
+    let td = TestDir::new("diff_process_path_uids");
+    let db_path = td.path.join("analysis.db");
+    let conn = open_initialized_v4_db(&db_path);
+    let uid_a = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    let uid_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    conn.execute_batch(
+        "INSERT INTO analysis_runs VALUES ('run','0','1','complete','boot','node-1','6.8','{}',0,'summary.json');
+         INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, capture_status)
+         VALUES ('lime:primary', 'run', 'kernel_lime', '/tmp/memory.lime', '', 0, 'complete');",
+    )
+    .unwrap();
+    for (uid, name) in [
+        (uid_a, "report-api-6b595c46ff-ptz7h"),
+        (uid_b, "report-api-6b595c46ff-bs6n8"),
+    ] {
+        conn.execute(
+            "INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, state, live_proc_count, target_dump_count, confidence, basis_json)
+             VALUES ('node-1', ?1, ?2, 'forensics-lab', 'target', 1, 1, 'HIGH', '{}')",
+            params![uid, name],
+        )
+        .unwrap();
+    }
+
+    let records = [
+        (
+            "100:1",
+            100i64,
+            "report-api",
+            uid_a,
+            format!(
+                "/var/lib/kubelet/pods/{uid_a}/volumes/kubernetes.io~empty-dir/work/report-api"
+            ),
+        ),
+        (
+            "200:1",
+            200i64,
+            "report-api",
+            uid_b,
+            format!(
+                "/var/lib/kubelet/pods/{uid_b}/volumes/kubernetes.io~empty-dir/work/report-api"
+            ),
+        ),
+        (
+            "201:1",
+            201i64,
+            "fixture-loader",
+            uid_b,
+            format!(
+                "/var/lib/kubelet/pods/{uid_a}/volumes/kubernetes.io~empty-dir/work/fixture-loader"
+            ),
+        ),
+    ];
+    fs::create_dir_all(td.path.join("records")).unwrap();
+    let mut bytes = Vec::new();
+    for (key, pid, comm, uid, path) in &records {
+        conn.execute(
+            "INSERT INTO processes(process_key, host_pid, comm, pod_uid, match_status, node_name, detail_file, json_pointer)
+             VALUES (?1, ?2, ?3, ?4, 'kernel_only', 'node-1', 'details/summary.json', '/processes/0')",
+            params![key, pid, comm, uid],
+        )
+        .unwrap();
+        let value = serde_json::to_vec(&json!({"exe_path": path})).unwrap();
+        let offset = bytes.len() as i64;
+        let length = value.len() as i64;
+        bytes.extend_from_slice(&value);
+        bytes.push(b'\n');
+        conn.execute(
+            "INSERT INTO record_refs(record_id, kind, engine, input_id, path, byte_offset, byte_length, sha256, source_file, source_pointer, schema_version)
+             VALUES (?1, 'identity', 'kernel', 'lime:primary', 'records/details.jsonl', ?2, ?3, '', 'records/details.jsonl', '/0', 2)",
+            params![format!("kernel:proc:{key}:identity"), offset, length],
+        )
+        .unwrap();
+    }
+    fs::write(td.path.join("records/details.jsonl"), bytes).unwrap();
+    drop(conn);
+
+    let reader = AnalysisReader::open(&td.path).unwrap();
+    let result = reader
+        .diff(&DiffOptions {
+            left: Some("report-api-6b595c46ff-ptz7h".into()),
+            right: Some("report-api-6b595c46ff-bs6n8".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let pair = &result.pairs[0];
+    assert_eq!(pair.process_diffs.len(), 1);
+    assert_eq!(pair.process_diffs[0].comm, "fixture-loader");
+    assert_eq!(pair.process_diffs[0].side, "right_only");
+    assert_eq!(pair.process_path_uid_conflicts.len(), 1);
+    assert_eq!(pair.process_path_uid_conflicts[0].side, "target");
+    assert_eq!(pair.process_path_uid_conflicts[0].assigned_pod_uid, uid_b);
+    assert_eq!(pair.process_path_uid_conflicts[0].exe_path_pod_uid, uid_a);
+
+    let auto = reader.diff(&DiffOptions::default()).unwrap();
+    assert_eq!(auto.pairs[0].baseline.pod_uid, uid_a);
+    assert_eq!(auto.pairs[0].target.pod_uid, uid_b);
+    assert_eq!(auto.pairs[0].process_diffs.len(), 1);
+    assert_eq!(auto.pairs[0].process_diffs[0].side, "right_only");
+}
