@@ -2,7 +2,6 @@
 use crate::render::{print_table, Colorizer};
 use rrudrok_core::elf_image::safe_text;
 use rrudrok_storage::api_usage::{ApiLocation, ApiRequestRecord, ApiTokenRecord, ApiUsageView};
-use serde_json::Value;
 macro_rules! println { ($($arg:tt)*) => {crate::terminal::line(format_args!($($arg)*))}; }
 fn text(s: &str) -> String {
     safe_text(s)
@@ -200,89 +199,5 @@ pub fn render_secret_usage(view: &ApiUsageView, col: &Colorizer) {
     for request in &view.requests {
         println!("\n");
         request_detail(request, col);
-    }
-}
-pub fn inspect(data: &Value, col: &Colorizer) {
-    if data.get("artifact").is_some() {
-        if let Ok(r) = serde_json::from_value::<ApiRequestRecord>(data.clone()) {
-            println!("{}", col.cyan("RRUDROK  API request"));
-            request_detail(&r, col);
-            println!("\nMemory evidence");
-            for e in &r.artifact.evidence {
-                println!(
-                    "  {} {} {:#x} {} bytes {}",
-                    text(&e.input_id),
-                    if e.kind == "physical_file_bytes" {
-                        "PA"
-                    } else {
-                        "VA"
-                    },
-                    e.address,
-                    e.length,
-                    text(&e.kind)
-                );
-            }
-            if let Some(response) = r.artifact.response {
-                for e in response.evidence {
-                    println!(
-                        "  {} {} {:#x} {} bytes {}",
-                        text(&e.input_id),
-                        if e.kind == "physical_file_bytes" {
-                            "PA"
-                        } else {
-                            "VA"
-                        },
-                        e.address,
-                        e.length,
-                        text(&e.kind)
-                    );
-                }
-            }
-        }
-    } else if let Ok(t) = serde_json::from_value::<ApiTokenRecord>(data.clone()) {
-        println!("{}", col.cyan("RRUDROK  ServiceAccount token"));
-        token_summary(&t, col);
-        println!("  Fingerprint   {}", text(&t.fingerprint));
-        println!("  Subject       {}", value(t.claims.subject.as_deref()));
-        println!("  Issuer        {}", value(t.claims.issuer.as_deref()));
-        println!("  Audience      {}", text(&t.claims.audiences.join(", ")));
-        println!(
-            "  SA UID        {}",
-            value(t.claims.service_account_uid.as_deref())
-        );
-        println!(
-            "  Bound Pod UID {}",
-            value(t.claims.bound_pod_uid.as_deref())
-        );
-        for (name, v) in [
-            ("Issued at", t.claims.issued_at),
-            ("Not before", t.claims.not_before),
-            ("Expires at", t.claims.expires_at),
-        ] {
-            if let Some(v) = v {
-                println!("  {name:<13} {v}");
-            }
-        }
-        println!("\nLinked requests");
-        for id in t.request_ids {
-            println!("  {}", text(&id));
-        }
-        println!("\nMemory evidence");
-        for l in t.locations {
-            for e in l.evidence {
-                println!(
-                    "  {} {} {:#x} {} bytes {}",
-                    text(&e.input_id),
-                    if e.kind == "physical_file_bytes" {
-                        "PA"
-                    } else {
-                        "VA"
-                    },
-                    e.address,
-                    e.length,
-                    text(&e.kind)
-                );
-            }
-        }
     }
 }

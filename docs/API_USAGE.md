@@ -3,23 +3,23 @@
 `show secrets --detail`은 수집한 PodDump와 KernelDump에서 ServiceAccount 토큰의 발견 위치, 토큰이 포함된 요청 객체와 바이트, 원래 요청을 가리키는 응답 객체를 조회한다. API 서버 감사 로그나 실시간 TokenReview는 입력으로 사용하지 않는다.
 
 ```sh
-./target/debug/rrudrok use outputs/api-usage-lab/analysis-shared-final
-./target/debug/rrudrok show secrets --pod rrudrok-api/retained --kind k8s_sa_jwt --detail
-./target/debug/rrudrok show secrets --service-account rrudrok-api/reader --detail
-./target/debug/rrudrok show secrets --token <api:token:ID> --detail
-./target/debug/rrudrok show pod rrudrok-api/retained --section api
-./target/debug/rrudrok inspect <api:request:ID 또는 api:token:ID>
+rrudrok use outputs/api-usage-lab/analysis-shared-final
+rrudrok show secrets --pod rrudrok-api/retained --kind k8s_sa_jwt --detail
+rrudrok show secrets --service-account rrudrok-api/reader --detail
+rrudrok show secrets --token <api:token:ID> --detail
+rrudrok show secrets --token <api:token:ID> --detail --json
+rrudrok show pod rrudrok-api/retained --section secrets
 ```
 
 기존 `show secrets` 명령에 `--service-account namespace/name`과 `--token ID` 필터를 추가했다. Pod·노드·PID·target 필터와 함께 사용할 수 있으며, 완전한 SA 토큰은 동일한 발견 위치에서 조건을 만족해야 선택된다. `--pod namespace/pod`와 namespace 선택도 지원한다. `--limit`과 `--offset`은 자격 증명 목록에 적용하고, 선택된 토큰의 요청 상세는 누락하지 않는다.
 
-`--detail` 없이 실행하면 기존 자격 증명 출력을 유지한다. `--detail`을 붙이면 각 SA 토큰 아래에 API 요청·응답을 추가한다. `--json --detail`은 기존 배열과 필드를 유지하며 SA 항목에 `api_usage`를 추가한다. 일반 비밀번호·API 키와 미확정 JWT 후보에는 API 결과를 붙이지 않는다. 요청이 없는 토큰과 API 자료가 없는 이전 분석 결과는 구분해서 표시한다. 독립된 `show api-usage` 명령은 제거했으며 `show secrets`로 조회한다.
+`--detail` 없이 실행하면 기존 자격 증명 출력을 유지한다. `--detail`을 붙이면 각 SA 토큰 아래에 API 요청·응답을 추가한다. `--json --detail`은 기존 배열과 필드를 유지하며 SA 항목에 `api_usage`를 추가한다. 일반 비밀번호·API 키와 미확정 JWT 후보에는 API 결과를 붙이지 않는다. 요청이 없는 토큰과 API 자료가 없는 이전 분석 결과는 구분해서 표시한다. 독립된 `show api-usage` 명령은 제거했으며 `show secrets`와 `show pod --section secrets`(또는 `--section api` 별칭)로 조회한다.
 
 `--json`은 구조화된 값과 메모리 근거를 제공한다. API 요청 영역의 토큰 원문은 마스킹하며 기존 secrets 영역의 원문 표시 정책은 유지한다. 사람용 출력에는 `Limits` 블록을 넣지 않고, 요청·응답 복원 상태와 서버 식별 결과를 해당 필드로 표시한다. 수집 파일 자체와 기존 secrets/session 조회에는 원래 민감 정보가 포함될 수 있다.
 
 ## 기존 자격 증명 분석과의 관계
 
-`show secrets`의 자격 증명 발견 기능을 유지하고 SA 토큰 처리부를 공통화했다. `credentials`가 전체 토큰 식별, claim, 발견 위치, 수집 시각의 유효 시간 상태, 명시된 bound Pod UID와의 불일치를 계산한다. API 요청 분석은 Authorization에서 발견한 토큰도 이 공통 처리부에 등록하고, 같은 토큰 ID에 요청과 응답 관계를 추가한다. 자격 증명 상세 조회와 `inspect` 및 불일치 분석 체인이 동일한 `api:token:<전체 SHA-256>` ID를 사용한다.
+`show secrets`의 자격 증명 발견 기능을 유지하고 SA 토큰 처리부를 공통화했다. `credentials`가 전체 토큰 식별, claim, 발견 위치, 수집 시각의 유효 시간 상태, 명시된 bound Pod UID와의 불일치를 계산한다. API 요청 분석은 Authorization에서 발견한 토큰도 이 공통 처리부에 등록하고, 같은 토큰 ID에 요청과 응답 관계를 추가한다. 자격 증명 상세 조회(`--detail`)와 불일치 분석 체인이 동일한 `api:token:<전체 SHA-256>` ID를 사용한다.
 
 기존 환경변수, 파일 캐시, VFS 잔존물, 런타임 객체, 세션·TTY·carved 자료의 자격 증명 탐색은 유지한다. 경계를 확인한 SA 토큰은 공통 토큰으로 저장하고, 완전한 토큰과 정확히 일치하는 잔존 바이트는 발견 위치를 보강한다. 잘리거나 인접 바이트가 붙어 일치하지 않는 JWT는 `k8s_sa_jwt_candidate`로 구분한다. 후보에는 확정된 토큰 소유 불일치나 확산 판정을 부여하지 않는다. 다른 종류의 비밀번호·API 키 등은 기존 조회에서 계속 제공한다.
 
