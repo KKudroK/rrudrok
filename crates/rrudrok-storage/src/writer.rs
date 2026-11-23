@@ -226,6 +226,14 @@ pub fn write_analysis_outputs_with_progress(
     p: &WriteParams<'_>,
     progress: &rrudrok_core::progress::Reporter,
 ) -> Result<SingleNodeWriteSummary> {
+    write_analysis_outputs_with_progress_options(p, progress, false)
+}
+
+pub fn write_analysis_outputs_with_progress_options(
+    p: &WriteParams<'_>,
+    progress: &rrudrok_core::progress::Reporter,
+    skip_aead_core_scan: bool,
+) -> Result<SingleNodeWriteSummary> {
     let stage = progress.start("storage", "input fingerprints / evidence records");
     fs::create_dir_all(p.out_dir)?;
     fs::create_dir_all(p.out_dir.join("details/memory_reads"))?;
@@ -2413,7 +2421,7 @@ pub fn write_analysis_outputs_with_progress(
         &mut inserted_records,
     )?;
     stage.finish("complete");
-    let stage = progress.start("storage", "sessions / secrets / evidence chains");
+    let stage = progress.start("storage", "session handles and buffers");
     crate::cross_layer::populate_handles_and_sessions(
         &tx,
         &node_name,
@@ -2424,7 +2432,11 @@ pub fn write_analysis_outputs_with_progress(
         &mut record_count,
         &mut inserted_records,
     )?;
+    stage.finish("complete");
+    let stage = progress.start("storage", "credentials and API requests");
     record_count += crate::credentials::populate_credentials(&tx, p)?;
+    stage.finish("complete");
+    let stage = progress.start("storage", "AEAD recovery");
     crate::cross_layer::populate_symmetric_aead_decryption_with_targets(
         &tx,
         &node_name,
@@ -2432,7 +2444,10 @@ pub fn write_analysis_outputs_with_progress(
         p.pod_targets,
         p.runtime_results,
         Some(&mut blob_pack),
+        skip_aead_core_scan,
     )?;
+    stage.finish("complete");
+    let stage = progress.start("storage", "control socket evidence");
     let control_summary = crate::control_socket::persist_control_trace(
         &tx,
         &p.kernel_report.control_trace,
@@ -2440,12 +2455,16 @@ pub fn write_analysis_outputs_with_progress(
         &mut blob_pack,
     )?;
     record_count += control_summary.records;
+    stage.finish("complete");
+    let stage = progress.start("storage", "isolation evidence");
     record_count += crate::isolation::persist_isolation(
         &tx,
         &p.kernel_report.isolation,
         &p.kernel_report.control_trace,
         &mut details_pack,
     )?;
+    stage.finish("complete");
+    let stage = progress.start("storage", "cross-layer evidence chains");
     crate::cross_layer::populate_cross_layer_chains_with_runtime(
         &tx,
         &node_name,
@@ -2512,6 +2531,7 @@ pub fn write_analysis_outputs_with_progress(
             { "engine_name": "kernel", "status": kernel_status },
         ],
         "post_analysis_hash_verified": p.verify_hashes,
+        "aead_core_scan": if skip_aead_core_scan { "skipped" } else { "enabled" },
     });
     let (r_sz, r_sha) = write_atomic_json(&p.out_dir.join("details/result.json"), &result_val)?;
     register_artifact(&tx, "details/result.json", "summary", r_sz, &r_sha)?;

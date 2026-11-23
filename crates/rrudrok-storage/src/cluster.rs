@@ -22,7 +22,7 @@ use crate::net::{
     slugify_node,
 };
 use crate::writer::{
-    new_run_id, resolve_isf_for_kernel, write_analysis_outputs_with_progress,
+    new_run_id, resolve_isf_for_kernel, write_analysis_outputs_with_progress_options,
     SingleNodeWriteSummary, WriteParams, SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
     SCHEMA_V7, SCHEMA_V8,
 };
@@ -36,6 +36,7 @@ pub struct NodeInputSpec {
     pub pod_core_dirs: Vec<PathBuf>,
     pub daemon_core_paths: Vec<PathBuf>,
     pub verify_hashes: bool,
+    pub skip_aead_core_scan: bool,
     pub isolation_options: rrudrok_core::isolation::IsolationOptions,
     pub control_socket_options: rrudrok_core::control_socket::ControlSocketOptions,
 }
@@ -296,7 +297,8 @@ fn analyze_single_node_inner(
         finished_at: &finished_at,
     };
     let stage = progress.start("storage", "write node results / correlate evidence");
-    let result = write_analysis_outputs_with_progress(&wp, &progress)?;
+    let result =
+        write_analysis_outputs_with_progress_options(&wp, &progress, spec.skip_aead_core_scan)?;
     stage.finish("complete");
     Ok(result)
 }

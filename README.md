@@ -186,6 +186,8 @@ rrudrok analyze \
 ```
 
 추가 옵션
+
+- 서비스 계정 악용처럼 암호화 파일 복구가 조사 목적이 아닌 경우 --skip-aead-core-scan을 지정하면 Pod Core 전체를 정렬 간격으로 훑는 AEAD 암호문 탐색을 생략합니다. 페이지 캐시에서 확보한 바이트의 복호화, 정확한 포인터와 길이로 찾은 암호문 검사, 세션과 자격 증명 및 증거 연결 분석은 유지합니다. 건너뛴 파일 후보는 decrypted_status=not_attempted_policy로 기록하며 details/result.json에 aead_core_scan=skipped를 남깁니다. 기본 동작은 전체 탐색입니다.
 - **--daemon-core <경로>**는 종료된 Pod의 메타데이터를 찾을 containerd 또는 shim ELF 코어를 지정합니다. 여러 번 지정할 수 있습니다.
 - **--control-socket-path <경로>**는 추가로 검사할 UNIX 제어 소켓의 정확한 경로를 지정합니다. 여러 번 지정할 수 있습니다.
 - **--verify-hashes**는 입력 파일의 SHA-256을 계산하고 대조합니다.
