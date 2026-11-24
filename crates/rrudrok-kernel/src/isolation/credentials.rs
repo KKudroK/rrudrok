@@ -116,7 +116,27 @@ pub fn credentials<M: IsolationMemory + ?Sized>(
     result.parent_user_namespace = observe(r, "user_namespace", "parent", |r| {
         r.field_u64(user, "user_namespace", "parent")
     });
-    macro_rules! ids {($($field:ident),*)=>{$(result.$field=observe(r,"cred",stringify!($field),|r|{let a=r.address(c,"cred",stringify!($field))?;r.field_u32(a,if stringify!($field).contains("gid"){"kgid_t"}else{"kuid_t"},"val")} );)*}}
+    macro_rules! ids {
+        ($($field:ident),*) => {
+            $(
+                result.$field = observe(r, "cred", stringify!($field), |r| {
+                    let a = r.address(c, "cred", stringify!($field))?;
+                    let id_ty = r
+                        .memory
+                        .field_type_name("cred", stringify!($field))
+                        .unwrap_or_else(|| {
+                            if stringify!($field).contains("gid") {
+                                "kgid_t"
+                            } else {
+                                "kuid_t"
+                            }
+                            .into()
+                        });
+                    r.field_u32(a, &id_ty, "val")
+                });
+            )*
+        };
+    }
     ids!(uid, euid, suid, fsuid, gid, egid, sgid, fsgid);
     result.uid_map = observe(r, "user_namespace", "uid_map", |r| {
         let a = r.address(user, "user_namespace", "uid_map")?;
@@ -160,12 +180,25 @@ pub fn credentials<M: IsolationMemory + ?Sized>(
         ("cap_ambient", &mut caps.ambient),
     ] {
         *dst = observe(r, "cred", field, |r| {
-            if r.memory.type_size("kernel_cap_t") != Some(8) {
+            let cap_size = r
+                .memory
+                .field_size("cred", field)
+                .or_else(|| r.memory.type_size("kernel_cap_t"));
+            if cap_size != Some(8) {
                 return Err(ReadFailure::Unsupported(
                     "capability layout is not 64 bits".into(),
                 ));
             }
-            r.field_u64(c, "cred", field)
+            let a = r.address(c, "cred", field)?;
+            if let Some(cap_ty) = r.memory.field_type_name("cred", field) {
+                if let Some(val_off) = r.memory.field_offset(&cap_ty, "val") {
+                    let val_addr = a
+                        .checked_add(val_off)
+                        .ok_or_else(|| ReadFailure::Inconsistent("address overflow".into()))?;
+                    return r.u64(val_addr);
+                }
+            }
+            r.u64(a)
         });
         if let Some(mask) = dst.value {
             caps.names.insert(

@@ -3066,3 +3066,154 @@ fn replica_diff_matches_own_pod_paths_and_flags_cross_pod_exe_paths() {
     assert_eq!(auto.pairs[0].process_diffs.len(), 1);
     assert_eq!(auto.pairs[0].process_diffs[0].side, "right_only");
 }
+
+#[test]
+fn schema_v9_precomputes_views_and_recovers_without_raw_dump() {
+    use rrudrok_storage::diff::{compute_diff, DiffOptions};
+    use rrudrok_storage::writer::{SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8, SCHEMA_V9};
+    use rrudrok_storage::{materialize_schema_v9_views, save_file_with_limit};
+    use sha2::{Digest, Sha256};
+
+    let td = TestDir::new("schema_v9_views");
+    let db_path = td.path.join("analysis.db");
+    let mut conn = open_initialized_v4_db(&db_path);
+    for schema in [SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8, SCHEMA_V9] {
+        conn.execute_batch(schema).unwrap();
+    }
+
+    let uid_a = "11111111-1111-1111-1111-111111111111";
+    let uid_b = "22222222-2222-2222-2222-222222222222";
+    conn.execute_batch(
+        "INSERT INTO analysis_runs VALUES ('run9','0','1','complete','boot9','node-1','6.8.0','{}',0,'summary.json');
+         INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, capture_status)
+         VALUES ('lime:primary', 'run9', 'kernel_lime', '/nonexistent/missing.lime', '', 0, 'complete');",
+    )
+    .unwrap();
+
+    for (uid, name, pid, comm) in [
+        (uid_a, "worker-6b595c46ff-aaaaa", 100i64, "worker"),
+        (uid_b, "worker-6b595c46ff-bbbbb", 200i64, "worker"),
+    ] {
+        conn.execute(
+            "INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, state, live_proc_count, target_dump_count, confidence, basis_json)
+             VALUES ('node-1', ?1, ?2, 'work', 'target', 1, 1, 'HIGH', '{}')",
+            params![uid, name],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO processes(process_key, target_id, host_pid, host_tgid, comm, starttime_ticks, pod_uid, pod_name, pod_namespace, match_status, node_name, detail_file, json_pointer)
+             VALUES (?1, ?2, ?3, ?3, ?4, 1500, ?5, ?6, 'work', 'matched', 'node-1', 'records/details.jsonl', '/0')",
+            params![format!("{pid}:1500"), format!("target_{pid}"), pid, comm, uid, name],
+        )
+        .unwrap();
+    }
+
+    let payload = b"recovered-page-cache-bytes-from-v9-blob";
+    fs::create_dir_all(td.path.join("blobs")).unwrap();
+    fs::write(td.path.join("blobs/captured.bin"), payload).unwrap();
+    let poff = 0u64;
+    let plen = payload.len() as u64;
+    let psha = hex::encode(Sha256::digest(payload));
+
+    fs::create_dir_all(td.path.join("records")).unwrap();
+    let dcache_line = serde_json::to_vec(&json!({
+        "file_id": "file:1",
+        "path": "/tmp/recovered.bin",
+        "extents": [{ "file_offset": 0, "phys_addr": 4096, "length": payload.len() }]
+    }))
+    .unwrap();
+    let mut dcache_pack = dcache_line.clone();
+    dcache_pack.push(b'\n');
+    fs::write(td.path.join("records/dcache.jsonl"), &dcache_pack).unwrap();
+    conn.execute(
+        "INSERT INTO kernel_files_dcache(file_id, path, size_bytes, detail_file, line_number, byte_offset, byte_length, status)
+         VALUES ('file:1', '/tmp/recovered.bin', ?1, 'records/dcache.jsonl', 1, 0, ?2, 'present')",
+        params![payload.len() as i64, dcache_line.len() as i64],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO container_drift_files(
+            drift_id, node_name, pod_uid, pod_name, pod_namespace, host_pid, comm,
+            drift_kind, backing_source, path, file_id, unlinked, is_executable, size_bytes, recovered_bytes, sha256, basis_json
+         ) VALUES ('drift:1', 'node-1', ?1, 'worker-6b595c46ff-bbbbb', 'work', 200, 'worker',
+                   'writable_container_artifact', 'page_cache', '/tmp/recovered.bin', 'file:1', 0, 0, ?2, ?2, ?3, ?4)",
+        params![
+            uid_b,
+            payload.len() as i64,
+            hex::encode(Sha256::digest(payload)),
+            json!({
+                "page_cache_extent_blobs": [{
+                    "file_offset": 0,
+                    "length": payload.len(),
+                    "pack_offset": poff,
+                    "pack_length": plen,
+                    "sha256": psha,
+                }],
+                "core_vma_supplement_blobs": []
+            })
+            .to_string(),
+        ],
+    )
+    .unwrap();
+
+    materialize_schema_v9_views(&td.path, &mut conn).unwrap();
+
+    let prof_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pod_diff_profiles", [], |r| r.get(0))
+        .unwrap();
+    let tl_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM timeline_events", [], |r| r.get(0))
+        .unwrap();
+    let dossier_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pod_dossiers", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(prof_cnt, 2);
+    assert!(tl_cnt >= 2);
+    assert_eq!(dossier_cnt, 2);
+    drop(conn);
+
+    let reader = AnalysisReader::open(&td.path).unwrap();
+    assert_eq!(reader.summary().unwrap().schema_version, 9);
+
+    let auto = compute_diff(&reader, &DiffOptions::default()).unwrap();
+    assert_eq!(auto.mode, "auto_replicas");
+    assert_eq!(auto.pairs.len(), 1);
+    assert_eq!(auto.pairs[0].drift_diffs.len(), 1);
+    assert_eq!(auto.pairs[0].drift_diffs[0].path, "/tmp/recovered.bin");
+
+    let explicit = compute_diff(
+        &reader,
+        &DiffOptions {
+            left: Some("worker-6b595c46ff-aaaaa".into()),
+            right: Some("worker-6b595c46ff-bbbbb".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(explicit.mode, "explicit");
+    assert_eq!(explicit.pairs.len(), 1);
+
+    let tl = reader
+        .timeline(&QueryFilter {
+            all: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!tl.is_empty());
+    let case_b = reader.pod_case("worker-6b595c46ff-bbbbb").unwrap();
+    assert_eq!(case_b.pod.pod_uid, uid_b);
+    let cases = reader
+        .cases(&QueryFilter {
+            all: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(cases.len(), 2);
+
+    let export_dir = td.path.join("exported");
+    let res =
+        save_file_with_limit(&td.path, "/tmp/recovered.bin", &export_dir, None, 1024).unwrap();
+    assert_eq!(res.status, "complete_content");
+    assert!(res.kernel_dump_dir.starts_with("saved_blobs:"));
+    assert_eq!(fs::read(export_dir.join("recovered.bin")).unwrap(), payload);
+}

@@ -1711,6 +1711,23 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
         }
         if let Some(ps) = c.payload_summary.as_ref().filter(|_| col.detail) {
             recovered_text("PAYLOAD", ps, col);
+        } else if let Some(ps) = c.payload_summary.as_ref().filter(|ps| {
+            !col.detail
+                && !ps.is_empty()
+                && matches!(
+                    c.chain_kind.as_str(),
+                    "privilege_escalation_chain"
+                        | "host_service_chain"
+                        | "host_cron_chain"
+                        | "k8s_controller_chain"
+                        | "host_image_build_chain"
+                        | "account_rbac_residual_chain"
+                )
+        }) {
+            println!(
+                "    basis           : {}",
+                truncate_display(&safe_text(ps), 140)
+            );
         }
     }
     if chains.len() > limit {
@@ -2846,14 +2863,27 @@ pub fn render_share_host(v: &rrudrok_storage::isolation::IsolationView, col: &Co
                 safe_text(&t.comm)
             );
             let c = &t.credentials;
-            println!(
-                "  Credentials kernel euid={}  namespace euid={}",
-                observed_value(&c.euid),
-                c.namespace_ids
-                    .get("euid")
-                    .map(observed_value)
-                    .unwrap_or_else(|| "unknown".into())
-            );
+            if matches!((c.uid.value, c.euid.value), (Some(u), Some(eu)) if u != eu) {
+                println!(
+                    "  Credentials kernel uid={} euid={} suid={}  namespace euid={}",
+                    observed_value(&c.uid),
+                    observed_value(&c.euid),
+                    observed_value(&c.suid),
+                    c.namespace_ids
+                        .get("euid")
+                        .map(observed_value)
+                        .unwrap_or_else(|| "unknown".into())
+                );
+            } else {
+                println!(
+                    "  Credentials kernel euid={}  namespace euid={}",
+                    observed_value(&c.euid),
+                    c.namespace_ids
+                        .get("euid")
+                        .map(observed_value)
+                        .unwrap_or_else(|| "unknown".into())
+                );
+            }
             println!(
                 "  User NS     {}",
                 t.comparisons

@@ -167,11 +167,12 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
     let proc_res = processes::scan_processes(&kernel, target_pids)?;
     stage.finish("complete");
     let stage = progress.start("kernel", "host sharing / host access");
+    let expanded_isolation_pids = expand_isolation_target_pids(&proc_res.processes, target_pids);
     let isolation = isolation::scan_isolation(
         &kernel,
         scope,
         &proc_res.processes,
-        target_pids,
+        &expanded_isolation_pids,
         isolation_options,
     );
     stage.finish("complete");
@@ -349,4 +350,156 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
         carved_artifacts,
         scan_warnings,
     })
+}
+
+pub(crate) fn is_non_distro_exec_path(path: Option<&str>) -> bool {
+    let Some(raw) = path else {
+        return false;
+    };
+    let p = raw.trim();
+    p.starts_with("/usr/local/")
+        || p.starts_with("/opt/")
+        || p.starts_with("/tmp/")
+        || p.starts_with("/var/tmp/")
+        || p.starts_with("/root/")
+        || p.starts_with("/home/")
+        || p.starts_with("/dev/shm/")
+}
+
+pub(crate) fn is_standard_distro_service_bin(
+    path: Option<&str>,
+    comm: &str,
+    cgroup_path: Option<&str>,
+) -> bool {
+    if is_non_distro_exec_path(path) {
+        return false;
+    }
+    if matches!(
+        comm,
+        "systemd"
+            | "systemd-journald"
+            | "systemd-udevd"
+            | "systemd-resolved"
+            | "systemd-timesyncd"
+            | "systemd-logind"
+            | "systemd-executor"
+            | "(sd-pam)"
+            | "dbus-daemon"
+            | "dbus-broker"
+            | "sshd"
+            | "rsyslogd"
+            | "multipathd"
+            | "snapd"
+            | "chronyd"
+            | "containerd"
+            | "dockerd"
+            | "kubelet"
+            | "k3s"
+            | "k3s-server"
+            | "k3s-agent"
+            | "flanneld"
+            | "cron"
+            | "crond"
+            | "udevadm"
+            | "(udev-worker)"
+            | "unattended-upgr"
+            | "networkd-dispat"
+            | "accounts-daemon"
+            | "polkitd"
+            | "irqbalance"
+            | "agetty"
+            | "rpcbind"
+            | "portmap"
+            | "iscsid"
+            | "ModemManager"
+            | "udisksd"
+            | "thermald"
+            | "packagekitd"
+    ) || comm.starts_with("containerd-shim")
+        || comm.starts_with("systemd-")
+    {
+        return true;
+    }
+    if let Some(cg) = cgroup_path {
+        let unit = cg.rsplit('/').next().unwrap_or("");
+        if matches!(
+            unit,
+            "unattended-upgrades.service"
+                | "k3s.service"
+                | "k3s-agent.service"
+                | "containerd.service"
+                | "docker.service"
+                | "kubelet.service"
+                | "cron.service"
+                | "ssh.service"
+                | "udev.service"
+                | "systemd-udevd.service"
+                | "polkit.service"
+                | "accounts-daemon.service"
+                | "networkd-dispatcher.service"
+                | "rsyslog.service"
+                | "dbus.service"
+                | "snapd.service"
+                | "chrony.service"
+        ) {
+            return true;
+        }
+    }
+    let Some(raw) = path else {
+        return false;
+    };
+    let p = raw.trim();
+    p.starts_with("/usr/lib/")
+        || p.starts_with("/lib/")
+        || p.starts_with("/usr/sbin/")
+        || p.starts_with("/sbin/")
+        || p.starts_with("/usr/libexec/")
+        || p.starts_with("/usr/bin/systemd")
+        || p.starts_with("/usr/bin/dbus")
+        || p.starts_with("/usr/bin/udevadm")
+        || p.starts_with("/var/lib/rancher/k3s/data/")
+        || p.starts_with("/var/lib/docker/")
+}
+
+fn expand_isolation_target_pids(
+    processes: &[processes::ProcessRecord],
+    target_pids: &std::collections::HashSet<i64>,
+) -> std::collections::HashSet<i64> {
+    if target_pids.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    let mut selected: std::collections::HashSet<i64> = target_pids.clone();
+    let base_scope: std::collections::HashSet<i64> = processes
+        .iter()
+        .filter(|p| target_pids.contains(&p.host_pid) || p.pod_uid.is_some())
+        .map(|p| p.host_pid)
+        .collect();
+    for p in processes {
+        if base_scope.contains(&p.host_pid) && p.ppid > 1 {
+            selected.insert(p.ppid);
+        }
+        if base_scope.contains(&p.ppid) && p.mm_address != 0 {
+            selected.insert(p.host_pid);
+        }
+        if p.mm_address == 0 {
+            continue;
+        }
+        let cmd_path = p
+            .exe_path
+            .as_deref()
+            .or_else(|| p.argv.first().map(String::as_str));
+        let is_cron = matches!(p.comm.as_str(), "cron" | "crond");
+        let is_non_distro_service = p
+            .cgroup_path
+            .as_deref()
+            .is_some_and(|cg| cg.contains("/system.slice/"))
+            && !is_standard_distro_service_bin(cmd_path, &p.comm, p.cgroup_path.as_deref());
+        if is_cron || is_non_distro_exec_path(cmd_path) || is_non_distro_service {
+            selected.insert(p.host_pid);
+            if p.ppid > 1 {
+                selected.insert(p.ppid);
+            }
+        }
+    }
+    selected
 }

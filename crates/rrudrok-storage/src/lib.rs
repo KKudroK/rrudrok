@@ -24,9 +24,9 @@ pub use cluster::{
     NodeRunSummary, PodRow, SocketRow, TimewaitRow,
 };
 pub use reader::{
-    is_runtime_boilerplate_object, AnalysisReader, BetweenView, ChainView, DriftFileView,
-    PodCaseView, QueryFilter, SecretLineageView, SecretSightingView, SessionBufferView,
-    SummaryView,
+    is_runtime_boilerplate_object, materialize_schema_v9_views, AnalysisReader, BetweenView,
+    ChainView, DriftFileView, PodCaseView, QueryFilter, SecretLineageView, SecretSightingView,
+    SessionBufferView, SummaryView,
 };
 pub use recovery::{save_file, save_file_with_limit, SaveFileResult};
 pub use writer::{

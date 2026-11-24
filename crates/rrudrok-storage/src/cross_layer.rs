@@ -17,6 +17,7 @@ use rrudrok_kernel::cri_wire::{decode_http2_plain_streams, is_cri_socket_path};
 use rrudrok_kernel::network::{KernelSocketRecord, NetworkScanResult};
 use rrudrok_kernel::processes::{KernelFdRecord, ProcessRecord};
 use rrudrok_kernel::slab::ResidualTlsSkbRecord;
+use rrudrok_kernel::KernelAnalysisReport;
 use rrudrok_runtime::core_scan::extract_correlation_ids;
 use rrudrok_runtime::tls_carve::RuntimeTlsMaterial;
 use rrudrok_runtime::TargetAnalysisResult;
@@ -6106,6 +6107,1542 @@ pub(crate) fn populate_cross_layer_chains_with_runtime(
 
     populate_credential_mismatch_chains_from_db(tx, "single_node", Some(node_name))?;
     populate_typed_request_chains(tx)?;
+    Ok(())
+}
+
+/// Populate scenario-agnostic common forensic correlation chains (F01-F03) during `analyze`.
+pub(crate) fn populate_common_forensic_chains(
+    tx: &Transaction,
+    node_name: &str,
+    kernel_report: &KernelAnalysisReport,
+) -> Result<()> {
+    let mut pod_by_uid: HashMap<String, PodInfo> = HashMap::new();
+    {
+        let mut s = tx.prepare(
+            "SELECT pod_uid, pod_name, pod_namespace, pod_ip, state, netns_inum FROM pod_inventory",
+        )?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            if let Some(uid) = normalize_pod_uid(Some(&r.get::<_, String>(0)?)) {
+                pod_by_uid.insert(
+                    uid.clone(),
+                    PodInfo {
+                        pod_uid: uid,
+                        pod_name: r.get(1)?,
+                        pod_namespace: r.get(2)?,
+                        pod_ip: normalize_ip(r.get::<_, Option<String>>(3)?.as_deref()),
+                        state: r.get(4)?,
+                        netns_inum: r.get(5)?,
+                    },
+                );
+            }
+        }
+    }
+
+    let proc_by_pid: HashMap<i64, &ProcessRecord> = kernel_report
+        .processes
+        .iter()
+        .map(|p| (p.host_pid, p))
+        .collect();
+
+    let mut stmt_chain = tx.prepare(
+        "INSERT OR REPLACE INTO cross_layer_chains(
+            chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state,
+            src_pid, src_comm, src_runtime_actor, src_fd, src_endpoint, service_vip,
+            dst_node, dst_pod_uid, dst_pod_name, dst_pod_state, dst_pid, dst_comm,
+            dst_runtime_actor, dst_fd, dst_endpoint, data_artifacts_json, correlation_ids_json,
+            payload_summary, confidence, basis_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+    )?;
+    let mut seq = 0usize;
+
+    // F01: Privilege / UID=0 escalation transitions (`uid != euid` SUID/caps or non-root parent -> root child)
+    let mut iso_by_tgid: BTreeMap<i64, &rrudrok_core::isolation::TaskIsolationRecord> =
+        BTreeMap::new();
+    for task in &kernel_report.isolation.tasks {
+        iso_by_tgid
+            .entry(task.host_tgid)
+            .and_modify(|cur| {
+                if task.host_tid == task.host_tgid && cur.host_tid != cur.host_tgid {
+                    *cur = task;
+                }
+            })
+            .or_insert(task);
+    }
+
+    for (&tgid, &task) in &iso_by_tgid {
+        let uid = task.credentials.uid.value;
+        let euid = task.credentials.euid.value;
+        let suid = task.credentials.suid.value;
+        if euid != Some(0) {
+            continue;
+        }
+        let proc_rec = proc_by_pid.get(&tgid).copied();
+        let ppid = proc_rec.map(|p| p.ppid).filter(|&pp| pp > 1);
+        let parent_proc = ppid.and_then(|pp| proc_by_pid.get(&pp).copied());
+        let parent_iso = ppid.and_then(|pp| iso_by_tgid.get(&pp).copied());
+        let puid = task
+            .pod_uid
+            .as_deref()
+            .and_then(|u| normalize_pod_uid(Some(u)))
+            .or_else(|| {
+                parent_iso
+                    .and_then(|pi| pi.pod_uid.as_deref())
+                    .and_then(|u| normalize_pod_uid(Some(u)))
+            });
+        let pod_info = puid.as_deref().and_then(|u| pod_by_uid.get(u));
+        let pod_name = task
+            .pod_name
+            .clone()
+            .or_else(|| pod_info.and_then(|p| p.pod_name.clone()));
+        let pod_state = pod_info.map(|p| p.state.clone());
+        let exe = proc_rec
+            .and_then(|p| p.exe_path.clone())
+            .or_else(|| proc_rec.and_then(|p| p.argv.first().cloned()));
+        let eff_caps = task
+            .credentials
+            .capabilities
+            .effective
+            .value
+            .map(|v| format!("{v:#x}"))
+            .unwrap_or_else(|| "unknown".into());
+
+        if let Some(u) = uid.filter(|&u| u > 0) {
+            seq += 1;
+            let mut arts = Vec::new();
+            if let Some(ref e) = exe {
+                arts.push(e.clone());
+            }
+            let summary = format!(
+                "UID transition uid={u} -> euid=0 (suid={}) in pid={tgid} comm={}{} eff_caps={eff_caps}",
+                suid.map(|s| s.to_string()).unwrap_or_else(|| "?".into()),
+                task.comm,
+                exe.as_deref().map(|e| format!(" exe={e}")).unwrap_or_default(),
+            );
+            stmt_chain.execute(params![
+                format!("chain:common:{seq}"),
+                "intra_node",
+                "privilege_escalation_chain",
+                node_name,
+                puid,
+                pod_name,
+                pod_state,
+                ppid.or(Some(tgid)),
+                parent_proc
+                    .map(|p| p.comm.clone())
+                    .unwrap_or_else(|| task.comm.clone()),
+                Some(task.process_key.clone()),
+                Option::<i64>::None,
+                exe.as_deref(),
+                Option::<String>::None,
+                Some(node_name),
+                puid,
+                pod_name,
+                pod_state,
+                Some(tgid),
+                Some(task.comm.clone()),
+                Some(format!("pid={tgid} euid=0")),
+                Option::<i64>::None,
+                exe.as_deref(),
+                serde_json::to_string(&arts)?,
+                "[]",
+                Some(summary),
+                "HIGH",
+                json!({
+                    "transition_kind": "suid_or_cap_uid_mismatch",
+                    "kernel_uid": u,
+                    "kernel_euid": 0,
+                    "kernel_suid": suid,
+                    "effective_caps": eff_caps,
+                    "exe_path": exe,
+                    "parent_pid": ppid,
+                })
+                .to_string(),
+            ])?;
+        } else if let Some(parent) = parent_iso {
+            if let Some(pu) = parent.credentials.euid.value.filter(|&pu| pu > 0) {
+                seq += 1;
+                let mut arts = Vec::new();
+                if let Some(ref e) = exe {
+                    arts.push(e.clone());
+                }
+                let summary = format!(
+                    "Non-root parent pid={} ({} euid={pu}) spawned elevated pid={tgid} ({} euid=0){} eff_caps={eff_caps}",
+                    parent.host_tgid,
+                    parent.comm,
+                    task.comm,
+                    exe.as_deref().map(|e| format!(" exe={e}")).unwrap_or_default(),
+                );
+                stmt_chain.execute(params![
+                    format!("chain:common:{seq}"),
+                    "intra_node",
+                    "privilege_escalation_chain",
+                    node_name,
+                    puid,
+                    pod_name,
+                    pod_state,
+                    Some(parent.host_tgid),
+                    Some(parent.comm.clone()),
+                    Some(parent.process_key.clone()),
+                    Option::<i64>::None,
+                    parent_proc.and_then(|p| p.exe_path.as_deref()),
+                    Option::<String>::None,
+                    Some(node_name),
+                    puid,
+                    pod_name,
+                    pod_state,
+                    Some(tgid),
+                    Some(task.comm.clone()),
+                    Some(format!("pid={tgid} euid=0")),
+                    Option::<i64>::None,
+                    exe.as_deref(),
+                    serde_json::to_string(&arts)?,
+                    "[]",
+                    Some(summary),
+                    "HIGH",
+                    json!({
+                        "transition_kind": "parent_nonroot_to_root_child",
+                        "parent_pid": parent.host_tgid,
+                        "parent_euid": pu,
+                        "child_pid": tgid,
+                        "child_euid": 0,
+                        "effective_caps": eff_caps,
+                        "exe_path": exe,
+                    })
+                    .to_string(),
+                ])?;
+            }
+        }
+    }
+
+    emit_host_service_and_cron_chains(
+        tx,
+        node_name,
+        kernel_report,
+        &proc_by_pid,
+        &mut stmt_chain,
+        &mut seq,
+    )?;
+    emit_k8s_controller_chains(
+        tx,
+        node_name,
+        &pod_by_uid,
+        &proc_by_pid,
+        kernel_report,
+        &mut stmt_chain,
+        &mut seq,
+    )?;
+    emit_host_image_build_chains(
+        tx,
+        node_name,
+        &pod_by_uid,
+        &proc_by_pid,
+        kernel_report,
+        &mut stmt_chain,
+        &mut seq,
+    )?;
+    emit_account_rbac_residual_chains(
+        tx,
+        node_name,
+        &pod_by_uid,
+        kernel_report,
+        &mut stmt_chain,
+        &mut seq,
+    )?;
+
+    Ok(())
+}
+
+fn is_standard_host_system_service(
+    cmd: Option<&str>,
+    comm: &str,
+    cgroup_path: Option<&str>,
+) -> bool {
+    if let Some(raw) = cmd {
+        let p = raw.trim();
+        if p.starts_with("/usr/local/")
+            || p.starts_with("/opt/")
+            || p.starts_with("/tmp/")
+            || p.starts_with("/var/tmp/")
+            || p.starts_with("/root/")
+            || p.starts_with("/home/")
+            || p.starts_with("/dev/shm/")
+        {
+            return false;
+        }
+    }
+    if matches!(
+        comm,
+        "systemd"
+            | "systemd-journald"
+            | "systemd-udevd"
+            | "systemd-resolved"
+            | "systemd-timesyncd"
+            | "systemd-logind"
+            | "systemd-executor"
+            | "(sd-pam)"
+            | "dbus-daemon"
+            | "dbus-broker"
+            | "sshd"
+            | "rsyslogd"
+            | "multipathd"
+            | "snapd"
+            | "chronyd"
+            | "containerd"
+            | "dockerd"
+            | "kubelet"
+            | "k3s"
+            | "k3s-server"
+            | "k3s-agent"
+            | "flanneld"
+            | "cron"
+            | "crond"
+            | "udevadm"
+            | "(udev-worker)"
+            | "unattended-upgr"
+            | "networkd-dispat"
+            | "accounts-daemon"
+            | "polkitd"
+            | "irqbalance"
+            | "agetty"
+            | "rpcbind"
+            | "portmap"
+            | "iscsid"
+            | "ModemManager"
+            | "udisksd"
+            | "thermald"
+            | "packagekitd"
+    ) || comm.starts_with("containerd-shim")
+        || comm.starts_with("systemd-")
+    {
+        return true;
+    }
+    if let Some(cg) = cgroup_path {
+        let unit = cg.rsplit('/').next().unwrap_or("");
+        if matches!(
+            unit,
+            "unattended-upgrades.service"
+                | "k3s.service"
+                | "k3s-agent.service"
+                | "containerd.service"
+                | "docker.service"
+                | "kubelet.service"
+                | "cron.service"
+                | "ssh.service"
+                | "udev.service"
+                | "systemd-udevd.service"
+                | "polkit.service"
+                | "accounts-daemon.service"
+                | "networkd-dispatcher.service"
+                | "rsyslog.service"
+                | "dbus.service"
+                | "snapd.service"
+                | "chrony.service"
+        ) {
+            return true;
+        }
+    }
+    let Some(p) = cmd else {
+        return false;
+    };
+    p.starts_with("/usr/lib/")
+        || p.starts_with("/lib/")
+        || p.starts_with("/usr/sbin/")
+        || p.starts_with("/sbin/")
+        || p.starts_with("/usr/libexec/")
+        || p.starts_with("/usr/bin/systemd")
+        || p.starts_with("/usr/bin/dbus")
+        || p.starts_with("/usr/bin/udevadm")
+        || p.starts_with("/var/lib/rancher/k3s/data/")
+        || p.starts_with("/var/lib/docker/")
+}
+
+#[derive(Clone)]
+struct DriftPersistenceRow {
+    drift_id: String,
+    backing_source: String,
+    path: String,
+    preview_text: Option<String>,
+    host_pid: Option<i64>,
+}
+
+fn load_drift_rows_by_kind(tx: &Transaction, drift_kind: &str) -> Result<Vec<DriftPersistenceRow>> {
+    let mut s = tx.prepare(
+        "SELECT drift_id, backing_source, path, preview_text, host_pid
+         FROM container_drift_files WHERE drift_kind = ?1 ORDER BY drift_id",
+    )?;
+    let mut rows = s.query([drift_kind])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push(DriftPersistenceRow {
+            drift_id: r.get(0)?,
+            backing_source: r.get(1)?,
+            path: r.get(2)?,
+            preview_text: r.get(3)?,
+            host_pid: r.get(4)?,
+        });
+    }
+    Ok(out)
+}
+
+fn emit_host_service_and_cron_chains(
+    tx: &Transaction,
+    node_name: &str,
+    kernel_report: &KernelAnalysisReport,
+    proc_by_pid: &HashMap<i64, &ProcessRecord>,
+    stmt_chain: &mut Statement<'_>,
+    seq: &mut usize,
+) -> Result<()> {
+    let persistence_rows = load_drift_rows_by_kind(tx, "host_persistence_config")?;
+    let service_units: Vec<&DriftPersistenceRow> = persistence_rows
+        .iter()
+        .filter(|d| {
+            d.path.starts_with("/etc/systemd/system/") || d.path.starts_with("carved:systemd:")
+        })
+        .collect();
+    let cron_units: Vec<&DriftPersistenceRow> = persistence_rows
+        .iter()
+        .filter(|d| {
+            d.path.starts_with("/etc/cron.d/")
+                || d.path.starts_with("/var/spool/cron/")
+                || d.path.starts_with("carved:cron:")
+        })
+        .collect();
+
+    let mut matched_units: HashSet<String> = HashSet::new();
+    let mut seen_service_pids: HashSet<i64> = HashSet::new();
+
+    for proc_rec in &kernel_report.processes {
+        if proc_rec.mm_address == 0 || proc_rec.pod_uid.is_some() {
+            continue;
+        }
+        let cmd = proc_rec
+            .exe_path
+            .as_deref()
+            .or_else(|| proc_rec.argv.first().map(String::as_str));
+        let in_system_slice = proc_rec
+            .cgroup_path
+            .as_deref()
+            .is_some_and(|cg| cg.contains("/system.slice/"));
+        if !in_system_slice
+            || is_standard_host_system_service(cmd, &proc_rec.comm, proc_rec.cgroup_path.as_deref())
+        {
+            continue;
+        }
+        if !seen_service_pids.insert(proc_rec.host_pid) {
+            continue;
+        }
+        let unit_name = proc_rec
+            .cgroup_path
+            .as_deref()
+            .and_then(|cg| cg.rsplit('/').next())
+            .unwrap_or("");
+        let matching_unit = service_units.iter().find(|u| {
+            let preview = u.preview_text.as_deref().unwrap_or("");
+            (!unit_name.is_empty() && u.path.contains(unit_name))
+                || cmd.is_some_and(|c| preview.contains(c))
+                || preview.contains(&proc_rec.comm)
+        });
+        let mut arts: Vec<String> = Vec::new();
+        if let Some(c) = cmd {
+            arts.push(c.to_string());
+        }
+        if let Some(u) = matching_unit {
+            matched_units.insert(u.drift_id.clone());
+            arts.push(u.path.clone());
+        }
+        let open_files: Vec<String> = kernel_report
+            .fds
+            .iter()
+            .filter(|fd| {
+                fd.host_pid == proc_rec.host_pid && fd.kind == "file" && !fd.path.is_empty()
+            })
+            .map(|fd| fd.path.clone())
+            .take(4)
+            .collect();
+        arts.extend(open_files.iter().cloned());
+
+        let summary = format!(
+            "Host systemd service {} pid={} comm={} exe={}{}",
+            if unit_name.is_empty() {
+                "service"
+            } else {
+                unit_name
+            },
+            proc_rec.host_pid,
+            proc_rec.comm,
+            cmd.unwrap_or("-"),
+            matching_unit
+                .map(|u| format!(" unit={}", u.path))
+                .unwrap_or_default(),
+        );
+        *seq += 1;
+        stmt_chain.execute(params![
+            format!("chain:common:{seq}"),
+            "intra_node",
+            "host_service_chain",
+            node_name,
+            Option::<String>::None,
+            Some("host"),
+            Option::<String>::None,
+            Some(proc_rec.host_pid),
+            Some(proc_rec.comm.clone()),
+            Some(format!(
+                "systemd {}",
+                if unit_name.is_empty() {
+                    &proc_rec.comm
+                } else {
+                    unit_name
+                }
+            )),
+            Option::<i64>::None,
+            cmd,
+            Option::<String>::None,
+            Some(node_name),
+            Option::<String>::None,
+            Some("host"),
+            Option::<String>::None,
+            Some(proc_rec.host_pid),
+            Some(proc_rec.comm.clone()),
+            matching_unit.map(|u| u.path.as_str()),
+            Option::<i64>::None,
+            matching_unit.map(|u| u.path.as_str()),
+            serde_json::to_string(&arts)?,
+            "[]",
+            Some(summary),
+            if matching_unit.is_some() {
+                "HIGH"
+            } else {
+                "MEDIUM"
+            },
+            json!({
+                "cgroup_path": proc_rec.cgroup_path,
+                "exe_path": cmd,
+                "argv": proc_rec.argv,
+                "matched_unit_id": matching_unit.map(|u| u.drift_id.as_str()),
+                "open_files": open_files,
+            })
+            .to_string(),
+        ])?;
+    }
+
+    for u in service_units {
+        if matched_units.contains(&u.drift_id) {
+            continue;
+        }
+        *seq += 1;
+        let preview = u.preview_text.as_deref().unwrap_or("");
+        stmt_chain.execute(params![
+            format!("chain:common:{seq}"),
+            "intra_node",
+            "host_service_chain",
+            node_name,
+            Option::<String>::None,
+            Some("host"),
+            Option::<String>::None,
+            u.host_pid,
+            Option::<String>::None,
+            Some(format!("unit:{}", u.path)),
+            Option::<i64>::None,
+            Some(u.path.as_str()),
+            Option::<String>::None,
+            Some(node_name),
+            Option::<String>::None,
+            Some("host"),
+            Option::<String>::None,
+            u.host_pid,
+            Option::<String>::None,
+            Some(u.backing_source.as_str()),
+            Option::<i64>::None,
+            Some(u.path.as_str()),
+            serde_json::to_string(&vec![&u.path])?,
+            "[]",
+            Some(format!(
+                "Non-distro systemd unit residual {} ({}): {}",
+                u.path,
+                u.backing_source,
+                preview.chars().take(160).collect::<String>()
+            )),
+            "MEDIUM",
+            json!({ "drift_id": u.drift_id, "path": u.path, "preview": preview }).to_string(),
+        ])?;
+    }
+
+    // F02-B: Cron daemon, non-distro cron configs, and cron-spawned children
+    let cron_daemons: Vec<&ProcessRecord> = kernel_report
+        .processes
+        .iter()
+        .filter(|p| p.pod_uid.is_none() && matches!(p.comm.as_str(), "cron" | "crond"))
+        .collect();
+    let cron_pids: HashSet<i64> = cron_daemons.iter().map(|p| p.host_pid).collect();
+    let cron_children: Vec<&ProcessRecord> = kernel_report
+        .processes
+        .iter()
+        .filter(|p| p.pod_uid.is_none() && cron_pids.contains(&p.ppid))
+        .collect();
+
+    let real_cron_paths: HashSet<String> = cron_units
+        .iter()
+        .filter(|c| !c.path.starts_with("carved:cron:"))
+        .map(|c| c.path.clone())
+        .collect();
+    let mut best_cron_by_key: HashMap<String, &DriftPersistenceRow> = HashMap::new();
+    for c in cron_units {
+        let preview_t = c.preview_text.as_deref().unwrap_or("").trim();
+        if c.path.starts_with("carved:cron:") && real_cron_paths.contains(preview_t) {
+            continue;
+        }
+        let canon = if c.path.starts_with("/etc/cron.d/") || c.path.starts_with("/var/spool/cron/")
+        {
+            c.path.clone()
+        } else if real_cron_paths
+            .iter()
+            .any(|rp| preview_t.contains(rp.as_str()))
+        {
+            continue;
+        } else {
+            c.path.clone()
+        };
+        let replace = best_cron_by_key
+            .get(&canon)
+            .is_none_or(|prev| preview_t.len() > prev.preview_text.as_deref().unwrap_or("").len());
+        if replace {
+            best_cron_by_key.insert(canon, c);
+        }
+    }
+    let mut deduped_crons: Vec<(&str, &DriftPersistenceRow)> = best_cron_by_key
+        .into_iter()
+        .map(|(k, v)| {
+            let _ = k;
+            (v.path.as_str(), v)
+        })
+        .collect();
+    deduped_crons.sort_by(|a, b| a.0.cmp(b.0));
+
+    for (_, c) in deduped_crons {
+        let preview = c.preview_text.as_deref().unwrap_or("");
+        let child = cron_children.iter().find(|p| {
+            let cmd = p.exe_path.as_deref().unwrap_or(&p.comm);
+            preview.contains(cmd) || p.argv.iter().any(|a| !a.is_empty() && preview.contains(a))
+        });
+        let parent_cron = child
+            .and_then(|ch| proc_by_pid.get(&ch.ppid).copied())
+            .or_else(|| cron_daemons.first().copied());
+        let src_pid = parent_cron.map(|p| p.host_pid).or(c.host_pid);
+        let dst_pid = child.map(|p| p.host_pid).or(src_pid);
+        let dst_comm = child
+            .map(|p| p.comm.clone())
+            .or_else(|| parent_cron.map(|p| p.comm.clone()));
+        *seq += 1;
+        stmt_chain.execute(params![
+            format!("chain:common:{seq}"),
+            "intra_node",
+            "host_cron_chain",
+            node_name,
+            Option::<String>::None,
+            Some("host"),
+            Option::<String>::None,
+            src_pid,
+            parent_cron.map(|p| p.comm.clone()),
+            Some(format!("cron config {}", c.path)),
+            Option::<i64>::None,
+            Some(c.path.as_str()),
+            Option::<String>::None,
+            Some(node_name),
+            Option::<String>::None,
+            Some("host"),
+            Option::<String>::None,
+            dst_pid,
+            dst_comm,
+            child.and_then(|p| p.exe_path.as_deref()),
+            Option::<i64>::None,
+            Some(c.path.as_str()),
+            serde_json::to_string(&vec![&c.path])?,
+            "[]",
+            Some(format!(
+                "Host cron job residual {} ({}) -> {}: {}",
+                c.path,
+                c.backing_source,
+                child
+                    .map(|p| format!("pid={} {}", p.host_pid, p.comm))
+                    .unwrap_or_else(|| "scheduled job".to_string()),
+                preview.chars().take(160).collect::<String>(),
+            )),
+            if child.is_some() { "HIGH" } else { "MEDIUM" },
+            json!({
+                "drift_id": c.drift_id,
+                "path": c.path,
+                "backing_source": c.backing_source,
+                "preview": preview,
+                "cron_pid": parent_cron.map(|p| p.host_pid),
+                "child_pid": child.map(|p| p.host_pid),
+            })
+            .to_string(),
+        ])?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_k8s_controller_chains(
+    tx: &Transaction,
+    node_name: &str,
+    pod_by_uid: &HashMap<String, PodInfo>,
+    proc_by_pid: &HashMap<i64, &ProcessRecord>,
+    _kernel_report: &KernelAnalysisReport,
+    stmt_chain: &mut Statement<'_>,
+    seq: &mut usize,
+) -> Result<()> {
+    struct CtrlSpec {
+        kind: String,
+        ns: Option<String>,
+        name: String,
+        summary: String,
+        raw_json: Option<String>,
+    }
+    let mut controllers: Vec<CtrlSpec> = Vec::new();
+    let mut pod_owners: HashMap<(String, Option<String>, String), Vec<(String, String)>> =
+        HashMap::new();
+
+    {
+        let mut s = tx.prepare(
+            "SELECT kind, pod_uid, pod_name, pod_namespace, text_preview, detail_json
+             FROM carved_artifacts
+             WHERE kind IN ('k8s_controller_json', 'k8s_pod_json')",
+        )?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            let k: String = r.get(0)?;
+            let puid = normalize_pod_uid(r.get::<_, Option<String>>(1)?.as_deref());
+            let pname: Option<String> = r.get(2)?;
+            let pns: Option<String> = r.get(3)?;
+            let preview: String = r.get(4)?;
+            let det: Option<String> = r.get(5)?;
+            let raw_json = det
+                .as_deref()
+                .and_then(|d| serde_json::from_str::<Value>(d).ok())
+                .and_then(|v| {
+                    v.get("raw_json")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+
+            if k == "k8s_controller_json" {
+                let ckind = det
+                    .as_deref()
+                    .and_then(|d| serde_json::from_str::<Value>(d).ok())
+                    .and_then(|v| {
+                        v.get("container_name")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| "Controller".to_string());
+                if let Some(cname) = pname {
+                    controllers.push(CtrlSpec {
+                        kind: ckind,
+                        ns: pns,
+                        name: cname,
+                        summary: preview,
+                        raw_json,
+                    });
+                }
+            } else if k == "k8s_pod_json" {
+                if let Some(raw) = raw_json.as_deref() {
+                    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+                        if let Some(arr) = v
+                            .pointer("/metadata/ownerReferences")
+                            .and_then(Value::as_array)
+                        {
+                            for o in arr {
+                                if let (Some(ok), Some(on)) = (
+                                    o.get("kind").and_then(Value::as_str),
+                                    o.get("name").and_then(Value::as_str),
+                                ) {
+                                    pod_owners
+                                        .entry((ok.to_string(), pns.clone(), on.to_string()))
+                                        .or_default()
+                                        .push((
+                                            puid.clone().unwrap_or_default(),
+                                            pname.clone().unwrap_or_default(),
+                                        ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for ((ok, ons, on), _) in &pod_owners {
+        if ons.as_deref() == Some("kube-system") {
+            continue;
+        }
+        let already = controllers.iter().any(|c| {
+            c.kind == *ok && c.name == *on && (c.ns == *ons || c.ns.is_none() || ons.is_none())
+        });
+        if !already {
+            controllers.push(CtrlSpec {
+                kind: ok.clone(),
+                ns: ons.clone(),
+                name: on.clone(),
+                summary: format!(
+                    "{ok} {}/{} (from Pod ownerReferences)",
+                    ons.as_deref().unwrap_or("-"),
+                    on,
+                ),
+                raw_json: None,
+            });
+        }
+    }
+
+    let mut seen_ctrl_chain: HashSet<(String, String, String)> = HashSet::new();
+    for ctrl in controllers {
+        if ctrl.ns.as_deref() == Some("kube-system") {
+            continue;
+        }
+        let mut matched_pods: Vec<&PodInfo> = pod_by_uid
+            .values()
+            .filter(|p| {
+                let ns_ok = ctrl
+                    .ns
+                    .as_deref()
+                    .is_none_or(|cns| p.pod_namespace.as_deref().is_none_or(|pns| pns == cns));
+                let explicit_owner = pod_owners.iter().any(|((ok, ons, on), list)| {
+                    *ok == ctrl.kind
+                        && *on == ctrl.name
+                        && (ctrl.ns.is_none() || *ons == ctrl.ns)
+                        && list.iter().any(|(u, n)| {
+                            (!u.is_empty() && u == &p.pod_uid)
+                                || (!n.is_empty() && p.pod_name.as_deref() == Some(n.as_str()))
+                        })
+                });
+                let name_prefix = p.pod_name.as_deref().is_some_and(|pn| {
+                    pn == ctrl.name || pn.starts_with(&format!("{}-", ctrl.name))
+                });
+                ns_ok && (explicit_owner || name_prefix)
+            })
+            .collect();
+        matched_pods.sort_by(|a, b| a.pod_uid.cmp(&b.pod_uid));
+
+        if matched_pods.is_empty() {
+            if !seen_ctrl_chain.insert((ctrl.kind.clone(), ctrl.name.clone(), String::new())) {
+                continue;
+            }
+            *seq += 1;
+            stmt_chain.execute(params![
+                format!("chain:common:{seq}"),
+                "intra_node",
+                "k8s_controller_chain",
+                node_name,
+                Option::<String>::None,
+                ctrl.ns.as_ref().map(|ns| format!("{ns}/{}", ctrl.name)).or_else(|| Some(ctrl.name.clone())),
+                Option::<String>::None,
+                Option::<i64>::None,
+                Option::<String>::None,
+                Some(format!("{} {}", ctrl.kind, ctrl.name)),
+                Option::<i64>::None,
+                Option::<String>::None,
+                Option::<String>::None,
+                Some(node_name),
+                Option::<String>::None,
+                Option::<String>::None,
+                Option::<String>::None,
+                Option::<i64>::None,
+                Option::<String>::None,
+                Option::<String>::None,
+                Option::<i64>::None,
+                Option::<String>::None,
+                serde_json::to_string(&vec![&ctrl.summary])?,
+                "[]",
+                Some(format!("Recovered Kubernetes controller spec: {}", ctrl.summary)),
+                "MEDIUM",
+                json!({
+                    "controller_kind": ctrl.kind,
+                    "controller_namespace": ctrl.ns,
+                    "controller_name": ctrl.name,
+                    "raw_json": ctrl.raw_json.as_deref().map(|s| s.chars().take(1024).collect::<String>()),
+                })
+                .to_string(),
+            ])?;
+        } else {
+            for pod in matched_pods {
+                if !seen_ctrl_chain.insert((
+                    ctrl.kind.clone(),
+                    ctrl.name.clone(),
+                    pod.pod_uid.clone(),
+                )) {
+                    continue;
+                }
+                let pod_proc = proc_by_pid.values().find(|p| {
+                    p.pod_uid.as_deref() == Some(pod.pod_uid.as_str()) && p.comm != "pause"
+                });
+                *seq += 1;
+                stmt_chain.execute(params![
+                    format!("chain:common:{seq}"),
+                    "intra_node",
+                    "k8s_controller_chain",
+                    node_name,
+                    Option::<String>::None,
+                    ctrl.ns
+                        .as_ref()
+                        .map(|ns| format!("{ns}/{}", ctrl.name))
+                        .or_else(|| Some(ctrl.name.clone())),
+                    Option::<String>::None,
+                    Option::<i64>::None,
+                    Option::<String>::None,
+                    Some(format!(
+                        "{} {}/{}",
+                        ctrl.kind,
+                        ctrl.ns.as_deref().unwrap_or("-"),
+                        ctrl.name
+                    )),
+                    Option::<i64>::None,
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    Some(node_name),
+                    Some(&pod.pod_uid),
+                    pod.pod_name.as_deref(),
+                    Some(pod.state.as_str()),
+                    pod_proc.map(|p| p.host_pid),
+                    pod_proc.map(|p| p.comm.as_str()),
+                    pod.pod_name.as_deref(),
+                    Option::<i64>::None,
+                    Option::<String>::None,
+                    serde_json::to_string(&vec![&ctrl.summary])?,
+                    "[]",
+                    Some(format!(
+                        "{} {}/{} owns Pod {}/{}",
+                        ctrl.kind,
+                        ctrl.ns.as_deref().unwrap_or("-"),
+                        ctrl.name,
+                        pod.pod_namespace.as_deref().unwrap_or("-"),
+                        pod.pod_name.as_deref().unwrap_or(&pod.pod_uid),
+                    )),
+                    "HIGH",
+                    json!({
+                        "controller_kind": ctrl.kind,
+                        "controller_namespace": ctrl.ns,
+                        "controller_name": ctrl.name,
+                        "pod_uid": pod.pod_uid,
+                        "pod_name": pod.pod_name,
+                    })
+                    .to_string(),
+                ])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_host_image_build_chains(
+    tx: &Transaction,
+    node_name: &str,
+    pod_by_uid: &HashMap<String, PodInfo>,
+    proc_by_pid: &HashMap<i64, &ProcessRecord>,
+    _kernel_report: &KernelAnalysisReport,
+    stmt_chain: &mut Statement<'_>,
+    seq: &mut usize,
+) -> Result<()> {
+    let build_rows = load_drift_rows_by_kind(tx, "host_build_artifact")?;
+    if build_rows.is_empty() {
+        return Ok(());
+    }
+    let build_paths: Vec<String> = build_rows.iter().map(|b| b.path.clone()).collect();
+    let sample_preview = build_rows
+        .iter()
+        .find_map(|b| b.preview_text.as_deref())
+        .unwrap_or("");
+    let matched_pod = pod_by_uid
+        .values()
+        .filter(|p| !is_infra_pod(p.pod_namespace.as_deref(), p.pod_name.as_deref()))
+        .find(|p| {
+            let pn = p.pod_name.as_deref().unwrap_or("");
+            (!pn.is_empty()
+                && build_rows.iter().any(|b| {
+                    let pv = b.preview_text.as_deref().unwrap_or("");
+                    pv.contains(pn) || b.path.contains(pn)
+                }))
+                || proc_by_pid.values().any(|pr| {
+                    pr.pod_uid.as_deref() == Some(p.pod_uid.as_str())
+                        && pr.comm != "pause"
+                        && build_rows.iter().any(|b| {
+                            let pv = b.preview_text.as_deref().unwrap_or("");
+                            pv.contains(&pr.comm) || b.path.contains(&pr.comm)
+                        })
+                })
+        });
+    let matched_proc = matched_pod.and_then(|pod| {
+        proc_by_pid
+            .values()
+            .find(|pr| pr.pod_uid.as_deref() == Some(pod.pod_uid.as_str()) && pr.comm != "pause")
+            .copied()
+    });
+    let has_active_build_evidence = matched_pod.is_some()
+        || build_rows.iter().any(|b| {
+            b.path.starts_with("carved:host_build:")
+                || b.path.ends_with(".go")
+                || b.path.ends_with("/go.mod")
+                || b.path.contains("/Dockerfile")
+                || b.path.contains("/Containerfile")
+                || b.path.contains("/go-build")
+        });
+    if !has_active_build_evidence {
+        return Ok(());
+    }
+    let summary = if let Some(pod) = matched_pod {
+        format!(
+            "Host build artifacts [{}] matched Pod {}/{}",
+            build_paths
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+            pod.pod_namespace.as_deref().unwrap_or("-"),
+            pod.pod_name.as_deref().unwrap_or(&pod.pod_uid),
+        )
+    } else {
+        format!(
+            "Host image/binary build residuals on node {}: {} artifact(s) ({})",
+            node_name,
+            build_rows.len(),
+            build_paths
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    };
+    *seq += 1;
+    stmt_chain.execute(params![
+        format!("chain:common:{seq}"),
+        "intra_node",
+        "host_image_build_chain",
+        node_name,
+        Option::<String>::None,
+        Some("host"),
+        Option::<String>::None,
+        build_rows.first().and_then(|b| b.host_pid),
+        Option::<String>::None,
+        Some(format!("host_build ({})", build_rows.len())),
+        Option::<i64>::None,
+        build_paths.first().map(String::as_str),
+        Option::<String>::None,
+        Some(node_name),
+        matched_pod.map(|p| p.pod_uid.as_str()),
+        matched_pod.and_then(|p| p.pod_name.as_deref()),
+        matched_pod.map(|p| p.state.as_str()),
+        matched_proc.map(|p| p.host_pid),
+        matched_proc.map(|p| p.comm.as_str()),
+        matched_pod.and_then(|p| p.pod_name.as_deref()),
+        Option::<i64>::None,
+        Option::<String>::None,
+        serde_json::to_string(&build_paths)?,
+        "[]",
+        Some(summary),
+        if matched_pod.is_some() {
+            "HIGH"
+        } else {
+            "MEDIUM"
+        },
+        json!({
+            "artifact_count": build_rows.len(),
+            "artifacts": build_paths,
+            "sample_preview": sample_preview.chars().take(240).collect::<String>(),
+        })
+        .to_string(),
+    ])?;
+    Ok(())
+}
+
+fn rbac_session_semantic_key(mos: Option<&str>, uri: Option<&str>, preview: &str) -> String {
+    let prev_l = preview.to_ascii_lowercase();
+    for (needle, tag) in [
+        ("\"kind\":\"nodelist\"", "k8s_kind:nodelist"),
+        ("\"kind\":\"podlist\"", "k8s_kind:podlist"),
+        ("\"kind\":\"secretlist\"", "k8s_kind:secretlist"),
+        (
+            "\"kind\":\"clusterrolebinding\"",
+            "k8s_kind:clusterrolebinding",
+        ),
+        ("\"kind\":\"rolebinding\"", "k8s_kind:rolebinding"),
+    ] {
+        if prev_l.contains(needle) {
+            return tag.to_string();
+        }
+    }
+    format!(
+        "{}:{}:{}",
+        mos.unwrap_or(""),
+        uri.unwrap_or(""),
+        preview.chars().take(80).collect::<String>()
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_account_rbac_residual_chains(
+    tx: &Transaction,
+    node_name: &str,
+    pod_by_uid: &HashMap<String, PodInfo>,
+    _kernel_report: &KernelAnalysisReport,
+    stmt_chain: &mut Statement<'_>,
+    seq: &mut usize,
+) -> Result<()> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut active_session_pods: HashSet<String> = HashSet::new();
+
+    // 1. Runtime session buffers holding HTTP RBAC / K8s API / account-permission payloads
+    {
+        struct SessCand {
+            sid: String,
+            puid: Option<String>,
+            pname: Option<String>,
+            hpid: Option<i64>,
+            comm: Option<String>,
+            proto: String,
+            mos: Option<String>,
+            uri: Option<String>,
+            host_hdr: Option<String>,
+            preview: String,
+            has_rich_prefix: bool,
+        }
+        let mut s = tx.prepare(
+            "SELECT session_id, pod_uid, pod_name, host_pid, comm, protocol, method_or_status,
+                    path_or_uri, host_header, preview_utf8
+             FROM session_buffers ORDER BY session_id",
+        )?;
+        let mut rows = s.query([])?;
+        let mut cands: Vec<SessCand> = Vec::new();
+        while let Some(r) = rows.next()? {
+            let sid: String = r.get(0)?;
+            let puid = normalize_pod_uid(r.get::<_, Option<String>>(1)?.as_deref());
+            let pname: Option<String> = r.get(2)?;
+            let hpid: Option<i64> = r.get(3)?;
+            let comm: Option<String> = r.get(4)?;
+            let proto: String = r.get(5)?;
+            let mos: Option<String> = r.get(6)?;
+            let uri: Option<String> = r.get(7)?;
+            let host_hdr: Option<String> = r.get(8)?;
+            let preview: String = r.get::<_, Option<String>>(9)?.unwrap_or_default();
+
+            let uri_l = uri.as_deref().unwrap_or("").to_ascii_lowercase();
+            let prev_l = preview.to_ascii_lowercase();
+            let is_rbac_or_account_uri = [
+                "/apis/rbac",
+                "clusterrole",
+                "rolebinding",
+                "/api/v1/secrets",
+                "/api/v1/nodes",
+                "/api/v1/pods",
+                "/auth",
+                "/login",
+                "/role",
+                "/roles",
+                "/permissions",
+                "/account",
+                "/users",
+                "/admin",
+            ]
+            .iter()
+            .any(|k| uri_l.contains(k));
+            let is_rbac_json = [
+                "\"allowed\":",
+                "\"role\":",
+                "\"roles\":",
+                "\"permissions\":",
+                "\"isadmin\":",
+                "\"roleref\":",
+                "\"clusterrolebinding\"",
+                "\"rolebinding\"",
+                "\"nodelist\"",
+                "\"podlist\"",
+                "\"secretlist\"",
+            ]
+            .iter()
+            .any(|k| prev_l.contains(k));
+            if !is_rbac_or_account_uri && !is_rbac_json {
+                continue;
+            }
+            if let Some(ref u) = puid {
+                active_session_pods.insert(u.clone());
+            }
+            let has_rich_prefix = uri.is_some()
+                || preview.starts_with("GET ")
+                || preview.starts_with("POST ")
+                || preview.starts_with("PUT ")
+                || preview.starts_with("PATCH ")
+                || preview.contains("https://");
+            cands.push(SessCand {
+                sid,
+                puid,
+                pname,
+                hpid,
+                comm,
+                proto,
+                mos,
+                uri,
+                host_hdr,
+                preview,
+                has_rich_prefix,
+            });
+        }
+        cands.sort_by(|a, b| {
+            b.has_rich_prefix
+                .cmp(&a.has_rich_prefix)
+                .then_with(|| b.preview.len().cmp(&a.preview.len()))
+                .then_with(|| a.sid.cmp(&b.sid))
+        });
+
+        for c in cands {
+            let sem_key = rbac_session_semantic_key(c.mos.as_deref(), c.uri.as_deref(), &c.preview);
+            if !seen.insert((c.puid.clone().unwrap_or_default(), sem_key)) {
+                continue;
+            }
+            let pod_state = c
+                .puid
+                .as_deref()
+                .and_then(|u| pod_by_uid.get(u))
+                .map(|p| p.state.clone());
+            let first_line = c.preview.lines().next().unwrap_or("").trim();
+            let desc = if let Some(ref u) = c.uri {
+                format!("{} {u}", c.mos.as_deref().unwrap_or(&c.proto))
+            } else {
+                first_line.chars().take(180).collect()
+            };
+            *seq += 1;
+            stmt_chain.execute(params![
+                format!("chain:common:{seq}"),
+                "intra_node",
+                "account_rbac_residual_chain",
+                node_name,
+                c.puid,
+                c.pname,
+                pod_state,
+                c.hpid,
+                c.comm,
+                Some(format!("session:{}", c.sid)),
+                Option::<i64>::None,
+                c.host_hdr.as_deref().or(c.uri.as_deref()),
+                Option::<String>::None,
+                Some(node_name),
+                c.puid,
+                c.pname,
+                pod_state,
+                c.hpid,
+                c.comm,
+                c.mos.as_deref().or(c.uri.as_deref()),
+                Option::<i64>::None,
+                c.uri.as_deref(),
+                serde_json::to_string(&vec![&desc])?,
+                "[]",
+                Some(format!("Account/RBAC runtime buffer residual: {desc}")),
+                if c.puid.is_some() { "HIGH" } else { "MEDIUM" },
+                json!({
+                    "source": "session_buffers",
+                    "session_id": c.sid,
+                    "protocol": c.proto,
+                    "uri": c.uri,
+                    "preview": c.preview.chars().take(280).collect::<String>(),
+                })
+                .to_string(),
+            ])?;
+        }
+    }
+
+    // Build Pod -> ServiceAccount map from carved Pod JSONs when available
+    let mut pod_sa_by_uid: HashMap<String, String> = HashMap::new();
+    {
+        let mut s = tx.prepare(
+            "SELECT pod_uid, detail_json FROM carved_artifacts WHERE kind = 'k8s_pod_json'",
+        )?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            if let Some(u) = normalize_pod_uid(r.get::<_, Option<String>>(0)?.as_deref()) {
+                let det: Option<String> = r.get(1)?;
+                if let Some(sa) = det
+                    .as_deref()
+                    .and_then(|d| serde_json::from_str::<Value>(d).ok())
+                    .and_then(|v| {
+                        v.get("raw_json")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .and_then(|rj| serde_json::from_str::<Value>(&rj).ok())
+                    .and_then(|pv| {
+                        pv.pointer("/spec/serviceAccountName")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                {
+                    pod_sa_by_uid.insert(u, sa);
+                }
+            }
+        }
+    }
+
+    // 2. Carved K8s RBAC objects (`ClusterRoleBinding`, `RoleBinding`, `ClusterRole`, `Role`)
+    {
+        let mut s = tx.prepare(
+            "SELECT pod_namespace, pod_name, text_preview, detail_json
+             FROM carved_artifacts WHERE kind = 'k8s_rbac_json'",
+        )?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            let ns: Option<String> = r.get(0)?;
+            let name: Option<String> = r.get(1)?;
+            let preview: String = r.get(2)?;
+            let det: Option<String> = r.get(3)?;
+            let raw_json = det
+                .as_deref()
+                .and_then(|d| serde_json::from_str::<Value>(d).ok())
+                .and_then(|v| {
+                    v.get("raw_json")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+            let dedup = format!(
+                "rbac:{}:{}",
+                ns.as_deref().unwrap_or(""),
+                name.as_deref().unwrap_or(&preview)
+            );
+            if !seen.insert((String::new(), dedup)) {
+                continue;
+            }
+            let (sub_ns, sub_sa) = raw_json
+                .as_deref()
+                .and_then(|rj| serde_json::from_str::<Value>(rj).ok())
+                .map(|v| {
+                    (
+                        v.pointer("/subjects/0/namespace")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        v.pointer("/subjects/0/name")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    )
+                })
+                .unwrap_or((None, None));
+            let mut subj_pods: Vec<&PodInfo> = if sub_ns.is_some() || sub_sa.is_some() {
+                pod_by_uid
+                    .values()
+                    .filter(|p| {
+                        !is_infra_pod(p.pod_namespace.as_deref(), p.pod_name.as_deref())
+                            && sub_ns
+                                .as_deref()
+                                .is_none_or(|sns| p.pod_namespace.as_deref() == Some(sns))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            subj_pods.sort_by(|a, b| {
+                let sa_a = sub_sa.as_deref().is_some_and(|sa| {
+                    pod_sa_by_uid.get(&a.pod_uid).map(String::as_str) == Some(sa)
+                });
+                let sa_b = sub_sa.as_deref().is_some_and(|sa| {
+                    pod_sa_by_uid.get(&b.pod_uid).map(String::as_str) == Some(sa)
+                });
+                let alive_a = a.state == "SANDBOX_ALIVE";
+                let alive_b = b.state == "SANDBOX_ALIVE";
+                let sess_a = active_session_pods.contains(&a.pod_uid);
+                let sess_b = active_session_pods.contains(&b.pod_uid);
+                sa_b.cmp(&sa_a)
+                    .then_with(|| alive_b.cmp(&alive_a))
+                    .then_with(|| sess_b.cmp(&sess_a))
+                    .then_with(|| a.pod_uid.cmp(&b.pod_uid))
+            });
+            let linked_pod = subj_pods.first().copied().filter(|p| {
+                sub_sa
+                    .as_deref()
+                    .is_some_and(|sa| pod_sa_by_uid.get(&p.pod_uid).map(String::as_str) == Some(sa))
+                    || p.state == "SANDBOX_ALIVE"
+                    || subj_pods.len() == 1
+            });
+            let sa_label = sub_sa
+                .as_ref()
+                .map(|sa| format!("ServiceAccount:{}/{}", sub_ns.as_deref().unwrap_or("-"), sa));
+            *seq += 1;
+            stmt_chain.execute(params![
+                format!("chain:common:{seq}"),
+                "intra_node",
+                "account_rbac_residual_chain",
+                node_name,
+                linked_pod.map(|p| p.pod_uid.as_str()),
+                linked_pod
+                    .and_then(|p| p.pod_name.as_deref())
+                    .or(sa_label.as_deref()),
+                linked_pod.map(|p| p.state.as_str()),
+                Option::<i64>::None,
+                Option::<String>::None,
+                name.as_deref(),
+                Option::<i64>::None,
+                Option::<String>::None,
+                Option::<String>::None,
+                Some(node_name),
+                linked_pod.map(|p| p.pod_uid.as_str()),
+                linked_pod
+                    .and_then(|p| p.pod_name.as_deref())
+                    .or(sa_label.as_deref()),
+                linked_pod.map(|p| p.state.as_str()),
+                Option::<i64>::None,
+                Option::<String>::None,
+                Some("k8s_rbac_json"),
+                Option::<i64>::None,
+                sa_label.as_deref(),
+                serde_json::to_string(&vec![&preview])?,
+                "[]",
+                Some(format!("Kubernetes RBAC binding residual: {preview}")),
+                if linked_pod.is_some() {
+                    "HIGH"
+                } else {
+                    "MEDIUM"
+                },
+                json!({ "source": "k8s_rbac_json", "summary": preview }).to_string(),
+            ])?;
+        }
+    }
+
+    // 3. SSH authorized_keys & host account modification residuals
+    let ssh_rows: Vec<DriftPersistenceRow> =
+        load_drift_rows_by_kind(tx, "host_persistence_config")?
+            .into_iter()
+            .filter(|d| {
+                d.path.ends_with("/.ssh/authorized_keys")
+                    || d.path.starts_with("carved:authorized_keys:")
+            })
+            .collect();
+    let dcache_ssh_paths: Vec<String> = ssh_rows
+        .iter()
+        .filter(|d| d.path.ends_with("/.ssh/authorized_keys"))
+        .map(|d| d.path.clone())
+        .collect();
+    let mut covered_paths: HashSet<String> = HashSet::new();
+
+    for d in ssh_rows
+        .iter()
+        .filter(|d| d.path.starts_with("carved:authorized_keys:"))
+    {
+        let preview = d.preview_text.as_deref().unwrap_or("");
+        let mut toks = preview.split_whitespace();
+        let algo = toks.next().unwrap_or("");
+        let b64 = toks
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(|c| c == '"' || c == '\\');
+        let key_sig = format!("sshkey:{algo}:{}", b64.chars().take(48).collect::<String>());
+        if !seen.insert((String::new(), key_sig)) {
+            continue;
+        }
+        let paired_path = dcache_ssh_paths
+            .iter()
+            .find(|p| preview.contains(p.as_str()))
+            .cloned()
+            .unwrap_or_else(|| d.path.clone());
+        if paired_path.ends_with("/.ssh/authorized_keys") {
+            covered_paths.insert(paired_path.clone());
+        }
+        *seq += 1;
+        stmt_chain.execute(params![
+            format!("chain:common:{seq}"),
+            "intra_node",
+            "account_rbac_residual_chain",
+            node_name,
+            Option::<String>::None,
+            Some("host"),
+            Option::<String>::None,
+            d.host_pid,
+            Option::<String>::None,
+            Some(format!("ssh_authorized_keys:{paired_path}")),
+            Option::<i64>::None,
+            Some(paired_path.as_str()),
+            Option::<String>::None,
+            Some(node_name),
+            Option::<String>::None,
+            Some("host"),
+            Option::<String>::None,
+            d.host_pid,
+            Option::<String>::None,
+            Some(d.backing_source.as_str()),
+            Option::<i64>::None,
+            Some(paired_path.as_str()),
+            serde_json::to_string(&vec![&paired_path])?,
+            "[]",
+            Some(format!(
+                "OpenSSH authorized_keys residual {} ({}): {}",
+                paired_path,
+                d.backing_source,
+                preview.chars().take(160).collect::<String>()
+            )),
+            if paired_path.ends_with("/.ssh/authorized_keys") {
+                "HIGH"
+            } else {
+                "MEDIUM"
+            },
+            json!({
+                "source": d.backing_source,
+                "drift_id": d.drift_id,
+                "path": paired_path,
+                "preview": preview.chars().take(240).collect::<String>(),
+            })
+            .to_string(),
+        ])?;
+    }
+
+    for d in ssh_rows
+        .iter()
+        .filter(|d| d.path.ends_with("/.ssh/authorized_keys"))
+    {
+        let preview = d.preview_text.as_deref().unwrap_or("");
+        if covered_paths.contains(&d.path) || (preview.is_empty() && d.host_pid.is_none()) {
+            continue;
+        }
+        covered_paths.insert(d.path.clone());
+        *seq += 1;
+        stmt_chain.execute(params![
+            format!("chain:common:{seq}"),
+            "intra_node",
+            "account_rbac_residual_chain",
+            node_name,
+            Option::<String>::None,
+            Some("host"),
+            Option::<String>::None,
+            d.host_pid,
+            Option::<String>::None,
+            Some(format!("ssh_authorized_keys:{}", d.path)),
+            Option::<i64>::None,
+            Some(d.path.as_str()),
+            Option::<String>::None,
+            Some(node_name),
+            Option::<String>::None,
+            Some("host"),
+            Option::<String>::None,
+            d.host_pid,
+            Option::<String>::None,
+            Some(d.backing_source.as_str()),
+            Option::<i64>::None,
+            Some(d.path.as_str()),
+            serde_json::to_string(&vec![&d.path])?,
+            "[]",
+            Some(format!(
+                "OpenSSH authorized_keys residual {} ({}): {}",
+                d.path,
+                d.backing_source,
+                preview.chars().take(140).collect::<String>()
+            )),
+            "MEDIUM",
+            json!({
+                "source": d.backing_source,
+                "drift_id": d.drift_id,
+                "path": d.path,
+                "preview": preview.chars().take(240).collect::<String>(),
+            })
+            .to_string(),
+        ])?;
+    }
+
     Ok(())
 }
 

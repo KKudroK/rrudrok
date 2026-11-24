@@ -3,7 +3,9 @@ use crate::printk::PrintkEventRecord;
 use crate::processes::ProcessRecord;
 use crate::slab::{parse_var_log_pods_path, VfsResidualRecord};
 use crate::vma::walk_mm_vmas;
-use rrudrok_core::capture::DumpCase;
+use rayon::prelude::*;
+use regex::bytes::Regex as BytesRegex;
+use rrudrok_core::capture::{DumpCase, RangeStatus};
 use rrudrok_core::elf_core::{extract_pod_uid_from_cgroup, ElfCore};
 use rrudrok_core::linux::LinuxKernel;
 use rrudrok_core::paging::PageTable;
@@ -11,7 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CapturePolicySummary {
@@ -182,13 +184,29 @@ pub fn scan_carved_artifacts(
 
     // 2. Resident host daemon user pages (only if actually resident in LiME)
     for proc_rec in processes {
-        let is_daemon = matches!(
+        let is_cp = matches!(
             proc_rec.comm.as_str(),
-            "kubelet" | "containerd" | "containerd-shim" | "containerd-shim-" | "crio" | "dockerd"
-        ) || proc_rec.comm.starts_with("containerd-shim");
+            "k3s" | "k3s-server" | "k3s-agent" | "kube-apiserver" | "etcd"
+        );
+        let is_daemon = is_cp
+            || matches!(
+                proc_rec.comm.as_str(),
+                "kubelet"
+                    | "containerd"
+                    | "containerd-shim"
+                    | "containerd-shim-"
+                    | "crio"
+                    | "dockerd"
+            )
+            || proc_rec.comm.starts_with("containerd-shim");
         if !is_daemon {
             continue;
         }
+        let max_daemon_budget = if is_cp {
+            64 * 1024 * 1024
+        } else {
+            16 * 1024 * 1024
+        };
         let Some(pgd) = proc_rec.mm_pgd_phys else {
             continue;
         };
@@ -202,13 +220,13 @@ pub fn scan_carved_artifacts(
         let mut read_budget = 0usize;
         for vma in &vmas {
             // Only writable private/anon/heap mappings
-            if (vma.vm_flags & 0x2) == 0 || read_budget >= 16 * 1024 * 1024 {
+            if (vma.vm_flags & 0x2) == 0 || read_budget >= max_daemon_budget {
                 continue;
             }
             if vma.vm_start >= 0x7fff_0000_0000 {
                 continue;
             }
-            let span = (vma.vm_end - vma.vm_start).min(4 * 1024 * 1024) as usize;
+            let span = (vma.vm_end - vma.vm_start).min(8 * 1024 * 1024) as usize;
             let mut va = vma.vm_start;
             let mut buf = Vec::new();
             while va < vma.vm_start + span as u64 {
@@ -352,6 +370,9 @@ pub fn scan_carved_artifacts(
         }
     }
 
+    // 5. Fast bounded physical RAM residual scan for K8s specs, host persistence units, cron jobs, SSH keys, and build artifacts
+    carve_physical_ram_residuals(&kernel.case, &mut seen_keys, &mut out);
+
     out
 }
 
@@ -363,6 +384,44 @@ fn parse_killed_pid(msg: &str) -> Option<i64> {
     digits.parse::<i64>().ok()
 }
 
+fn k8s_marker_regex() -> &'static BytesRegex {
+    static RE: OnceLock<BytesRegex> = OnceLock::new();
+    RE.get_or_init(|| {
+        BytesRegex::new(
+            r#"(?:"apiVersion"\s*:|"kind"\s*:\s*"(?:Event|Pod|DaemonSet|CronJob|Job|Deployment|ReplicaSet|StatefulSet|ClusterRoleBinding|RoleBinding|ClusterRole|Role|NodeList|PodList|SecretList|Secret|ServiceAccount)"|"ownerReferences"\s*:\s*\[)"#,
+        )
+        .unwrap()
+    })
+}
+
+fn find_enclosing_json_objects<'a>(
+    buf: &'a [u8],
+    marker_pos: usize,
+    max_back: usize,
+    max_len: usize,
+) -> Vec<&'a [u8]> {
+    let back_start = marker_pos.saturating_sub(max_back);
+    let mut found = Vec::new();
+    let mut tried = 0usize;
+    for idx in (back_start..=marker_pos).rev() {
+        if buf[idx] == b'{' {
+            tried += 1;
+            if let Some(json_slice) = extract_balanced_json(&buf[idx..], max_len) {
+                if idx + json_slice.len() > marker_pos {
+                    found.push(json_slice);
+                    if found.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            if tried >= 48 {
+                break;
+            }
+        }
+    }
+    found
+}
+
 fn carve_byte_buffer(
     buf: &[u8],
     source: &str,
@@ -371,34 +430,22 @@ fn carve_byte_buffer(
     seen_keys: &mut HashSet<String>,
     out: &mut Vec<CarvedForensicArtifact>,
 ) {
-    // Search for balanced JSON snippets starting near `"apiVersion":"v1"` or `"kind":"Event"` / `"kind":"Pod"`
-    for marker in [
-        b"\"apiVersion\"".as_slice(),
-        b"\"kind\":\"Event\"".as_slice(),
-        b"\"kind\":\"Pod\"".as_slice(),
-    ] {
-        let mut pos = 0usize;
-        while pos + marker.len() < buf.len() && out.len() < 1024 {
-            let Some(found) = find_subslice(&buf[pos..], marker) else {
-                break;
-            };
-            let abs = pos + found;
-            pos = abs + marker.len();
-
-            // Back up up to 256 bytes to find opening '{'
-            let back_start = abs.saturating_sub(256);
-            let Some(rel_brace) = buf[back_start..abs].iter().rposition(|&b| b == b'{') else {
-                continue;
-            };
-            let json_start = back_start + rel_brace;
-            if let Some(json_slice) = extract_balanced_json(&buf[json_start..], 16384) {
-                if let Ok(text) = std::str::from_utf8(json_slice) {
-                    if let Ok(val) = serde_json::from_str::<Value>(text) {
-                        classify_k8s_json(val, text, source, host_pid, comm, seen_keys, out);
-                    }
-                }
-            }
+    let mut parsed_starts = HashSet::new();
+    for mat in k8s_marker_regex().find_iter(buf) {
+        if out.len() >= 1024 {
+            break;
         }
+        carve_k8s_json_match(
+            buf,
+            mat.start(),
+            mat.as_bytes(),
+            source,
+            host_pid,
+            comm,
+            &mut parsed_starts,
+            seen_keys,
+            out,
+        );
     }
 
     // Also scan for loader errors / overlayfs options / /var/log/pods strings
@@ -506,7 +553,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-fn extract_balanced_json(slice: &[u8], max_len: usize) -> Option<&[u8]> {
+fn extract_balanced_delim(slice: &[u8], open: u8, close: u8, max_len: usize) -> Option<&[u8]> {
     let limit = slice.len().min(max_len);
     let mut depth = 0i32;
     let mut in_str = false;
@@ -522,23 +569,98 @@ fn extract_balanced_json(slice: &[u8], max_len: usize) -> Option<&[u8]> {
             }
             continue;
         }
-        match b {
-            b'"' => in_str = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&slice[..=i]);
-                }
-                if depth < 0 {
-                    return None;
-                }
+        if b == b'"' {
+            in_str = true;
+        } else if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&slice[..=i]);
             }
-            b'\0' => return None,
-            _ => {}
+            if depth < 0 {
+                return None;
+            }
+        } else if b == b'\0' {
+            return None;
         }
     }
     None
+}
+
+fn extract_balanced_json(slice: &[u8], max_len: usize) -> Option<&[u8]> {
+    extract_balanced_delim(slice, b'{', b'}', max_len)
+}
+
+fn try_carve_pod_owner_ref_fragment(
+    buf: &[u8],
+    mat_start: usize,
+    source: &str,
+    host_pid: Option<i64>,
+    comm: Option<&str>,
+    seen_keys: &mut HashSet<String>,
+    out: &mut Vec<CarvedForensicArtifact>,
+) {
+    let hdr = &buf[mat_start..buf.len().min(mat_start + 64)];
+    let Some(rel_lb) = hdr.iter().position(|&b| b == b'[') else {
+        return;
+    };
+    let arr_start = mat_start + rel_lb;
+    let Some(arr_slice) = extract_balanced_delim(&buf[arr_start..], b'[', b']', 2048) else {
+        return;
+    };
+    let arr_end = arr_start + arr_slice.len();
+    let search_from = mat_start.saturating_sub(1024);
+    let Some(rel_pod) = find_subslice(&buf[search_from..mat_start], b"{\"kind\":\"Pod\"") else {
+        return;
+    };
+    let pod_start = search_from + rel_pod;
+    if buf[pod_start..arr_end].contains(&0) {
+        return;
+    }
+    let Ok(prefix) = std::str::from_utf8(&buf[pod_start..arr_end]) else {
+        return;
+    };
+    let reconstructed = format!("{prefix}}}}}");
+    if let Ok(val) = serde_json::from_str::<Value>(&reconstructed) {
+        if val.get("kind").and_then(|v| v.as_str()) == Some("Pod")
+            && val.pointer("/metadata/ownerReferences").is_some()
+        {
+            classify_k8s_json(val, &reconstructed, source, host_pid, comm, seen_keys, out);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn carve_k8s_json_match(
+    buf: &[u8],
+    mat_start: usize,
+    mat_bytes: &[u8],
+    source: &str,
+    host_pid: Option<i64>,
+    comm: Option<&str>,
+    parsed_starts: &mut HashSet<usize>,
+    seen_keys: &mut HashSet<String>,
+    out: &mut Vec<CarvedForensicArtifact>,
+) {
+    let mut classified_kind = false;
+    for json_slice in find_enclosing_json_objects(buf, mat_start, 4096, 65536) {
+        let rel_start = json_slice.as_ptr() as usize - buf.as_ptr() as usize;
+        if !parsed_starts.insert(rel_start) {
+            continue;
+        }
+        if let Ok(text) = std::str::from_utf8(json_slice) {
+            if let Ok(val) = serde_json::from_str::<Value>(text) {
+                if val.get("kind").and_then(|v| v.as_str()).is_some() {
+                    classified_kind = true;
+                }
+                classify_k8s_json(val, text, source, host_pid, comm, seen_keys, out);
+            }
+        }
+    }
+    if !classified_kind && mat_bytes.starts_with(b"\"ownerReferences\"") {
+        try_carve_pod_owner_ref_fragment(buf, mat_start, source, host_pid, comm, seen_keys, out);
+    }
 }
 
 fn classify_k8s_json(
@@ -550,6 +672,13 @@ fn classify_k8s_json(
     seen_keys: &mut HashSet<String>,
     out: &mut Vec<CarvedForensicArtifact>,
 ) {
+    if raw.contains("openAPIV3Schema")
+        || raw.contains("x-kubernetes-group-version-kind")
+        || raw.contains("\"singularName\"")
+        || (val.get("properties").is_some() && val.get("metadata").is_none())
+    {
+        return;
+    }
     let kind = val.get("kind").and_then(|v| v.as_str()).unwrap_or("");
     let meta = val.get("metadata");
     match kind {
@@ -627,12 +756,55 @@ fn classify_k8s_json(
                 .and_then(|m| m.get("deletionTimestamp"))
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            let owner = meta
+                .and_then(|m| m.get("ownerReferences"))
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|o| {
+                    let ok = o.get("kind").and_then(|x| x.as_str())?;
+                    let on = o.get("name").and_then(|x| x.as_str())?;
+                    Some(format!("{ok}/{on}"))
+                });
+            let sa = val
+                .get("spec")
+                .and_then(|s| s.get("serviceAccountName"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             let key = format!(
-                "pod:{}:{}",
+                "pod:{}:{}:{}",
                 uid.as_deref().unwrap_or(""),
-                name.as_deref().unwrap_or("")
+                name.as_deref().unwrap_or(""),
+                owner.as_deref().unwrap_or("")
             );
             if seen_keys.insert(key) {
+                let mut extra = Vec::new();
+                if let Some(ref ow) = owner {
+                    extra.push(format!("owner={ow}"));
+                }
+                if let Some(ref sa_n) = sa {
+                    extra.push(format!("sa={sa_n}"));
+                }
+                if val
+                    .get("spec")
+                    .and_then(|s| s.get("hostPID"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                {
+                    extra.push("hostPID=true".to_string());
+                }
+                if val
+                    .get("spec")
+                    .and_then(|s| s.get("hostNetwork"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                {
+                    extra.push("hostNetwork=true".to_string());
+                }
+                let extra_str = if extra.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", extra.join(" "))
+                };
                 out.push(CarvedForensicArtifact {
                     artifact_kind: "k8s_pod_json".to_string(),
                     source: source.to_string(),
@@ -643,18 +815,546 @@ fn classify_k8s_json(
                     pod_name: name.clone(),
                     container_id: None,
                     container_name: None,
-                    reason: phase.clone(),
+                    reason: owner.or(phase.clone()),
                     observed_utc: del_ts,
                     summary: format!(
-                        "Pod {}/{} phase={}",
+                        "Pod {}/{} phase={}{}",
                         ns.as_deref().unwrap_or("-"),
                         name.as_deref().unwrap_or("-"),
-                        phase.as_deref().unwrap_or("-")
+                        phase.as_deref().unwrap_or("-"),
+                        extra_str
                     ),
                     raw_json: Some(raw.to_string()),
                 });
             }
         }
+        "DaemonSet" | "CronJob" | "Job" | "Deployment" | "ReplicaSet" | "StatefulSet" => {
+            let Some(name) = meta
+                .and_then(|m| m.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                return;
+            };
+            let uid = meta
+                .and_then(|m| m.get("uid"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let ns = meta
+                .and_then(|m| m.get("namespace"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let schedule = val
+                .get("spec")
+                .and_then(|s| s.get("schedule"))
+                .and_then(|v| v.as_str());
+            let image = val
+                .pointer("/spec/template/spec/containers/0/image")
+                .or_else(|| val.pointer("/spec/jobTemplate/spec/template/spec/containers/0/image"))
+                .and_then(|v| v.as_str());
+            let key = format!(
+                "ctrl:{kind}:{}:{name}:{}",
+                ns.as_deref().unwrap_or(""),
+                uid.as_deref().unwrap_or("")
+            );
+            if seen_keys.insert(key) {
+                let mut parts = vec![format!("{kind} {}/{}", ns.as_deref().unwrap_or("-"), name)];
+                if let Some(sc) = schedule {
+                    parts.push(format!("schedule=\"{sc}\""));
+                }
+                if let Some(im) = image {
+                    parts.push(format!("image={im}"));
+                }
+                out.push(CarvedForensicArtifact {
+                    artifact_kind: "k8s_controller_json".to_string(),
+                    source: source.to_string(),
+                    host_pid,
+                    comm: comm.map(str::to_string),
+                    pod_uid: None,
+                    pod_namespace: ns,
+                    pod_name: Some(name),
+                    container_id: None,
+                    container_name: Some(kind.to_string()),
+                    reason: Some(kind.to_string()),
+                    observed_utc: uid,
+                    summary: parts.join(" "),
+                    raw_json: Some(raw.to_string()),
+                });
+            }
+        }
+        "ClusterRoleBinding" | "RoleBinding" | "ClusterRole" | "Role" => {
+            let Some(name) = meta
+                .and_then(|m| m.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                return;
+            };
+            if val.get("subjects").is_none()
+                && val.get("roleRef").is_none()
+                && val.get("rules").is_none()
+            {
+                return;
+            }
+            let ns = meta
+                .and_then(|m| m.get("namespace"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let role_ref = val
+                .get("roleRef")
+                .and_then(|r| {
+                    let rk = r.get("kind").and_then(|x| x.as_str())?;
+                    let rn = r.get("name").and_then(|x| x.as_str())?;
+                    Some(format!("{rk}/{rn}"))
+                })
+                .unwrap_or_else(|| "-".to_string());
+            let subj = val
+                .get("subjects")
+                .and_then(|s| s.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|it| {
+                            let sk = it.get("kind").and_then(|x| x.as_str()).unwrap_or("");
+                            let sns = it.get("namespace").and_then(|x| x.as_str()).unwrap_or("");
+                            let sn = it.get("name").and_then(|x| x.as_str())?;
+                            if sns.is_empty() {
+                                Some(format!("{sk}:{sn}"))
+                            } else {
+                                Some(format!("{sk}:{sns}/{sn}"))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            let key = format!("rbac:{kind}:{name}:{role_ref}:{subj}");
+            if seen_keys.insert(key) {
+                out.push(CarvedForensicArtifact {
+                    artifact_kind: "k8s_rbac_json".to_string(),
+                    source: source.to_string(),
+                    host_pid,
+                    comm: comm.map(str::to_string),
+                    pod_uid: None,
+                    pod_namespace: ns,
+                    pod_name: Some(name.clone()),
+                    container_id: None,
+                    container_name: Some(kind.to_string()),
+                    reason: Some(role_ref.clone()),
+                    observed_utc: None,
+                    summary: if subj.is_empty() {
+                        format!("{kind} {name} roleRef={role_ref}")
+                    } else {
+                        format!("{kind} {name} roleRef={role_ref} subjects=[{subj}]")
+                    },
+                    raw_json: Some(raw.to_string()),
+                });
+            }
+        }
+        "PodList" | "NodeList" | "SecretList" | "Secret" | "ServiceAccount" => {
+            let item_count = val.get("items").and_then(|v| v.as_array()).map(|a| a.len());
+            let name = meta
+                .and_then(|m| m.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let ns = meta
+                .and_then(|m| m.get("namespace"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if item_count.is_none() && name.is_none() {
+                return;
+            }
+            let key = format!(
+                "kobj:{kind}:{}:{}:{}",
+                ns.as_deref().unwrap_or(""),
+                name.as_deref().unwrap_or(""),
+                item_count.unwrap_or(0)
+            );
+            if seen_keys.insert(key) {
+                let summary = if let Some(n) = name.as_deref() {
+                    format!("{kind} {}/{}", ns.as_deref().unwrap_or("-"), n)
+                } else {
+                    format!("{kind} items={}", item_count.unwrap_or(0))
+                };
+                out.push(CarvedForensicArtifact {
+                    artifact_kind: "k8s_api_object_json".to_string(),
+                    source: source.to_string(),
+                    host_pid,
+                    comm: comm.map(str::to_string),
+                    pod_uid: None,
+                    pod_namespace: ns,
+                    pod_name: name,
+                    container_id: None,
+                    container_name: Some(kind.to_string()),
+                    reason: None,
+                    observed_utc: None,
+                    summary,
+                    raw_json: Some(raw.chars().take(4096).collect()),
+                });
+            }
+            if kind == "PodList" {
+                if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+                    for item in items.iter().take(64) {
+                        if let Some(obj) = item.as_object() {
+                            let mut pod_val = Value::Object(obj.clone());
+                            if pod_val.get("kind").is_none() {
+                                if let Some(m) = pod_val.as_object_mut() {
+                                    m.insert("kind".to_string(), Value::String("Pod".to_string()));
+                                }
+                            }
+                            if let Ok(item_raw) = serde_json::to_string(&pod_val) {
+                                classify_k8s_json(
+                                    pod_val, &item_raw, source, host_pid, comm, seen_keys, out,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
+    }
+}
+
+fn ram_k8s_json_regex() -> &'static BytesRegex {
+    static RE: OnceLock<BytesRegex> = OnceLock::new();
+    RE.get_or_init(|| {
+        BytesRegex::new(
+            r#"(?:"kind"\s*:\s*"(?:DaemonSet|CronJob|Job|Deployment|ReplicaSet|StatefulSet|ClusterRoleBinding|RoleBinding|ClusterRole|Role|NodeList|PodList|SecretList)"|"ownerReferences"\s*:\s*\[)"#,
+        )
+        .unwrap()
+    })
+}
+
+fn ram_residual_text_regex() -> &'static BytesRegex {
+    static RE: OnceLock<BytesRegex> = OnceLock::new();
+    RE.get_or_init(|| {
+        BytesRegex::new(
+            r#"(?:ExecStart=[^\x00\r\n]{4,220}|ssh-(?:ed25519|rsa|dss) AAAA[0-9A-Za-z+/]{32,512}={0,3}|ecdsa-sha2-nistp(?:256|384|521) AAAA[0-9A-Za-z+/]{32,512}={0,3}|/etc/cron\.d/[a-zA-Z0-9._-]{2,64}|(?:^|\n)[ \t]*(?:@(?:reboot|hourly|daily|weekly|monthly)|[0-9*/,-]{1,15}[ \t]+[0-9*/,-]{1,15}[ \t]+[0-9*/,-]{1,15}[ \t]+[0-9*/,-]{1,15}[ \t]+[0-9*/,-]{1,15})[ \t]+(?:root|[a-z_][a-z0-9_-]{0,16})[ \t]+[^\r\n\x00]{4,180}|FROM [a-zA-Z0-9._:/@-]{3,80}[^\x00]{0,360}\b(?:RUN|COPY|ADD|ENTRYPOINT|CMD)\b|go build [^\r\n\x00]{3,180}|"RepoTags"\s*:\s*\[[^\x00\]\r\n]{3,160}\])"#,
+        )
+        .unwrap()
+    })
+}
+
+fn has_non_distro_exec_target(s: &str) -> bool {
+    [
+        "/usr/local/",
+        "/opt/",
+        "/tmp/",
+        "/var/tmp/",
+        "/root/",
+        "/home/",
+        "/dev/shm/",
+        "/bin/sh -c",
+        "/bin/bash -c",
+        "sh -c ",
+        "bash -c ",
+    ]
+    .iter()
+    .any(|m| s.contains(m))
+}
+
+fn is_standard_cron_noise(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    [
+        "e2scrub_all",
+        "/usr/lib/sysstat",
+        "/etc/cron.d/sysstat",
+        "/etc/cron.d/anacron",
+        "/etc/cron.d/mdadm",
+        "/etc/cron.d/popularity-contest",
+        "/etc/cron.d/.placeholder",
+        "dpkg-query",
+        "systemd-sysv-install",
+    ]
+    .iter()
+    .any(|m| low.contains(m))
+}
+
+fn extract_printable_block(
+    buf: &[u8],
+    start: usize,
+    end: usize,
+    radius_before: usize,
+    radius_after: usize,
+) -> String {
+    let lo_bound = start.saturating_sub(radius_before);
+    let mut b = start;
+    while b > lo_bound {
+        let ch = buf[b - 1];
+        if ch == 0 || ch < 0x09 || (ch > 0x0d && ch < 0x20) || ch >= 0x7f {
+            break;
+        }
+        b -= 1;
+    }
+    let hi_bound = (end + radius_after).min(buf.len());
+    let mut e = end;
+    while e < hi_bound {
+        let ch = buf[e];
+        if ch == 0 || ch < 0x09 || (ch > 0x0d && ch < 0x20) || ch >= 0x7f {
+            break;
+        }
+        e += 1;
+    }
+    String::from_utf8_lossy(&buf[b..e]).trim().to_string()
+}
+
+fn carve_physical_ram_residuals(
+    case: &DumpCase,
+    seen_keys: &mut HashSet<String>,
+    out: &mut Vec<CarvedForensicArtifact>,
+) {
+    const CHUNK_SIZE: usize = 8 * 1024 * 1024;
+    const OVERLAP: usize = 16 * 1024;
+
+    let mut slices: Vec<&[u8]> = Vec::new();
+    for r in &case.ranges {
+        if r.status != RangeStatus::Selected {
+            continue;
+        }
+        let Some(poff) = r.payload_offset else {
+            continue;
+        };
+        let len = r.end.saturating_sub(r.start) as usize;
+        let start = poff as usize;
+        let end = start.saturating_add(len).min(case.map.len());
+        if start >= end {
+            continue;
+        }
+        let seg = &case.map[start..end];
+        let mut off = 0usize;
+        while off < seg.len() {
+            let win_end = (off + CHUNK_SIZE).min(seg.len());
+            slices.push(&seg[off..win_end]);
+            if win_end == seg.len() {
+                break;
+            }
+            off = win_end.saturating_sub(OVERLAP);
+        }
+    }
+
+    let k8s_re = ram_k8s_json_regex();
+    let txt_re = ram_residual_text_regex();
+
+    let per_chunk: Vec<Vec<CarvedForensicArtifact>> = slices
+        .par_iter()
+        .map(|chunk| {
+            let mut local_seen = HashSet::new();
+            let mut local_parsed_starts = HashSet::new();
+            let mut local_out = Vec::new();
+
+            for mat in k8s_re.find_iter(chunk) {
+                if local_out.len() >= 192 {
+                    break;
+                }
+                carve_k8s_json_match(
+                    chunk,
+                    mat.start(),
+                    mat.as_bytes(),
+                    "kernel_page_residual",
+                    None,
+                    None,
+                    &mut local_parsed_starts,
+                    &mut local_seen,
+                    &mut local_out,
+                );
+            }
+
+            for mat in txt_re.find_iter(chunk) {
+                if local_out.len() >= 96 {
+                    break;
+                }
+                let matched = String::from_utf8_lossy(mat.as_bytes()).trim().to_string();
+                if matched.starts_with("ExecStart=") {
+                    let block = extract_printable_block(chunk, mat.start(), mat.end(), 512, 256);
+                    if (block.contains("[Service]")
+                        || block.contains("[Unit]")
+                        || block.contains("WantedBy="))
+                        && has_non_distro_exec_target(&matched)
+                        && local_seen.insert(format!("systemd:{matched}"))
+                    {
+                        let desc = block
+                            .lines()
+                            .find(|l| l.starts_with("Description="))
+                            .map(str::to_string);
+                        local_out.push(CarvedForensicArtifact {
+                            artifact_kind: "systemd_unit_residual".to_string(),
+                            source: "kernel_page_residual".to_string(),
+                            host_pid: None,
+                            comm: None,
+                            pod_uid: None,
+                            pod_namespace: None,
+                            pod_name: desc,
+                            container_id: None,
+                            container_name: Some("systemd".to_string()),
+                            reason: Some(matched),
+                            observed_utc: None,
+                            summary: block
+                                .lines()
+                                .take(8)
+                                .collect::<Vec<_>>()
+                                .join(" | ")
+                                .chars()
+                                .take(360)
+                                .collect(),
+                            raw_json: None,
+                        });
+                    }
+                } else if matched.starts_with("ssh-") || matched.starts_with("ecdsa-") {
+                    let ctx = extract_printable_block(chunk, mat.start(), mat.end(), 96, 192);
+                    let full_line = extract_printable_block(chunk, mat.start(), mat.end(), 0, 128)
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if full_line.len() >= 48
+                        && (ctx.contains("authorized_keys") || ctx.contains("/.ssh/"))
+                        && !full_line.contains("ssh_host_")
+                        && !full_line.contains("-----")
+                    {
+                        let mut toks = full_line.split_whitespace();
+                        let algo = toks.next().unwrap_or("");
+                        let b64 = toks
+                            .next()
+                            .unwrap_or("")
+                            .trim_end_matches(|c| c == '"' || c == '\\');
+                        let key_sig =
+                            format!("{algo} {}", b64.chars().take(48).collect::<String>());
+                        if !b64.is_empty() && local_seen.insert(format!("sshkey:{key_sig}")) {
+                            local_out.push(CarvedForensicArtifact {
+                                artifact_kind: "ssh_authorized_key_residual".to_string(),
+                                source: "kernel_page_residual".to_string(),
+                                host_pid: None,
+                                comm: None,
+                                pod_uid: None,
+                                pod_namespace: None,
+                                pod_name: None,
+                                container_id: None,
+                                container_name: Some("authorized_keys".to_string()),
+                                reason: Some("openssh_public_key".to_string()),
+                                observed_utc: None,
+                                summary: full_line.chars().take(240).collect(),
+                                raw_json: None,
+                            });
+                        }
+                    }
+                } else if matched.starts_with("/etc/cron.d/")
+                    || (matched.contains(' ')
+                        && (matched.contains("/usr/local/")
+                            || matched.contains("/opt/")
+                            || matched.contains("/tmp/")
+                            || matched.contains("/var/tmp/")
+                            || matched.contains("/root/")
+                            || matched.contains("/home/")
+                            || matched.contains("/dev/shm/")
+                            || matched.contains("sh -c")
+                            || matched.contains("curl ")
+                            || matched.contains("wget ")))
+                {
+                    let clean = matched.trim();
+                    if !is_standard_cron_noise(clean)
+                        && !clean.contains("ls -la /etc/cron")
+                        && local_seen.insert(format!("cron:{clean}"))
+                    {
+                        local_out.push(CarvedForensicArtifact {
+                            artifact_kind: "cron_job_residual".to_string(),
+                            source: "kernel_page_residual".to_string(),
+                            host_pid: None,
+                            comm: None,
+                            pod_uid: None,
+                            pod_namespace: None,
+                            pod_name: None,
+                            container_id: None,
+                            container_name: Some("cron".to_string()),
+                            reason: Some("cron_schedule_or_file".to_string()),
+                            observed_utc: None,
+                            summary: clean.chars().take(280).collect(),
+                            raw_json: None,
+                        });
+                    }
+                } else if matched.starts_with("FROM ")
+                    || matched.starts_with("go build ")
+                    || matched.starts_with("\"RepoTags\"")
+                {
+                    let block = extract_printable_block(chunk, mat.start(), mat.end(), 64, 256);
+                    let valid_build = if matched.starts_with("go build ") {
+                        block.contains("/tmp/")
+                            || block.contains("/var/tmp/")
+                            || block.contains(".go")
+                    } else if matched.starts_with("FROM ") {
+                        block.lines().count() >= 2
+                            && (block.contains("RUN ")
+                                || block.contains("COPY ")
+                                || block.contains("CMD ")
+                                || block.contains("ENTRYPOINT "))
+                            && !block.contains("Usage: ")
+                    } else {
+                        !block.contains("k8s.gcr.io/") && !block.contains("docker.io/rancher/")
+                    };
+                    if valid_build
+                        && local_seen.insert(format!(
+                            "build:{}",
+                            matched.chars().take(120).collect::<String>()
+                        ))
+                    {
+                        local_out.push(CarvedForensicArtifact {
+                            artifact_kind: "host_build_residual".to_string(),
+                            source: "kernel_page_residual".to_string(),
+                            host_pid: None,
+                            comm: None,
+                            pod_uid: None,
+                            pod_namespace: None,
+                            pod_name: None,
+                            container_id: None,
+                            container_name: Some("image_build".to_string()),
+                            reason: Some("build_residual".to_string()),
+                            observed_utc: None,
+                            summary: block
+                                .lines()
+                                .take(6)
+                                .collect::<Vec<_>>()
+                                .join(" | ")
+                                .chars()
+                                .take(320)
+                                .collect(),
+                            raw_json: None,
+                        });
+                    }
+                }
+            }
+            local_out
+        })
+        .collect();
+
+    let mut added = 0usize;
+    let mut seen_ssh_keys: HashSet<String> = HashSet::new();
+    for items in per_chunk {
+        for item in items {
+            if added >= 512 || out.len() >= 2048 {
+                return;
+            }
+            if item.artifact_kind == "ssh_authorized_key_residual" {
+                let mut toks = item.summary.split_whitespace();
+                let algo = toks.next().unwrap_or("");
+                let b64 = toks
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(|c| c == '"' || c == '\\');
+                let global_ssh = format!("{algo} {}", b64.chars().take(48).collect::<String>());
+                if !seen_ssh_keys.insert(global_ssh) {
+                    continue;
+                }
+            }
+            let dedup = format!(
+                "{}:{}:{}",
+                item.artifact_kind,
+                item.pod_name.as_deref().unwrap_or(""),
+                item.summary.chars().take(140).collect::<String>()
+            );
+            if seen_keys.insert(dedup) {
+                added += 1;
+                out.push(item);
+            }
+        }
     }
 }

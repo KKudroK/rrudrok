@@ -159,6 +159,83 @@ fn is_workload_dropped_path(path: &str) -> bool {
     false
 }
 
+fn is_host_persistence_config_path(path: &str) -> bool {
+    let p = path.trim();
+    let lower = p.to_ascii_lowercase();
+    if lower.ends_with("/.ssh/authorized_keys") || lower == "/root/.ssh/authorized_keys" {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("/etc/systemd/system/") {
+        if rest.is_empty() || rest.contains(".wants/") {
+            return false;
+        }
+        let standard = [
+            "dbus",
+            "ssh",
+            "sshd",
+            "cron",
+            "systemd-",
+            "cloud-",
+            "snapd",
+            "containerd.service",
+            "k3s.service",
+            "k3s-agent.service",
+            "kubelet.service",
+            "getty",
+            "rsyslog",
+            "ufw",
+            "unattended-upgrades",
+            "apparmor",
+            "multipath",
+            "open-vm-tools",
+            "chrony",
+            "modemmanager",
+            "network",
+        ];
+        return rest.ends_with(".service") && !standard.iter().any(|s| rest.starts_with(s));
+    }
+    if let Some(rest) = lower.strip_prefix("/etc/cron.d/") {
+        if rest.is_empty() || rest.starts_with('.') {
+            return false;
+        }
+        return !matches!(
+            rest,
+            "e2scrub_all"
+                | "sysstat"
+                | "anacron"
+                | "mdadm"
+                | "popularity-contest"
+                | "apt-compat"
+                | "0hourly"
+        );
+    }
+    lower.starts_with("/var/spool/cron/crontabs/")
+}
+
+fn is_host_build_artifact_path(path: &str) -> bool {
+    let p = path.trim();
+    let lower = p.to_ascii_lowercase();
+    if !(lower.starts_with("/tmp/") || lower.starts_with("/var/tmp/")) {
+        return false;
+    }
+    if lower.starts_with("/tmp/go-build")
+        || lower.starts_with("/tmp/runc-process")
+        || lower.starts_with("/tmp/kubelet")
+        || lower.starts_with("/tmp/systemd-private-")
+    {
+        return false;
+    }
+    let base = lower.rsplit('/').next().unwrap_or("");
+    base == "dockerfile"
+        || base == "go.mod"
+        || base == "go.sum"
+        || base == "build.sh"
+        || base.ends_with(".go")
+        || base.ends_with(".tar")
+        || base.ends_with(".tar.gz")
+        || base.ends_with(".tgz")
+}
+
 fn classify_drift_candidate(
     path: &str,
     unlinked: i64,
@@ -179,6 +256,12 @@ fn classify_drift_candidate(
     }
     if is_exec_anomaly {
         return Some("modified_exec_vma");
+    }
+    if is_host_persistence_config_path(p) {
+        return Some("host_persistence_config");
+    }
+    if is_host_build_artifact_path(p) {
+        return Some("host_build_artifact");
     }
     if is_projected_k8s_secret_or_log(p) {
         return None;
@@ -853,6 +936,14 @@ pub(crate) fn populate_container_drift_with_targets(
         }
     }
 
+    let default_blob_input_id: Option<String> = tx
+        .query_row(
+            "SELECT input_id FROM inputs ORDER BY CASE WHEN input_id='lime:primary' THEN 0 WHEN input_kind='kernel_lime' THEN 1 WHEN input_kind LIKE 'kernel%' THEN 2 ELSE 3 END LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
     let mut drift_idx = 0usize;
     let mut recovered_go_mod_by_pid_path: HashMap<(Option<i64>, String), String> = HashMap::new();
@@ -936,6 +1027,8 @@ pub(crate) fn populate_container_drift_with_targets(
         if pod_uid.is_none()
             && drift_kind != "memfd_fileless"
             && drift_kind != "modified_exec_vma"
+            && drift_kind != "host_persistence_config"
+            && drift_kind != "host_build_artifact"
             && assembled.bytes.is_none()
         {
             return Ok(());
@@ -952,6 +1045,47 @@ pub(crate) fn populate_container_drift_with_targets(
         }
         drift_idx += 1;
         let drift_id = format!("drift:{drift_idx}");
+
+        let mut page_cache_extent_blobs: Vec<Value> = Vec::new();
+        if let Some(ref whole_bytes) = assembled.bytes {
+            const MAX_PACKED_PAGE_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+            let pc_total = sum_file_ranges(&assembled.page_cache_ranges);
+            if pc_total > 0 && pc_total <= MAX_PACKED_PAGE_CACHE_BYTES {
+                for r in &assembled.page_cache_ranges {
+                    let s = usize::try_from(r.start).unwrap_or(usize::MAX);
+                    let e = usize::try_from(r.end)
+                        .unwrap_or(usize::MAX)
+                        .min(whole_bytes.len());
+                    if s >= e {
+                        continue;
+                    }
+                    let slice = &whole_bytes[s..e];
+                    let (boff, blen, bsha) = blob_pack.append_bytes(slice)?;
+                    let blob_id = format!("blob:drift:{drift_idx}:pc:{:x}", r.start);
+                    if let Some(ref src_input_id) = default_blob_input_id {
+                        stmt_blob.execute(params![
+                            blob_id,
+                            "storage",
+                            src_input_id,
+                            "file_page_cache",
+                            r.start.to_be_bytes().as_slice(),
+                            r.start as i64,
+                            boff as i64,
+                            blen as i64,
+                            bsha,
+                        ])?;
+                    }
+                    page_cache_extent_blobs.push(json!({
+                        "file_offset": r.start,
+                        "length": slice.len() as u64,
+                        "blob_id": blob_id,
+                        "pack_offset": boff,
+                        "pack_length": blen,
+                        "sha256": bsha,
+                    }));
+                }
+            }
+        }
 
         let mut core_vma_supplement_blobs: Vec<Value> = Vec::new();
         for slice in &assembled.pending_vma_slices {
@@ -1232,6 +1366,7 @@ pub(crate) fn populate_container_drift_with_targets(
             "contiguous_bytes_available": whole_file_complete,
             "zero_padded": false,
             "byte_and_code_coverage": byte_and_code_coverage,
+            "page_cache_extent_blobs": page_cache_extent_blobs,
             "core_vma_supplement_blobs": core_vma_supplement_blobs,
             "extra": extra_basis,
         });
@@ -1518,6 +1653,56 @@ pub(crate) fn populate_container_drift_with_targets(
             vf.preview_text.as_ref().map(|t| t.as_bytes().to_vec()),
             vf.preview_text.clone(),
             json!({ "fs_kind": vf.fs_kind, "vfs_state": vf.vfs_state }),
+        )?;
+    }
+
+    // 5b. Carved kernel page residuals for host persistence configs & host build artifacts
+    for (ca_idx, ca) in kernel_report.carved_artifacts.iter().enumerate() {
+        let (dkind, synth_path) = match ca.artifact_kind.as_str() {
+            "systemd_unit_residual" => (
+                "host_persistence_config",
+                format!("carved:systemd:{ca_idx}"),
+            ),
+            "cron_job_residual" => {
+                let p = if ca.summary.starts_with("/etc/cron.d/") {
+                    ca.summary
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or(&ca.summary)
+                        .to_string()
+                } else {
+                    format!("carved:cron:{ca_idx}")
+                };
+                ("host_persistence_config", p)
+            }
+            "ssh_authorized_key_residual" => (
+                "host_persistence_config",
+                format!("carved:authorized_keys:{ca_idx}"),
+            ),
+            "host_build_residual" => ("host_build_artifact", format!("carved:host_build:{ca_idx}")),
+            _ => continue,
+        };
+        let already_in_dcache = dcache_by_path.keys().any(|p| p == &synth_path);
+        if already_in_dcache {
+            continue;
+        }
+        persist_drift(
+            dkind,
+            "kernel_page_residual",
+            &synth_path,
+            None,
+            None,
+            0,
+            None,
+            None,
+            Some(ca.summary.len() as i64),
+            Some(ca.summary.as_bytes().to_vec()),
+            Some(ca.summary.clone()),
+            json!({
+                "carved_kind": ca.artifact_kind,
+                "reason": ca.reason,
+                "container_name": ca.container_name,
+            }),
         )?;
     }
 

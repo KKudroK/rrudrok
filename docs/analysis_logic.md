@@ -19,14 +19,15 @@
 
 ---
 
-## 1. 입력 검증과 노드·프로세스 연결 (`init`, `analyze`)
+## 1. 입력 검증과 `analyze` / `show` 역할 분리 (`init`, `analyze`, `Schema v9`)
 
-분석기는 단일 노드 또는 다중 노드의 입력을 받아 커널 메모리와 프로세스 메모리를 같은 실행 단위로 묶은 뒤 통합 저장소(`analysis.db`와 `records/details.jsonl`)에 기록합니다.
+분석기는 단일 노드 또는 다중 노드의 입력을 받아 커널 메모리와 프로세스 메모리를 같은 실행 단위로 묶고, **모든 분석·상관·합성을 `analyze` 단계에서 끝낸 뒤** 통합 저장소(`analysis.db`, `blobs/captured.bin`, `records/details.jsonl`)에 저장합니다. 이후 `show` 명령은 이미 저장된 분석 결과와 조각 파일을 읽기 전용으로 조회하며, 원본 덤프를 다시 열거나 재계산하지 않습니다(구형 Schema v8 이하 결과 DB를 읽을 때만 하위 호환 경로를 유지합니다).
 
 ### 판독 순서와 조건
 1. **클러스터 입력 확인**: `case.json` 또는 명령줄 옵션에서 노드별 `KernelDump` 폴더, 커널 심볼 파일(`ISF`), `PodDump` `manifest.json`, 코어 파일 폴더를 읽습니다. 같은 노드 이름이 겹치거나 `PodDump`에 적힌 노드 이름·부팅 식별자(`boot_id`)가 같은 노드의 `KernelDump`와 다르면 분석을 시작하지 않고 중단합니다.
 2. **프로세스 실행 동일성 확인**: `PodDump`의 호스트 프로세스 번호(`PID`)만 비교하지 않고 **PID와 프로세스 시작 시각(`starttime_ticks`)을 함께 대조**해 커널의 `task_struct`와 연결합니다. 이미 종료되어 재사용된 PID에 잘못 귀속하지 않기 위한 기준입니다.
-3. **공통 내부 재료 추출**: 커널 엔진은 프로세스, FD, 소켓, 주소 변환표(`conntrack`), 유닉스 제어 소켓, 네임스페이스·마운트 격리, 페이지 캐시, SLAB 잔존물, TTY 링 버퍼를 읽습니다. 런타임 엔진은 코어 파일에서 Go·Rust·C·C++ 식별 및 변수·키·고루틴·요청 객체를 추출합니다.
+3. **공통 내부 재료 추출**: 커널 엔진은 프로세스, FD, 소켓, 주소 변환표(`conntrack`), 유닉스 제어 소켓, 네임스페이스·마운트 격리, 페이지 캐시, SLAB 잔존물, TTY 링 버퍼, 물리 메모리 내 K8s JSON·호스트 설정 잔존물을 읽습니다. 런타임 엔진은 코어 파일에서 Go·Rust·C·C++ 식별 및 변수·키·고루틴·요청 객체를 추출합니다.
+4. **조회용 사전 계산과 조각 패킹(`Schema v9`)**: `analyze` 종료 시점에 파드별 비교 프로필(`pod_diff_profiles`), 타임라인 정렬 행(`timeline_events`), 파드 종합 보고서(`pod_dossiers`), 다중 파드 동일 토큰 집계(`same_token_in_multiple_pods`)를 미리 기록하고, 드리프트 파일의 페이지 캐시 조각(16 MiB 이하)을 `blobs/captured.bin`으로 묶어 저장합니다. 덕분에 `show diff`는 파드당 1개 프로필만 읽어 조합 폭발 없이 즉시 비교하고, `show drift --save-to`는 원본 `KernelDump`가 없어도 파일 조각을 복구해 내보냅니다.
 
 ### 한계
 - `KernelDump`와 각 `PodDump`, 그리고 클러스터 안의 여러 노드는 차례로 수집됩니다. 모든 노드를 같은 순간에 멈추고 찍은 원자적 스냅샷이 아니므로 수집 시작·끝 시각 차이를 결과에 남깁니다.
@@ -91,6 +92,12 @@
   1. `open_fd_or_inflight_syscall`: 현재 파일 FD를 열어 두고 있거나 관련 시스템 콜을 실행 중임.
   2. `closed_fd_runtime_object_ref`: 커널 FD는 이미 닫혔지만 프로그램 메모리의 `*os.File` 객체에 그 파일 경로가 남음.
   3. `co_located_in_pod_actor_unproven`: 같은 파드 안에서 피해 파일이 발견되었지만 직접적인 FD·객체 참조 근거는 없음.
+- **공통 포렌식 연계 사슬 (`privilege_escalation_chain` 등 6종)**:
+  - `privilege_escalation_chain`: 프로세스의 커널 자격 증명(`cred`)에서 실제 사용자(`uid`)와 유효 사용자(`euid`)가 다르거나, 일반 권한 부모(`euid != 0`)가 관리자 권한 자식(`euid == 0`)을 실행한 권한 상승 전이를 연결합니다.
+  - `host_service_chain` · `host_cron_chain`: 배포판 기본 시스템 서비스를 제외한 호스트 `systemd` 유닛·프로세스 및 `/etc/cron.d`·`crontab` 예약 작업 설정과 `cron` 실행 계보를 연결합니다.
+  - `k8s_controller_chain`: 물리 메모리·데몬 메모리에서 복원한 `DaemonSet`·`CronJob`·`Job`·`Deployment` 스펙 또는 파드 메타데이터의 상위 소유 참조(`ownerReferences`, 잘린 페이지 캐시/덤프 조각 포함)를 실제 실행 중인 파드·프로세스와 연결합니다.
+  - `host_image_build_chain`: 호스트 임시 경로 등의 소스 코드(`.go`, `go.mod`, `Dockerfile`)·빌드 명령 잔존물과 그 결과로 기동된 파드·컨테이너 실행 파일을 연결합니다.
+  - `account_rbac_residual_chain`: 애플리케이션/K8s API 권한 응답 버퍼(`NodeList`, `PodList`, 역할·허용 여부 JSON), 클러스터 RBAC 바인딩(`ClusterRoleBinding`, `RoleBinding`), 호스트 `authorized_keys` 공개키 주입 흔적을 연결합니다.
 
 ---
 
@@ -151,23 +158,25 @@
 컨테이너가 호스트 자원을 얼마나 공유하고 있으며 어떤 호스트 파일·소켓·장치에 닿아 있는지 커널 구조체를 직접 읽어 판단합니다.
 
 ### 판독 순서
-1. **네임스페이스 및 권한 비교(`--kind sharing`)**: 호스트 `PID 1`의 초기 네임스페이스 객체·inode를 기준으로 각 태스크의 `pid`, `pid_for_children`, `mount`, `network`, `ipc`, `uts`, `user` 네임스페이스가 호스트와 같은지(`host_shared`) 분리되었는지(`distinct`) 비교합니다. 사용자 네임스페이스 안팎의 `UID/GID` 매핑, 리눅스 `capabilities` 비트, `seccomp` 모드, `no_new_privs` 플래그도 함께 읽습니다.
+1. **네임스페이스 및 권한 비교(`--kind sharing`)**: 호스트 `PID 1`의 초기 네임스페이스 객체·inode를 기준으로 각 태스크의 `pid`, `pid_for_children`, `mount`, `network`, `ipc`, `uts`, `user` 네임스페이스가 호스트와 같은지(`host_shared`) 분리되었는지(`distinct`) 비교합니다. 커널 `ISF`의 익명 구조체/유니온 멤버까지 해석해 리눅스 `capabilities` 비트, `seccomp` 모드, `no_new_privs` 플래그를 읽고, 실제 `uid`와 유효 `euid`가 다르면(`uid != euid`) 커널 자격 증명과 네임스페이스 매핑을 함께 표시합니다.
 2. **호스트 경로 및 FD 접근 추적(`--kind access`)**: 태스크의 마운트 네임스페이스와 `(vfsmount, dentry)` 부모 연결을 거슬러 올라가, `chroot`나 상위 마운트 가림(`overmount`)을 고려한 실제 호스트 경로를 계산합니다. 열린 FD의 읽기/쓰기/O_PATH 모드를 구분해 보존하며, 마운트나 FD 보유 사실만으로 완료된 파일 입출력이나 보안 정책(LSM·ACL) 전체 우회를 단정하지 않습니다.
 
 ---
 
 ## 11. 컨테이너 변조, 메모리 파일 복구와 파일 복호화 (`show drift [--save-to]`)
 
-컨테이너 시작 뒤 생긴 파일리스 실행 흔적과 변조 의심 파일을 찾고, 복구한 바이트를 저장하거나 암호화된 피해 파일을 복호화합니다.
+컨테이너 시작 뒤 생긴 파일리스 실행 흔적, 호스트 지속성/빌드 잔존물, 변조 의심 파일을 찾고, 복구한 바이트를 저장하거나 암호화된 피해 파일을 복호화합니다.
 
 ### 탐지 및 복구 원리
 1. **드리프트 종류 분류**:
    - `memfd_fileless`: 디스크 경로 없이 `/memfd:...`에서 실행되거나 페이지 캐시에 남은 ELF 바이너리.
    - `identity_mismatch`: `containerd-shim` 자식 프로세스 또는 `comm`/`argv`/`exe`가 위장되었거나 실행 파일 연결이 끊긴 경우.
    - `host_socket_mount`: 파드 자신의 기본 `kubelet` 볼륨 경로를 제외하고 `/var/run/containerd/containerd.sock` 등 호스트 런타임 소켓이나 타 파드 경로가 마운트된 경우.
+   - `host_persistence_config`: `/etc/systemd/system/` 유닛, `/etc/cron.d/`·`crontab` 예약 작업, `.ssh/authorized_keys` 등 호스트 지속성·계정 설정 파일과 물리 메모리에서 복원한 설정 조각.
+   - `host_build_artifact`: `/tmp`·`/var/tmp` 등에 남은 소스 코드(`.go`, `go.mod`, `Dockerfile`)·빌드 캐시·이미지만큼 아카이브 등 호스트 빌드 잔존물.
    - `modified_exec_vma`: 파일 백업이 없는 익명 실행 메모리(`anon_exec`) 등 실행 메모리 이상.
    - `unlinked_artifact` / `writable_container_artifact`: 삭제되었지만 열려 있는 파일 또는 컨테이너 내 쓰기 가능 경로의 파일.
-2. **하이브리드 ELF64 복원과 파일 추출(`--save-to`)**: 커널 페이지 캐시에서 얻은 조각과 `PodDump`의 읽기 전용·실행 매핑(`!PF_W && PF_R`)에서 얻은 조각을 파일 오프셋 기준으로 합칩니다. 실행 중 바뀌는 쓰기 가능(`rw-p`) COW 세그먼트는 섞지 않고 제외 목록에 남기며, 누락된 바이트(`missing_bytes`)가 0일 때만 전체 파일 `sha256`을 기록합니다. `--save-to`로 내보낼 때는 누락 구간을 0으로 채우지 않고 확보된 조각과 위치 보고서(`report.json`)를 함께 저장합니다.
+2. **하이브리드 ELF64 복원과 무원본 파일 추출(`--save-to`)**: 커널 페이지 캐시에서 얻은 조각과 `PodDump`의 읽기 전용·실행 매핑(`!PF_W && PF_R`)에서 얻은 조각을 파일 오프셋 기준으로 합칩니다. 실행 중 바뀌는 쓰기 가능(`rw-p`) COW 세그먼트는 섞지 않고 제외 목록에 남기며, 누락된 바이트(`missing_bytes`)가 0일 때만 전체 파일 `sha256`을 기록합니다. `analyze` 단계에서 16 MiB 이하 조각을 `blobs/captured.bin`에 함께 저장해 두므로 `--save-to` 실행 시 원본 `KernelDump`를 다시 열지 않고도 확보된 조각과 위치 보고서(`report.json`)를 내보냅니다(누락 구간은 0으로 채우지 않음).
 3. **암호화된 컨테이너 파일 복호화**: 프로세스 메모리에서 복구한 AES 키 스케줄·IV, ChaCha20/Salsa20 상태, Go `crypto/cipher` 문맥, OpenSSL 비밀번호 파생 키를 같은 파드의 페이지 캐시·코어 파일 조각에 대입합니다. AEAD 암호(`AES-GCM`, `ChaCha20/XChaCha20-Poly1305`, `XSalsa20-Poly1305`, `Fernet`)는 128비트 인증 태그가 맞을 때, 비AEAD 암호(`AES-CBC/CTR/CFB/OFB/ECB`, `Salsa20`, OpenSSL `Salted__`)는 복호화 결과 구조·시그니처 검증을 통과할 때만 평문을 표시합니다.
 
 ---
