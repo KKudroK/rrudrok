@@ -9,7 +9,7 @@ use rrudrok_core::elf_image::safe_text;
 use rrudrok_storage::diff::DiffView;
 use rrudrok_storage::reader::{
     BetweenView, CaseProcessEntry, ChainView, DiagnosticView, DriftFileView, NodeView, PodCaseView,
-    PodView, SecretLineageView, SessionBufferView, SummaryView, TimelineEntry,
+    PodView, ProcessView, SecretLineageView, SessionBufferView, SummaryView, TimelineEntry,
 };
 use rrudrok_storage::{ClusterWriteSummary, SaveFileResult, SingleNodeWriteSummary};
 use serde_json::Value;
@@ -18,6 +18,29 @@ use unicode_width::UnicodeWidthStr;
 pub struct Colorizer {
     enabled: bool,
     pub detail: bool,
+}
+
+pub fn render_external_containers(rows: &[ProcessView], col: &Colorizer) {
+    println!("{}", col.bold("External container processes"));
+    if rows.is_empty() {
+        println!("No external container Core targets in this analysis.");
+        return;
+    }
+    for row in rows {
+        println!(
+            "node={} container={} pid={} start_ticks={} process={} match={} runtime={} target={}",
+            row.node_name,
+            row.container_id.as_deref().unwrap_or("unknown"),
+            row.host_pid,
+            row.starttime_ticks
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "unknown".to_string()),
+            row.comm,
+            row.match_status,
+            row.runtime_family.as_deref().unwrap_or("unknown"),
+            row.target_id.as_deref().unwrap_or("unknown"),
+        );
+    }
 }
 
 impl Colorizer {

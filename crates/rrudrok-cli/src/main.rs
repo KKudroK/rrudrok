@@ -73,7 +73,7 @@ enum Commands {
 
 #[derive(Args)]
 struct AnalyzeCmd {
-    #[arg(long = "case", conflicts_with_all = ["kernel_dumps", "isf", "pod_manifests", "pod_core_dirs", "daemon_cores"], help = "JSON bundle with explicit node-to-input mapping; paths relative to this file")]
+    #[arg(long = "case", conflicts_with_all = ["kernel_dumps", "isf", "pod_manifests", "pod_core_dirs", "container_core_manifests", "daemon_cores"], help = "JSON bundle with explicit node-to-input mapping; paths relative to this file")]
     case_file: Option<PathBuf>,
 
     #[arg(
@@ -109,6 +109,12 @@ struct AnalyzeCmd {
     pod_core_dirs: Vec<PathBuf>,
 
     #[arg(
+        long = "container-core-manifest",
+        help = "Manifest for Core files captured from a container outside PodDump (repeatable)"
+    )]
+    container_core_manifests: Vec<PathBuf>,
+
+    #[arg(
         long = "daemon-core",
         help = "Host containerd/shim/kubelet ELF core dump path(s) for structured Go runtime analysis and dead-pod carving (repeatable)"
     )]
@@ -140,7 +146,7 @@ struct AnalyzeCmd {
 
 #[derive(Args)]
 #[command(
-    after_help = "Investigation Stages:\n  1. Cluster & Pod Overview : summary, nodes, pods, diff [BASE] [TARGET], pod <POD|--all> [--section]\n  2. K8s Control & Isolation: secrets [--kind|--mismatch-only|--service-account|--token],\n                              control-sockets, share-host [--kind]\n  3. Cross-Layer Evidence   : between, chains [--kind|--scope], requests [--protocol],\n                              sessions [--protocol|--source], drift [--kind|--save-to], timeline [--kind]"
+    after_help = "Investigation Stages:\n  1. Cluster & Pod Overview : summary, nodes, pods, containers, diff [BASE] [TARGET], pod <POD|--all> [--section]\n  2. K8s Control & Isolation: secrets [--kind|--mismatch-only|--service-account|--token],\n                              control-sockets, share-host [--kind]\n  3. Cross-Layer Evidence   : between, chains [--kind|--scope], requests [--protocol],\n                              sessions [--protocol|--source], drift [--kind|--save-to], timeline [--kind]"
 )]
 struct ShowCmd {
     #[arg(
@@ -189,7 +195,7 @@ struct ShowCmd {
     #[arg(
         long = "target-id",
         global = true,
-        help = "Filter by exact PodDump target_id (use --node or a node-qualified ID if ambiguous)"
+        help = "Filter by exact Core target_id (use --node or a node-qualified ID if ambiguous)"
     )]
     target_id: Option<String>,
 
@@ -216,6 +222,8 @@ enum ShowView {
     Summary,
     /// Per-node capture metadata, pod counts, and cross-node link status
     Nodes,
+    /// Processes analyzed from separately captured non-Pod container Cores
+    Containers,
     /// Reconstructed Kubernetes pod inventory
     Pods {
         /// Show controller definitions recovered from memory, including ones with no Pod link
@@ -385,6 +393,7 @@ fn distribute_manifests_to_nodes(cmd: &AnalyzeCmd) -> Result<Vec<NodeInputSpec>>
         .collect();
     if specs.len() == 1 {
         specs[0].pod_manifest_paths = cmd.pod_manifests.clone();
+        specs[0].container_core_manifests = cmd.container_core_manifests.clone();
         specs[0].daemon_core_paths = cmd.daemon_cores.clone();
     } else {
         let meta = cmd
@@ -419,6 +428,26 @@ fn distribute_manifests_to_nodes(cmd: &AnalyzeCmd) -> Result<Vec<NodeInputSpec>>
                 path.display()
             );
             specs[candidates[0]].pod_manifest_paths.push(path.clone());
+        }
+        for path in &cmd.container_core_manifests {
+            let (manifest, _) = rrudrok_core::elf_core::load_container_core_manifest(path, false)?;
+            let candidates = meta
+                .iter()
+                .enumerate()
+                .filter(|(_, (name, boot))| {
+                    manifest.node.eq_ignore_ascii_case(name)
+                        && manifest.boot_id.eq_ignore_ascii_case(boot)
+                })
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                candidates.len() == 1,
+                "Cannot uniquely assign container Core {}; use --case",
+                path.display()
+            );
+            specs[candidates[0]]
+                .container_core_manifests
+                .push(path.clone());
         }
         for path in &cmd.daemon_cores {
             let matches = cmd
@@ -714,6 +743,16 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
                 render_nodes(&data, col);
+            }
+        }
+        ShowView::Containers => {
+            let data = read_list_page(&base_filter, json_out, |query| {
+                reader.external_containers(query)
+            })?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render::render_external_containers(&data, col);
             }
         }
         ShowView::Pods { controllers: true } => {

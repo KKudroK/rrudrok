@@ -4,7 +4,9 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use rayon::prelude::*;
 use rrudrok_core::capture::DumpCase;
-use rrudrok_core::elf_core::{load_pod_manifest_detailed, PodManifestLoaded, PodTarget};
+use rrudrok_core::elf_core::{
+    load_container_core_manifest, load_pod_manifest_detailed, PodManifestLoaded, PodTarget,
+};
 use rrudrok_core::isf::Isf;
 use rrudrok_core::progress::Reporter;
 use rusqlite::{params, Connection, OpenFlags};
@@ -34,6 +36,7 @@ pub struct NodeInputSpec {
     pub isf_candidates: Vec<PathBuf>,
     pub pod_manifest_paths: Vec<PathBuf>,
     pub pod_core_dirs: Vec<PathBuf>,
+    pub container_core_manifests: Vec<PathBuf>,
     pub daemon_core_paths: Vec<PathBuf>,
     pub verify_hashes: bool,
     pub isolation_options: rrudrok_core::isolation::IsolationOptions,
@@ -230,6 +233,15 @@ fn analyze_single_node_inner(
         stage.finish("complete");
         pod_targets.extend(loaded.targets.iter().cloned());
         manifests.push(loaded);
+    }
+    for mp in &spec.container_core_manifests {
+        let stage = progress.start(
+            "input",
+            &format!("external container Core: {}", mp.display()),
+        );
+        let (_, targets) = load_container_core_manifest(mp, spec.verify_hashes)?;
+        pod_targets.extend(targets);
+        stage.finish("complete");
     }
     let target_pids: HashSet<i64> = pod_targets.iter().map(|t| t.host_pid).collect();
 

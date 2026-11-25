@@ -184,6 +184,13 @@ fn cli_help_commands_work_and_standalone_commands_are_removed() {
         .unwrap();
     let analyze_text = String::from_utf8_lossy(&analyze_help.stdout);
     assert!(analyze_text.contains("--daemon-core"));
+    assert!(analyze_text.contains("--container-core-manifest"));
+
+    let containers_help = Command::new(bin())
+        .args(["show", "containers", "--help"])
+        .output()
+        .unwrap();
+    assert!(containers_help.status.success());
 
     let out = Command::new(bin())
         .args(["show", "pod", "--help"])
