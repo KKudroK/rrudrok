@@ -2210,7 +2210,7 @@ fn merge_and_correlate_node_dirs(
     )?;
 
     let manifest_bytes = serde_json::to_vec_pretty(&json!({
-        "storage_version": 7,
+        "storage_version": 9,
         "cluster": true,
         "node_count": node_summaries.len(),
         "packs": [],

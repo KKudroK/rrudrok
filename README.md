@@ -48,7 +48,7 @@ rrudrok show timeline
 |---|---|---|
 | 클러스터·파드 현황 | `show summary`, `show nodes`, `show pods` | 노드별 수집 창, 살아 있는 파드와 커널 SLAB/VFS로 복원한 종료 파드(`SANDBOX_ALIVE`, `OOM_KILL_CANDIDATE`, `SANDBOX_DEAD_RESIDUAL`, `POLICY_BOUNDARY_ONLY`) |
 | 레플리카 자동 비교 | `show diff [<BASE> <TARGET>]` | 동일 워크로드 중 이상 징후가 가장 적은 파드를 기준선으로 삼아 프로세스 구성, EXE 경로 파드 UID 충돌, 드리프트, 자격 증명, Go 설정 객체 차이 비교 |
-| 파드 종합 보고서 | `show pod <POD \| --all>` | 특정 파드의 `[01]` 수집 경계부터 `[10]` 증거 한계까지 10개 섹션을 한 화면에 통합 조회 |
+| 파드 종합 보고서 | `show pod <POD \| --all>` | 파드의 상태·건수·대표 근거를 먼저 표시. `--section`으로 수집 범위부터 증거 한계까지 10개 주제 중 선택 |
 | 자격 증명·K8s API | `show secrets` | ServiceAccount JWT 바인딩 파드 UID 불일치(`TOKEN_POD_UID_MISMATCH`), 다중 파드·노드 확산, `--detail` 시 연결된 K8s API 요청·응답 상태 |
 | 런타임 제어 소켓 | `show control-sockets` | CRI(`containerd`/`CRI-O`) UNIX 소켓 피어와 미소비 `ExecSync`/`Exec`/`Attach` 호출 복원 |
 | 호스트 격리·접근 | `show share-host` | 컨테이너별 호스트 네임스페이스 공유·권한(`--kind sharing`)과 마운트·열린 FD 기반 실제 호스트 경로 연결(`--kind access`) |
@@ -97,6 +97,8 @@ rrudrok analyze \
 
 `show` 명령에서는 `--node`, `--pod`, `--target-id`, `--pid`, `--limit`, `--offset`, `--all`, `--detail`로 범위를 조절할 수 있습니다. 모든 명령은 `--json`, `--quiet`, `--color <auto|always|never>`, `--width <40..500>`을 지원합니다.
 
+예를 들어 `rrudrok show pod default/web-app-0`으로 파드 상태를 보고, `rrudrok show pod default/web-app-0 --section secrets --limit 1 --detail`로 첫 시크릿의 원문과 발견 위치를 확인합니다. 전체 시크릿은 같은 섹션에서 `--all`로 열 수 있습니다.
+
 ## 저장소 구성
 
 | 경로 | 역할 |
@@ -104,7 +106,7 @@ rrudrok analyze \
 | `crates/rrudrok-core` | `LiME`, ELF 코어, `manifest`, DWARF `.debug_line`, Pod UID 검증, TLS/AEAD 및 대칭 파일 암호 복호화 |
 | `crates/rrudrok-kernel` | 커널 ISF 해석과 소켓, `conntrack`, TCP 시퀀스, 페이지 캐시, PTY/TTY, SLAB, VFS, 제어 소켓, 격리 복원 |
 | `crates/rrudrok-runtime` | Go(`1.26`/`1.27`), Rust, C, C++의 런타임 객체·고루틴·루트·자식 FD 승격·키/IV 카빙 내부 추출 |
-| `crates/rrudrok-storage` | `Schema v8` SQLite/JSONL 저장 및 `v2`–`v7` 호환 조회, 클러스터 병합, 교차 계층 증거 연결, 파일·세션 복호화, 하이브리드 파일 추출(`--save-to`) |
+| `crates/rrudrok-storage` | `Schema v9` SQLite/JSONL 저장 및 이전 결과 호환 조회, 클러스터 병합, 교차 계층 증거 연결, 파일·세션 복호화, 하이브리드 파일 추출(`--save-to`) |
 | `crates/rrudrok-cli` | `init`, `analyze`, `use`, `show` 명령과 K8s 특화 터미널/JSON 출력 |
 
 ## 빌드와 테스트

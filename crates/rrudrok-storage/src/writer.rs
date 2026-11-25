@@ -2499,7 +2499,7 @@ pub fn write_analysis_outputs_with_progress(
         }));
     }
     let manifest_val = json!({
-        "storage_version": 8,
+        "storage_version": 9,
         "packs": packs,
         "record_count": record_count,
     });
@@ -2519,10 +2519,6 @@ pub fn write_analysis_outputs_with_progress(
     let (r_sz, r_sha) = write_atomic_json(&p.out_dir.join("details/result.json"), &result_val)?;
     register_artifact(&tx, "details/result.json", "summary", r_sz, &r_sha)?;
 
-    tx.execute(
-        "INSERT OR REPLACE INTO storage_state(key, value) VALUES ('catalog_complete', '1')",
-        [],
-    )?;
     let cri_wire_count: usize = p
         .kernel_report
         .network

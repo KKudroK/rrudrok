@@ -705,8 +705,17 @@ fn show_diff_and_orthogonal_filters_work_end_to_end() {
 
     let sec_text = run(&["show", "-o", out_s, "secrets", "--mismatch-only"]);
     assert!(sec_text.contains("TOKEN_POD_UID_MISMATCH"), "{sec_text}");
+    assert!(!sec_text.contains(raw_jwt));
     assert!(
-        sec_text.contains(raw_jwt),
+        run(&[
+            "show",
+            "-o",
+            out_s,
+            "secrets",
+            "--mismatch-only",
+            "--detail"
+        ])
+        .contains(raw_jwt),
         "raw secret must stay unmasked: {sec_text}"
     );
 
@@ -1353,10 +1362,10 @@ fn v100_k8s_views_render_aead_drift_sessions_and_pod_dossier() {
     assert!(!sum_text.contains("Runtime objects"), "{sum_text}");
 
     // Verify show drift (brief + --detail) renders AEAD DECRYPT + DECRYPTED FILE DATA
-    for drift_args in [
-        vec!["show", "-o", out_s, "drift"],
-        vec!["show", "-o", out_s, "drift", "--detail"],
-    ] {
+    {
+        let brief = run(&["show", "-o", out_s, "drift"]);
+        assert!(brief.contains("verified decryption") && !brief.contains("recovered-log-line"));
+        let drift_args = ["show", "-o", out_s, "drift", "--detail"];
         let drift_text = run(&drift_args);
         assert!(drift_text.contains("AEAD DECRYPT"), "{drift_text}");
         assert!(
@@ -1368,7 +1377,15 @@ fn v100_k8s_views_render_aead_drift_sessions_and_pod_dossier() {
     }
 
     // Verify show sessions --protocol aead
-    let sess_text = run(&["show", "-o", out_s, "sessions", "--protocol", "aead"]);
+    let sess_text = run(&[
+        "show",
+        "-o",
+        out_s,
+        "sessions",
+        "--protocol",
+        "aead",
+        "--detail",
+    ]);
     assert!(sess_text.contains("sock=0xffff888012340000"), "{sess_text}");
     assert!(sess_text.contains("AEAD DECRYPT"), "{sess_text}");
     assert!(sess_text.contains("KEY SCOPE"), "{sess_text}");
@@ -1377,7 +1394,9 @@ fn v100_k8s_views_render_aead_drift_sessions_and_pod_dossier() {
     assert!(sess_text.contains("cross-node-secret"), "{sess_text}");
 
     // Verify show pod 10-section K8s dossier and section filtering
-    let pod_text = run(&["show", "-o", out_s, "pod", "enc-pod"]);
+    let overview = run(&["show", "-o", out_s, "pod", "enc-pod"]);
+    assert!(overview.contains("Evidence gaps") && overview.lines().count() < 16);
+    let pod_text = run(&["show", "-o", out_s, "pod", "enc-pod", "--detail"]);
     for sec in [
         "[01] Capture Window & Policy Boundary",
         "[02] Pod Container Processes & Interactive TTY",
@@ -1406,5 +1425,19 @@ fn v100_k8s_views_render_aead_drift_sessions_and_pod_dossier() {
     ]);
     assert!(pod_filtered.contains("[01]"), "{pod_filtered}");
     assert!(pod_filtered.contains("[07]"), "{pod_filtered}");
+    let boundary: serde_json::Value = serde_json::from_str(&run(&[
+        "show",
+        "-o",
+        out_s,
+        "pod",
+        "enc-pod",
+        "--section",
+        "01",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(boundary["pod"]["pod_uid"], pod_uid);
+    assert!(boundary.get("capture_boundary").is_some());
+    assert!(boundary.get("secrets").is_none());
     assert!(!pod_filtered.contains("[06]"), "{pod_filtered}");
 }

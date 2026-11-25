@@ -21,7 +21,7 @@
 
 ## 1. 입력 검증과 `analyze` / `show` 역할 분리 (`init`, `analyze`, `Schema v9`)
 
-분석기는 단일 노드 또는 다중 노드의 입력을 받아 커널 메모리와 프로세스 메모리를 같은 실행 단위로 묶고, **모든 분석·상관·합성을 `analyze` 단계에서 끝낸 뒤** 통합 저장소(`analysis.db`, `blobs/captured.bin`, `records/details.jsonl`)에 저장합니다. 이후 `show` 명령은 이미 저장된 분석 결과와 조각 파일을 읽기 전용으로 조회하며, 원본 덤프를 다시 열거나 재계산하지 않습니다(구형 Schema v8 이하 결과 DB를 읽을 때만 하위 호환 경로를 유지합니다).
+분석기는 단일 노드 또는 다중 노드의 입력을 받아 커널 메모리와 프로세스 메모리를 실행 식별자로 연결하고, **모든 분석·상관·합성을 `analyze` 단계에서 끝낸 뒤** 통합 저장소(`analysis.db`, `blobs/captured.bin`, `records/details.jsonl`)에 저장합니다. 일반 `show` 조회는 이 저장소를 읽습니다. 이전 형식(v8 이하)의 결과는 저장된 자료에서 화면을 구성합니다. 파일 내보내기에 필요한 입력은 아래 파일 복원 항목에서 설명합니다.
 
 ### 판독 순서와 조건
 1. **클러스터 입력 확인**: `case.json` 또는 명령줄 옵션에서 노드별 `KernelDump` 폴더, 커널 심볼 파일(`ISF`), `PodDump` `manifest.json`, 코어 파일 폴더를 읽습니다. 같은 노드 이름이 겹치거나 `PodDump`에 적힌 노드 이름·부팅 식별자(`boot_id`)가 같은 노드의 `KernelDump`와 다르면 분석을 시작하지 않고 중단합니다.
@@ -92,12 +92,10 @@
   1. `open_fd_or_inflight_syscall`: 현재 파일 FD를 열어 두고 있거나 관련 시스템 콜을 실행 중임.
   2. `closed_fd_runtime_object_ref`: 커널 FD는 이미 닫혔지만 프로그램 메모리의 `*os.File` 객체에 그 파일 경로가 남음.
   3. `co_located_in_pod_actor_unproven`: 같은 파드 안에서 피해 파일이 발견되었지만 직접적인 FD·객체 참조 근거는 없음.
-- **공통 포렌식 연계 사슬 (`privilege_escalation_chain` 등 6종)**:
-  - `privilege_escalation_chain`: 프로세스의 커널 자격 증명(`cred`)에서 실제 사용자(`uid`)와 유효 사용자(`euid`)가 다르거나, 일반 권한 부모(`euid != 0`)가 관리자 권한 자식(`euid == 0`)을 실행한 권한 상승 전이를 연결합니다.
-  - `host_service_chain` · `host_cron_chain`: 배포판 기본 시스템 서비스를 제외한 호스트 `systemd` 유닛·프로세스 및 `/etc/cron.d`·`crontab` 예약 작업 설정과 `cron` 실행 계보를 연결합니다.
-  - `k8s_controller_chain`: 물리 메모리·데몬 메모리에서 복원한 `DaemonSet`·`CronJob`·`Job`·`Deployment` 스펙 또는 파드 메타데이터의 상위 소유 참조(`ownerReferences`, 잘린 페이지 캐시/덤프 조각 포함)를 실제 실행 중인 파드·프로세스와 연결합니다.
-  - `host_image_build_chain`: 호스트 임시 경로 등의 소스 코드(`.go`, `go.mod`, `Dockerfile`)·빌드 명령 잔존물과 그 결과로 기동된 파드·컨테이너 실행 파일을 연결합니다.
-  - `account_rbac_residual_chain`: 애플리케이션/K8s API 권한 응답 버퍼(`NodeList`, `PodList`, 역할·허용 여부 JSON), 클러스터 RBAC 바인딩(`ClusterRoleBinding`, `RoleBinding`), 호스트 `authorized_keys` 공개키 주입 흔적을 연결합니다.
+- **권한과 실행 기록**. `privilege_escalation_chain`은 한 프로세스에서 실제 사용자 번호는 0보다 크고 유효 사용자 번호는 0(관리자)이거나, 일반 사용자 권한의 부모와 관리자 권한의 자식이 함께 관측된 경우를 보여 줍니다. 같은 프로세스 번호와 실행 식별자가 맞는 실행 메모리 이상만 함께 기록합니다. 이 정보로 권한을 얻은 방법까지 판정할 수는 없습니다.
+- **서비스와 예약 작업**. `host_service_chain`은 실행 중인 서비스의 소속 경로와 실행 파일을 기록합니다. 설정 파일이 맞으면 그 근거도 붙입니다. `host_cron_chain`은 cron 자식과 설정에 남은 절대 경로가 일치할 때 연결합니다. 설정 조각만 남으면 `show drift`에서 볼 수 있습니다.
+- **파드 소유와 빌드 흔적**. `k8s_controller_chain`은 파드 고유 번호와 소유 기록(`metadata.ownerReferences`)을 사용합니다. `host_image_build_chain`은 파일별로 확인한 파드 또는 프로세스 소속을 기록합니다. 소스 파일 하나로 이미지 배포까지 확인할 수는 없습니다.
+- **권한 설정과 닫힌 버퍼**. `rbac_binding_chain`은 권한 설정에 적힌 사용자·그룹·서비스 계정을 각각 보존합니다. 파드 설정이나 토큰에 적힌 고유 번호·네임스페이스·계정이 맞을 때 해당 파드를 붙입니다. 복구한 응답은 `show sessions`, SSH 공개키 조각은 `show drift`에서 확인합니다. 완전한 공개키는 전체 키의 해시로 비교하고, 잘린 조각에는 발견 주소를 남깁니다. 메모리에서 읽은 설정 문구는 파일 전체의 바이트 수나 해시를 계산하는 데 쓰지 않습니다.
 
 ---
 
@@ -173,10 +171,10 @@
    - `identity_mismatch`: `containerd-shim` 자식 프로세스 또는 `comm`/`argv`/`exe`가 위장되었거나 실행 파일 연결이 끊긴 경우.
    - `host_socket_mount`: 파드 자신의 기본 `kubelet` 볼륨 경로를 제외하고 `/var/run/containerd/containerd.sock` 등 호스트 런타임 소켓이나 타 파드 경로가 마운트된 경우.
    - `host_persistence_config`: `/etc/systemd/system/` 유닛, `/etc/cron.d/`·`crontab` 예약 작업, `.ssh/authorized_keys` 등 호스트 지속성·계정 설정 파일과 물리 메모리에서 복원한 설정 조각.
-   - `host_build_artifact`: `/tmp`·`/var/tmp` 등에 남은 소스 코드(`.go`, `go.mod`, `Dockerfile`)·빌드 캐시·이미지만큼 아카이브 등 호스트 빌드 잔존물.
+   - `host_build_artifact`: `/tmp`·`/var/tmp` 등에 남은 소스 코드(`.go`, `go.mod`, `Dockerfile`)·빌드 설정 후보. 같은 경로에서 찾은 압축 파일은 `temporary_archive`로 따로 표시합니다.
    - `modified_exec_vma`: 파일 백업이 없는 익명 실행 메모리(`anon_exec`) 등 실행 메모리 이상.
    - `unlinked_artifact` / `writable_container_artifact`: 삭제되었지만 열려 있는 파일 또는 컨테이너 내 쓰기 가능 경로의 파일.
-2. **하이브리드 ELF64 복원과 무원본 파일 추출(`--save-to`)**: 커널 페이지 캐시에서 얻은 조각과 `PodDump`의 읽기 전용·실행 매핑(`!PF_W && PF_R`)에서 얻은 조각을 파일 오프셋 기준으로 합칩니다. 실행 중 바뀌는 쓰기 가능(`rw-p`) COW 세그먼트는 섞지 않고 제외 목록에 남기며, 누락된 바이트(`missing_bytes`)가 0일 때만 전체 파일 `sha256`을 기록합니다. `analyze` 단계에서 16 MiB 이하 조각을 `blobs/captured.bin`에 함께 저장해 두므로 `--save-to` 실행 시 원본 `KernelDump`를 다시 열지 않고도 확보된 조각과 위치 보고서(`report.json`)를 내보냅니다(누락 구간은 0으로 채우지 않음).
+2. **하이브리드 ELF64 복원과 무원본 파일 추출(`--save-to`)**: 커널 페이지 캐시에서 얻은 조각과 `PodDump`의 읽기 전용·실행 매핑(`!PF_W && PF_R`)에서 얻은 조각을 파일 오프셋 기준으로 합칩니다. 실행 중 바뀌는 쓰기 가능(`rw-p`) COW 세그먼트는 섞지 않고 제외 목록에 남기며, 누락된 바이트(`missing_bytes`)가 0일 때만 전체 파일 `sha256`을 기록합니다. 파일별 페이지 캐시 조각 합계가 16 MiB 이하이면 `analyze`가 조각을 `blobs/captured.bin`에 저장합니다. `--save-to`는 선택한 파일 번호의 조각과 위치 보고서(`report.json`)를 내보냅니다. 저장 조각이 없고 물리 주소만 남았다면 원본 KernelDump에서 읽습니다. 빠진 구간은 보고서에 남깁니다.
 3. **암호화된 컨테이너 파일 복호화**: 프로세스 메모리에서 복구한 AES 키 스케줄·IV, ChaCha20/Salsa20 상태, Go `crypto/cipher` 문맥, OpenSSL 비밀번호 파생 키를 같은 파드의 페이지 캐시·코어 파일 조각에 대입합니다. AEAD 암호(`AES-GCM`, `ChaCha20/XChaCha20-Poly1305`, `XSalsa20-Poly1305`, `Fernet`)는 128비트 인증 태그가 맞을 때, 비AEAD 암호(`AES-CBC/CTR/CFB/OFB/ECB`, `Salsa20`, OpenSSL `Salted__`)는 복호화 결과 구조·시그니처 검증을 통과할 때만 평문을 표시합니다.
 
 ---
@@ -189,4 +187,4 @@
 - **`UNKNOWN_TIME`**: 시작 시각이 지워진 SLAB 태스크와 시각 근거 없는 종료 파드 잔존물은 메모리 주소를 시간으로 오인하지 않도록 별도 영역으로 분리합니다.
 
 ### 파드 종합 보고서 10개 섹션 (`show pod`)
-특정 파드 하나(또는 `--all`)를 지정하면 위 1~11단계의 모든 K8s 분석 결과를 `[01]` 수집 경계 → `[02]` 컨테이너 프로세스·대화형 TTY → `[03]` 파드 간 통신 → `[04]` 교차 계층 체인 → `[05]` 시크릿·SA 토큰·API 호출 → `[06]` 복원 세션·요청 → `[07]` 컨테이너 드리프트·파일 복구/복호화 → `[08]` CRI 제어 소켓 → `[09]` 호스트 격리·접근 → `[10]` 증거 경계·한계 순서로 묶어 보여 줍니다.
+첫 화면은 파드별 요약입니다. `--section`으로 아래 항목을 엽니다. `[01]` 수집 경계 → `[02]` 컨테이너 프로세스·대화형 TTY → `[03]` 파드 간 통신 → `[04]` 교차 계층 체인 → `[05]` 시크릿·SA 토큰·API 호출 → `[06]` 복원 세션·요청 → `[07]` 컨테이너 드리프트·파일 복구/복호화 → `[08]` CRI 제어 소켓 → `[09]` 호스트 격리·접근 → `[10]` 증거 경계·한계 순서로 묶어 보여 줍니다.

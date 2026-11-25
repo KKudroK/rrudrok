@@ -11,6 +11,7 @@ use rrudrok_core::linux::LinuxKernel;
 use rrudrok_core::paging::PageTable;
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -394,12 +395,12 @@ fn k8s_marker_regex() -> &'static BytesRegex {
     })
 }
 
-fn find_enclosing_json_objects<'a>(
-    buf: &'a [u8],
+fn find_enclosing_json_objects(
+    buf: &[u8],
     marker_pos: usize,
     max_back: usize,
     max_len: usize,
-) -> Vec<&'a [u8]> {
+) -> Vec<&[u8]> {
     let back_start = marker_pos.saturating_sub(max_back);
     let mut found = Vec::new();
     let mut tried = 0usize;
@@ -927,7 +928,13 @@ fn classify_k8s_json(
                         .join(",")
                 })
                 .unwrap_or_default();
-            let key = format!("rbac:{kind}:{name}:{role_ref}:{subj}");
+            let key = format!(
+                "rbac:{kind}:{}:{name}:{role_ref}:{subj}:{}",
+                ns.as_deref().unwrap_or(""),
+                meta.and_then(|m| m.get("uid"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            );
             if seen_keys.insert(key) {
                 out.push(CarvedForensicArtifact {
                     artifact_kind: "k8s_rbac_json".to_string(),
@@ -1098,6 +1105,52 @@ fn extract_printable_block(
     String::from_utf8_lossy(&buf[b..e]).trim().to_string()
 }
 
+// OpenSSH encodes the algorithm and its key fields as length-prefixed byte strings.
+fn ssh_public_key_fingerprint(algo: &str, encoded: &str) -> Option<String> {
+    fn field<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let (size, rest) = bytes.split_at_checked(4)?;
+        let len = u32::from_be_bytes(size.try_into().ok()?) as usize;
+        let (value, rest) = rest.split_at_checked(len)?;
+        *bytes = rest;
+        (!value.is_empty()).then_some(value)
+    }
+    let raw = rrudrok_core::tls_crypto::decode_base64_flex(encoded)?;
+    let mut bytes = raw.as_slice();
+    if field(&mut bytes)? != algo.as_bytes() {
+        return None;
+    }
+    match algo {
+        "ssh-ed25519" if field(&mut bytes)?.len() == 32 => {}
+        "ssh-rsa" => {
+            field(&mut bytes)?;
+            field(&mut bytes)?;
+        }
+        "ssh-dss" => {
+            for _ in 0..4 {
+                field(&mut bytes)?;
+            }
+        }
+        "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521" => {
+            if field(&mut bytes)? != algo.strip_prefix("ecdsa-sha2-")?.as_bytes() {
+                return None;
+            }
+            let point = field(&mut bytes)?;
+            let size = match algo {
+                "ecdsa-sha2-nistp256" => 32,
+                "ecdsa-sha2-nistp384" => 48,
+                _ => 66,
+            };
+            if !matches!((point[0],point.len()), (4,n) if n==1+2*size)
+                && !matches!((point[0],point.len()), (2|3,n) if n==1+size)
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    bytes.is_empty().then(|| hex::encode(Sha256::digest(&raw)))
+}
+
 fn carve_physical_ram_residuals(
     case: &DumpCase,
     seen_keys: &mut HashSet<String>,
@@ -1106,7 +1159,7 @@ fn carve_physical_ram_residuals(
     const CHUNK_SIZE: usize = 8 * 1024 * 1024;
     const OVERLAP: usize = 16 * 1024;
 
-    let mut slices: Vec<&[u8]> = Vec::new();
+    let mut slices = Vec::new();
     for r in &case.ranges {
         if r.status != RangeStatus::Selected {
             continue;
@@ -1124,7 +1177,7 @@ fn carve_physical_ram_residuals(
         let mut off = 0usize;
         while off < seg.len() {
             let win_end = (off + CHUNK_SIZE).min(seg.len());
-            slices.push(&seg[off..win_end]);
+            slices.push((r.start + off as u64, &seg[off..win_end]));
             if win_end == seg.len() {
                 break;
             }
@@ -1137,7 +1190,7 @@ fn carve_physical_ram_residuals(
 
     let per_chunk: Vec<Vec<CarvedForensicArtifact>> = slices
         .par_iter()
-        .map(|chunk| {
+        .map(|&(phys_start, chunk)| {
             let mut local_seen = HashSet::new();
             let mut local_parsed_starts = HashSet::new();
             let mut local_out = Vec::new();
@@ -1201,26 +1254,28 @@ fn carve_physical_ram_residuals(
                     }
                 } else if matched.starts_with("ssh-") || matched.starts_with("ecdsa-") {
                     let ctx = extract_printable_block(chunk, mat.start(), mat.end(), 96, 192);
-                    let full_line = extract_printable_block(chunk, mat.start(), mat.end(), 0, 128)
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    if full_line.len() >= 48
-                        && (ctx.contains("authorized_keys") || ctx.contains("/.ssh/"))
-                        && !full_line.contains("ssh_host_")
-                        && !full_line.contains("-----")
-                    {
-                        let mut toks = full_line.split_whitespace();
-                        let algo = toks.next().unwrap_or("");
-                        let b64 = toks
-                            .next()
-                            .unwrap_or("")
-                            .trim_end_matches(|c| c == '"' || c == '\\');
-                        let key_sig =
-                            format!("{algo} {}", b64.chars().take(48).collect::<String>());
-                        if !b64.is_empty() && local_seen.insert(format!("sshkey:{key_sig}")) {
+                    if ctx.contains("authorized_keys") || ctx.contains("/.ssh/") {
+                        let line = &chunk[mat.start()..chunk.len().min(mat.start() + 16384)];
+                        let Some(space) = line.iter().position(|&b| b == b' ') else {
+                            continue;
+                        };
+                        let key = &line[space + 1..];
+                        let end = key
+                            .iter()
+                            .position(|b| !(b.is_ascii_alphanumeric() || b"+/=".contains(b)))
+                            .unwrap_or(key.len());
+                        let algo = std::str::from_utf8(&line[..space]).unwrap_or("");
+                        let encoded = std::str::from_utf8(&key[..end]).unwrap_or("");
+                        let fingerprint = ssh_public_key_fingerprint(algo, encoded);
+                        let reason = fingerprint
+                            .map(|fp| format!("openssh_public_key sha256={fp}"))
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "partial_openssh_public_key physical={:#x}",
+                                    phys_start + mat.start() as u64
+                                )
+                            });
+                        if local_seen.insert(reason.clone()) {
                             local_out.push(CarvedForensicArtifact {
                                 artifact_kind: "ssh_authorized_key_residual".to_string(),
                                 source: "kernel_page_residual".to_string(),
@@ -1231,9 +1286,9 @@ fn carve_physical_ram_residuals(
                                 pod_name: None,
                                 container_id: None,
                                 container_name: Some("authorized_keys".to_string()),
-                                reason: Some("openssh_public_key".to_string()),
+                                reason: Some(reason),
                                 observed_utc: None,
-                                summary: full_line.chars().take(240).collect(),
+                                summary: format!("{algo} {encoded}"),
                                 raw_json: None,
                             });
                         }
@@ -1327,34 +1382,47 @@ fn carve_physical_ram_residuals(
         .collect();
 
     let mut added = 0usize;
-    let mut seen_ssh_keys: HashSet<String> = HashSet::new();
     for items in per_chunk {
         for item in items {
             if added >= 512 || out.len() >= 2048 {
                 return;
             }
-            if item.artifact_kind == "ssh_authorized_key_residual" {
-                let mut toks = item.summary.split_whitespace();
-                let algo = toks.next().unwrap_or("");
-                let b64 = toks
-                    .next()
-                    .unwrap_or("")
-                    .trim_end_matches(|c| c == '"' || c == '\\');
-                let global_ssh = format!("{algo} {}", b64.chars().take(48).collect::<String>());
-                if !seen_ssh_keys.insert(global_ssh) {
-                    continue;
-                }
-            }
-            let dedup = format!(
-                "{}:{}:{}",
-                item.artifact_kind,
-                item.pod_name.as_deref().unwrap_or(""),
-                item.summary.chars().take(140).collect::<String>()
-            );
+            let dedup = if item.artifact_kind == "ssh_authorized_key_residual" {
+                item.reason.clone().unwrap_or_else(|| item.summary.clone())
+            } else if let Some(raw) = &item.raw_json {
+                format!(
+                    "{}:{}",
+                    item.artifact_kind,
+                    hex::encode(Sha256::digest(raw.as_bytes()))
+                )
+            } else {
+                format!(
+                    "{}:{}:{}",
+                    item.artifact_kind,
+                    item.pod_name.as_deref().unwrap_or(""),
+                    item.summary
+                )
+            };
             if seen_keys.insert(dedup) {
                 added += 1;
                 out.push(item);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod public_key_tests {
+    use super::ssh_public_key_fingerprint;
+    #[test]
+    fn same_prefix_keys_and_incomplete_key_are_distinct() {
+        let a="AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfU=";
+        let b="AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHzyexiNA09+ilI4AwS1GsPAiWnid/IbNaYLSPxHZpl4B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E=";
+        let algo = "ecdsa-sha2-nistp256";
+        assert_eq!(&a[..48], &b[..48]);
+        let one = ssh_public_key_fingerprint(algo, a).unwrap();
+        let two = ssh_public_key_fingerprint(algo, b).unwrap();
+        assert_ne!(one, two);
+        assert!(ssh_public_key_fingerprint(algo, &a[..120]).is_none());
     }
 }

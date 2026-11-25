@@ -3156,6 +3156,22 @@ fn schema_v9_precomputes_views_and_recovers_without_raw_dump() {
     )
     .unwrap();
 
+    assert!(AnalysisReader::open(&td.path).is_err());
+    // Fail after timeline insertion to exercise atomic rollback and a clean retry.
+    conn.execute_batch(
+        "CREATE TRIGGER fail_dossier BEFORE INSERT ON pod_dossiers
+        BEGIN SELECT RAISE(ABORT, 'injected dossier write failure'); END;",
+    )
+    .unwrap();
+    assert!(materialize_schema_v9_views(&td.path, &mut conn).is_err());
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM timeline_events", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert!(AnalysisReader::open(&td.path).is_err());
+    conn.execute_batch("DROP TRIGGER fail_dossier").unwrap();
     materialize_schema_v9_views(&td.path, &mut conn).unwrap();
 
     let prof_cnt: i64 = conn
@@ -3210,9 +3226,27 @@ fn schema_v9_precomputes_views_and_recovers_without_raw_dump() {
         .unwrap();
     assert_eq!(cases.len(), 2);
 
+    assert!(reader
+        .pod_case_on_node("worker-6b595c46ff-bbbbb", Some("wrong-node"))
+        .is_err());
+    assert!(reader.pod_case("worker-6b595").is_err());
+    let write_conn = Connection::open(td.path.join("analysis.db")).unwrap();
+    let other = serde_json::to_vec(&json!({"file_id":"other","extents":[]})).unwrap();
+    // A stale byte offset and line index must never select another file's extents.
+    let mut stale_index = dcache_pack;
+    stale_index.extend_from_slice(&other);
+    fs::write(td.path.join("records/other.jsonl"), &stale_index).unwrap();
+    write_conn.execute("INSERT INTO kernel_files_dcache(file_id,path,size_bytes,detail_file,line_number,byte_offset,byte_length,status)
+        VALUES('other','/tmp/recovered.bin',8192,'records/other.jsonl',1,0,?1,'cache_unavailable')",[dcache_line.len()]).unwrap();
+    let no_bytes =
+        save_file_with_limit(&td.path, "other", &td.path.join("other-export"), None, 1024).unwrap();
+    assert_eq!(no_bytes.recovered_bytes, 0);
+    assert!(no_bytes.written_files.is_empty());
+    assert!(reader
+        .resolve_export_target("/tmp/recovered.bin", false)
+        .is_err());
     let export_dir = td.path.join("exported");
-    let res =
-        save_file_with_limit(&td.path, "/tmp/recovered.bin", &export_dir, None, 1024).unwrap();
+    let res = save_file_with_limit(&td.path, "file:1", &export_dir, None, 1024).unwrap();
     assert_eq!(res.status, "complete_content");
     assert!(res.kernel_dump_dir.starts_with("saved_blobs:"));
     assert_eq!(fs::read(export_dir.join("recovered.bin")).unwrap(), payload);

@@ -33,6 +33,14 @@ use crate::net::{
 };
 use crate::writer::{BinPackWriter, JsonlPackWriter};
 
+const INSERT_CHAIN: &str = "INSERT OR REPLACE INTO cross_layer_chains(
+            chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state,
+            src_pid, src_comm, src_runtime_actor, src_fd, src_endpoint, service_vip,
+            dst_node, dst_pod_uid, dst_pod_name, dst_pod_state, dst_pid, dst_comm,
+            dst_runtime_actor, dst_fd, dst_endpoint, data_artifacts_json, correlation_ids_json,
+            payload_summary, confidence, basis_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)";
+
 #[derive(Clone, Debug)]
 struct ProcInfo {
     process_key: String,
@@ -5763,15 +5771,7 @@ pub(crate) fn populate_cross_layer_chains_with_runtime(
         }
     }
 
-    let mut stmt_chain = tx.prepare(
-        "INSERT OR REPLACE INTO cross_layer_chains(
-            chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state,
-            src_pid, src_comm, src_runtime_actor, src_fd, src_endpoint, service_vip,
-            dst_node, dst_pod_uid, dst_pod_name, dst_pod_state, dst_pid, dst_comm,
-            dst_runtime_actor, dst_fd, dst_endpoint, data_artifacts_json, correlation_ids_json,
-            payload_summary, confidence, basis_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
-    )?;
+    let mut stmt_chain = tx.prepare(INSERT_CHAIN)?;
     let mut chain_seq = 0usize;
     type ChainPairKey = (
         Option<String>,
@@ -6145,15 +6145,7 @@ pub(crate) fn populate_common_forensic_chains(
         .map(|p| (p.host_pid, p))
         .collect();
 
-    let mut stmt_chain = tx.prepare(
-        "INSERT OR REPLACE INTO cross_layer_chains(
-            chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state,
-            src_pid, src_comm, src_runtime_actor, src_fd, src_endpoint, service_vip,
-            dst_node, dst_pod_uid, dst_pod_name, dst_pod_state, dst_pid, dst_comm,
-            dst_runtime_actor, dst_fd, dst_endpoint, data_artifacts_json, correlation_ids_json,
-            payload_summary, confidence, basis_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
-    )?;
+    let mut stmt_chain = tx.prepare(INSERT_CHAIN)?;
     let mut seq = 0usize;
 
     // F01: Privilege / UID=0 escalation transitions (`uid != euid` SUID/caps or non-root parent -> root child)
@@ -6177,19 +6169,23 @@ pub(crate) fn populate_common_forensic_chains(
         if euid != Some(0) {
             continue;
         }
-        let proc_rec = proc_by_pid.get(&tgid).copied();
-        let ppid = proc_rec.map(|p| p.ppid).filter(|&pp| pp > 1);
+        let proc_rec = proc_by_pid
+            .get(&tgid)
+            .copied()
+            .filter(|p| p.process_key == task.process_key);
+        let ppid = proc_rec.map(|p| p.ppid).filter(|&pp| pp > 0);
         let parent_proc = ppid.and_then(|pp| proc_by_pid.get(&pp).copied());
-        let parent_iso = ppid.and_then(|pp| iso_by_tgid.get(&pp).copied());
-        let puid = task
-            .pod_uid
-            .as_deref()
-            .and_then(|u| normalize_pod_uid(Some(u)))
-            .or_else(|| {
-                parent_iso
-                    .and_then(|pi| pi.pod_uid.as_deref())
-                    .and_then(|u| normalize_pod_uid(Some(u)))
-            });
+        let parent_iso = parent_proc.and_then(|p| {
+            iso_by_tgid
+                .get(&p.host_pid)
+                .copied()
+                .filter(|t| t.process_key == p.process_key)
+        });
+        let puid = normalize_pod_uid(
+            task.pod_uid
+                .as_deref()
+                .or_else(|| proc_rec.and_then(|p| p.pod_uid.as_deref())),
+        );
         let pod_info = puid.as_deref().and_then(|u| pod_by_uid.get(u));
         let pod_name = task
             .pod_name
@@ -6206,10 +6202,28 @@ pub(crate) fn populate_common_forensic_chains(
             .value
             .map(|v| format!("{v:#x}"))
             .unwrap_or_else(|| "unknown".into());
-        if puid.is_none() && is_standard_host_suid_tool(exe.as_deref(), &task.comm) {
+        if puid.is_none()
+            && is_standard_host_suid_tool(proc_rec.and_then(|p| p.exe_path.as_deref()))
+        {
             continue;
         }
 
+        let code_regions = || {
+            kernel_report
+                .code_anomalies
+                .iter()
+                .filter(|region| region.host_pid == tgid && region.process_key == task.process_key)
+                .map(|region| {
+                    json!({
+                        "kind": region.anomaly_kind,
+                        "start": format!("{:#x}", region.vm_start),
+                        "end": format!("{:#x}", region.vm_end),
+                        "path": region.path,
+                        "page_sha256": region.page_sha256,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
         if let Some(u) = uid.filter(|&u| u > 0) {
             seq += 1;
             let mut arts = Vec::new();
@@ -6217,7 +6231,7 @@ pub(crate) fn populate_common_forensic_chains(
                 arts.push(e.clone());
             }
             let summary = format!(
-                "UID transition uid={u} -> euid=0 (suid={}) in pid={tgid} comm={}{} eff_caps={eff_caps}",
+                "Credential state uid={u}, euid=0 (suid={}) in pid={tgid} comm={}{} eff_caps={eff_caps}",
                 suid.map(|s| s.to_string()).unwrap_or_else(|| "?".into()),
                 task.comm,
                 exe.as_deref().map(|e| format!(" exe={e}")).unwrap_or_default(),
@@ -6230,10 +6244,8 @@ pub(crate) fn populate_common_forensic_chains(
                 puid,
                 pod_name,
                 pod_state,
-                ppid.or(Some(tgid)),
-                parent_proc
-                    .map(|p| p.comm.clone())
-                    .unwrap_or_else(|| task.comm.clone()),
+                Some(tgid),
+                Some(task.comm.as_str()),
                 Some(task.process_key.clone()),
                 Option::<i64>::None,
                 exe.as_deref(),
@@ -6253,6 +6265,9 @@ pub(crate) fn populate_common_forensic_chains(
                 "HIGH",
                 json!({
                     "transition_kind": "suid_or_cap_uid_mismatch",
+                    "code_regions": code_regions(),
+                    "process_key": task.process_key,
+                    "container_id": task.container_id,
                     "kernel_uid": u,
                     "kernel_euid": 0,
                     "kernel_suid": suid,
@@ -6269,6 +6284,13 @@ pub(crate) fn populate_common_forensic_chains(
                 if let Some(ref e) = exe {
                     arts.push(e.clone());
                 }
+                let parent_uid = normalize_pod_uid(
+                    parent
+                        .pod_uid
+                        .as_deref()
+                        .or_else(|| parent_proc.and_then(|p| p.pod_uid.as_deref())),
+                );
+                let parent_pod = parent_uid.as_ref().and_then(|uid| pod_by_uid.get(uid));
                 let summary = format!(
                     "Non-root parent pid={} ({} euid={pu}) spawned elevated pid={tgid} ({} euid=0){} eff_caps={eff_caps}",
                     parent.host_tgid,
@@ -6281,9 +6303,12 @@ pub(crate) fn populate_common_forensic_chains(
                     "intra_node",
                     "privilege_escalation_chain",
                     node_name,
-                    puid,
-                    pod_name,
-                    pod_state,
+                    parent_uid,
+                    parent
+                        .pod_name
+                        .as_ref()
+                        .or_else(|| parent_pod.and_then(|p| p.pod_name.as_ref())),
+                    parent_pod.map(|p| &p.state),
                     Some(parent.host_tgid),
                     Some(parent.comm.clone()),
                     Some(parent.process_key.clone()),
@@ -6305,6 +6330,9 @@ pub(crate) fn populate_common_forensic_chains(
                     "HIGH",
                     json!({
                         "transition_kind": "parent_nonroot_to_root_child",
+                        "code_regions": code_regions(),
+                    "process_key": task.process_key,
+                    "container_id": task.container_id,
                         "parent_pid": parent.host_tgid,
                         "parent_euid": pu,
                         "child_pid": tgid,
@@ -6331,7 +6359,6 @@ pub(crate) fn populate_common_forensic_chains(
         node_name,
         &pod_by_uid,
         &proc_by_pid,
-        kernel_report,
         &mut stmt_chain,
         &mut seq,
     )?;
@@ -6340,29 +6367,15 @@ pub(crate) fn populate_common_forensic_chains(
         node_name,
         &pod_by_uid,
         &proc_by_pid,
-        kernel_report,
         &mut stmt_chain,
         &mut seq,
     )?;
-    emit_rbac_binding_chains(
-        tx,
-        node_name,
-        &pod_by_uid,
-        kernel_report,
-        &mut stmt_chain,
-        &mut seq,
-    )?;
+    emit_rbac_binding_chains(tx, node_name, &pod_by_uid, &mut stmt_chain, &mut seq)?;
 
     Ok(())
 }
 
-fn is_standard_host_suid_tool(exe: Option<&str>, comm: &str) -> bool {
-    if matches!(
-        comm,
-        "sudo" | "su" | "passwd" | "chsh" | "chfn" | "newgrp" | "mount" | "umount" | "pkexec" | "gpasswd"
-    ) {
-        return true;
-    }
+fn is_standard_host_suid_tool(exe: Option<&str>) -> bool {
     exe.is_some_and(|p| {
         matches!(
             p.trim(),
@@ -6489,6 +6502,7 @@ fn is_standard_host_system_service(
 
 #[derive(Clone)]
 struct DriftPersistenceRow {
+    pod_uid: Option<String>,
     drift_id: String,
     backing_source: String,
     path: String,
@@ -6498,13 +6512,14 @@ struct DriftPersistenceRow {
 
 fn load_drift_rows_by_kind(tx: &Transaction, drift_kind: &str) -> Result<Vec<DriftPersistenceRow>> {
     let mut s = tx.prepare(
-        "SELECT drift_id, backing_source, path, preview_text, host_pid
+        "SELECT drift_id, backing_source, path, preview_text, host_pid, pod_uid
          FROM container_drift_files WHERE drift_kind = ?1 ORDER BY drift_id",
     )?;
     let mut rows = s.query([drift_kind])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
         out.push(DriftPersistenceRow {
+            pod_uid: r.get(5)?,
             drift_id: r.get(0)?,
             backing_source: r.get(1)?,
             path: r.get(2)?,
@@ -6539,7 +6554,6 @@ fn emit_host_service_and_cron_chains(
         })
         .collect();
 
-    let mut matched_units: HashSet<String> = HashSet::new();
     let mut seen_service_pids: HashSet<i64> = HashSet::new();
 
     for proc_rec in &kernel_report.processes {
@@ -6569,16 +6583,18 @@ fn emit_host_service_and_cron_chains(
             .unwrap_or("");
         let matching_unit = service_units.iter().find(|u| {
             let preview = u.preview_text.as_deref().unwrap_or("");
-            (!unit_name.is_empty() && u.path.contains(unit_name))
-                || cmd.is_some_and(|c| preview.contains(c))
-                || preview.contains(&proc_rec.comm)
+            (!unit_name.is_empty() && u.path.rsplit('/').next() == Some(unit_name))
+                || cmd.filter(|c| c.starts_with('/')).is_some_and(|c| {
+                    preview
+                        .split_whitespace()
+                        .any(|word| word.strip_prefix("ExecStart=") == Some(c))
+                })
         });
         let mut arts: Vec<String> = Vec::new();
         if let Some(c) = cmd {
             arts.push(c.to_string());
         }
         if let Some(u) = matching_unit {
-            matched_units.insert(u.drift_id.clone());
             arts.push(u.path.clone());
         }
         let open_files: Vec<String> = kernel_report
@@ -6657,7 +6673,6 @@ fn emit_host_service_and_cron_chains(
     }
 
     // Unmatched host service unit configs remain in `container_drift_files` (`show drift`).
-    let _ = matched_units;
 
     // F02-B: Cron daemon spawning a live child process (`cron -> child`)
     let cron_daemons: Vec<&ProcessRecord> = kernel_report
@@ -6702,8 +6717,8 @@ fn emit_host_service_and_cron_chains(
         }
     }
     let mut deduped_crons: Vec<(&str, &DriftPersistenceRow)> = best_cron_by_key
-        .into_iter()
-        .map(|(_k, v)| (v.path.as_str(), v))
+        .into_values()
+        .map(|v| (v.path.as_str(), v))
         .collect();
     deduped_crons.sort_by(|a, b| a.0.cmp(b.0));
 
@@ -6711,7 +6726,9 @@ fn emit_host_service_and_cron_chains(
         let preview = c.preview_text.as_deref().unwrap_or("");
         let Some(child) = cron_children.iter().find(|p| {
             let cmd = p.exe_path.as_deref().unwrap_or(&p.comm);
-            preview.contains(cmd) || p.argv.iter().any(|a| !a.is_empty() && preview.contains(a))
+            preview.split_whitespace().any(|word| {
+                word.starts_with('/') && (word == cmd || p.argv.iter().any(|a| a == word))
+            })
         }) else {
             // Standalone cron files without an observed child execution remain in `show drift`.
             continue;
@@ -6776,153 +6793,56 @@ fn emit_k8s_controller_chains(
     node_name: &str,
     pod_by_uid: &HashMap<String, PodInfo>,
     proc_by_pid: &HashMap<i64, &ProcessRecord>,
-    _kernel_report: &KernelAnalysisReport,
     stmt_chain: &mut Statement<'_>,
     seq: &mut usize,
 ) -> Result<()> {
-    struct CtrlSpec {
-        kind: String,
-        ns: Option<String>,
-        name: String,
-        summary: String,
-        raw_json: Option<String>,
-    }
-    let mut controllers: Vec<CtrlSpec> = Vec::new();
-    let mut pod_owners: HashMap<(String, Option<String>, String), Vec<(String, String)>> =
-        HashMap::new();
-
-    {
-        let mut s = tx.prepare(
-            "SELECT kind, pod_uid, pod_name, pod_namespace, text_preview, detail_json
-             FROM carved_artifacts
-             WHERE kind IN ('k8s_controller_json', 'k8s_pod_json')",
-        )?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            let k: String = r.get(0)?;
-            let puid = normalize_pod_uid(r.get::<_, Option<String>>(1)?.as_deref());
-            let pname: Option<String> = r.get(2)?;
-            let pns: Option<String> = r.get(3)?;
-            let preview: String = r.get(4)?;
-            let det: Option<String> = r.get(5)?;
-            let raw_json = det
-                .as_deref()
-                .and_then(|d| serde_json::from_str::<Value>(d).ok())
-                .and_then(|v| {
-                    v.get("raw_json")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                });
-
-            if k == "k8s_controller_json" {
-                let ckind = det
-                    .as_deref()
-                    .and_then(|d| serde_json::from_str::<Value>(d).ok())
-                    .and_then(|v| {
-                        v.get("container_name")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_else(|| "Controller".to_string());
-                if let Some(cname) = pname {
-                    controllers.push(CtrlSpec {
-                        kind: ckind,
-                        ns: pns,
-                        name: cname,
-                        summary: preview,
-                        raw_json,
-                    });
-                }
-            } else if k == "k8s_pod_json" {
-                if let Some(raw) = raw_json.as_deref() {
-                    if let Ok(v) = serde_json::from_str::<Value>(raw) {
-                        if let Some(arr) = v
-                            .pointer("/metadata/ownerReferences")
-                            .and_then(Value::as_array)
-                        {
-                            for o in arr {
-                                if let (Some(ok), Some(on)) = (
-                                    o.get("kind").and_then(Value::as_str),
-                                    o.get("name").and_then(Value::as_str),
-                                ) {
-                                    pod_owners
-                                        .entry((ok.to_string(), pns.clone(), on.to_string()))
-                                        .or_default()
-                                        .push((
-                                            puid.clone().unwrap_or_default(),
-                                            pname.clone().unwrap_or_default(),
-                                        ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for ((ok, ons, on), _) in &pod_owners {
-        if ons.as_deref() == Some("kube-system") {
+    let mut seen = HashSet::new();
+    let mut records = tx.prepare(
+        "SELECT detail_json FROM carved_artifacts WHERE kind='k8s_pod_json' ORDER BY rowid",
+    )?;
+    let mut rows = records.query([])?;
+    while let Some(row) = rows.next()? {
+        let Some(raw) = carved_object(row.get(0)?) else {
+            continue;
+        };
+        let Some(uid) = normalize_pod_uid(raw.pointer("/metadata/uid").and_then(Value::as_str))
+        else {
+            continue;
+        };
+        let Some(pod) = pod_by_uid.get(&uid) else {
+            continue;
+        };
+        let Some(ns) = raw.pointer("/metadata/namespace").and_then(Value::as_str) else {
+            continue;
+        };
+        if pod.pod_namespace.as_deref().is_some_and(|n| n != ns) {
             continue;
         }
-        let already = controllers.iter().any(|c| {
-            c.kind == *ok && c.name == *on && (c.ns == *ons || c.ns.is_none() || ons.is_none())
-        });
-        if !already {
-            controllers.push(CtrlSpec {
-                kind: ok.clone(),
-                ns: ons.clone(),
-                name: on.clone(),
-                summary: format!(
-                    "{ok} {}/{} (from Pod ownerReferences)",
-                    ons.as_deref().unwrap_or("-"),
-                    on,
-                ),
-                raw_json: None,
-            });
-        }
-    }
-
-    let mut seen_ctrl_chain: HashSet<(String, String, String)> = HashSet::new();
-    for ctrl in controllers {
-        if ctrl.ns.as_deref() == Some("kube-system") {
-            continue;
-        }
-        let mut matched_pods: Vec<&PodInfo> = pod_by_uid
-            .values()
-            .filter(|p| {
-                let ns_ok = ctrl
-                    .ns
-                    .as_deref()
-                    .is_none_or(|cns| p.pod_namespace.as_deref().is_none_or(|pns| pns == cns));
-                let explicit_owner = pod_owners.iter().any(|((ok, ons, on), list)| {
-                    *ok == ctrl.kind
-                        && *on == ctrl.name
-                        && (ctrl.ns.is_none() || *ons == ctrl.ns)
-                        && list.iter().any(|(u, n)| {
-                            (!u.is_empty() && u == &p.pod_uid)
-                                || (!n.is_empty() && p.pod_name.as_deref() == Some(n.as_str()))
-                        })
-                });
-                let name_prefix = p.pod_name.as_deref().is_some_and(|pn| {
-                    pn == ctrl.name || pn.starts_with(&format!("{}-", ctrl.name))
-                });
-                ns_ok && (explicit_owner || name_prefix)
-            })
-            .collect();
-        matched_pods.sort_by(|a, b| a.pod_uid.cmp(&b.pod_uid));
-
-        for pod in matched_pods {
-            if !seen_ctrl_chain.insert((
-                ctrl.kind.clone(),
-                ctrl.name.clone(),
-                pod.pod_uid.clone(),
-            )) {
+        for owner in raw
+            .pointer("/metadata/ownerReferences")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let (Some(kind), Some(name), Some(owner_uid)) = (
+                owner["kind"].as_str(),
+                owner["name"].as_str(),
+                owner["uid"].as_str(),
+            ) else {
+                continue;
+            };
+            if owner["controller"].as_bool() == Some(false)
+                || name.is_empty()
+                || owner_uid.is_empty()
+                || !seen.insert((uid.clone(), owner_uid.to_owned()))
+            {
                 continue;
             }
-            let pod_proc = proc_by_pid.values().find(|p| {
-                p.pod_uid.as_deref() == Some(pod.pod_uid.as_str()) && p.comm != "pause"
-            });
+            let summary = format!("Pod {uid} ownerReferences: {kind} {ns}/{name} uid={owner_uid}");
+            let pod_proc = proc_by_pid
+                .values()
+                .filter(|p| p.pod_uid.as_deref() == Some(&uid) && p.comm != "pause")
+                .min_by_key(|p| p.host_pid);
             *seq += 1;
             stmt_chain.execute(params![
                 format!("chain:common:{seq}"),
@@ -6930,19 +6850,11 @@ fn emit_k8s_controller_chains(
                 "k8s_controller_chain",
                 node_name,
                 Option::<String>::None,
-                ctrl.ns
-                    .as_ref()
-                    .map(|ns| format!("{ns}/{}", ctrl.name))
-                    .or_else(|| Some(ctrl.name.clone())),
+                Some(format!("{ns}/{name}")),
                 Option::<String>::None,
                 Option::<i64>::None,
                 Option::<String>::None,
-                Some(format!(
-                    "{} {}/{}",
-                    ctrl.kind,
-                    ctrl.ns.as_deref().unwrap_or("-"),
-                    ctrl.name
-                )),
+                Some(format!("{kind} {ns}/{name}")),
                 Option::<i64>::None,
                 Option::<String>::None,
                 Option::<String>::None,
@@ -6955,25 +6867,12 @@ fn emit_k8s_controller_chains(
                 pod.pod_name.as_deref(),
                 Option::<i64>::None,
                 Option::<String>::None,
-                serde_json::to_string(&vec![&ctrl.summary])?,
+                serde_json::to_string(&[&summary])?,
                 "[]",
-                Some(format!(
-                    "{} {}/{} owns Pod {}/{}",
-                    ctrl.kind,
-                    ctrl.ns.as_deref().unwrap_or("-"),
-                    ctrl.name,
-                    pod.pod_namespace.as_deref().unwrap_or("-"),
-                    pod.pod_name.as_deref().unwrap_or(&pod.pod_uid),
-                )),
+                Some(&summary),
                 "HIGH",
-                json!({
-                    "controller_kind": ctrl.kind,
-                    "controller_namespace": ctrl.ns,
-                    "controller_name": ctrl.name,
-                    "pod_uid": pod.pod_uid,
-                    "pod_name": pod.pod_name,
-                    "raw_json": ctrl.raw_json.as_deref().map(|s| s.chars().take(512).collect::<String>()),
-                })
+                json!({"controller_kind":kind,"controller_name":name,"controller_uid":owner_uid,
+                    "controller_namespace":ns,"pod_uid":uid,"source":"metadata.ownerReferences"})
                 .to_string(),
             ])?;
         }
@@ -6987,59 +6886,32 @@ fn emit_host_image_build_chains(
     node_name: &str,
     pod_by_uid: &HashMap<String, PodInfo>,
     proc_by_pid: &HashMap<i64, &ProcessRecord>,
-    _kernel_report: &KernelAnalysisReport,
     stmt_chain: &mut Statement<'_>,
     seq: &mut usize,
 ) -> Result<()> {
     let build_rows = load_drift_rows_by_kind(tx, "host_build_artifact")?;
-    if build_rows.is_empty() {
-        return Ok(());
-    }
-    let build_paths: Vec<String> = build_rows.iter().map(|b| b.path.clone()).collect();
-    let sample_preview = build_rows
-        .iter()
-        .find_map(|b| b.preview_text.as_deref())
-        .unwrap_or("");
-    let matched_pod = pod_by_uid
-        .values()
-        .filter(|p| !is_infra_pod(p.pod_namespace.as_deref(), p.pod_name.as_deref()))
-        .find(|p| {
-            let pn = p.pod_name.as_deref().unwrap_or("");
-            (!pn.is_empty()
-                && build_rows.iter().any(|b| {
-                    let pv = b.preview_text.as_deref().unwrap_or("");
-                    pv.contains(pn) || b.path.contains(pn)
-                }))
-                || proc_by_pid.values().any(|pr| {
-                    pr.pod_uid.as_deref() == Some(p.pod_uid.as_str())
-                        && pr.comm != "pause"
-                        && build_rows.iter().any(|b| {
-                            let pv = b.preview_text.as_deref().unwrap_or("");
-                            pv.contains(&pr.comm) || b.path.contains(&pr.comm)
-                        })
-                })
-        });
-    let Some(pod) = matched_pod else {
-        // Standalone build artifacts without a linked workload Pod remain in `show drift`.
-        return Ok(());
-    };
-    let matched_proc = proc_by_pid
-        .values()
-        .find(|pr| pr.pod_uid.as_deref() == Some(pod.pod_uid.as_str()) && pr.comm != "pause")
-        .copied();
-    let summary = format!(
-        "Host build artifacts [{}] matched Pod {}/{}",
-        build_paths
-            .iter()
-            .take(4)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", "),
-        pod.pod_namespace.as_deref().unwrap_or("-"),
-        pod.pod_name.as_deref().unwrap_or(&pod.pod_uid),
-    );
-    *seq += 1;
-    stmt_chain.execute(params![
+    for row in build_rows {
+        let owner = row.host_pid.and_then(|pid| proc_by_pid.get(&pid).copied());
+        let uid = row
+            .pod_uid
+            .as_deref()
+            .or_else(|| owner.and_then(|p| p.pod_uid.as_deref()));
+        let Some(pod) = uid.and_then(|uid| pod_by_uid.get(uid)) else {
+            continue;
+        };
+        if owner
+            .and_then(|p| p.pod_uid.as_deref())
+            .is_some_and(|u| Some(u) != uid)
+        {
+            continue;
+        }
+        let matched_proc = owner.filter(|p| p.pod_uid.as_deref() == uid);
+        let summary = format!(
+            "Build artifact {} attributed to Pod {} via stored file or process ownership",
+            row.path, pod.pod_uid
+        );
+        *seq += 1;
+        stmt_chain.execute(params![
         format!("chain:common:{seq}"),
         "intra_node",
         "host_image_build_chain",
@@ -7047,11 +6919,11 @@ fn emit_host_image_build_chains(
         Option::<String>::None,
         Some("host"),
         Option::<String>::None,
-        build_rows.first().and_then(|b| b.host_pid),
+        row.host_pid,
         Option::<String>::None,
-        Some(format!("host_build ({})", build_rows.len())),
+        Some("build artifact"),
         Option::<i64>::None,
-        build_paths.first().map(String::as_str),
+        Some(row.path.as_str()),
         Option::<String>::None,
         Some(node_name),
         Some(pod.pod_uid.as_str()),
@@ -7062,18 +6934,19 @@ fn emit_host_image_build_chains(
         pod.pod_name.as_deref(),
         Option::<i64>::None,
         Option::<String>::None,
-        serde_json::to_string(&build_paths)?,
+        serde_json::to_string(&[&row.path])?,
         "[]",
         Some(summary),
         "HIGH",
-        json!({
-            "artifact_count": build_rows.len(),
-            "artifacts": build_paths,
-            "sample_preview": sample_preview.chars().take(240).collect::<String>(),
-        })
-        .to_string(),
+        json!({"drift_id":row.drift_id,"path":row.path,"pod_uid":pod.pod_uid,"host_pid":row.host_pid}).to_string(),
     ])?;
+    }
     Ok(())
+}
+
+fn carved_object(detail: Option<String>) -> Option<Value> {
+    let wrapper: Value = serde_json::from_str(&detail?).ok()?;
+    serde_json::from_str(wrapper.get("raw_json")?.as_str()?).ok()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7081,175 +6954,121 @@ fn emit_rbac_binding_chains(
     tx: &Transaction,
     node_name: &str,
     pod_by_uid: &HashMap<String, PodInfo>,
-    _kernel_report: &KernelAnalysisReport,
     stmt_chain: &mut Statement<'_>,
     seq: &mut usize,
 ) -> Result<()> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut active_session_pods: HashSet<String> = HashSet::new();
-    if let Ok(mut s) = tx.prepare("SELECT DISTINCT pod_uid FROM session_buffers WHERE pod_uid IS NOT NULL") {
-        if let Ok(mut rows) = s.query([]) {
-            while let Ok(Some(r)) = rows.next() {
-                if let Some(u) = normalize_pod_uid(r.get::<_, Option<String>>(0).ok().flatten().as_deref()) {
-                    active_session_pods.insert(u);
-                }
-            }
+    let mut accounts: HashMap<String, HashSet<(String, String)>> = HashMap::new();
+    let mut pods =
+        tx.prepare("SELECT detail_json FROM carved_artifacts WHERE kind='k8s_pod_json'")?;
+    let mut rows = pods.query([])?;
+    while let Some(row) = rows.next()? {
+        let Some(obj) = carved_object(row.get(0)?) else {
+            continue;
+        };
+        if let (Some(uid), Some(ns), Some(sa)) = (
+            normalize_pod_uid(obj.pointer("/metadata/uid").and_then(Value::as_str)),
+            obj.pointer("/metadata/namespace").and_then(Value::as_str),
+            obj.pointer("/spec/serviceAccountName")
+                .and_then(Value::as_str),
+        ) {
+            accounts
+                .entry(uid)
+                .or_default()
+                .insert((ns.to_owned(), sa.to_owned()));
         }
     }
-
-    // Build Pod -> ServiceAccount map from carved Pod JSONs and recovered SA JWT claims
-    let mut pod_sa_by_uid: HashMap<String, String> = HashMap::new();
-    {
-        let mut s = tx.prepare(
-            "SELECT pod_uid, detail_json FROM carved_artifacts WHERE kind = 'k8s_pod_json'",
-        )?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            if let Some(u) = normalize_pod_uid(r.get::<_, Option<String>>(0)?.as_deref()) {
-                let det: Option<String> = r.get(1)?;
-                if let Some(sa) = det
-                    .as_deref()
-                    .and_then(|d| serde_json::from_str::<Value>(d).ok())
-                    .and_then(|v| {
-                        v.get("raw_json")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .and_then(|rj| serde_json::from_str::<Value>(&rj).ok())
-                    .and_then(|pv| {
-                        pv.pointer("/spec/serviceAccountName")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                {
-                    pod_sa_by_uid.insert(u, sa);
-                }
-            }
+    let mut claims = tx.prepare("SELECT DISTINCT jwt_pod_uid,jwt_namespace,jwt_service_account FROM secret_lineage
+        WHERE jwt_pod_uid IS NOT NULL AND jwt_namespace IS NOT NULL AND jwt_service_account IS NOT NULL")?;
+    let mut rows = claims.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(uid) = normalize_pod_uid(Some(&row.get::<_, String>(0)?)) {
+            accounts
+                .entry(uid)
+                .or_default()
+                .insert((row.get(1)?, row.get(2)?));
         }
     }
-    if let Ok(mut s) = tx.prepare(
-        "SELECT DISTINCT origin_pod_uid, jwt_service_account
-         FROM secret_lineage
-         WHERE origin_pod_uid IS NOT NULL AND jwt_service_account IS NOT NULL",
-    ) {
-        if let Ok(mut rows) = s.query([]) {
-            while let Ok(Some(r)) = rows.next() {
-                if let Some(u) = normalize_pod_uid(r.get::<_, Option<String>>(0).ok().flatten().as_deref()) {
-                    if let Ok(sa) = r.get::<_, String>(1) {
-                        pod_sa_by_uid.entry(u).or_insert(sa);
-                    }
-                }
-            }
-        }
-    }
-
-    // Emit causal binding links (`Binding/Role -> ServiceAccount/Pod`) only for bindings with subjects.
-    {
-        let mut s = tx.prepare(
-            "SELECT pod_namespace, pod_name, text_preview, detail_json
-             FROM carved_artifacts WHERE kind = 'k8s_rbac_json'",
-        )?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            let ns: Option<String> = r.get(0)?;
-            let name: Option<String> = r.get(1)?;
-            let preview: String = r.get(2)?;
-            let det: Option<String> = r.get(3)?;
-            let parsed_det = det
-                .as_deref()
-                .and_then(|d| serde_json::from_str::<Value>(d).ok());
-            let raw_json = parsed_det
-                .as_ref()
-                .and_then(|v| v.get("raw_json").and_then(Value::as_str).map(str::to_string));
-            let binding_json = raw_json
-                .as_deref()
-                .and_then(|rj| serde_json::from_str::<Value>(rj).ok());
-
-            let binding_kind = binding_json
-                .as_ref()
-                .and_then(|v| v.get("kind").and_then(Value::as_str))
-                .or_else(|| {
-                    parsed_det
-                        .as_ref()
-                        .and_then(|v| v.get("container_name").and_then(Value::as_str))
-                })
-                .unwrap_or("RoleBinding")
-                .to_string();
-
-            let (sub_ns, sub_sa) = binding_json
-                .as_ref()
-                .map(|v| {
-                    (
-                        v.pointer("/subjects/0/namespace")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        v.pointer("/subjects/0/name")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                    )
-                })
-                .unwrap_or((None, None));
-            // Standalone Role/ClusterRole definitions without subjects are not cross-entity chains.
-            let Some(sa_name) = sub_sa else {
+    let mut seen = HashSet::new();
+    let mut bindings = tx.prepare(
+        "SELECT detail_json FROM carved_artifacts WHERE kind='k8s_rbac_json' ORDER BY rowid",
+    )?;
+    let mut rows = bindings.query([])?;
+    while let Some(row) = rows.next()? {
+        let Some(obj) = carved_object(row.get(0)?) else {
+            continue;
+        };
+        let (
+            Some(binding_kind @ ("RoleBinding" | "ClusterRoleBinding")),
+            Some(binding_name),
+            Some(subjects),
+        ) = (
+            obj["kind"].as_str(),
+            obj.pointer("/metadata/name").and_then(Value::as_str),
+            obj["subjects"].as_array(),
+        )
+        else {
+            continue;
+        };
+        let ns = obj.pointer("/metadata/namespace").and_then(Value::as_str);
+        let src_label = format!(
+            "{binding_kind}/{}{binding_name}",
+            ns.map(|n| format!("{n}/")).unwrap_or_default()
+        );
+        let role_ref_label = obj
+            .pointer("/roleRef/kind")
+            .and_then(Value::as_str)
+            .zip(obj.pointer("/roleRef/name").and_then(Value::as_str))
+            .map(|(kind, name)| format!("{kind}/{name}"));
+        for subject in subjects {
+            let (Some(kind), Some(name)) = (subject["kind"].as_str(), subject["name"].as_str())
+            else {
                 continue;
             };
-
-            let role_ref_label = binding_json
-                .as_ref()
-                .and_then(|v| {
-                    let rk = v.pointer("/roleRef/kind").and_then(Value::as_str)?;
-                    let rn = v.pointer("/roleRef/name").and_then(Value::as_str)?;
-                    Some(format!("{rk}/{rn}"))
-                })
-                .or_else(|| {
-                    preview
-                        .split("roleRef=")
-                        .nth(1)
-                        .and_then(|rest| rest.split_whitespace().next())
-                        .filter(|s| *s != "-")
-                        .map(str::to_string)
-                });
-
-            let binding_name = name.as_deref().unwrap_or("-");
-            let dedup = format!(
-                "rbac:{binding_kind}:{}:{binding_name}:{}",
-                ns.as_deref().unwrap_or(""),
-                sa_name
-            );
-            if !seen.insert(dedup) {
+            let sub_ns = subject["namespace"].as_str().or_else(|| {
+                (kind == "ServiceAccount" && binding_kind == "RoleBinding")
+                    .then_some(ns)
+                    .flatten()
+            });
+            let subject_label = match sub_ns {
+                Some(n) => format!("{kind}:{n}/{name}"),
+                None => format!("{kind}:{name}"),
+            };
+            if !seen.insert((
+                src_label.clone(),
+                obj.pointer("/metadata/uid")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                role_ref_label.clone(),
+                subject_label.clone(),
+            )) {
                 continue;
             }
-
-            let mut subj_pods: Vec<&PodInfo> = pod_by_uid
-                .values()
-                .filter(|p| {
-                    !is_infra_pod(p.pod_namespace.as_deref(), p.pod_name.as_deref())
-                        && sub_ns
-                            .as_deref()
-                            .is_none_or(|sns| p.pod_namespace.as_deref() == Some(sns))
-                })
-                .collect();
-            subj_pods.sort_by(|a, b| {
-                let sa_a = pod_sa_by_uid.get(&a.pod_uid).map(String::as_str) == Some(sa_name.as_str());
-                let sa_b = pod_sa_by_uid.get(&b.pod_uid).map(String::as_str) == Some(sa_name.as_str());
-                let alive_a = a.state == "SANDBOX_ALIVE";
-                let alive_b = b.state == "SANDBOX_ALIVE";
-                let sess_a = active_session_pods.contains(&a.pod_uid);
-                let sess_b = active_session_pods.contains(&b.pod_uid);
-                sa_b.cmp(&sa_a)
-                    .then_with(|| alive_b.cmp(&alive_a))
-                    .then_with(|| sess_b.cmp(&sess_a))
-                    .then_with(|| a.pod_uid.cmp(&b.pod_uid))
-            });
-            let linked_pod = subj_pods.first().copied().filter(|p| {
-                pod_sa_by_uid.get(&p.pod_uid).map(String::as_str) == Some(sa_name.as_str())
-                    || p.state == "SANDBOX_ALIVE"
-                    || subj_pods.len() == 1
-            });
-            let sa_label = format!("ServiceAccount:{}/{}", sub_ns.as_deref().unwrap_or("-"), sa_name);
-            let src_label = format!("{binding_kind}/{binding_name}");
-            *seq += 1;
-            stmt_chain.execute(params![
+            let mut targets: Vec<Option<&PodInfo>> = Vec::new();
+            if let (true, Some(n)) = (kind == "ServiceAccount", sub_ns) {
+                let account = (n.to_owned(), name.to_owned());
+                targets.extend(
+                    pod_by_uid
+                        .values()
+                        .filter(|p| {
+                            p.pod_namespace.as_deref() == Some(n)
+                                && accounts
+                                    .get(&p.pod_uid)
+                                    .is_some_and(|ids| ids.len() == 1 && ids.contains(&account))
+                        })
+                        .map(Some),
+                );
+            }
+            targets.sort_by_key(|p| p.map(|p| &p.pod_uid));
+            if targets.is_empty() {
+                targets.push(None);
+            }
+            let preview = format!(
+                "{src_label} binds {subject_label} to {}",
+                role_ref_label.as_deref().unwrap_or("unknown role")
+            );
+            for linked_pod in targets {
+                *seq += 1;
+                stmt_chain.execute(params![
                 format!("chain:common:{seq}"),
                 "intra_node",
                 "rbac_binding_chain",
@@ -7267,13 +7086,13 @@ fn emit_rbac_binding_chains(
                 linked_pod.map(|p| p.pod_uid.as_str()),
                 linked_pod
                     .and_then(|p| p.pod_name.as_deref())
-                    .or(Some(sa_label.as_str())),
+                    .or(Some(subject_label.as_str())),
                 linked_pod.map(|p| p.state.as_str()),
                 Option::<i64>::None,
                 Option::<String>::None,
-                Some(sa_label.as_str()),
+                Some(subject_label.as_str()),
                 Option::<i64>::None,
-                Some(sa_label.as_str()),
+                Some(subject_label.as_str()),
                 serde_json::to_string(&vec![&preview])?,
                 "[]",
                 Some(format!("RBAC binding: {preview}")),
@@ -7283,11 +7102,12 @@ fn emit_rbac_binding_chains(
                     "binding_kind": binding_kind,
                     "binding_name": binding_name,
                     "role_ref": role_ref_label,
-                    "subject_service_account": sa_label,
+                    "subject_kind":kind,"subject_name":name,"subject_namespace":sub_ns,"subject":subject_label,
                     "summary": preview,
                 })
                 .to_string(),
             ])?;
+            }
         }
     }
 
@@ -10802,15 +10622,7 @@ pub(crate) fn populate_credential_mismatch_chains_from_db(
         return Ok(());
     }
 
-    let mut stmt_chain = tx.prepare(
-        "INSERT OR REPLACE INTO cross_layer_chains(
-            chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state,
-            src_pid, src_comm, src_runtime_actor, src_fd, src_endpoint, service_vip,
-            dst_node, dst_pod_uid, dst_pod_name, dst_pod_state, dst_pid, dst_comm,
-            dst_runtime_actor, dst_fd, dst_endpoint, data_artifacts_json, correlation_ids_json,
-            payload_summary, confidence, basis_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
-    )?;
+    let mut stmt_chain = tx.prepare(INSERT_CHAIN)?;
     let mut seq = 0usize;
     let mut seen_pair: HashSet<(String, String, String)> = HashSet::new();
     for m in mismatches {
@@ -11350,15 +11162,7 @@ pub(crate) fn populate_cluster_cross_layer(
         }
     }
 
-    let mut stmt_chain = tx.prepare(
-        "INSERT OR REPLACE INTO cross_layer_chains(
-            chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state,
-            src_pid, src_comm, src_runtime_actor, src_fd, src_endpoint, service_vip,
-            dst_node, dst_pod_uid, dst_pod_name, dst_pod_state, dst_pid, dst_comm,
-            dst_runtime_actor, dst_fd, dst_endpoint, data_artifacts_json, correlation_ids_json,
-            payload_summary, confidence, basis_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
-    )?;
+    let mut stmt_chain = tx.prepare(INSERT_CHAIN)?;
     let mut chain_seq = 0usize;
     let mut workload_adj: HashMap<String, HashSet<String>> = HashMap::new();
 
@@ -12225,6 +12029,74 @@ fn populate_typed_request_chains(tx: &Transaction) -> Result<()> {
 mod request_tests {
     use super::*;
     use crate::writer::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V4};
+
+    #[test]
+    fn joins_require_object_identity_and_preserve_each_subject_and_artifact() {
+        let mut db = Connection::open_in_memory().unwrap();
+        for schema in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4] {
+            db.execute_batch(schema).unwrap();
+        }
+        let tx = db.transaction().unwrap();
+        let uid = "11111111-1111-1111-1111-111111111111";
+        let decoy = "22222222-2222-2222-2222-222222222222";
+        let pods: HashMap<_, _> = [(uid, "web-worker"), (decoy, "web-debug")]
+            .into_iter()
+            .map(|(id, name)| {
+                (
+                    id.to_owned(),
+                    PodInfo {
+                        pod_uid: id.into(),
+                        pod_name: Some(name.into()),
+                        pod_namespace: Some("work".into()),
+                        state: "SANDBOX_ALIVE".into(),
+                        netns_inum: None,
+                        pod_ip: None,
+                    },
+                )
+            })
+            .collect();
+        let carve = |kind: &str, obj: Value| {
+            tx.execute("INSERT INTO carved_artifacts(node_name,source,kind,detail_json) VALUES('node','memory',?1,?2)",
+                params![kind,json!({"raw_json":obj.to_string()}).to_string()]).unwrap();
+        };
+        carve(
+            "k8s_pod_json",
+            json!({"metadata":{"namespace":"work","name":"web-worker","uid":uid,"ownerReferences":[{"uid":"owner-1","kind":"Job","name":"web"}]},"spec":{"serviceAccountName":"reader"}}),
+        );
+        carve(
+            "k8s_rbac_json",
+            json!({"kind":"RoleBinding","metadata":{"name":"allow","namespace":"work"},"roleRef":{"kind":"Role","name":"read"},"subjects":[{"kind":"Group","name":"staff"},{"kind":"ServiceAccount","name":"reader"},{"kind":"ServiceAccount","name":"missing"}]}),
+        );
+        for (id, pod) in [("owned", Some(uid)), ("unrelated", None)] {
+            tx.execute("INSERT INTO container_drift_files(drift_id,node_name,pod_uid,drift_kind,backing_source,path) VALUES(?1,'node',?2,'host_build_artifact','kernel_fd',?3)",params![id,pod,format!("/tmp/web-debug/{id}")]).unwrap();
+        }
+        let mut insert = tx.prepare(INSERT_CHAIN).unwrap();
+        let mut seq = 0;
+        emit_rbac_binding_chains(&tx, "node", &pods, &mut insert, &mut seq).unwrap();
+        emit_k8s_controller_chains(&tx, "node", &pods, &HashMap::new(), &mut insert, &mut seq)
+            .unwrap();
+        emit_host_image_build_chains(&tx, "node", &pods, &HashMap::new(), &mut insert, &mut seq)
+            .unwrap();
+        let dest = |actor: &str| {
+            tx.query_row(
+                "SELECT dst_pod_uid FROM cross_layer_chains WHERE dst_runtime_actor=?1",
+                [actor],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(seq, 5);
+        assert_eq!(dest("Group:staff"), None);
+        assert_eq!(dest("ServiceAccount:work/missing"), None);
+        assert_eq!(dest("ServiceAccount:work/reader").as_deref(), Some(uid));
+        let controller:String=tx.query_row("SELECT dst_pod_uid FROM cross_layer_chains WHERE chain_kind='k8s_controller_chain'",[],|r|r.get(0)).unwrap();
+        assert_eq!(controller, uid);
+        let artifacts:String=tx.query_row("SELECT data_artifacts_json FROM cross_layer_chains WHERE chain_kind='host_image_build_chain'",[],|r|r.get(0)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&artifacts).unwrap(),
+            json!(["/tmp/web-debug/owned"])
+        );
+    }
 
     #[test]
     fn typed_requests_require_current_response_process_identity_and_both_endpoints() {

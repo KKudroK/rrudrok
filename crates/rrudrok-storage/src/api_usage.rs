@@ -506,39 +506,30 @@ pub(crate) fn finalize_cluster_api_usage(tx: &Transaction<'_>) -> Result<()> {
     if !exists {
         return Ok(());
     }
-    let mut rows_by_token_id: BTreeMap<
-        String,
-        Vec<(String, String, String, String, String, ApiTokenRecord)>,
-    > = BTreeMap::new();
+    let mut rows_by_token_id: BTreeMap<String, Vec<(String, ApiTokenRecord)>> = BTreeMap::new();
     {
-        let mut s = tx.prepare(
-            "SELECT id,kind,node_name,capture_id,boot_id,payload FROM api_usage_records WHERE kind='token'",
-        )?;
+        let mut s = tx.prepare("SELECT id,payload FROM api_usage_records WHERE kind='token'")?;
         let mut rows = s.query([])?;
         while let Some(r) = rows.next()? {
             let id: String = r.get(0)?;
-            let kind: String = r.get(1)?;
-            let node_name: String = r.get(2)?;
-            let capture_id: String = r.get(3)?;
-            let boot_id: String = r.get(4)?;
-            let payload: String = r.get(5)?;
+            let payload: String = r.get(1)?;
             let tok: ApiTokenRecord = serde_json::from_str(&payload)?;
             rows_by_token_id
                 .entry(tok.id.clone())
                 .or_default()
-                .push((id, kind, node_name, capture_id, boot_id, tok));
+                .push((id, tok));
         }
     }
     for (_tok_id, items) in rows_by_token_id {
         let distinct_pods: BTreeSet<String> = items
             .iter()
-            .flat_map(|(_, _, _, _, _, t)| t.locations.iter())
+            .flat_map(|(_, t)| t.locations.iter())
             .filter_map(|l| l.pod_uid.clone())
             .collect();
         if distinct_pods.len() <= 1 {
             continue;
         }
-        for (id, kind, node_name, capture_id, boot_id, mut tok) in items {
+        for (id, mut tok) in items {
             if !tok
                 .findings
                 .iter()
@@ -549,8 +540,8 @@ pub(crate) fn finalize_cluster_api_usage(tx: &Transaction<'_>) -> Result<()> {
                 tok.findings.dedup();
                 let payload = serde_json::to_string(&tok)?;
                 tx.execute(
-                    "INSERT OR REPLACE INTO api_usage_records VALUES(?1,?2,?3,?4,?5,?6)",
-                    params![id, kind, node_name, capture_id, boot_id, payload],
+                    "UPDATE api_usage_records SET payload=?2 WHERE id=?1",
+                    params![id, payload],
                 )?;
             }
         }

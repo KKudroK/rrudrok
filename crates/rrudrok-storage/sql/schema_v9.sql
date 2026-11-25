@@ -1,4 +1,5 @@
 PRAGMA user_version = 9;
+INSERT OR REPLACE INTO storage_state(key,value) VALUES ('view_state','building'),('catalog_complete','0');
 
 CREATE TABLE IF NOT EXISTS pod_diff_profiles (
     node_name TEXT NOT NULL,

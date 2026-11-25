@@ -2,6 +2,7 @@
 
 mod analysis_progress;
 mod api_render;
+mod pod_show;
 mod progress_view;
 mod render;
 mod terminal;
@@ -10,9 +11,9 @@ mod workspace;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use render::{
-    render_between, render_cases, render_chains, render_cluster_analyze, render_diff, render_drift,
-    render_nodes, render_pod_case, render_pods, render_requests, render_save_file, render_secrets,
-    render_sessions, render_single_analyze, render_summary, render_timeline, Colorizer,
+    render_between, render_chains, render_cluster_analyze, render_diff, render_drift, render_nodes,
+    render_pods, render_requests, render_save_file, render_secrets, render_sessions,
+    render_single_analyze, render_summary, render_timeline, Colorizer,
 };
 use rrudrok_core::capture::DumpCase;
 use rrudrok_core::elf_core::load_pod_manifest_detailed;
@@ -66,7 +67,7 @@ enum Commands {
     Use { path: PathBuf },
     /// Analyze one node or multiple nodes (>=2 --kernel-dump triggers cluster mode)
     Analyze(AnalyzeCmd),
-    /// Inspect Kubernetes forensic findings across 3 investigation stages (Schema v8..v2)
+    /// Inspect Kubernetes forensic findings across 3 investigation stages (Schema v9..v2)
     Show(ShowCmd),
 }
 
@@ -153,10 +154,9 @@ struct ShowCmd {
     #[arg(
         long = "limit",
         global = true,
-        default_value_t = 50,
-        help = "Maximum rows to return"
+        help = "Maximum rows per list (default: 8 in text, 50 in JSON)"
     )]
-    limit: usize,
+    limit: Option<std::num::NonZeroUsize>,
 
     #[arg(
         long = "offset",
@@ -233,6 +233,7 @@ enum ShowView {
         selector: Option<String>,
         #[arg(
             long = "section",
+            value_parser = pod_show::parse_section,
             value_delimiter = ',',
             help = "Comma-separated case sections to show (01..10 or boundary,containers,between,chains,secrets,sessions,drift,control,share-host,gaps)"
         )]
@@ -567,11 +568,42 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer
     Ok(())
 }
 
+fn read_list_page<T>(
+    filter: &QueryFilter,
+    json_out: bool,
+    read: impl FnOnce(&QueryFilter) -> Result<Vec<T>>,
+) -> Result<Vec<T>> {
+    if json_out {
+        return read(filter);
+    }
+    let data = read(&QueryFilter {
+        offset: 0,
+        limit: usize::MAX,
+        ..filter.clone()
+    })?;
+    let total = data.len();
+    let start = filter.offset.min(total);
+    let end = start.saturating_add(filter.effective_limit()).min(total);
+    println!(
+        "Showing {} of {} matches (offset {})",
+        end - start,
+        total,
+        start
+    );
+    if end < total {
+        println!("Next: --offset {end}   |   All matches: --all");
+    }
+    Ok(data.into_iter().skip(start).take(end - start).collect())
+}
+
 fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
     let resolved_out = workspace::resolve_output(cmd.out.as_deref())?;
     let out_dir = &resolved_out;
     let base_filter = QueryFilter {
-        limit: cmd.limit,
+        limit: cmd
+            .limit
+            .map(Into::into)
+            .unwrap_or(if json_out { 50 } else { 8 }),
         offset: cmd.offset,
         all: cmd.all,
         node: cmd.node.clone(),
@@ -597,9 +629,7 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
             .or(selector.as_deref())
             .context("--save-to requires <DRIFT_OR_FILE_ID_OR_PATH> or --file-id <ID>")?;
         let reader = AnalysisReader::open(out_dir)?;
-        let (target_out_dir, raw_fid) = reader
-            .resolve_drift_file_target(fid)
-            .unwrap_or_else(|_| (out_dir.to_path_buf(), fid.to_string()));
+        let (target_out_dir, raw_fid) = reader.resolve_export_target(fid, file_id.is_some())?;
         let res = save_file_with_limit(
             &target_out_dir,
             &raw_fid,
@@ -683,7 +713,7 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
             }
         }
         ShowView::Pods => {
-            let data = reader.pods(&base_filter)?;
+            let data = read_list_page(&base_filter, json_out, |query| reader.pods(query))?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
@@ -691,25 +721,15 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
             }
         }
         ShowView::Pod { selector, sections } => {
-            if let Some(sel) = selector {
-                let data = reader.pod_case(sel)?;
-                if json_out {
-                    println!("{}", serde_json::to_string_pretty(&data)?);
-                } else {
-                    render_pod_case(&data, sections, col);
-                }
-            } else if cmd.all || cmd.pod.is_some() {
-                let data = reader.cases(&base_filter)?;
-                if json_out {
-                    println!("{}", serde_json::to_string_pretty(&data)?);
-                } else {
-                    render_cases(&data, sections, col);
-                }
-            } else {
-                anyhow::bail!(
-                    "Specify a pod selector (`rrudrok show pod <POD>`) or pass `--all` to inspect all pod dossiers"
-                );
-            }
+            pod_show::show(
+                &reader,
+                cmd,
+                &base_filter,
+                selector.as_deref(),
+                sections,
+                json_out,
+                col,
+            )?;
         }
         ShowView::Between => {
             let data = reader.between(&base_filter)?;
@@ -726,7 +746,7 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 scope: scope.clone(),
                 ..base_filter
             };
-            let data = reader.chains(&f)?;
+            let data = read_list_page(&f, json_out, |query| reader.chains(query))?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
@@ -766,7 +786,7 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 token: token.clone(),
                 ..base_filter
             };
-            let data = reader.secrets(&f)?;
+            let data = read_list_page(&f, json_out, |query| reader.secrets(query))?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
@@ -779,7 +799,7 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 protocol: protocol.clone(),
                 ..base_filter
             };
-            let data = reader.requests(&f)?;
+            let data = read_list_page(&f, json_out, |query| reader.requests(query))?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
@@ -797,7 +817,7 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 source: source.clone(),
                 ..base_filter
             };
-            let data = reader.sessions(&f)?;
+            let data = read_list_page(&f, json_out, |query| reader.sessions(query))?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
@@ -816,7 +836,7 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 kind: kind.clone(),
                 ..base_filter
             };
-            let data = reader.drift(&f)?;
+            let data = read_list_page(&f, json_out, |query| reader.drift(query))?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
@@ -824,11 +844,12 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
             }
         }
         ShowView::Timeline { query, kind } => {
-            let data = reader.timeline(&QueryFilter {
+            let filter = QueryFilter {
                 query: query.clone(),
                 kind: kind.clone(),
                 ..base_filter
-            })?;
+            };
+            let data = read_list_page(&filter, json_out, |query| reader.timeline(query))?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {

@@ -672,17 +672,6 @@ pub fn render_between(v: &BetweenView, col: &Colorizer) {
     }
 }
 
-fn section_enabled(sections: &[String], num: &str, aliases: &[&str]) -> bool {
-    if sections.is_empty() {
-        return true;
-    }
-    let short = num.trim_start_matches('0');
-    sections.iter().any(|s| {
-        let low = s.trim().to_ascii_lowercase();
-        low == "all" || low == num || low == short || aliases.iter().any(|a| *a == low)
-    })
-}
-
 fn section_header(num: &str, title: &str, col: &Colorizer) {
     println!();
     println!(
@@ -692,19 +681,6 @@ fn section_header(num: &str, title: &str, col: &Colorizer) {
             "─".repeat(48usize.saturating_sub(title.len()))
         ))
     );
-}
-
-pub fn render_cases(cases: &[PodCaseView], sections: &[String], col: &Colorizer) {
-    if cases.is_empty() {
-        println!("(no pod cases matched)");
-        return;
-    }
-    for (idx, c) in cases.iter().enumerate() {
-        if idx > 0 {
-            println!();
-        }
-        render_pod_case(c, sections, col);
-    }
 }
 
 fn decode_tty_safe_escapes(input: &str) -> String {
@@ -1014,7 +990,7 @@ pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
     );
     println!("{}", col.bold(&bar));
 
-    if section_enabled(sections, "01", &["boundary", "header", "capture"]) {
+    if crate::pod_show::selected(sections, "01") {
         section_header("01", "Capture Window & Policy Boundary", col);
         println!(
             "  pod_state     : {}   ip: {}   pause_pid: {}   netns: {}   mntns: {}",
@@ -1067,7 +1043,7 @@ pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
         }
     }
 
-    if section_enabled(sections, "02", &["containers", "tree", "tty", "pty"]) {
+    if crate::pod_show::selected(sections, "02") {
         section_header("02", "Pod Container Processes & Interactive TTY", col);
         if v.processes.is_empty() && v.tty_buffers.is_empty() {
             println!("  (no matched container processes or interactive TTY buffers)");
@@ -1090,6 +1066,9 @@ pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
                     tty.recovered_bytes,
                     tty.source
                 );
+                if !col.detail {
+                    continue;
+                }
                 let mut combined = String::new();
                 if let Some(ref s) = tty.echo_buf_utf8 {
                     if !s.is_empty() {
@@ -1151,7 +1130,7 @@ pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
         }
     }
 
-    if section_enabled(sections, "03", &["between", "relations", "peer", "net"]) {
+    if crate::pod_show::selected(sections, "03") {
         section_header("03", "Pod & Cross-Node Communication Relations", col);
         if v.relations.is_empty() {
             println!("  (no pod or cross-node communication relations matched this pod)");
@@ -1182,70 +1161,64 @@ pub fn render_pod_case(v: &PodCaseView, sections: &[String], col: &Colorizer) {
         }
     }
 
-    if section_enabled(sections, "04", &["chains", "chain", "cross_layer"]) {
+    if crate::pod_show::selected(sections, "04") {
         section_header("04", "Cross-Layer Semantic Evidence Chains", col);
         if v.chains.is_empty() {
             println!("  (no cross-layer chains linked to this pod)");
         } else {
-            render_chain_lines(&v.chains, 20, col);
+            render_chain_lines(&v.chains, v.chains.len(), col);
         }
     }
 
-    if section_enabled(
-        sections,
-        "05",
-        &["secrets", "secret", "lineage", "jwt", "api", "api-usage"],
-    ) {
+    if crate::pod_show::selected(sections, "05") {
         section_header("05", "ServiceAccount JWTs, Secrets & K8s API Usage", col);
         if v.secrets.is_empty() {
             println!("  (no unmasked secrets or ServiceAccount JWTs linked to this pod)");
         } else {
-            render_secret_lines(&v.secrets, 20, col);
+            render_secret_lines(&v.secrets, v.secrets.len(), col);
         }
         let api_requested = sections
             .iter()
             .any(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "api" | "api-usage"));
-        if v.api.total_tokens > 0 || v.api.total_requests > 0 || api_requested {
+        if (col.detail || api_requested)
+            && (v.api.total_tokens > 0 || v.api.total_requests > 0 || api_requested)
+        {
             println!();
             crate::api_render::render(&v.api, col);
         }
     }
 
-    if section_enabled(
-        sections,
-        "06",
-        &["sessions", "session", "requests", "http", "tls", "wire"],
-    ) {
+    if crate::pod_show::selected(sections, "06") {
         section_header("06", "Recovered Pod Sessions & Decrypted Payloads", col);
         if v.sessions.is_empty() {
             println!("  (no recovered session buffers matched this pod)");
         } else {
-            render_session_lines(&v.sessions, 20, col);
+            render_session_lines(&v.sessions, v.sessions.len(), col);
         }
     }
 
-    if section_enabled(sections, "07", &["drift", "elf", "container_drift"]) {
+    if crate::pod_show::selected(sections, "07") {
         section_header("07", "Container Drift, Fileless ELF & File Decryption", col);
         if v.drift_files.is_empty() {
             println!("  (no post-start container drift findings matched this pod)");
         } else {
-            render_drift_lines(&v.drift_files, 20, col);
+            render_drift_lines(&v.drift_files, v.drift_files.len(), col);
         }
     }
 
-    if section_enabled(sections, "08", &["control", "control-sockets"]) {
+    if crate::pod_show::selected(sections, "08") {
         section_header("08", "Runtime Control Sockets", col);
         render_control_sockets(&v.control, col);
     }
 
-    if section_enabled(sections, "09", &["share-host", "host-access", "isolation"]) {
+    if crate::pod_show::selected(sections, "09") {
         section_header("09", "Host Sharing & Host Access Paths", col);
         render_share_host(&v.share_host, col);
         println!();
         render_host_access(&v.host_access, col);
     }
 
-    if section_enabled(sections, "10", &["gaps", "provenance", "boundary_gaps"]) {
+    if crate::pod_show::selected(sections, "10") {
         section_header("10", "Provenance & Evidence Gaps", col);
         if v.evidence_gaps.is_empty() {
             println!("  (no explicit evidence boundaries or diagnostics recorded)");
@@ -1407,6 +1380,16 @@ fn render_case_process(cp: &CaseProcessEntry, col: &Colorizer) {
         (Some(f), None) => f.to_string(),
         _ => "unknown".to_string(),
     };
+    if !col.detail {
+        println!(
+            "  PID {}  {}  {}  {}",
+            p.host_pid,
+            brief(&p.comm, 20),
+            brief(&rt, 24),
+            brief(cp.exe_path.as_deref().unwrap_or("unknown executable"), 44)
+        );
+        return;
+    }
     println!(
         "  PID {} (ppid={:?}) {}  runtime=[{}]  match={}",
         p.host_pid,
@@ -1755,6 +1738,42 @@ pub fn render_chains(chains: &[ChainView], col: &Colorizer) {
 }
 
 fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colorizer) {
+    if !col.detail {
+        for s in secrets.iter().take(limit) {
+            let mismatch = s.basis.as_ref().is_some_and(|b| {
+                b["holder_mismatch"] == true || b["anomaly_code"] == "TOKEN_POD_UID_MISMATCH"
+            });
+            let status = if mismatch {
+                "TOKEN_POD_UID_MISMATCH"
+            } else if s.cross_node_spread {
+                "CROSS_NODE_SPREAD"
+            } else if s.cross_pod_spread {
+                "CROSS_POD_SPREAD"
+            } else {
+                "LOCAL"
+            };
+            let example = s
+                .sightings
+                .first()
+                .map(|sg| {
+                    format!(
+                        "{} / {}",
+                        sg.pod_name.as_deref().unwrap_or(&sg.node_name),
+                        sg.location_kind
+                    )
+                })
+                .unwrap_or_default();
+            println!(
+                "  {}  {}  ({} sightings)  {}",
+                status,
+                brief(&s.key_or_label, 32),
+                s.sighting_count,
+                brief(&example, 40)
+            );
+        }
+        println!("Use --detail for the raw value and all sighting locations.");
+        return;
+    }
     for (idx, s) in secrets.iter().take(limit).enumerate() {
         evidence_divider(
             &format!("Secret {} / {}", idx + 1, secrets.len().min(limit)),
@@ -1924,6 +1943,19 @@ fn evidence_divider(label: &str, col: &Colorizer) {
     println!("{}", col.bold(label));
 }
 
+pub(super) fn brief(value: &str, max: usize) -> String {
+    let safe = safe_text(value);
+    let mut chars = safe
+        .split_whitespace()
+        .flat_map(|w| w.chars().chain(std::iter::once(' ')));
+    let preview: String = chars.by_ref().take(max).collect();
+    if chars.any(|c| c != ' ') {
+        format!("{}…", preview.trim_end())
+    } else {
+        preview.trim_end().to_owned()
+    }
+}
+
 fn recovered_text(label: &str, value: &str, col: &Colorizer) {
     println!("  {label}");
     for line in value.lines() {
@@ -1932,6 +1964,27 @@ fn recovered_text(label: &str, value: &str, col: &Colorizer) {
 }
 
 fn render_session_lines(sessions: &[SessionBufferView], limit: usize, col: &Colorizer) {
+    if !col.detail {
+        for s in sessions.iter().take(limit) {
+            println!(
+                "  {}  {}  {} B  {}  {}",
+                brief(&s.protocol, 12),
+                brief(&s.source_kind, 24),
+                s.byte_length,
+                brief(s.pod_name.as_deref().unwrap_or(&s.node_name), 24),
+                brief(
+                    s.path_or_uri
+                        .as_deref()
+                        .or(s.method_or_status.as_deref())
+                        .or(s.remote_endpoint.as_deref())
+                        .unwrap_or("-"),
+                    30
+                )
+            );
+        }
+        println!("Use --detail for endpoints and recovered data.");
+        return;
+    }
     for (index, s) in sessions.iter().take(limit).enumerate() {
         evidence_divider(
             &format!(
@@ -2219,76 +2272,26 @@ pub fn render_requests(requests: &[SessionBufferView], col: &Colorizer) {
 fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
     if !col.detail {
         for d in items.iter().take(limit) {
-            evidence_divider(&d.drift_id, col);
             println!(
-                "{}/{}  {}",
-                d.node_name,
-                d.pod_name
-                    .as_deref()
-                    .or(d.pod_uid.as_deref())
-                    .unwrap_or("-"),
-                col.cyan(&d.path)
+                "  {}  {}  {}  {}{}",
+                brief(&d.drift_id, 20),
+                brief(&d.drift_kind, 25),
+                brief(&d.path, 36),
+                if d.backing_source == "kernel_page_residual" {
+                    "memory fragment".into()
+                } else {
+                    d.recovered_bytes
+                        .map(|n| format!("{n} B"))
+                        .unwrap_or_else(|| "unknown bytes".into())
+                },
+                if d.decrypted_status.as_deref() == Some("tag_verified") {
+                    "  verified decryption"
+                } else {
+                    ""
+                }
             );
-            let meaning = match d.drift_kind.as_str() {
-                "modified_exec_vma" if d.path.starts_with("anon_exec:") => {
-                    "Executable memory with no backing file; modification is not established"
-                }
-                "modified_exec_vma" => "Executable memory differs from its backing evidence",
-                "memfd_fileless" => "Memory-backed executable file (memfd)",
-                "unlinked_artifact" => "Unlinked file still referenced in memory",
-                "writable_container_artifact" => {
-                    "File in a writable container area; creation time is not established"
-                }
-                "host_socket_mount" => {
-                    "Host runtime socket or sensitive host path mounted inside container"
-                }
-                "identity_mismatch" => {
-                    "Process comm, argv, exe path, or Go module identity fields diverge"
-                }
-                "host_persistence_config" => {
-                    "Host persistence configuration (systemd unit, cron job, or SSH authorized_keys)"
-                }
-                "host_build_artifact" => "Host image or binary build artifact residual",
-                _ => "File or executable-memory evidence",
-            };
-            println!("  MEANING  {meaning}");
-            println!(
-                "  TYPE     {}{}",
-                d.drift_kind,
-                if d.unlinked { " (unlinked)" } else { "" }
-            );
-            let missing_bytes = d
-                .basis
-                .as_ref()
-                .and_then(|b| b.get("byte_and_code_coverage"))
-                .and_then(|c| c.get("missing_bytes"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let content_disp = d
-                .recovered_bytes
-                .map(|v| {
-                    if v == 0 {
-                        "0 B recovered".into()
-                    } else if missing_bytes > 0 {
-                        format!("{v} B captured ({missing_bytes} B missing)")
-                    } else {
-                        format!("{v} B captured")
-                    }
-                })
-                .unwrap_or_else(|| "no recovered content recorded".into());
-            println!(
-                "  FILE     {}\n  SIZE     {}\n  CONTENT  {}",
-                d.file_id.as_deref().unwrap_or("no cached file ID"),
-                d.size_bytes
-                    .map(|v| format!("{v} B"))
-                    .unwrap_or_else(|| "not established".into()),
-                content_disp
-            );
-            if let Some(prev) = &d.preview_text {
-                recovered_text("RECOVERED DATA", prev, col);
-            }
-            render_drift_aead_decrypt(d, false, col);
         }
+        println!("Use --detail for file evidence and recovered data.");
         return;
     }
     let rows: Vec<Vec<String>> = items
@@ -2331,6 +2334,21 @@ fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
         col,
     );
     for d in items.iter().take(limit) {
+        if d.backing_source == "kernel_page_residual" {
+            println!("  {}  memory fragment  {}", d.drift_id, safe_text(&d.path));
+            if let Some(reason) = d
+                .basis
+                .as_ref()
+                .and_then(|b| b.pointer("/extra/reason"))
+                .and_then(Value::as_str)
+            {
+                println!("    Evidence  {}", safe_text(reason));
+            }
+            if let Some(preview) = &d.preview_text {
+                recovered_text("Recovered text", preview, col);
+            }
+            continue;
+        }
         if let Some(cov) = d
             .basis
             .as_ref()
@@ -2781,8 +2799,43 @@ fn isolation_subject(t: &rrudrok_core::isolation::TaskIsolationRecord) -> String
 pub fn render_share_host(v: &rrudrok_storage::isolation::IsolationView, col: &Colorizer) {
     println!("{}", col.cyan("RRUDROK  Host sharing"));
     println!("{}", col.badge(&v.feature_status.to_uppercase()));
-    for r in &v.reasons {
-        println!("  {}", safe_text(r));
+    for r in v
+        .reasons
+        .iter()
+        .take(if col.detail { usize::MAX } else { 1 })
+    {
+        println!(
+            "  {}",
+            if col.detail {
+                safe_text(r)
+            } else {
+                brief(r, 80)
+            }
+        );
+    }
+    if !col.detail {
+        for t in &v.tasks {
+            let relations = t
+                .comparisons
+                .iter()
+                .map(|c| format!("{}={}", c.namespace, c.state))
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!(
+                "  {}  pid={} tid={}  {}  {}",
+                brief(&isolation_subject(t), 24),
+                t.host_tgid,
+                t.host_tid,
+                brief(&t.comm, 18),
+                brief(&relations, 40)
+            );
+        }
+        println!(
+            "{} returned / {} matched. Use --detail for evidence.",
+            v.tasks.len(),
+            v.total_matched
+        );
+        return;
     }
     let rows = v
         .tasks
@@ -2943,8 +2996,41 @@ fn mount_flag_mode(flags: u64) -> &'static str {
 pub fn render_host_access(v: &rrudrok_storage::isolation::HostAccessView, col: &Colorizer) {
     println!("{}", col.cyan("RRUDROK  Host access"));
     println!("{}", col.badge(&v.feature_status.to_uppercase()));
-    for r in &v.reasons {
-        println!("  {}", safe_text(r));
+    for r in v
+        .reasons
+        .iter()
+        .take(if col.detail { usize::MAX } else { 1 })
+    {
+        println!(
+            "  {}",
+            if col.detail {
+                safe_text(r)
+            } else {
+                brief(r, 80)
+            }
+        );
+    }
+    if !col.detail {
+        for a in &v.accesses {
+            println!(
+                "  {}  {}  ->  {}",
+                brief(&a.resource_kind, 18),
+                brief(&observed_value(&a.container_path), 32),
+                brief(
+                    a.host_paths
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("unresolved"),
+                    35
+                )
+            );
+        }
+        println!(
+            "{} returned / {} matched. Use --detail for evidence.",
+            v.accesses.len(),
+            v.total_matched
+        );
+        return;
     }
     let rows = v
         .accesses
@@ -3072,16 +3158,12 @@ mod tests {
     }
 
     #[test]
-    fn section_filter_matches_numbers_and_aliases() {
-        let f = vec!["01".to_string(), "tty".to_string()];
-        assert!(section_enabled(&f, "01", &["boundary"]));
-        assert!(section_enabled(
-            &f,
-            "02",
-            &["containers", "tree", "tty", "pty"]
-        ));
-        assert!(!section_enabled(&f, "04", &["chains", "chain"]));
-        assert!(section_enabled(&[], "10", &["gaps"]));
+    fn section_names_and_numbers_share_one_parser() {
+        use crate::pod_show::{parse_section, selected};
+        let sections = ["boundary", "7"].map(|v| parse_section(v).unwrap());
+        assert!(selected(&sections, "01") && selected(&sections, "07"));
+        assert!(!selected(&sections, "04"));
+        assert!(parse_section("missing").is_err());
     }
 
     #[test]

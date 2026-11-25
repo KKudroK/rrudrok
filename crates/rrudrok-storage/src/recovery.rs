@@ -115,45 +115,39 @@ fn read_jsonl_record(
 ) -> Result<Value> {
     let mut f = File::open(pack_path)
         .with_context(|| format!("Failed to open dcache JSONL pack {}", pack_path.display()))?;
+    let is_target = |record: &Value| match &record["file_id"] {
+        Value::String(id) => id == target_file_id,
+        Value::Number(id) => id.to_string() == target_file_id,
+        _ => false,
+    };
     if let (Some(off), Some(len)) = (byte_offset, byte_length) {
-        if off >= 0 && len > 0 {
+        if off >= 0 && len > 0 && (off as u64).saturating_add(len as u64) <= f.metadata()?.len() {
             f.seek(SeekFrom::Start(off as u64))?;
-            let mut buf = vec![0u8; len as usize];
-            f.read_exact(&mut buf)?;
-            if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+            let record = serde_json::from_reader::<_, Value>((&mut f).take(len as u64));
+            if let Some(v) = record.ok().filter(&is_target) {
                 return Ok(v);
             }
         }
     }
-    if let Some(ln) = line_number {
-        if ln > 0 {
-            f.seek(SeekFrom::Start(0))?;
-            let reader = BufReader::new(&mut f);
-            for (idx, line) in reader.lines().enumerate() {
-                let line = line?;
-                if (idx + 1) as i64 == ln {
-                    return Ok(serde_json::from_str(&line)?);
-                }
-            }
-        }
-    }
     f.seek(SeekFrom::Start(0))?;
-    let reader = BufReader::new(f);
-    let bare_id = target_file_id
-        .rsplit_once(':')
-        .map(|(_, b)| b)
-        .unwrap_or(target_file_id);
-    for line in reader.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(&line) {
-            if let Some(fid) = v.get("file_id").and_then(|x| x.as_str()) {
-                if fid == target_file_id || fid == bare_id {
-                    return Ok(v);
-                }
+    let mut reader = BufReader::new(f);
+    if let Some(index) = line_number
+        .and_then(|n| usize::try_from(n).ok())
+        .and_then(|n| n.checked_sub(1))
+    {
+        if let Some(line) = (&mut reader).lines().nth(index).transpose()? {
+            if let Some(v) = serde_json::from_str::<Value>(&line).ok().filter(&is_target) {
+                return Ok(v);
             }
+        }
+        reader.seek(SeekFrom::Start(0))?;
+    }
+    for line in reader.lines() {
+        if let Some(v) = serde_json::from_str::<Value>(&line?)
+            .ok()
+            .filter(&is_target)
+        {
+            return Ok(v);
         }
     }
     anyhow::bail!(
@@ -305,6 +299,7 @@ fn read_packed_drift_blob(pack_file: &mut File, item: &Value) -> Option<(u64, u6
     Some((file_off, length, raw))
 }
 
+#[allow(clippy::too_many_arguments)] // Page-cache and VMA reads share the same export budget and output ranges.
 fn fill_from_packed_blob_list(
     pack_file: &mut File,
     items: &[Value],
@@ -366,13 +361,11 @@ fn fill_from_packed_blob_list(
     added_bytes
 }
 
-fn load_drift_basis_for_file(conn: &Connection, file_id: &str, vfs_path: &str) -> Option<Value> {
+fn load_drift_basis_for_file(conn: &Connection, file_id: &str) -> Option<Value> {
     let mut stmt = conn
-        .prepare("SELECT basis_json FROM container_drift_files WHERE file_id = ?1 OR path = ?2 ORDER BY drift_id LIMIT 1")
+        .prepare("SELECT basis_json FROM container_drift_files WHERE file_id = ?1 ORDER BY drift_id LIMIT 1")
         .ok()?;
-    let basis_raw: String = stmt
-        .query_row(params![file_id, vfs_path], |r| r.get(0))
-        .ok()?;
+    let basis_raw: String = stmt.query_row([file_id], |r| r.get(0)).ok()?;
     serde_json::from_str::<Value>(&basis_raw).ok()
 }
 
@@ -406,8 +399,8 @@ pub fn save_file_with_limit(
         let mut stmt = conn.prepare(
             "SELECT file_id, path, COALESCE(size_bytes, 0), detail_file, line_number, byte_offset, byte_length, COALESCE(status, 'unknown')
              FROM kernel_files_dcache
-             WHERE file_id = ?1 OR path = ?1 OR file_id LIKE '%:' || ?1
-             ORDER BY file_id LIMIT 10",
+             WHERE file_id = ?1 OR path = ?1 OR substr(file_id, -length(?1)-1) = ':' || ?1
+             ORDER BY (file_id = ?1) DESC, file_id LIMIT 10",
         )?;
         let rows = stmt.query_map(params![file_id_or_path], |r| {
             Ok((
@@ -451,7 +444,12 @@ pub fn save_file_with_limit(
         matches.into_iter().next().unwrap();
 
     let pack_path = out_dir.join(detail_file.trim_start_matches('/'));
-    let record = read_jsonl_record(&pack_path, byte_offset, byte_length, line_number, &file_id)?;
+    // Cluster detail files retain the original node-local file ID.
+    let record_id = file_id
+        .split_once(':')
+        .filter(|(node, _)| detail_file.starts_with(&format!("nodes/{node}/")))
+        .map_or(file_id.as_str(), |(_, local)| local);
+    let record = read_jsonl_record(&pack_path, byte_offset, byte_length, line_number, record_id)?;
 
     let mut extents: Vec<ExtentRaw> = Vec::new();
     if let Some(arr) = record.get("extents").and_then(|x| x.as_array()) {
@@ -481,7 +479,7 @@ pub fn save_file_with_limit(
     }
     extents.sort_by_key(|e| e.file_offset);
 
-    let drift_basis = load_drift_basis_for_file(&conn, &file_id, &vfs_path);
+    let drift_basis = load_drift_basis_for_file(&conn, &file_id);
     let blobs_path = resolve_blobs_pack_path(&conn, out_dir, &file_id);
     let budget_limit = max_bytes;
     let mut merged_chunks: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -549,7 +547,12 @@ pub fn save_file_with_limit(
         }
     }
 
-    if !used_saved_blobs {
+    if !used_saved_blobs && extents.is_empty() && size_bytes > 0 {
+        orig_missing_ranges = vec![FileByteRange {
+            start: 0,
+            end: size_bytes as u64,
+        }];
+    } else if !used_saved_blobs && !extents.is_empty() {
         let kdump_dir = resolve_kernel_dump_dir(&conn, out_dir, &file_id, kernel_dump_override)?;
         let case = DumpCase::open(&kdump_dir, false)?;
 
@@ -644,7 +647,10 @@ pub fn save_file_with_limit(
     let mut written_files: Vec<String> = Vec::new();
     let mut recovered_bytes = 0u64;
 
-    let single_clean = grouped_runs.len() == 1 && grouped_runs[0].0 == 0 && missing_gaps.is_empty();
+    let single_clean = grouped_runs.len() == 1
+        && grouped_runs[0].0 == 0
+        && missing_gaps.is_empty()
+        && omitted_all.is_empty();
 
     for (run_start, buf) in &grouped_runs {
         let fname = if single_clean {

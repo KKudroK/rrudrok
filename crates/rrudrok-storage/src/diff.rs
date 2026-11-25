@@ -132,6 +132,8 @@ pub struct NetworkSignatureItem {
     pub summary: String,
 }
 
+pub type GoObjectsByType = BTreeMap<String, Vec<(Option<String>, BTreeMap<String, String>)>>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PodDiffProfile {
     pub pod_ref: PodRefSummary,
@@ -141,7 +143,7 @@ pub struct PodDiffProfile {
     pub anomaly_score: usize,
     pub proc_sigs: Vec<ProcSig>,
     pub drift_items: Vec<DriftFileView>,
-    pub go_objects_by_type: BTreeMap<String, Vec<(Option<String>, BTreeMap<String, String>)>>,
+    pub go_objects_by_type: GoObjectsByType,
     pub goroutine_count: usize,
     pub goroutine_funcs: BTreeSet<String>,
     pub network_sigs: Vec<NetworkSignatureItem>,
@@ -1283,18 +1285,14 @@ fn summarize_struct_fields(fields: &BTreeMap<String, String>) -> String {
     }
 }
 
-fn collect_go_object_map(
-    reader: &AnalysisReader,
-    pod: &PodView,
-) -> Result<BTreeMap<String, Vec<(Option<String>, BTreeMap<String, String>)>>> {
+fn collect_go_object_map(reader: &AnalysisReader, pod: &PodView) -> Result<GoObjectsByType> {
     let objs = reader.objects(&QueryFilter {
         all: true,
         pod: Some(pod.pod_uid.clone()),
         detail: true,
         ..Default::default()
     })?;
-    let mut by_type: BTreeMap<String, Vec<(Option<String>, BTreeMap<String, String>)>> =
-        BTreeMap::new();
+    let mut by_type: GoObjectsByType = BTreeMap::new();
     for o in &objs {
         if is_runtime_boilerplate_object(&o.object_kind, o.type_name.as_deref()) {
             continue;
@@ -1312,8 +1310,8 @@ fn collect_go_object_map(
 }
 
 fn diff_go_object_maps(
-    l_by_type: &BTreeMap<String, Vec<(Option<String>, BTreeMap<String, String>)>>,
-    r_by_type: &BTreeMap<String, Vec<(Option<String>, BTreeMap<String, String>)>>,
+    l_by_type: &GoObjectsByType,
+    r_by_type: &GoObjectsByType,
 ) -> Vec<GoObjectFieldDiff> {
     let mut all_types: BTreeSet<String> = l_by_type.keys().cloned().collect();
     all_types.extend(r_by_type.keys().cloned());

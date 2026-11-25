@@ -1179,6 +1179,10 @@ fn load_object_links_index(conn: &Connection, caps: &DbCapabilities) -> ObjectLi
 
 impl AnalysisReader {
     pub fn open(out_dir: &Path) -> Result<Self> {
+        Self::open_catalog(out_dir, true)
+    }
+
+    fn open_catalog(out_dir: &Path, require_complete: bool) -> Result<Self> {
         let db_path = out_dir.join("analysis.db");
         anyhow::ensure!(
             db_path.exists(),
@@ -1187,6 +1191,23 @@ impl AnalysisReader {
         );
         let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let caps = DbCapabilities::inspect(&conn)?;
+        if require_complete && caps.has_table("pod_dossiers") {
+            let state: Option<String> = conn.query_row(
+                "SELECT (SELECT value FROM storage_state WHERE key='view_state')",
+                [],
+                |r| r.get(0),
+            )?;
+            let ready = match state.as_deref() {
+                Some("complete") => true,
+                Some(_) => false,
+                // Older v9 results predate the atomic completion marker.
+                None => conn.query_row("SELECT (NOT EXISTS(SELECT 1 FROM pod_inventory)
+                    OR (EXISTS(SELECT 1 FROM pod_diff_profiles) AND EXISTS(SELECT 1 FROM pod_dossiers)))
+                    AND (NOT EXISTS(SELECT 1 FROM analysis_runs) OR EXISTS(SELECT 1 FROM timeline_events))",
+                    [], |r| r.get(0))?,
+            };
+            anyhow::ensure!(ready, "Analysis incomplete: stored views are not ready");
+        }
 
         let mut sub_nodes = Vec::new();
         if caps.has_table("capture_nodes") && caps.has_col("capture_nodes", "sub_output_dir") {
@@ -4166,54 +4187,68 @@ impl AnalysisReader {
 
     /// Resolve a drift selector (`drift_id`, `file_id`, or `path`) into `(node_out_dir, raw_file_id)`.
     pub fn resolve_drift_file_target(&self, selector: &str) -> Result<(PathBuf, String)> {
-        let all_drift = self.drift(&QueryFilter {
-            all: true,
-            ..Default::default()
-        })?;
-        let sel_lower = selector.to_ascii_lowercase();
-        let matched = all_drift
-            .iter()
-            .find(|d| {
-                d.drift_id == selector
-                    || d.file_id.as_deref() == Some(selector)
-                    || d.path == selector
-            })
-            .or_else(|| {
-                all_drift.iter().find(|d| {
-                    let bare_did = d
-                        .drift_id
-                        .rsplit_once(':')
-                        .map(|(_, b)| b)
-                        .unwrap_or(&d.drift_id);
-                    let bare_fid = d
-                        .file_id
-                        .as_deref()
-                        .and_then(|f| f.rsplit_once(':').map(|(_, b)| b));
-                    bare_did == selector || bare_fid == Some(selector)
-                })
-            })
-            .or_else(|| {
-                all_drift.iter().find(|d| {
-                    d.file_id.is_some()
-                        && (d.path.to_ascii_lowercase().ends_with(&sel_lower)
-                            || d.path.to_ascii_lowercase().contains(&sel_lower))
-                })
-            });
+        self.resolve_export_target(selector, false)
+    }
 
-        let Some(row) = matched else {
-            anyhow::bail!("No container drift artifact matching '{selector}'");
-        };
-        let Some(ref fid) = row.file_id else {
-            anyhow::bail!(
-                "Drift artifact '{}' ({}) does not have an associated dcache file_id for page-cache export",
-                row.drift_id,
-                row.path
-            );
-        };
+    pub fn resolve_export_target(
+        &self,
+        selector: &str,
+        file_id_only: bool,
+    ) -> Result<(PathBuf, String)> {
+        let mut stmt = self.conn.prepare("SELECT file_id FROM kernel_files_dcache
+            WHERE file_id = ?1 OR substr(file_id, -length(?1)-1) = ':' || ?1 OR (NOT ?2 AND path = ?1)
+            ORDER BY (file_id = ?1) DESC, file_id")?;
+        let mut ids = stmt
+            .query_map(params![selector, file_id_only], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if ids.first().is_some_and(|id| id == selector) {
+            ids.truncate(1);
+        } else if !file_id_only {
+            let rows = self.drift(&QueryFilter {
+                all: true,
+                ..Default::default()
+            })?;
+            if let Some(row) = rows.iter().find(|d| d.drift_id == selector) {
+                ids = vec![row
+                    .file_id
+                    .clone()
+                    .context("Drift finding has no cached file ID")?];
+            } else {
+                ids.extend(
+                    rows.iter()
+                        .filter(|d| d.path == selector)
+                        .filter_map(|d| d.file_id.clone()),
+                );
+                if ids.is_empty() && !rows.iter().any(|d| d.path == selector) {
+                    let query = selector.to_ascii_lowercase();
+                    ids.extend(
+                        rows.iter()
+                            .filter(|d| {
+                                d.path.to_ascii_lowercase().contains(&query)
+                                    || d.drift_id
+                                        .rsplit_once(':')
+                                        .is_some_and(|(_, id)| id == selector)
+                            })
+                            .filter_map(|d| d.file_id.clone()),
+                    );
+                }
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        anyhow::ensure!(!ids.is_empty(), "No cached file matches '{selector}'");
+        anyhow::ensure!(
+            ids.len() == 1,
+            "Multiple files match '{selector}': {}; specify the full file ID",
+            ids.join(", ")
+        );
+        let fid = &ids[0];
         if self.is_cluster() {
-            if let Some(sub) = self.sub_nodes.iter().find(|s| {
-                s.node_name == row.node_name || fid.starts_with(&format!("{}:", s.node_id))
-            }) {
+            if let Some(sub) = self
+                .sub_nodes
+                .iter()
+                .find(|s| fid.starts_with(&format!("{}:", s.node_id)))
+            {
                 let bare_fid = fid
                     .split_once(':')
                     .and_then(|(prefix, rest)| {
@@ -4280,11 +4315,7 @@ fn filter_sort_timeline_rows(
                         continue;
                     }
                 }
-                "all_or_pid" => {
-                    if !filter.all && filter.pid.is_none() {
-                        continue;
-                    }
-                }
+                "all_or_pid" if !filter.all && filter.pid.is_none() => continue,
                 _ => {}
             }
             if let Some(pid) = filter.pid {
@@ -5138,92 +5169,87 @@ impl AnalysisReader {
 
     /// Return structured Section 01-08 forensic case dossier for a single pod.
     pub fn pod_case(&self, selector: &str) -> Result<PodCaseView> {
-        let sel = selector.trim().to_ascii_lowercase();
-        if self.caps.has_table("pod_dossiers") {
-            let mut stmt = self.conn.prepare(
-                "SELECT node_name, pod_uid, pod_name, pod_namespace, dossier_json
-                 FROM pod_dossiers ORDER BY node_name, pod_uid",
-            )?;
-            let mut rows = stmt.query([])?;
-            let mut entries: Vec<(Option<String>, Option<String>, String, String)> = Vec::new();
-            while let Some(r) = rows.next()? {
-                entries.push((r.get(2)?, r.get(3)?, r.get(1)?, r.get(4)?));
-            }
-            if let Some((_, _, _, json)) = entries.into_iter().find(|(pname, pns, puid, _)| {
-                let ns_name = pns
-                    .as_deref()
-                    .zip(pname.as_deref())
-                    .map(|(ns, n)| format!("{ns}/{n}").to_ascii_lowercase());
-                puid.to_ascii_lowercase() == sel
-                    || pname
-                        .as_deref()
-                        .map(|n| n.to_ascii_lowercase() == sel)
-                        .unwrap_or(false)
-                    || ns_name.as_deref() == Some(sel.as_str())
-                    || puid.to_ascii_lowercase().contains(&sel)
-                    || matches_q(pname.as_deref(), &sel)
-            }) {
-                return Ok(serde_json::from_str(&json)?);
-            }
-            anyhow::bail!("No pod found matching '{selector}'");
-        }
-        let all_pods = self.pods(&QueryFilter {
+        self.pod_case_on_node(selector, None)
+    }
+
+    pub fn pod_case_on_node(&self, selector: &str, node: Option<&str>) -> Result<PodCaseView> {
+        let key = selector.trim().to_ascii_lowercase();
+        anyhow::ensure!(!key.is_empty(), "Empty Pod selector");
+        let pods = self.pods(&QueryFilter {
             all: true,
+            node: node.map(str::to_owned),
             ..Default::default()
         })?;
-        let pod = all_pods
-            .into_iter()
-            .find(|p| {
-                let ns_name = p
-                    .pod_namespace
+        let mut candidates = Vec::new();
+        for pod in pods {
+            if node.is_some_and(|n| !n.eq_ignore_ascii_case(&pod.node_name)) {
+                continue;
+            }
+            let uid = pod.pod_uid.to_ascii_lowercase();
+            let name = pod.pod_name.as_deref().unwrap_or("").to_ascii_lowercase();
+            let qualified = format!(
+                "{}/{}",
+                pod.pod_namespace
                     .as_deref()
-                    .zip(p.pod_name.as_deref())
-                    .map(|(ns, n)| format!("{ns}/{n}").to_ascii_lowercase());
-                p.pod_uid.to_ascii_lowercase() == sel
-                    || p.pod_name
-                        .as_deref()
-                        .map(|n| n.to_ascii_lowercase() == sel)
-                        .unwrap_or(false)
-                    || ns_name.as_deref() == Some(sel.as_str())
-                    || p.pod_uid.to_ascii_lowercase().contains(&sel)
-                    || matches_q(p.pod_name.as_deref(), &sel)
-            })
-            .with_context(|| format!("No pod found matching '{selector}'"))?;
+                    .unwrap_or("")
+                    .to_ascii_lowercase(),
+                name
+            );
+            let rank = if uid == key {
+                0
+            } else if qualified == key || name == key {
+                1
+            } else if uid.contains(&key) || name.contains(&key) {
+                2
+            } else {
+                continue;
+            };
+            candidates.push((rank, pod));
+        }
+        let best = candidates
+            .iter()
+            .map(|(rank, _)| *rank)
+            .min()
+            .with_context(|| format!("No pod found matching '{selector}' in the selected scope"))?;
+        candidates.retain(|(rank, _)| *rank == best);
+        candidates
+            .sort_by(|a, b| (&a.1.node_name, &a.1.pod_uid).cmp(&(&b.1.node_name, &b.1.pod_uid)));
+        candidates.dedup_by(|a, b| a.1.node_name == b.1.node_name && a.1.pod_uid == b.1.pod_uid);
+        anyhow::ensure!(
+            candidates.len() == 1,
+            "Ambiguous Pod '{selector}': {}. Specify a UID and --node.",
+            candidates
+                .iter()
+                .map(|(_, p)| format!("{}/{}", p.node_name, p.pod_uid))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let (_, pod) = candidates.pop().unwrap();
+        if self.caps.has_table("pod_dossiers") {
+            return self.stored_pod_case(&pod);
+        }
         self.build_pod_case(pod, None)
     }
 
-    /// Return Section 01-08 forensic case dossiers for all pods matching `filter`.
+    fn stored_pod_case(&self, pod: &PodView) -> Result<PodCaseView> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT dossier_json FROM pod_dossiers WHERE node_name=?1 AND pod_uid=?2",
+        )?;
+        let raw: String = stmt
+            .query_row(params![pod.node_name, pod.pod_uid], |r| r.get(0))
+            .context("Stored Pod dossier unavailable")?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
     pub fn cases(&self, filter: &QueryFilter) -> Result<Vec<PodCaseView>> {
         let pods = self.pods(filter)?;
         if self.caps.has_table("pod_dossiers") {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT node_name, pod_uid, dossier_json FROM pod_dossiers")?;
-            let mut by_key: HashMap<(String, String), String> = HashMap::new();
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                by_key.insert((r.get(0)?, r.get(1)?), r.get(2)?);
-            }
-            let mut out = Vec::with_capacity(pods.len());
-            let mut fallback_shared: Option<PodCaseShared> = None;
-            for pod in pods {
-                if let Some(raw) = by_key.get(&(pod.node_name.clone(), pod.pod_uid.clone())) {
-                    out.push(serde_json::from_str(raw)?);
-                } else {
-                    if fallback_shared.is_none() {
-                        fallback_shared = Some(PodCaseShared::load(self)?);
-                    }
-                    out.push(self.build_pod_case(pod, fallback_shared.as_ref())?);
-                }
-            }
-            return Ok(out);
+            return pods.iter().map(|p| self.stored_pod_case(p)).collect();
         }
         let shared = PodCaseShared::load(self)?;
-        let mut out = Vec::with_capacity(pods.len());
-        for pod in pods {
-            out.push(self.build_pod_case(pod, Some(&shared))?);
-        }
-        Ok(out)
+        pods.into_iter()
+            .map(|p| self.build_pod_case(p, Some(&shared)))
+            .collect()
     }
 
     fn scope_for_node<'a>(
@@ -5269,7 +5295,7 @@ impl AnalysisReader {
 pub fn materialize_schema_v9_views(out_dir: &Path, conn: &mut Connection) -> Result<()> {
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
     let (diff_profiles, timeline_rows, dossiers) = {
-        let reader = AnalysisReader::open(out_dir)?;
+        let reader = AnalysisReader::open_catalog(out_dir, false)?;
         let diff_profiles = crate::diff::extract_pod_diff_profiles(&reader)?;
         let timeline_rows = reader.compute_timeline_rows()?;
         let all_pods = reader.pods(&QueryFilter {
@@ -5354,6 +5380,7 @@ pub fn materialize_schema_v9_views(out_dir: &Path, conn: &mut Connection) -> Res
         }
     }
 
+    tx.execute_batch("INSERT OR REPLACE INTO storage_state(key,value) VALUES ('view_state','complete'),('catalog_complete','1')")?;
     tx.commit()?;
     Ok(())
 }

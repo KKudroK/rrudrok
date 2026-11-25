@@ -48,7 +48,7 @@
 ### 3.1 `show` 공통 옵션
 
 - **대상 범위 필터**: `-o/--out <DIR>`, `--node <NODE>`, `--pod <POD>`, `--pid <PID>`, `--target-id <ID>` (저장된 `PodDump`의 `target_id` 정확 일치. 여러 노드에서 ID가 겹치면 `--node` 또는 `<node>:<target_id>` 형식으로 구분하며, `PodDump`가 없는 커널 전용 프로세스는 `--pid` 사용)
-- **행 개수·상세 제어**: `--limit <N>`(기본 `50`), `--offset <N>`(기본 `0`), `--all`(개수 제한·기본 인프라 필터 해제), `--detail`(긴 근거·경계 메모·API 요청 상세 펼치기)
+- **행 개수·상세 제어**: `--limit <N>`(일반 화면은 목록별 8건, JSON 목록은 50건), `--offset <N>`(기본 `0`), `--all`(개수 제한·기본 인프라 필터 해제), `--detail`(긴 근거·경계 메모·API 요청 상세 펼치기)
 
 ### 3.2 1단계 — 클러스터·파드 현황 및 레플리카 비교 (`Cluster & Pod Overview`)
 
@@ -58,7 +58,7 @@
 | `show nodes` | 노드별 파드 수, `PodDump` 수, 노드 간 연결 상태 | - |
 | `show pods` | 복원된 활성·종료 쿠버네티스 파드 목록, 네임스페이스, IP, 상태(`SANDBOX_ALIVE`, `OOM_KILL_CANDIDATE`, `SANDBOX_DEAD_RESIDUAL`, `POLICY_BOUNDARY_ONLY`) | - |
 | `show diff [BASE] [TARGET]` | 같은 워크로드 레플리카 중 이상 징후가 가장 적은 파드를 기준으로 자동 비교하거나, 지정한 두 파드를 직접 비교 (EXE 경로 파드 UID 충돌 포함) | `--namespace <NS>` |
-| `show pod <POD>` / `show pod --all` | 단일 파드(또는 `--all` 지정 시 전체 파드)의 `[01]`~`[10]` K8s 종합 보고서 | `--section <01..10 또는 별칭>` |
+| `show pod <POD>` / `show pod --all` | 단일 파드 또는 전체 파드의 요약. 항목을 선택하면 해당 근거를 표시 | `--section <01..10 또는 별칭>` |
 
 ### 3.3 2단계 — 제어 평면·자격증명·컨테이너 격리 (`K8s Control & Isolation`)
 
@@ -82,6 +82,12 @@
 ---
 
 ## 4. `show pod` 10개 섹션 (`--section`)
+
+첫 화면은 파드의 고유 번호, 노드, 발견 건수와 대표 근거를 보여 줍니다. 같은 이름이 여러 개면 `--node`와 고유 번호로 대상을 정합니다. `--section`에는 이름이나 번호를 쉼표로 이어 쓸 수 있습니다.
+
+- `show pod <UID> --section sessions --limit 3 --offset 3`은 앞의 3건을 건너뛰고 그다음 3건을 보여 줍니다.
+- `show pod <UID> --section sessions --detail --all`은 해당 파드의 세션과 복구된 원문을 펼칩니다. `--all`은 건수 제한을 풉니다.
+- `show pod <UID> --section boundary --json`은 파드 식별 정보와 수집 범위만 반환합니다. 섹션과 페이지를 지정하지 않은 단일 파드 JSON은 전체 보고서를 담습니다.
 
 | 번호 | 별칭 (`--section`) | 내용 |
 |---|---|---|
