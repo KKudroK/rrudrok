@@ -456,7 +456,8 @@ pub fn scan_processes(
                         &comm,
                         cgroup_path.as_deref(),
                     );
-                if is_cron || is_non_distro_bin || is_non_distro_service {
+                let journal = is_journal_executable(exe_path.as_deref());
+                if journal || is_cron || is_non_distro_bin || is_non_distro_service {
                     if let Some(f_off) = files_off {
                         if let Ok(files_va) = kernel.layer.read_u64(cur + f_off) {
                             if is_kvaddr(files_va) {
@@ -465,7 +466,7 @@ pub fn scan_processes(
                                     &process_key,
                                     pid,
                                     files_va,
-                                    64,
+                                    if journal { 4096 } else { 64 },
                                     &mut fds,
                                 );
                             }
@@ -527,6 +528,13 @@ pub fn scan_processes(
         live_task_addrs,
         live_nsproxy_addrs,
     })
+}
+
+pub fn is_journal_executable(path: Option<&str>) -> bool {
+    matches!(
+        path,
+        Some("/usr/lib/systemd/systemd-journald" | "/lib/systemd/systemd-journald")
+    )
 }
 
 fn is_host_cri_daemon_candidate(pod_uid: Option<&str>, comm: &str, exe_path: Option<&str>) -> bool {

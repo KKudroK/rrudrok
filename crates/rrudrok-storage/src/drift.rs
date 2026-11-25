@@ -212,8 +212,8 @@ fn is_host_persistence_config_path(path: &str) -> bool {
     lower.starts_with("/var/spool/cron/crontabs/")
 }
 
-fn is_temporary_image_index(path: &str) -> bool {
-    (path.starts_with("/tmp/") || path.starts_with("/var/tmp/")) && path.ends_with("/index.json")
+fn image_document_path(path: &str) -> bool {
+    path.ends_with("/index.json") || crate::image_identity::blob_hash(path).is_some()
 }
 
 fn temporary_artifact_kind(path: &str) -> Option<&'static str> {
@@ -1007,21 +1007,20 @@ pub(crate) fn populate_container_drift_with_targets(
 
         let mut drift_kind = drift_kind;
         if backing_source == "kernel_dcache"
-            && is_temporary_image_index(path)
+            && image_document_path(path)
             && assembled.expected_bytes > 0
             && recovered_total == assembled.expected_bytes
             && page_cache_bytes == recovered_total
             && missing_bytes == 0
         {
             if let Some(bytes) = assembled.bytes.as_deref() {
-                let digests = crate::image_identity::index_manifests(bytes);
-                if !digests.is_empty() {
-                    extra_basis["oci_manifest_digests"] = json!(digests);
-                    drift_kind = "host_build_artifact";
+                if let Some(document) = crate::image_identity::document(path, bytes) {
+                    extra_basis["image_document"] = document;
+                    drift_kind = "oci_image_document";
                 }
             }
         }
-        if drift_kind == "oci_index_candidate" {
+        if drift_kind == "oci_document_candidate" {
             return Ok(());
         }
 
@@ -1598,7 +1597,7 @@ pub(crate) fn populate_container_drift_with_targets(
             None => mapped_owner.or_else(|| {
                 // A build-related filename can exist independently on the host and in a Pod.
                 if temporary_artifact_kind(&effective_path).is_some()
-                    || is_temporary_image_index(&effective_path)
+                    || image_document_path(&effective_path)
                 {
                     return None;
                 }
@@ -1616,8 +1615,10 @@ pub(crate) fn populate_container_drift_with_targets(
             has_pod,
             from_overlay_upper,
         );
-        let possible_index = is_temporary_image_index(&effective_path) && !dc.extents.is_empty();
-        let Some(kind) = kind.or(possible_index.then_some("oci_index_candidate")) else {
+        let possible_document = image_document_path(&effective_path)
+            && (1..=1024 * 1024).contains(&dc.size_bytes)
+            && !dc.extents.is_empty();
+        let Some(kind) = kind.or(possible_document.then_some("oci_document_candidate")) else {
             continue;
         };
         persist_drift(

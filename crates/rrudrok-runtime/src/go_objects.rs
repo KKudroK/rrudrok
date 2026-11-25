@@ -1097,7 +1097,7 @@ fn drain_type_queue(
 
 fn read_go_string(core: &ElfCore, addr: u64) -> Option<String> {
     let ptr = core.read_u64(addr)?;
-    let len = core.read_u64(addr + 8)?;
+    let len = core.read_u64(addr.checked_add(8)?)?;
     if len == 0 {
         return Some(String::new());
     }
@@ -1214,9 +1214,17 @@ fn decode_go_value(
             }
         }
         KIND_SLICE => {
-            let data = core.read_u64(addr).unwrap_or(0);
-            let len = core.read_u64(addr + 8).unwrap_or(0);
-            let cap = core.read_u64(addr + 16).unwrap_or(0);
+            let header = addr.checked_add(16).and_then(|last| {
+                Some((
+                    core.read_u64(addr)?,
+                    core.read_u64(last - 8)?,
+                    core.read_u64(last)?,
+                ))
+            });
+            let Some((data, len, cap)) = header else {
+                visited.path.remove(&(type_va, addr));
+                return Value::Null;
+            };
             let Some(elem_ty) = cat.types.get(&ty.elem) else {
                 return json!({ "data": format!("{data:#x}"), "len": len, "cap": cap });
             };
@@ -1239,7 +1247,10 @@ fn decode_go_value(
             let mut items = Vec::new();
             if data != 0 && len <= cap && len <= 100_000 {
                 for idx in 0..len.min(16) {
-                    let eva = data.saturating_add(idx * esz);
+                    let Some(eva) = idx.checked_mul(esz).and_then(|off| data.checked_add(off))
+                    else {
+                        break;
+                    };
                     items.push(decode_go_value(
                         core,
                         cat,
@@ -1269,11 +1280,14 @@ fn decode_go_value(
             let esz = cat.types.get(&ty.elem).map(|t| t.size).unwrap_or(8).max(1);
             let mut items = Vec::new();
             for idx in 0..ty.array_len.min(64) {
+                let Some(eva) = idx.checked_mul(esz).and_then(|off| addr.checked_add(off)) else {
+                    break;
+                };
                 items.push(decode_go_value(
                     core,
                     cat,
                     ty.elem,
-                    addr.saturating_add(idx * esz),
+                    eva,
                     false,
                     depth + 1,
                     visited,
@@ -1308,7 +1322,10 @@ fn decode_go_value(
         }
         KIND_INTERFACE => {
             let w0 = core.read_u64(addr).unwrap_or(0);
-            let w1 = core.read_u64(addr + 8).unwrap_or(0);
+            let w1 = addr
+                .checked_add(8)
+                .and_then(|p| core.read_u64(p))
+                .unwrap_or(0);
             if w0 == 0 || w1 == 0 {
                 Value::Null
             } else if let Some(&(_, concrete)) = cat.itabs.get(&w0) {

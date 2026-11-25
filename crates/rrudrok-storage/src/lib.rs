@@ -1,6 +1,7 @@
 //! Storage, multi-node cluster orchestration, Schema v4/v2 queries, and file recovery.
 
 pub mod api_usage;
+mod build_journal;
 pub mod cluster;
 pub mod control_socket;
 pub mod credentials;

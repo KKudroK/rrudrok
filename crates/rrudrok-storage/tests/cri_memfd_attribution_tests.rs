@@ -1725,7 +1725,7 @@ fn recovered_image_index_links_a_reported_runtime_image_only_with_complete_file_
     let reader = AnalysisReader::open(&out).unwrap();
     let builds = reader
         .drift(&QueryFilter {
-            kind: Some("host_build_artifact".into()),
+            kind: Some("oci_image_document".into()),
             ..Default::default()
         })
         .unwrap();
@@ -1734,14 +1734,27 @@ fn recovered_image_index_links_a_reported_runtime_image_only_with_complete_file_
     assert!(builds[0].sha256.is_some() && builds[0].pod_uid.is_none());
     let chains = reader
         .chains(&QueryFilter {
-            kind: Some("host_image_build_chain".into()),
+            kind: Some("runtime_image_match".into()),
             ..Default::default()
         })
         .unwrap();
     assert_eq!(chains.len(), 1);
     assert_eq!(chains[0].dst_pod_uid.as_deref(), Some(uid));
-    assert_eq!(
-        chains[0].basis.as_ref().unwrap()["shared_manifest_digests"],
-        json!([digest])
-    );
+    assert_eq!(chains[0].basis.as_ref().unwrap()["digest"], digest);
+    // Historically even a bare OCI association was stored as a host build.
+    drop(reader);
+    let db = rusqlite::Connection::open(out.join("analysis.db")).unwrap();
+    db.execute("UPDATE cross_layer_chains SET chain_kind='host_image_build_chain',basis_json='{}' WHERE chain_kind='runtime_image_match'", []).unwrap();
+    drop(db);
+    let reader = AnalysisReader::open(&out).unwrap();
+    let by_kind = |kind: &str| {
+        reader
+            .chains(&QueryFilter {
+                kind: Some(kind.into()),
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    assert!(by_kind("host_image_build_chain").is_empty());
+    assert_eq!(by_kind("legacy_image_artifact_link").len(), 1);
 }

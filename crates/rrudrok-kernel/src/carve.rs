@@ -138,6 +138,31 @@ pub fn summarize_capture_policy(case: &DumpCase) -> CapturePolicySummary {
     }
 }
 
+// A serialized API response can span nonadjacent physical pages. Reassemble it
+// in file order; recover_file_bytes rejects gaps, overlaps and short reads.
+fn cached_pod_status(
+    kernel: &LinuxKernel,
+    file: &DcacheFileRecord,
+    live_pods: &HashSet<&str>,
+) -> Option<(Value, String)> {
+    if !file.path.ends_with(".json")
+        || !(1..=65536).contains(&file.size_bytes)
+        || file.cached_bytes < file.size_bytes
+    {
+        return None;
+    }
+    let bytes =
+        crate::page_cache::recover_file_bytes(&kernel.case, file.size_bytes as u64, &file.extents)
+            .ok()?;
+    let raw = String::from_utf8(bytes).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    if value["apiVersion"] != "v1" || value["kind"] != "Pod" || !value["status"].is_object() {
+        return None;
+    }
+    let uid = value.pointer("/metadata/uid")?.as_str()?;
+    live_pods.contains(uid).then_some((value, raw))
+}
+
 pub fn scan_carved_artifacts(
     kernel: &LinuxKernel,
     processes: &[ProcessRecord],
@@ -263,8 +288,30 @@ pub fn scan_carved_artifacts(
 
     // 3. Kernel dentry / dcache / VFS residual forensic paths
     let mut path_iter: Vec<&str> = Vec::with_capacity(dcache_files.len() + vfs_residuals.len());
+    let live_pods: HashSet<_> = processes
+        .iter()
+        .filter_map(|p| p.pod_uid.as_deref())
+        .collect();
     for f in dcache_files {
         path_iter.push(f.path.as_str());
+        if let Some((pod, raw)) = cached_pod_status(kernel, f, &live_pods) {
+            let meta = &pod["metadata"];
+            out.push(CarvedForensicArtifact {
+                artifact_kind: "cached_pod_status".into(),
+                source: "kernel_dcache".into(),
+                host_pid: None,
+                comm: None,
+                container_id: None,
+                container_name: None,
+                pod_uid: meta["uid"].as_str().map(str::to_owned),
+                pod_namespace: meta["namespace"].as_str().map(str::to_owned),
+                pod_name: meta["name"].as_str().map(str::to_owned),
+                reason: None,
+                observed_utc: None,
+                summary: format!("Pod status in {} (file {})", f.path, f.file_id),
+                raw_json: Some(raw),
+            });
+        }
     }
     for r in vfs_residuals {
         path_iter.push(r.path.as_str());

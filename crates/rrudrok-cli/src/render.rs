@@ -1591,6 +1591,19 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
             if let Some(snat) = b.get("snat_reply_dst").and_then(Value::as_str) {
                 basis_parts.push(format!("snat_reply_dst={}", safe_text(snat)));
             }
+            if let Some(image) = b
+                .get("digest")
+                .or_else(|| b.pointer("/local_build_event/config_digest"))
+                .and_then(Value::as_str)
+            {
+                println!("    image digest    : {}", safe_text(image));
+            }
+            if let Some(offset) = b
+                .pointer("/local_build_event/entry_offset")
+                .and_then(Value::as_u64)
+            {
+                println!("    journal entry   : {offset:#x}");
+            }
             if !basis_parts.is_empty() {
                 println!("    basis           : {}", basis_parts.join("  "));
             }

@@ -3505,7 +3505,22 @@ impl AnalysisReader {
             }
             let chain_id: String = r.get(0)?;
             let scope: String = r.get(1)?;
-            let chain_kind: String = r.get(2)?;
+            let basis = r
+                .get::<_, Option<String>>(26)?
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let stored_kind: String = r.get(2)?;
+            // Older databases used this label for ownership or a digest match alone.
+            let legacy_build = stored_kind == "host_image_build_chain"
+                && basis
+                    .as_ref()
+                    .and_then(|v| v.get("local_build_event"))
+                    .is_none();
+            let chain_kind = if legacy_build {
+                "legacy_image_artifact_link".to_owned()
+            } else {
+                stored_kind
+            };
             if let Some(ref want_scope) = filter.scope {
                 if !scope.eq_ignore_ascii_case(want_scope) {
                     continue;
@@ -3542,12 +3557,12 @@ impl AnalysisReader {
                 .into_iter()
                 .map(|s| safe_text(&s))
                 .collect();
-            let payload_summary = r.get::<_, Option<String>>(24)?.map(|s| safe_text(&s));
+            let mut payload_summary = r.get::<_, Option<String>>(24)?.map(|s| safe_text(&s));
+            if legacy_build {
+                payload_summary =
+                    Some("Legacy artifact association; local build not verified".to_string());
+            }
             let confidence: String = r.get(25)?;
-            let basis = r
-                .get::<_, Option<String>>(26)?
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok());
             if let Some(ref q) = filter.query {
                 let ql = q.to_ascii_lowercase();
                 let hit = chain_id.to_ascii_lowercase().contains(&ql)
