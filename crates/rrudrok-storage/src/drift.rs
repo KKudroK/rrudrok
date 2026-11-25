@@ -1034,11 +1034,17 @@ pub(crate) fn populate_container_drift_with_targets(
             return Ok(());
         }
 
-        let scope_key = pod_uid
-            .clone()
-            .or_else(|| file_id.map(str::to_string))
-            .or_else(|| inode_address.map(str::to_string))
-            .unwrap_or_else(|| host_pid.map(|p| p.to_string()).unwrap_or_default());
+        let scope_key = if pod_uid.is_none()
+            && matches!(drift_kind, "host_persistence_config" | "host_build_artifact")
+        {
+            String::new()
+        } else {
+            pod_uid
+                .clone()
+                .or_else(|| file_id.map(str::to_string))
+                .or_else(|| inode_address.map(str::to_string))
+                .unwrap_or_else(|| host_pid.map(|p| p.to_string()).unwrap_or_default())
+        };
         let key = (drift_kind.to_string(), path.to_string(), scope_key);
         if !seen.insert(key) {
             return Ok(());
@@ -1657,6 +1663,7 @@ pub(crate) fn populate_container_drift_with_targets(
     }
 
     // 5b. Carved kernel page residuals for host persistence configs & host build artifacts
+    let mut seen_ssh_keys: HashSet<String> = HashSet::new();
     for (ca_idx, ca) in kernel_report.carved_artifacts.iter().enumerate() {
         let (dkind, synth_path) = match ca.artifact_kind.as_str() {
             "systemd_unit_residual" => (
@@ -1675,15 +1682,37 @@ pub(crate) fn populate_container_drift_with_targets(
                 };
                 ("host_persistence_config", p)
             }
-            "ssh_authorized_key_residual" => (
-                "host_persistence_config",
-                format!("carved:authorized_keys:{ca_idx}"),
-            ),
+            "ssh_authorized_key_residual" => {
+                let mut toks = ca.summary.split_whitespace();
+                let algo = toks.next().unwrap_or("");
+                let b64 = toks
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(|c| c == '"' || c == '\\');
+                let key_fp = format!("{algo}:{}", b64.chars().take(48).collect::<String>());
+                if !seen_ssh_keys.insert(key_fp) {
+                    continue;
+                }
+                (
+                    "host_persistence_config",
+                    format!("carved:authorized_keys:{ca_idx}"),
+                )
+            }
             "host_build_residual" => ("host_build_artifact", format!("carved:host_build:{ca_idx}")),
             _ => continue,
         };
         let already_in_dcache = dcache_by_path.keys().any(|p| p == &synth_path);
         if already_in_dcache {
+            if ca.artifact_kind == "cron_job_residual" {
+                let _ = tx.execute(
+                    "UPDATE container_drift_files
+                     SET preview_text = ?1
+                     WHERE drift_kind = 'host_persistence_config'
+                       AND path = ?2
+                       AND (preview_text IS NULL OR preview_text = '')",
+                    params![ca.summary, synth_path],
+                );
+            }
             continue;
         }
         persist_drift(

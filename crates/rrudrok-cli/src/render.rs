@@ -1721,7 +1721,7 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
                         | "host_cron_chain"
                         | "k8s_controller_chain"
                         | "host_image_build_chain"
-                        | "account_rbac_residual_chain"
+                        | "rbac_binding_chain"
                 )
         }) {
             println!(
@@ -2245,6 +2245,10 @@ fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
                 "identity_mismatch" => {
                     "Process comm, argv, exe path, or Go module identity fields diverge"
                 }
+                "host_persistence_config" => {
+                    "Host persistence configuration (systemd unit, cron job, or SSH authorized_keys)"
+                }
+                "host_build_artifact" => "Host image or binary build artifact residual",
                 _ => "File or executable-memory evidence",
             };
             println!("  MEANING  {meaning}");

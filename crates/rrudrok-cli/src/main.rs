@@ -277,7 +277,7 @@ enum ShowView {
         query: Option<String>,
         #[arg(
             long,
-            help = "Filter by chain kind (e.g. cri_exec_chain, conntrack_snat_egress, tls_egress_chain, credential_pod_mismatch, intra_pod_loopback, intra_pod_unix)"
+            help = "Filter by chain kind (e.g. cri_exec_chain, conntrack_snat_egress, tls_egress_chain, credential_pod_mismatch, privilege_escalation_chain, host_service_chain, host_cron_chain, k8s_controller_chain, host_image_build_chain, rbac_binding_chain)"
         )]
         kind: Option<String>,
         #[arg(
@@ -297,7 +297,7 @@ enum ShowView {
         query: Option<String>,
         #[arg(
             long,
-            help = "Filter by session protocol (http, tls, aead, cri_grpc, http2)"
+            help = "Filter by session protocol (http, json, tls, aead, cri_grpc, http2)"
         )]
         protocol: Option<String>,
         #[arg(
@@ -332,7 +332,7 @@ enum ShowView {
         kernel_dump: Option<PathBuf>,
         #[arg(
             long,
-            help = "Filter by drift kind (memfd_fileless, modified_exec_vma, host_socket_mount, identity_mismatch, unlinked_artifact, writable_container_artifact)"
+            help = "Filter by drift kind (memfd_fileless, modified_exec_vma, host_socket_mount, identity_mismatch, unlinked_artifact, writable_container_artifact, host_persistence_config, host_build_artifact)"
         )]
         kind: Option<String>,
     },
