@@ -6292,7 +6292,7 @@ pub(crate) fn populate_common_forensic_chains(
                 );
                 let parent_pod = parent_uid.as_ref().and_then(|uid| pod_by_uid.get(uid));
                 let summary = format!(
-                    "Non-root parent pid={} ({} euid={pu}) spawned elevated pid={tgid} ({} euid=0){} eff_caps={eff_caps}",
+                    "Parent pid={} ({} euid={pu}) and child pid={tgid} ({} euid=0) at capture{} eff_caps={eff_caps}",
                     parent.host_tgid,
                     parent.comm,
                     task.comm,
@@ -6301,7 +6301,7 @@ pub(crate) fn populate_common_forensic_chains(
                 stmt_chain.execute(params![
                     format!("chain:common:{seq}"),
                     "intra_node",
-                    "privilege_escalation_chain",
+                    "parent_child_credential_snapshot",
                     node_name,
                     parent_uid,
                     parent
@@ -6327,12 +6327,12 @@ pub(crate) fn populate_common_forensic_chains(
                     serde_json::to_string(&arts)?,
                     "[]",
                     Some(summary),
-                    "HIGH",
+                    "MEDIUM",
                     json!({
-                        "transition_kind": "parent_nonroot_to_root_child",
+                        "transition_kind": "parent_child_credential_snapshot",
                         "code_regions": code_regions(),
-                    "process_key": task.process_key,
-                    "container_id": task.container_id,
+                        "process_key": task.process_key,
+                        "container_id": task.container_id,
                         "parent_pid": parent.host_tgid,
                         "parent_euid": pu,
                         "child_pid": tgid,
@@ -6357,6 +6357,7 @@ pub(crate) fn populate_common_forensic_chains(
     )?;
     let events = crate::host_journal::local_events(kernel_report);
     crate::attribution::emit(
+        tx,
         kernel_report,
         node_name,
         events.cron,
@@ -6397,152 +6398,55 @@ fn is_standard_host_suid_tool(exe: Option<&str>) -> bool {
     })
 }
 
-fn is_standard_host_system_service(
-    cmd: Option<&str>,
-    comm: &str,
-    cgroup_path: Option<&str>,
-) -> bool {
-    if let Some(raw) = cmd {
-        let p = raw.trim();
-        if p.starts_with("/usr/local/")
-            || p.starts_with("/opt/")
-            || p.starts_with("/tmp/")
-            || p.starts_with("/var/tmp/")
-            || p.starts_with("/root/")
-            || p.starts_with("/home/")
-            || p.starts_with("/dev/shm/")
-        {
-            return false;
-        }
-    }
-    if matches!(
-        comm,
-        "systemd"
-            | "systemd-journald"
-            | "systemd-udevd"
-            | "systemd-resolved"
-            | "systemd-timesyncd"
-            | "systemd-logind"
-            | "systemd-executor"
-            | "(sd-pam)"
-            | "dbus-daemon"
-            | "dbus-broker"
-            | "sshd"
-            | "rsyslogd"
-            | "multipathd"
-            | "snapd"
-            | "chronyd"
-            | "containerd"
-            | "dockerd"
-            | "kubelet"
-            | "k3s"
-            | "k3s-server"
-            | "k3s-agent"
-            | "flanneld"
-            | "cron"
-            | "crond"
-            | "udevadm"
-            | "(udev-worker)"
-            | "unattended-upgr"
-            | "networkd-dispat"
-            | "accounts-daemon"
-            | "polkitd"
-            | "irqbalance"
-            | "agetty"
-            | "rpcbind"
-            | "portmap"
-            | "iscsid"
-            | "ModemManager"
-            | "udisksd"
-            | "thermald"
-            | "packagekitd"
-    ) || comm.starts_with("containerd-shim")
-        || comm.starts_with("systemd-")
-    {
-        return true;
-    }
-    if let Some(cg) = cgroup_path {
-        let unit = cg.rsplit('/').next().unwrap_or("");
-        if matches!(
-            unit,
-            "unattended-upgrades.service"
-                | "k3s.service"
-                | "k3s-agent.service"
-                | "containerd.service"
-                | "docker.service"
-                | "kubelet.service"
-                | "cron.service"
-                | "ssh.service"
-                | "udev.service"
-                | "systemd-udevd.service"
-                | "polkit.service"
-                | "accounts-daemon.service"
-                | "networkd-dispatcher.service"
-                | "rsyslog.service"
-                | "dbus.service"
-                | "snapd.service"
-                | "chrony.service"
-        ) {
-            return true;
-        }
-    }
-    let Some(p) = cmd else {
-        return false;
-    };
-    p.starts_with("/usr/lib/")
-        || p.starts_with("/lib/")
-        || p.starts_with("/usr/sbin/")
-        || p.starts_with("/sbin/")
-        || p.starts_with("/usr/libexec/")
-        || p.starts_with("/usr/bin/systemd")
-        || p.starts_with("/usr/bin/dbus")
-        || p.starts_with("/usr/bin/udevadm")
-        || p.starts_with("/var/lib/rancher/k3s/data/")
-        || p.starts_with("/var/lib/docker/")
-}
-
 #[derive(Clone)]
 struct DriftPersistenceRow {
     drift_id: String,
     path: String,
-    preview_text: Option<String>,
 }
 
-fn load_drift_rows_by_kind(
-    tx: &Transaction,
-    node: &str,
-    drift_kind: &str,
-) -> Result<Vec<DriftPersistenceRow>> {
-    let mut s = tx.prepare(
-        "SELECT drift_id, path, preview_text
-         FROM container_drift_files WHERE drift_kind = ?1 AND node_name = ?2 ORDER BY drift_id",
+pub(super) fn host_unit(cgroup: &str) -> Option<&str> {
+    cgroup
+        .strip_prefix("/system.slice/")?
+        .split('/')
+        .find(|part| part.ends_with(".service"))
+}
+
+fn host_service_units(
+    tx: &rusqlite::Transaction<'_>,
+    node_name: &str,
+) -> Result<HashMap<String, Option<DriftPersistenceRow>>> {
+    let mut stmt = tx.prepare(
+        "SELECT drift_id,path FROM container_drift_files WHERE node_name=?1
+        AND drift_kind='host_persistence_config' AND pod_uid IS NULL AND container_id IS NULL",
     )?;
-    let mut rows = s.query([drift_kind, node])?;
-    let mut out = Vec::new();
-    while let Some(r) = rows.next()? {
-        out.push(DriftPersistenceRow {
+    let records = stmt.query_map([node_name], |r| {
+        Ok(DriftPersistenceRow {
             drift_id: r.get(0)?,
             path: r.get(1)?,
-            preview_text: r.get(2)?,
-        });
+        })
+    })?;
+    // Multiple files with the same unit name leave the effective configuration unresolved.
+    let mut units = HashMap::new();
+    for record in records {
+        let row = record?;
+        if let Some(name) = crate::drift::service_file_name(&row.path) {
+            units
+                .entry(name.to_owned())
+                .and_modify(|v| *v = None)
+                .or_insert(Some(row));
+        }
     }
-    Ok(out)
+    Ok(units)
 }
 
 fn emit_host_service_chains(
-    tx: &Transaction,
+    tx: &rusqlite::Transaction<'_>,
     node_name: &str,
     kernel_report: &KernelAnalysisReport,
-    stmt_chain: &mut Statement<'_>,
+    stmt_chain: &mut rusqlite::Statement<'_>,
     seq: &mut usize,
 ) -> Result<()> {
-    let persistence_rows = load_drift_rows_by_kind(tx, node_name, "host_persistence_config")?;
-    let service_units: Vec<&DriftPersistenceRow> = persistence_rows
-        .iter()
-        .filter(|d| {
-            d.path.starts_with("/etc/systemd/system/") || d.path.starts_with("carved:systemd:")
-        })
-        .collect();
+    let units = host_service_units(tx, node_name)?;
     let mut seen_service_pids: HashSet<i64> = HashSet::new();
 
     for proc_rec in &kernel_report.processes {
@@ -6553,32 +6457,13 @@ fn emit_host_service_chains(
             .exe_path
             .as_deref()
             .or_else(|| proc_rec.argv.first().map(String::as_str));
-        let in_system_slice = proc_rec
-            .cgroup_path
-            .as_deref()
-            .is_some_and(|cg| cg.contains("/system.slice/"));
-        if !in_system_slice
-            || is_standard_host_system_service(cmd, &proc_rec.comm, proc_rec.cgroup_path.as_deref())
-        {
+        let Some(unit_name) = proc_rec.cgroup_path.as_deref().and_then(host_unit) else {
+            continue;
+        };
+        if proc_rec.container_id.is_some() || !seen_service_pids.insert(proc_rec.host_pid) {
             continue;
         }
-        if !seen_service_pids.insert(proc_rec.host_pid) {
-            continue;
-        }
-        let unit_name = proc_rec
-            .cgroup_path
-            .as_deref()
-            .and_then(|cg| cg.rsplit('/').next())
-            .unwrap_or("");
-        let matching_unit = service_units.iter().find(|u| {
-            let preview = u.preview_text.as_deref().unwrap_or("");
-            (!unit_name.is_empty() && u.path.rsplit('/').next() == Some(unit_name))
-                || cmd.filter(|c| c.starts_with('/')).is_some_and(|c| {
-                    preview
-                        .split_whitespace()
-                        .any(|word| word.strip_prefix("ExecStart=") == Some(c))
-                })
-        });
+        let matching_unit = units.get(unit_name).and_then(Option::as_ref);
         let mut arts: Vec<String> = Vec::new();
         if let Some(c) = cmd {
             arts.push(c.to_string());
@@ -6599,11 +6484,7 @@ fn emit_host_service_chains(
 
         let summary = format!(
             "Host systemd service {} pid={} comm={} exe={}{}",
-            if unit_name.is_empty() {
-                "service"
-            } else {
-                unit_name
-            },
+            unit_name,
             proc_rec.host_pid,
             proc_rec.comm,
             cmd.unwrap_or("-"),
@@ -6622,14 +6503,7 @@ fn emit_host_service_chains(
             Option::<String>::None,
             Some(proc_rec.host_pid),
             Some(proc_rec.comm.clone()),
-            Some(format!(
-                "systemd {}",
-                if unit_name.is_empty() {
-                    &proc_rec.comm
-                } else {
-                    unit_name
-                }
-            )),
+            Some(format!("systemd {unit_name}")),
             Option::<i64>::None,
             cmd,
             Option::<String>::None,
@@ -11129,28 +11003,26 @@ pub(crate) fn populate_cluster_cross_layer(
         }
 
         if has_table("cross_layer_chains") {
-            if let Ok(mut s) = ndb.prepare(
+            let mut s = ndb.prepare(
                 "SELECT chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state,
                         src_pid, src_comm, src_runtime_actor, src_fd, src_endpoint, service_vip,
                         dst_node, dst_pod_uid, dst_pod_name, dst_pod_state, dst_pid, dst_comm,
                         dst_runtime_actor, dst_fd, dst_endpoint, data_artifacts_json, correlation_ids_json,
                         payload_summary, confidence, basis_json
                  FROM cross_layer_chains
-                 WHERE chain_kind IN (
-                    'cri_exec_chain', 'cri_control_chain', 'workload_file_impact', 'conntrack_snat_egress',
-                    'conntrack_dnat_chain', 'intra_pod_loopback', 'intra_pod_unix', 'tls_egress_chain'
-                 )",
-            ) {
-                if let Ok(mut rows) = s.query([]) {
-                    while let Ok(Some(r)) = rows.next() {
-                        let cid: String = r.get(0)?;
-                        let orig_scope: String = r.get(1)?;
-                        let merged_scope = if orig_scope == "single_node" {
-                            "node"
-                        } else {
-                            orig_scope.as_str()
-                        };
-                        tx.execute(
+                 WHERE chain_kind <> 'credential_pod_mismatch'",
+            )?;
+            // Credential mismatches are recomputed from the merged sightings below.
+            let mut rows = s.query([])?;
+            while let Some(r) = rows.next()? {
+                let cid: String = r.get(0)?;
+                let orig_scope: String = r.get(1)?;
+                let merged_scope = if orig_scope == "single_node" {
+                    "node"
+                } else {
+                    orig_scope.as_str()
+                };
+                tx.execute(
                             "INSERT OR REPLACE INTO cross_layer_chains(
                                 chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state,
                                 src_pid, src_comm, src_runtime_actor, src_fd, src_endpoint, service_vip,
@@ -11188,8 +11060,6 @@ pub(crate) fn populate_cluster_cross_layer(
                                 r.get::<_, Option<String>>(26)?,
                             ],
                         )?;
-                    }
-                }
             }
         }
     }
@@ -12949,5 +12819,41 @@ mod request_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod host_unit_tests {
+    use super::*;
+    use crate::writer::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V4};
+
+    #[test]
+    fn choose_only_an_unambiguous_host_unit_in_the_process_cgroup() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        for schema in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4] {
+            db.execute_batch(schema).unwrap();
+        }
+        let tx = db.transaction().unwrap();
+        for (id, path, pod) in [
+            ("a", "/etc/systemd/system/metrics-a.service", None),
+            ("b", "/usr/lib/systemd/system/network-metrics.service", None),
+            (
+                "c",
+                "/etc/systemd/system/network-metrics.service",
+                Some("other"),
+            ),
+            ("d", "/run/systemd/system/metrics-a.service", None),
+        ] {
+            tx.execute("INSERT INTO container_drift_files(drift_id,node_name,pod_uid,drift_kind,backing_source,path,preview_text) VALUES (?1,'n',?2,'host_persistence_config','dcache',?3,'ExecStart=/bin/shared')",params![id,pod,path]).unwrap();
+        }
+        let index = host_service_units(&tx, "n").unwrap();
+        let unit = host_unit("/system.slice/network-metrics.service/workers").unwrap();
+        assert_eq!(index[unit].as_ref().unwrap().drift_id, "b");
+        assert!(index["metrics-a.service"].is_none());
+        assert!(host_unit("/user.slice/task").is_none());
+        assert!(crate::drift::service_file_name(
+            "/etc/systemd/system/example.wants/network-metrics.service"
+        )
+        .is_none());
     }
 }

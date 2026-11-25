@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use rrudrok_core::elf_image::safe_text;
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -666,6 +666,8 @@ pub struct CaseProcessEntry {
     pub process: ProcessView,
     pub exe_path: Option<String>,
     pub cmdline: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack_argv: Vec<String>,
     pub environ: Vec<String>,
     pub active_syscalls: Vec<ThreadActivityDetail>,
     pub code_anomalies: Vec<CodeAnomalyEntry>,
@@ -926,6 +928,42 @@ pub struct DriftFileView {
     pub fragment_locations: BTreeMap<u64, Vec<String>>,
 }
 
+/// Names read from separate sources at capture. None of these fields records a rename.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, Ord, PartialOrd, PartialEq)]
+pub struct ProcessNames {
+    pub executable: Option<String>,
+    pub comm: Option<String>,
+    pub argv0: Option<String>,
+    pub stack_argv0: Option<String>,
+    pub go_module: Option<String>,
+}
+
+impl DriftFileView {
+    pub fn process_names(&self) -> Option<ProcessNames> {
+        if self.drift_kind != "identity_mismatch" {
+            return None;
+        }
+        let field = |pointer| {
+            self.basis
+                .as_ref()?
+                .pointer(pointer)?
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        };
+        Some(ProcessNames {
+            executable: field("/exe_path").or_else(|| {
+                (self.backing_source == "process_identity" && self.path.starts_with('/'))
+                    .then(|| self.path.clone())
+            }),
+            comm: field("/comm").or_else(|| self.comm.clone()),
+            argv0: field("/mm_argv/0"),
+            stack_argv0: field("/stack_argv/0"),
+            go_module: field("/go_module_path"),
+        })
+    }
+}
+
 /// Return true for runtime standard-library boilerplate types hidden by default in object views.
 pub fn is_runtime_boilerplate_object(object_kind: &str, type_name: Option<&str>) -> bool {
     let Some(raw) = type_name else {
@@ -1079,6 +1117,69 @@ fn slice_vec<T>(mut v: Vec<T>, filter: &QueryFilter) -> Vec<T> {
     let limit = filter.effective_limit();
     let end = start.saturating_add(limit).min(v.len());
     v.drain(start..end).collect()
+}
+
+pub fn drift_summary(mut rows: Vec<DriftFileView>) -> Vec<DriftFileView> {
+    use std::collections::HashMap;
+    // Within each kind, put an observation with recovered content ahead of a path alone.
+    rows.sort_by_key(|row| {
+        !(row.recovered_bytes.unwrap_or(0) > 0
+            || row.backing_source == "kernel_page_residual"
+            || row.decrypted_status.is_some())
+    });
+    let mut groups = HashMap::new();
+    let mut counts = HashMap::new();
+    let mut ranked: Vec<(usize, bool, DriftFileView)> = Vec::new();
+    for mut row in rows {
+        if let Some((fragment, address)) = partial_key_location(&row) {
+            let key = (row.node_name.clone(), fragment.to_owned());
+            let index = *groups.entry(key).or_insert(ranked.len());
+            if let Some((_, _, first)) = ranked.get_mut(index) {
+                first
+                    .fragment_locations
+                    .entry(address)
+                    .or_default()
+                    .push(row.drift_id);
+                continue;
+            }
+            row.fragment_locations
+                .entry(address)
+                .or_default()
+                .push(row.drift_id.clone());
+        }
+        let ordinal = counts.entry(row.drift_kind.clone()).or_insert(0usize);
+        let background = matches!(
+            row.drift_kind.as_str(),
+            "identity_mismatch" | "modified_exec_vma"
+        );
+        ranked.push((*ordinal, background, row));
+        *ordinal += 1;
+    }
+    ranked.sort_by_key(|(ordinal, background, _)| (*ordinal, *background));
+    ranked.into_iter().map(|(_, _, row)| row).collect()
+}
+
+fn partial_key_location(row: &DriftFileView) -> Option<(&str, u64)> {
+    let extra = row.basis.as_ref()?.get("extra")?;
+    if row.backing_source != "kernel_page_residual"
+        || extra["carved_kind"] != "ssh_authorized_key_residual"
+    {
+        return None;
+    }
+    let address = extra["reason"]
+        .as_str()?
+        .strip_prefix("partial_openssh_public_key physical=0x")?;
+    let text = row.preview_text.as_deref()?;
+    // Old databases do not record the original length. A capped preview is ambiguous.
+    if !text.is_ascii()
+        || text.is_empty()
+        || !extra["fragment_length"]
+            .as_u64()
+            .map_or(text.len() < 240, |n| n == text.len() as u64)
+    {
+        return None;
+    }
+    Some((text, u64::from_str_radix(address, 16).ok()?))
 }
 
 fn matches_q(opt: Option<&str>, q_lower: &str) -> bool {
@@ -1655,23 +1756,62 @@ impl AnalysisReader {
     }
 
     pub fn pods(&self, filter: &QueryFilter) -> Result<Vec<PodView>> {
+        let selected = self.resolve_target_filter(filter)?;
+        if let Some((slug, raw)) = selected.as_ref().and_then(|t| t.source_target()) {
+            let source = self
+                .sub_nodes
+                .iter()
+                .find(|n| n.node_id == slug)
+                .context("Missing target source")?;
+            return Self::open(&source.dir)?.pods(&QueryFilter {
+                target_id: Some(raw.to_owned()),
+                ..filter.clone()
+            });
+        }
         let mut out = Vec::new();
         if self.caps.has_table("pod_inventory") {
+            let mut skip = filter.offset;
             let mut stmt = self.conn.prepare(
                 "SELECT node_name, pod_uid, pod_name, pod_namespace, pod_ip, state, sandbox_status, pause_pid, netns_inum, mntns_inum, COALESCE(live_proc_count, 0), COALESCE(dead_slab_count, 0), COALESCE(target_dump_count, 0), death_cause, COALESCE(confidence, 'MEDIUM'), basis_json FROM pod_inventory ORDER BY node_name, pod_namespace, pod_name, pod_uid",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
+                let node_name: String = r.get(0)?;
+                let pod_uid: String = r.get(1)?;
+                let pod_name: Option<String> = r.get(2)?;
+                let pod_namespace: Option<String> = r.get(3)?;
+                if filter
+                    .node
+                    .as_ref()
+                    .is_some_and(|n| !matches_q(Some(&node_name), &n.to_ascii_lowercase()))
+                    || filter.pod.as_ref().is_some_and(|p| {
+                        !matches_pod_filter(
+                            p,
+                            Some(&pod_uid),
+                            pod_name.as_deref(),
+                            pod_namespace.as_deref(),
+                        )
+                    })
+                    || selected
+                        .as_ref()
+                        .is_some_and(|t| !t.matches_pod(&node_name, &pod_uid))
+                {
+                    continue;
+                }
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
                 let basis_str: Option<String> = r.get(15)?;
                 let basis = basis_str
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<Value>(s).ok())
                     .unwrap_or_else(|| json!([]));
                 let pv = PodView {
-                    node_name: r.get(0)?,
-                    pod_uid: r.get(1)?,
-                    pod_name: r.get(2)?,
-                    pod_namespace: r.get(3)?,
+                    node_name,
+                    pod_uid,
+                    pod_name,
+                    pod_namespace,
                     pod_ip: r.get(4)?,
                     state: r
                         .get::<_, Option<String>>(5)?
@@ -1688,7 +1828,11 @@ impl AnalysisReader {
                     basis,
                 };
                 out.push(pv);
+                if out.len() == filter.effective_limit() {
+                    break;
+                }
             }
+            return Ok(out);
         } else if self.caps.has_table("processes") {
             // Schema v2 fallback: synthesize pod rows from `processes`
             let def_node = self.default_node_name();
@@ -1751,6 +1895,9 @@ impl AnalysisReader {
                     p.pod_namespace.as_deref(),
                 )
             });
+        }
+        if let Some(target) = selected {
+            out.retain(|p| target.matches_pod(&p.node_name, &p.pod_uid));
         }
         Ok(slice_vec(out, filter))
     }
@@ -3457,21 +3604,64 @@ impl AnalysisReader {
         Ok(hidden)
     }
 
+    fn qualified_pod_ids(&self, filter: &QueryFilter) -> Result<Option<HashSet<(String, String)>>> {
+        let Some(pod) = filter.pod.as_ref().filter(|p| p.contains('/')) else {
+            return Ok(None);
+        };
+        let rows = self.pods(&QueryFilter {
+            pod: Some(pod.clone()),
+            all: true,
+            ..Default::default()
+        })?;
+        Ok(Some(
+            rows.into_iter()
+                .filter_map(|p| Some((p.node_name, normalize_pod_uid(Some(&p.pod_uid))?)))
+                .collect(),
+        ))
+    }
+
     pub fn chains(&self, filter: &QueryFilter) -> Result<Vec<ChainView>> {
         if !self.caps.has_table("cross_layer_chains") {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        let mut stmt = self.conn.prepare(
+        let target = self.resolve_target_filter(filter)?;
+        let exact_id = if let Some(q) = &filter.query {
+            self.conn.query_row("SELECT chain_id FROM cross_layer_chains WHERE chain_id=?1 COLLATE NOCASE ORDER BY (chain_id=?1) DESC LIMIT 1", [q], |r| r.get::<_,String>(0)).optional()?
+        } else {
+            None
+        };
+        let qualified_pods = self.qualified_pod_ids(filter)?;
+        let sql_page = target.is_none()
+            && filter.node.is_none()
+            && filter.pod.is_none()
+            && filter.pid.is_none()
+            && filter.kind.is_none()
+            && (filter.query.is_none() || exact_id.is_some());
+        let mut skip = if sql_page { 0 } else { filter.offset };
+        let id_condition = if exact_id.is_some() {
+            "chain_id=:id"
+        } else {
+            ":id IS NULL"
+        };
+        let sql = format!(
             "SELECT chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state,
                     src_pid, src_comm, src_runtime_actor, src_fd, src_endpoint, service_vip,
                     dst_node, dst_pod_uid, dst_pod_name, dst_pod_state, dst_pid, dst_comm,
                     dst_runtime_actor, dst_fd, dst_endpoint, data_artifacts_json,
                     correlation_ids_json, payload_summary, confidence, basis_json
              FROM cross_layer_chains
-             ORDER BY CASE scope WHEN 'cluster' THEN 0 ELSE 1 END, chain_kind, chain_id",
-        )?;
-        let mut rows = stmt.query([])?;
+             WHERE {id_condition} AND (:scope IS NULL OR scope=:scope COLLATE NOCASE)
+             ORDER BY CASE WHEN chain_kind='workload_file_impact' AND src_comm='pause' AND dst_comm='pause'
+               AND src_pid IS NOT NULL AND src_pid=dst_pid AND src_node IS dst_node AND src_pod_uid IS dst_pod_uid THEN 2
+               WHEN chain_kind='host_service_chain' AND dst_endpoint IS NULL THEN 1 ELSE 0 END,
+               CASE scope WHEN 'cluster' THEN 0 ELSE 1 END, chain_kind, chain_id LIMIT :lim OFFSET :off");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::named_params!{
+            ":id":exact_id, ":scope":filter.scope,
+            ":lim":if sql_page { i64::try_from(filter.effective_limit()).unwrap_or(i64::MAX) } else { -1 },
+            ":off":if sql_page { i64::try_from(filter.offset).unwrap_or(i64::MAX) } else { 0 },
+        })?;
         while let Some(r) = rows.next()? {
             let src_node: Option<String> = r.get(3)?;
             let dst_node: Option<String> = r.get(13)?;
@@ -3488,28 +3678,70 @@ impl AnalysisReader {
                 }
             }
             if let Some(ref pf) = filter.pod {
-                let pl = pf.to_ascii_lowercase();
-                let pnorm = normalize_pod_uid(Some(pf)).unwrap_or_else(|| pl.clone());
-                if !matches_q(src_pod_uid.as_deref(), &pnorm)
-                    && !matches_q(dst_pod_uid.as_deref(), &pnorm)
-                    && !matches_q(src_pod_name.as_deref(), &pl)
-                    && !matches_q(dst_pod_name.as_deref(), &pl)
-                {
-                    continue;
-                }
-            }
-            if let Some(fpid) = filter.pid {
-                if src_pid != Some(fpid) && dst_pid != Some(fpid) {
+                let matches = |node: Option<&str>, uid: Option<&str>, name: Option<&str>| {
+                    if let Some(ids) = &qualified_pods {
+                        node.zip(uid)
+                            .is_some_and(|(n, u)| ids.contains(&(n.to_owned(), u.to_owned())))
+                    } else {
+                        matches_pod_filter(pf, uid, name, None)
+                    }
+                };
+                if !matches(
+                    src_node.as_deref(),
+                    src_pod_uid.as_deref(),
+                    src_pod_name.as_deref(),
+                ) && !matches(
+                    dst_node.as_deref(),
+                    dst_pod_uid.as_deref(),
+                    dst_pod_name.as_deref(),
+                ) {
                     continue;
                 }
             }
             let chain_id: String = r.get(0)?;
             let scope: String = r.get(1)?;
+            if target.as_ref().is_some_and(|t| {
+                !t.matches_kernel_row(
+                    &chain_id,
+                    scope == "cluster",
+                    src_node.as_deref(),
+                    src_pid,
+                    src_pod_uid.as_deref(),
+                ) && !t.matches_kernel_row(
+                    &chain_id,
+                    scope == "cluster",
+                    dst_node.as_deref(),
+                    dst_pid,
+                    dst_pod_uid.as_deref(),
+                )
+            }) {
+                continue;
+            }
             let basis = r
                 .get::<_, Option<String>>(26)?
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok());
             let stored_kind: String = r.get(2)?;
+            if let Some(pid) = filter.pid {
+                let event_pid = if stored_kind == "audited_file_change" {
+                    basis.as_ref().and_then(|b| b["pid_at_event"].as_i64())
+                } else {
+                    None
+                };
+                if src_pid != Some(pid) && dst_pid != Some(pid) && event_pid != Some(pid) {
+                    continue;
+                }
+            }
+            let parent_snapshot = stored_kind == "parent_child_credential_snapshot"
+                || stored_kind == "privilege_escalation_chain"
+                    && basis.as_ref().is_some_and(|b| {
+                        matches!(
+                            b["transition_kind"].as_str(),
+                            Some(
+                                "parent_nonroot_to_root_child" | "parent_child_credential_snapshot"
+                            )
+                        )
+                    });
             // Older databases used this label for ownership or a digest match alone.
             let legacy_build = stored_kind == "host_image_build_chain"
                 && basis
@@ -3521,22 +3753,22 @@ impl AnalysisReader {
                     v.get("source").and_then(Value::as_str) == Some("kernel_parent")
                         || v.pointer("/source/type").and_then(Value::as_str) == Some("cron_journal")
                 });
-            let chain_kind = if legacy_cron {
+            let chain_kind = if parent_snapshot {
+                "parent_child_credential_snapshot".to_owned()
+            } else if legacy_cron {
                 "legacy_schedule_candidate".to_owned()
             } else if legacy_build {
                 "legacy_image_artifact_link".to_owned()
             } else {
                 stored_kind
             };
-            if let Some(ref want_scope) = filter.scope {
-                if !scope.eq_ignore_ascii_case(want_scope) {
-                    continue;
-                }
-            }
+
             if let Some(ref want_kind) = filter.kind {
-                if !chain_kind
-                    .to_ascii_lowercase()
-                    .contains(&want_kind.to_ascii_lowercase())
+                if !(parent_snapshot
+                    && want_kind.eq_ignore_ascii_case("privilege_escalation_chain"))
+                    && !chain_kind
+                        .to_ascii_lowercase()
+                        .contains(&want_kind.to_ascii_lowercase())
                 {
                     continue;
                 }
@@ -3572,7 +3804,29 @@ impl AnalysisReader {
                 payload_summary =
                     Some("Legacy artifact association; local build not verified".to_string());
             }
-            let confidence: String = if legacy_cron {
+            if parent_snapshot {
+                if let Some(b) = &basis {
+                    payload_summary = Some(format!(
+                        "At capture: parent pid={} euid={}, child pid={} euid={}",
+                        b["parent_pid"], b["parent_euid"], b["child_pid"], b["child_euid"]
+                    ));
+                }
+            }
+            let stale_service = chain_kind == "host_service_chain"
+                && dst_endpoint.as_deref().is_some_and(|path| {
+                    let unit = basis
+                        .as_ref()
+                        .and_then(|b| b["cgroup_path"].as_str())
+                        .and_then(crate::cross_layer::host_unit);
+                    unit.is_none() || unit != crate::drift::service_file_name(path)
+                });
+            if stale_service {
+                payload_summary =
+                    Some("Legacy service file candidate; unit ownership was not verified".into());
+            }
+            let confidence: String = if parent_snapshot {
+                "MEDIUM".into()
+            } else if legacy_cron || stale_service {
                 "LOW".into()
             } else {
                 r.get(25)?
@@ -3600,6 +3854,10 @@ impl AnalysisReader {
                 if !hit {
                     continue;
                 }
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
             }
             out.push(ChainView {
                 chain_id,
@@ -3630,9 +3888,11 @@ impl AnalysisReader {
                 confidence,
                 basis,
             });
+            if out.len() == filter.effective_limit() {
+                break;
+            }
         }
-        out.sort_by_key(|c| c.is_sandbox_self_reference());
-        Ok(slice_vec(out, filter))
+        Ok(out)
     }
 
     pub fn secrets(&self, filter: &QueryFilter) -> Result<Vec<SecretLineageView>> {
@@ -3675,15 +3935,33 @@ impl AnalysisReader {
             .into_iter()
             .flat_map(|v| v.tokens.iter().map(|t| t.id.clone()))
             .collect();
+        let plain = !scoped
+            && filter.kind.is_none()
+            && !filter.mismatch_only
+            && filter.service_account.is_none()
+            && filter.token.is_none()
+            && filter.query.is_none();
+        let limit = if plain {
+            i64::try_from(filter.effective_limit()).unwrap_or(i64::MAX)
+        } else {
+            -1
+        };
+        let offset = if plain {
+            i64::try_from(filter.offset).unwrap_or(i64::MAX)
+        } else {
+            0
+        };
+        let mut skip = if plain { 0 } else { filter.offset };
+        let lineage_page = "FROM secret_lineage ORDER BY cross_node_spread DESC, cross_pod_spread DESC, sighting_count DESC, secret_id LIMIT ?1 OFFSET ?2";
         let mut sightings_by_secret: HashMap<String, Vec<SecretSightingView>> = HashMap::new();
         if self.caps.has_table("secret_sightings") {
-            let mut s = self.conn.prepare(
+            let sql = format!(
                 "SELECT secret_id, node_name, pod_uid, pod_name, pod_namespace, host_pid, comm,
                         location_kind, address_or_path, is_origin_pod, context_preview
                  FROM secret_sightings
-                 ORDER BY secret_id, is_origin_pod DESC, id",
-            )?;
-            let mut rows = s.query([])?;
+                 WHERE secret_id IN (SELECT secret_id {lineage_page}) ORDER BY secret_id, is_origin_pod DESC, id");
+            let mut s = self.conn.prepare(&sql)?;
+            let mut rows = s.query(params![limit, offset])?;
             while let Some(r) = rows.next()? {
                 let sid: String = r.get(0)?;
                 sightings_by_secret
@@ -3705,15 +3983,15 @@ impl AnalysisReader {
         }
 
         let mut out = Vec::new();
-        let mut stmt = self.conn.prepare(
+        let sql = format!(
             "SELECT secret_id, secret_kind, key_or_label, sha256_prefix, raw_value, jwt_issuer,
                     jwt_namespace, jwt_service_account, jwt_pod_name, jwt_pod_uid, jwt_exp,
                     origin_node, origin_pod_uid, origin_pod_name, origin_source,
                     sighting_count, cross_pod_spread, cross_node_spread, basis_json
-             FROM secret_lineage
-             ORDER BY cross_node_spread DESC, cross_pod_spread DESC, sighting_count DESC, secret_id",
-        )?;
-        let mut rows = stmt.query([])?;
+             {lineage_page}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![limit, offset])?;
         while let Some(r) = rows.next()? {
             let secret_id: String = r.get(0)?;
             let secret_kind: String = r.get(1)?;
@@ -3850,6 +4128,10 @@ impl AnalysisReader {
                 }
             }
 
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
             out.push(SecretLineageView {
                 secret_id,
                 secret_kind,
@@ -3873,8 +4155,10 @@ impl AnalysisReader {
                 basis,
                 api_usage: None,
             });
+            if out.len() == filter.effective_limit() {
+                break;
+            }
         }
-        let mut out = slice_vec(out, filter);
         if filter.detail {
             if let Some(view) = api.take() {
                 let mut tokens: HashMap<_, _> =
@@ -3926,17 +4210,24 @@ impl AnalysisReader {
         if !self.caps.has_table("session_buffers") {
             return Ok(Vec::new());
         }
+        let qualified_pods = self.qualified_pod_ids(filter)?;
         let mut out = Vec::new();
-        let mut stmt = self.conn.prepare(
+        let order = if typed_only {
+            "node_name, host_pid, CASE WHEN json_valid(basis_json) THEN json_extract(basis_json,'$.request_state') END IS NOT 'current', address_or_offset, session_id"
+        } else {
+            "node_name, host_pid, session_id"
+        };
+        let mut skip = filter.offset;
+        let sql = format!(
             "SELECT session_id, node_name, pod_uid, pod_name, pod_namespace, process_key, target_id,
                     host_pid, comm, protocol, direction, source_kind, fd, sock_address,
                     local_endpoint, remote_endpoint, peer_node, peer_pod_uid, peer_pod_name,
                     method_or_status, path_or_uri, host_header, correlation_ids_json,
                     byte_length, address_or_offset, preview_utf8, preview_hex, basis_json
              FROM session_buffers
-             ORDER BY node_name, host_pid, session_id",
-        )?;
-        let mut rows = stmt.query([])?;
+             WHERE (source_kind IN ('go_http_request','go_http2_stream','go_grpc_stream','rust_h2_stream'))=?1 ORDER BY {order}");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query([typed_only])?;
         while let Some(r) = rows.next()? {
             let session_id: String = r.get(0)?;
             let node_name: String = r.get(1)?;
@@ -3958,20 +4249,26 @@ impl AnalysisReader {
                 }
             }
             if let Some(ref pf) = filter.pod {
-                let pl = pf.to_ascii_lowercase();
-                let pnorm = normalize_pod_uid(Some(pf)).unwrap_or_else(|| pl.clone());
-                let local_match = matches_q(pod_uid.as_deref(), &pnorm)
-                    || matches_q(pod_name.as_deref(), &pl)
-                    || (target.is_some()
-                        && pod_namespace
-                            .as_deref()
-                            .zip(pod_name.as_deref())
-                            .is_some_and(|(ns, name)| {
-                                format!("{ns}/{name}").eq_ignore_ascii_case(pf)
-                            }));
+                let local_match = matches_pod_filter(
+                    pf,
+                    pod_uid.as_deref(),
+                    pod_name.as_deref(),
+                    pod_namespace.as_deref(),
+                );
                 let peer_match = target.is_none()
-                    && (matches_q(peer_pod_uid.as_deref(), &pnorm)
-                        || matches_q(peer_pod_name.as_deref(), &pl));
+                    && if let Some(ids) = &qualified_pods {
+                        peer_node
+                            .as_ref()
+                            .zip(peer_pod_uid.as_ref())
+                            .is_some_and(|(n, u)| ids.contains(&(n.clone(), u.clone())))
+                    } else {
+                        matches_pod_filter(
+                            pf,
+                            peer_pod_uid.as_deref(),
+                            peer_pod_name.as_deref(),
+                            None,
+                        )
+                    };
                 if !local_match && !peer_match {
                     continue;
                 }
@@ -3991,13 +4288,6 @@ impl AnalysisReader {
             let protocol: String = r.get(9)?;
             let direction: Option<String> = r.get(10)?;
             let source_kind: String = r.get(11)?;
-            let is_typed_req = matches!(
-                source_kind.as_str(),
-                "go_http_request" | "go_http2_stream" | "go_grpc_stream" | "rust_h2_stream"
-            );
-            if is_typed_req != typed_only {
-                continue;
-            }
             if let Some(ref want_proto) = filter.protocol {
                 let proto_ok = if want_proto.eq_ignore_ascii_case("tls") {
                     protocol.eq_ignore_ascii_case("tls") || protocol.eq_ignore_ascii_case("https")
@@ -4060,6 +4350,10 @@ impl AnalysisReader {
                     continue;
                 }
             }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
             out.push(SessionBufferView {
                 session_id,
                 node_name,
@@ -4090,18 +4384,11 @@ impl AnalysisReader {
                 preview_hex,
                 basis,
             });
+            if out.len() == filter.effective_limit() {
+                break;
+            }
         }
-        if typed_only {
-            out.sort_by_key(|r| {
-                (
-                    r.node_name.clone(),
-                    r.host_pid,
-                    r.basis.as_ref().and_then(|b| b["request_state"].as_str()) != Some("current"),
-                    r.address_or_offset.clone(),
-                )
-            });
-        }
-        Ok(slice_vec(out, filter))
+        Ok(out)
     }
 
     pub fn controllers(&self, filter: &QueryFilter) -> Result<Vec<ControllerView>> {
@@ -4142,6 +4429,63 @@ impl AnalysisReader {
         if !self.caps.has_table("container_drift_files") {
             return Ok(Vec::new());
         }
+        self.read_drift(filter, false, None)
+    }
+
+    /// Rank narrow rows first. Large previews and decryption evidence are fetched only for the visible page.
+    pub fn drift_summary_page(&self, filter: &QueryFilter) -> Result<(Vec<DriftFileView>, usize)> {
+        let full = QueryFilter {
+            all: true,
+            offset: 0,
+            ..filter.clone()
+        };
+        if filter.all || filter.query.is_some() {
+            let ranked = drift_summary(self.read_drift(&full, false, None)?);
+            let total = ranked.len();
+            return Ok((slice_vec(ranked, filter), total));
+        }
+        let mut ranked = drift_summary(self.read_drift(&full, true, None)?);
+        let total = ranked.len();
+        let page: Vec<_> = ranked
+            .drain(..)
+            .skip(filter.offset)
+            .take(filter.effective_limit())
+            .collect();
+        if page.is_empty() {
+            return Ok((Vec::new(), total));
+        }
+        let ids: Vec<_> = page.iter().map(|r| &r.drift_id).collect();
+        let selected = serde_json::to_string(&ids)?;
+        let mut details: HashMap<_, _> = self
+            .read_drift(
+                &QueryFilter {
+                    all: true,
+                    ..Default::default()
+                },
+                false,
+                Some(&selected),
+            )?
+            .into_iter()
+            .map(|r| (r.drift_id.clone(), r))
+            .collect();
+        let mut out = Vec::with_capacity(page.len());
+        for ranked in page {
+            let mut row = details
+                .remove(&ranked.drift_id)
+                .context("Drift finding disappeared during read")?;
+            row.fragment_locations = ranked.fragment_locations;
+            out.push(row);
+        }
+        Ok((out, total))
+    }
+
+    fn read_drift(
+        &self,
+        filter: &QueryFilter,
+        rank_only: bool,
+        ids: Option<&str>,
+    ) -> Result<Vec<DriftFileView>> {
+        let target = self.resolve_target_filter(filter)?;
         let has_dec = self
             .caps
             .has_col("container_drift_files", "decrypted_status")
@@ -4154,22 +4498,36 @@ impl AnalysisReader {
             && self
                 .caps
                 .has_col("container_drift_files", "decrypted_basis_json");
-        let dec_cols = if has_dec {
+        let compact = rank_only && filter.query.is_none();
+        let dec_cols = if has_dec && compact {
+            "decrypted_status, NULL, NULL, NULL"
+        } else if has_dec {
             "decrypted_status, decrypted_preview_utf8, decrypted_preview_hex, decrypted_basis_json"
         } else {
             "NULL, NULL, NULL, NULL"
         };
         let mut out = Vec::new();
+        let previews = if compact {
+            "CASE WHEN backing_source='kernel_page_residual' THEN preview_text END, CASE WHEN backing_source='kernel_page_residual' THEN basis_json END"
+        } else {
+            "preview_text, basis_json"
+        };
+        let selection = if ids.is_some() {
+            "drift_id IN (SELECT value FROM json_each(?1))"
+        } else {
+            "?1 IS NULL"
+        };
+        let mut skip = filter.offset;
         let sql = format!(
             "SELECT drift_id, node_name, pod_uid, pod_name, pod_namespace, container_id, host_pid,
                     comm, drift_kind, backing_source, path, file_id, inode_address, unlinked,
                     is_executable, elf_classification, size_bytes, recovered_bytes, sha256,
-                    reconstructed_unit_count, preview_text, basis_json, {dec_cols}
-             FROM container_drift_files
+                    reconstructed_unit_count, {previews}, {dec_cols}
+             FROM container_drift_files WHERE {selection}
              ORDER BY is_executable DESC, reconstructed_unit_count DESC, node_name, path, drift_id"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query([ids])?;
         while let Some(r) = rows.next()? {
             let drift_id: String = r.get(0)?;
             let node_name: String = r.get(1)?;
@@ -4177,6 +4535,17 @@ impl AnalysisReader {
             let pod_name: Option<String> = r.get(3)?;
             let pod_namespace: Option<String> = r.get(4)?;
             let host_pid: Option<i64> = r.get(6)?;
+            if target.as_ref().is_some_and(|t| {
+                !t.matches_kernel_row(
+                    &drift_id,
+                    false,
+                    Some(&node_name),
+                    host_pid,
+                    pod_uid.as_deref(),
+                )
+            }) {
+                continue;
+            }
             if let Some(ref nf) = filter.node {
                 if !node_name
                     .to_ascii_lowercase()
@@ -4242,6 +4611,10 @@ impl AnalysisReader {
                     continue;
                 }
             }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
             out.push(DriftFileView {
                 drift_id,
                 node_name,
@@ -4271,8 +4644,11 @@ impl AnalysisReader {
                 decrypted_basis,
                 fragment_locations: BTreeMap::new(),
             });
+            if out.len() == filter.effective_limit() {
+                break;
+            }
         }
-        Ok(slice_vec(out, filter))
+        Ok(out)
     }
 
     /// Resolve a drift selector (`drift_id`, `file_id`, or `path`) into `(node_out_dir, raw_file_id)`.
@@ -4366,6 +4742,15 @@ pub(crate) struct TimelineMaterializedRow {
     pub host_tgid: Option<i64>,
 }
 
+fn compare_timestamps(left: &str, right: &str) -> std::cmp::Ordering {
+    match (left.parse::<u64>(), right.parse::<u64>()) {
+        (Ok(a), Ok(b)) => a.cmp(&b),
+        (Err(_), Err(_)) => left.cmp(right),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+    }
+}
+
 fn filter_sort_timeline_rows(
     rows: Vec<TimelineMaterializedRow>,
     filter: &QueryFilter,
@@ -4438,15 +4823,7 @@ fn filter_sort_timeline_rows(
     entries.sort_by(|a, b| {
         (&a.clock_domain, &a.node_name)
             .cmp(&(&b.clock_domain, &b.node_name))
-            .then_with(|| {
-                match (
-                    a.timestamp_raw.parse::<u64>(),
-                    b.timestamp_raw.parse::<u64>(),
-                ) {
-                    (Ok(a), Ok(b)) => a.cmp(&b),
-                    _ => a.timestamp_raw.cmp(&b.timestamp_raw),
-                }
-            })
+            .then_with(|| compare_timestamps(&a.timestamp_raw, &b.timestamp_raw))
             .then_with(|| a.kind.cmp(&b.kind))
     });
     slice_vec(entries, filter)
@@ -4879,6 +5256,38 @@ impl AnalysisReader {
 
     pub fn timeline(&self, filter: &QueryFilter) -> Result<Vec<TimelineEntry>> {
         if self.caps.has_table("timeline_events") {
+            if filter.node.is_none()
+                && filter.pod.is_none()
+                && filter.pid.is_none()
+                && filter.kind.is_none()
+                && filter.query.is_none()
+            {
+                self.conn
+                    .create_collation("capture_timestamp", compare_timestamps)?;
+                let mut stmt = self.conn.prepare("SELECT clock_domain,timestamp_raw,timestamp_display,node_name,kind,summary,time_basis
+                    FROM timeline_events WHERE visibility_scope <> 'pod_or_pid_only'
+                    AND (?1 OR visibility_scope NOT IN ('all_or_filtered','all_or_pid'))
+                    ORDER BY clock_domain,node_name,timestamp_raw COLLATE capture_timestamp,kind,id LIMIT ?2 OFFSET ?3")?;
+                let rows = stmt.query_map(
+                    params![
+                        filter.all,
+                        i64::try_from(filter.effective_limit()).unwrap_or(i64::MAX),
+                        i64::try_from(filter.offset).unwrap_or(i64::MAX)
+                    ],
+                    |r| {
+                        Ok(TimelineEntry {
+                            clock_domain: r.get(0)?,
+                            timestamp_raw: r.get(1)?,
+                            timestamp_display: r.get(2)?,
+                            node_name: r.get(3)?,
+                            kind: r.get(4)?,
+                            summary: r.get(5)?,
+                            time_basis: r.get(6)?,
+                        })
+                    },
+                )?;
+                return Ok(rows.collect::<rusqlite::Result<_>>()?);
+            }
             let mut stmt = self.conn.prepare(
                 "SELECT clock_domain, timestamp_raw, timestamp_display, node_name,
                         pod_uid, pod_name, host_pid, host_tgid,
@@ -5636,34 +6045,23 @@ impl AnalysisReader {
                 .and_then(|v| v.get("exe_path"))
                 .and_then(|v| v.as_str())
                 .map(safe_text);
-            let cmdline = id_rec
-                .as_ref()
-                .and_then(|v| v.get("argv"))
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(safe_text))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let environ = id_rec
-                .as_ref()
-                .and_then(|v| v.get("environ"))
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(safe_text))
-                        .collect()
-                })
-                .unwrap_or_default();
-
+            let strings = |field: &str| -> Vec<String> {
+                id_rec
+                    .as_ref()
+                    .and_then(|v| v[field].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(safe_text))
+                    .collect()
+            };
             let active_syscalls = activities_by_pk.remove(&bare_pk).unwrap_or_default();
             let code_anomalies = anomalies_by_pid.remove(&pr.host_pid).unwrap_or_default();
             case_processes.push(CaseProcessEntry {
                 process: pr,
                 exe_path,
-                cmdline,
-                environ,
+                cmdline: strings("argv"),
+                stack_argv: strings("stack_argv"),
+                environ: strings("environ"),
                 active_syscalls,
                 code_anomalies,
             });

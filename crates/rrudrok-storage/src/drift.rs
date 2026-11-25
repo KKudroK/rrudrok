@@ -159,57 +159,34 @@ fn is_workload_dropped_path(path: &str) -> bool {
     false
 }
 
+pub(super) fn service_file_name(path: &str) -> Option<&str> {
+    let name = [
+        "/etc/systemd/system/",
+        "/run/systemd/system/",
+        "/usr/lib/systemd/system/",
+        "/lib/systemd/system/",
+    ]
+    .iter()
+    .find_map(|prefix| path.strip_prefix(prefix))?;
+    (!name.contains('/') && name.len() > ".service".len() && name.ends_with(".service"))
+        .then_some(name)
+}
+
 fn is_host_persistence_config_path(path: &str) -> bool {
     let p = path.trim();
-    let lower = p.to_ascii_lowercase();
-    if lower.ends_with("/.ssh/authorized_keys") || lower == "/root/.ssh/authorized_keys" {
+    if p.ends_with("/.ssh/authorized_keys") {
         return true;
     }
-    if let Some(rest) = lower.strip_prefix("/etc/systemd/system/") {
-        if rest.is_empty() || rest.contains(".wants/") {
-            return false;
-        }
-        let standard = [
-            "dbus",
-            "ssh",
-            "sshd",
-            "cron",
-            "systemd-",
-            "cloud-",
-            "snapd",
-            "containerd.service",
-            "k3s.service",
-            "k3s-agent.service",
-            "kubelet.service",
-            "getty",
-            "rsyslog",
-            "ufw",
-            "unattended-upgrades",
-            "apparmor",
-            "multipath",
-            "open-vm-tools",
-            "chrony",
-            "modemmanager",
-            "network",
-        ];
-        return rest.ends_with(".service") && !standard.iter().any(|s| rest.starts_with(s));
+    if service_file_name(p).is_some() {
+        return true;
     }
-    if let Some(rest) = lower.strip_prefix("/etc/cron.d/") {
-        if rest.is_empty() || rest.starts_with('.') {
-            return false;
-        }
-        return !matches!(
-            rest,
-            "e2scrub_all"
-                | "sysstat"
-                | "anacron"
-                | "mdadm"
-                | "popularity-contest"
-                | "apt-compat"
-                | "0hourly"
-        );
+    if p == "/etc/crontab" {
+        return true;
     }
-    lower.starts_with("/var/spool/cron/crontabs/")
+    if let Some(rest) = p.strip_prefix("/etc/cron.d/") {
+        return !rest.is_empty() && !rest.starts_with('.') && !rest.contains('/');
+    }
+    p.starts_with("/var/spool/cron/crontabs/")
 }
 
 fn image_document_path(path: &str) -> bool {

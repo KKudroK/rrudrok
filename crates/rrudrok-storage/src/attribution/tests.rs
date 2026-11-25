@@ -36,6 +36,17 @@ fn api_attributes_the_successful_request_to_the_authenticated_account() {
         audit::kubernetes(&captured(&format!("{v}\n{v}\n")), &file(), &mut out);
         out
     };
+    let fragment = format!("{v}\n{v}\n{v}");
+    let sparse = CapturedFile {
+        size: 4096 + fragment.len(),
+        runs: vec![(4096, fragment.into_bytes())],
+    };
+    let mut found = Vec::new();
+    assert_eq!(audit::kubernetes(&sparse, &file(), &mut found), 1);
+    assert_eq!(
+        found[0].basis["source"]["offset"],
+        4096 + v.to_string().len() + 1
+    );
     let o = evaluate(&v);
     assert_eq!(o.len(), 1);
     assert_eq!(o[0].actor, "operator");

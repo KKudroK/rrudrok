@@ -1448,6 +1448,12 @@ fn core_scan_decodes_k8s_jwt_and_filters_http_printf_templates() {
         format!("Bearer {jwt}\0API_TOKEN=supersecret123\0API_TOKEN=%s\0").as_bytes(),
     );
 
+    rw_data.extend_from_slice(b"GET /health HTTP/1.1\r\n\0GET / HTTP/1.0\r\n\0");
+    rw_data.extend_from_slice(b"{\"x\":1}\0{\n\"sample\":\"district\"\n}\0");
+    rw_data.extend_from_slice(b"FORGET /embedded HTTP/1.1\r\n\0GET /%s HTTP/1.1\r\n\0");
+    rw_data.extend_from_slice(
+        b"HTTP/1.1 200 OK\r\nServer: BaseHTTP/0.6\r\nContent-Length: 2\r\n\r\n%s\0",
+    );
     let core_bytes = build_synthetic_elf_core(&[SegSpec {
         vaddr: 0x600_000,
         flags: 6, // PF_R | PF_W
@@ -1460,6 +1466,26 @@ fn core_scan_decodes_k8s_jwt_and_filters_http_printf_templates() {
     let core = ElfCore::open(&core_path).unwrap();
 
     let scan = scan_elf_core_generic(&core);
+    assert!(!scan
+        .session_hits
+        .iter()
+        .any(|h| matches!(h.path_or_uri.as_deref(), Some("/embedded" | "/%s"))));
+    assert!(scan
+        .session_hits
+        .iter()
+        .any(|h| h.direction == "response" && h.preview_utf8.ends_with("%s")));
+    for path in ["/health", "/"] {
+        assert!(scan
+            .session_hits
+            .iter()
+            .any(|h| h.path_or_uri.as_deref() == Some(path) && h.direction == "request_line"));
+    }
+    for key in ["x", "sample"] {
+        assert!(scan.session_hits.iter().any(|h| h.protocol == "json"
+            && serde_json::from_str::<serde_json::Value>(&h.preview_utf8)
+                .ok()
+                .is_some_and(|v| v.get(key).is_some())));
+    }
     assert!(
         scan.jwts
             .iter()

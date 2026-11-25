@@ -341,54 +341,7 @@ fn trim_http_message(slice: &[u8]) -> &[u8] {
     &slice[..limit]
 }
 
-fn looks_like_standalone_api_request_line(first: &str) -> bool {
-    let mut parts = first.split_whitespace();
-    let Some(method) = parts.next() else {
-        return false;
-    };
-    let Some(uri) = parts.next() else {
-        return false;
-    };
-    let Some(ver) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_some()
-        || !matches!(method, "GET" | "POST" | "PUT" | "DELETE" | "PATCH")
-        || !matches!(ver, "HTTP/1.0" | "HTTP/1.1")
-        || uri.len() < 4
-        || uri.len() > 512
-        || uri.contains(|c: char| c.is_control() || c == '\\')
-    {
-        return false;
-    }
-    [
-        "/api/",
-        "/apis/",
-        "/v1/",
-        "/v2/",
-        "/auth",
-        "/login",
-        "/users",
-        "/account",
-        "/admin",
-        "/role",
-        "/roles",
-        "/permissions",
-        "/token",
-        "/secret",
-    ]
-    .iter()
-    .any(|p| uri.starts_with(p))
-}
-
 fn looks_like_real_http_block(text: &str, is_request: bool) -> bool {
-    if text.contains("%s")
-        || text.contains("%d")
-        || text.contains("\\r\\n")
-        || text.contains("BaseHTTP/0.")
-    {
-        return false;
-    }
     let (first_line, rest) = text.split_once('\n').unwrap_or((text, ""));
     let first = first_line.trim_end_matches('\r');
     if is_request {
@@ -407,6 +360,13 @@ fn looks_like_real_http_block(text: &str, is_request: bool) -> bool {
                 method,
                 "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS"
             )
+            || uri.bytes().any(|b| !b.is_ascii_graphic() || b == b'\\')
+            || uri.split('%').skip(1).any(|tail| {
+                !tail
+                    .as_bytes()
+                    .get(..2)
+                    .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+            })
             || !uri.starts_with('/')
             || uri.len() > 512
             || !matches!(ver, "HTTP/1.0" | "HTTP/1.1")
@@ -414,7 +374,7 @@ fn looks_like_real_http_block(text: &str, is_request: bool) -> bool {
             return false;
         }
         if rest.trim().is_empty() {
-            return looks_like_standalone_api_request_line(first);
+            return true;
         }
     } else {
         if rest.is_empty() {
@@ -433,18 +393,21 @@ fn looks_like_real_http_block(text: &str, is_request: bool) -> bool {
             return false;
         }
     }
-    // Require at least one realistic HTTP header line (`Key: Value`), or standalone API line for requests
-    let has_header = rest.lines().take(12).any(|line| {
-        let l = line.trim_end_matches('\r');
-        if let Some((k, _)) = l.split_once(':') {
-            !k.is_empty()
-                && k.len() <= 40
-                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        } else {
-            false
-        }
-    });
-    has_header || (is_request && looks_like_standalone_api_request_line(first))
+    // Additional material must contain a header before the end of the header block.
+    let has_header = rest
+        .lines()
+        .take_while(|l| !l.trim_end_matches('\r').is_empty())
+        .any(|line| {
+            let l = line.trim_end_matches('\r');
+            if let Some((k, _)) = l.split_once(':') {
+                !k.is_empty()
+                    && k.len() <= 40
+                    && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            } else {
+                false
+            }
+        });
+    has_header
 }
 
 fn collect_nonzero_writable_runs(
@@ -583,7 +546,7 @@ pub fn scan_elf_core_generic(core: &ElfCore) -> CoreGenericScan {
     let kv_re =
         BytesRegex::new(r"(?-u)([A-Za-z][A-Za-z0-9_]{2,64})(=|: )([^\x00\r\n]{4,240})").unwrap();
     let http_req_re = BytesRegex::new(
-        r"(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS) /[^\s\x00]{1,512} HTTP/1\.[01](?:\r?\n|\x00|$)",
+        r"(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS) /[^\s\x00]{0,511} HTTP/1\.[01](?:\r?\n|\x00|$)",
     )
     .unwrap();
     let http_resp_re =
@@ -645,6 +608,13 @@ pub fn scan_elf_core_generic(core: &ElfCore) -> CoreGenericScan {
 
         // HTTP Requests
         for mat in http_req_re.find_iter(bytes) {
+            if mat
+                .start()
+                .checked_sub(1)
+                .is_some_and(|i| bytes[i].is_ascii_alphanumeric())
+            {
+                continue;
+            }
             if scan.session_hits.len() >= 256 {
                 break;
             }
@@ -672,7 +642,12 @@ pub fn scan_elf_core_generic(core: &ElfCore) -> CoreGenericScan {
             let preview_bytes = &raw[..raw.len().min(96)];
             scan.session_hits.push(CoreSessionHit {
                 protocol: "http".to_string(),
-                direction: "request".to_string(),
+                direction: if text.lines().skip(1).all(|line| line.trim().is_empty()) {
+                    "request_line"
+                } else {
+                    "request"
+                }
+                .to_string(),
                 summary: first.to_string(),
                 method_or_status: method,
                 path_or_uri: uri,
@@ -832,30 +807,8 @@ pub fn scan_elf_core_generic(core: &ElfCore) -> CoreGenericScan {
             }
             let raw = mat.as_bytes();
             let s = String::from_utf8_lossy(raw).trim().to_string();
-            if raw.starts_with(b"{") {
-                let Ok(v) = serde_json::from_str::<Value>(&s) else {
-                    continue;
-                };
-                let Some(obj) = v.as_object() else {
-                    continue;
-                };
-                let interesting_json = [
-                    "request_id",
-                    "order_id",
-                    "bytes_received",
-                    "token",
-                    "secret",
-                    "leaked_token",
-                    "exfiltrated",
-                    "target",
-                    "record",
-                    "rows_read",
-                ]
-                .iter()
-                .any(|k| obj.contains_key(*k));
-                if !interesting_json {
-                    continue;
-                }
+            if s.starts_with('{') {
+                continue;
             }
             let corr = extract_correlation_ids(&s);
             let is_mountinfo_line = s.contains(" - ")
@@ -872,7 +825,7 @@ pub fn scan_elf_core_generic(core: &ElfCore) -> CoreGenericScan {
             }
             let has_kv_marker =
                 !corr.is_empty() && (s.contains('=') || s.contains('|') || s.contains(':'));
-            if !has_kv_marker && !raw.starts_with(b"{") {
+            if !has_kv_marker {
                 continue;
             }
             if !seen_sess.insert(s.clone()) {
@@ -881,12 +834,7 @@ pub fn scan_elf_core_generic(core: &ElfCore) -> CoreGenericScan {
             let va = base_va + mat.start() as u64;
             let preview_bytes = &raw[..raw.len().min(96)];
             scan.session_hits.push(CoreSessionHit {
-                protocol: if raw.starts_with(b"{") {
-                    "json"
-                } else {
-                    "wire_payload"
-                }
-                .to_string(),
+                protocol: "wire_payload".into(),
                 direction: "buffer".to_string(),
                 summary: s.chars().take(140).collect(),
                 method_or_status: None,
@@ -902,6 +850,44 @@ pub fn scan_elf_core_generic(core: &ElfCore) -> CoreGenericScan {
         }
     }
 
+    // Standalone JSON has no transport context. Fill the remaining budget after wire evidence.
+    let object_start = BytesRegex::new(r#"\{[ \t\r\n]*""#).unwrap();
+    for (base, mapping, bytes) in &regions {
+        let mut offset = 0;
+        while scan.session_hits.len() < 256 {
+            let Some(start) = object_start.find_at(bytes, offset) else {
+                break;
+            };
+            offset = start.end();
+            let Some(raw) = extract_balanced_core_json(&bytes[start.start()..], 4096) else {
+                continue;
+            };
+            let Ok(text) = std::str::from_utf8(raw) else {
+                continue;
+            };
+            if serde_json::from_str::<serde_json::Map<String, Value>>(text).is_err() {
+                continue;
+            }
+            offset = start.start() + raw.len();
+            if !seen_sess.insert(text.to_owned()) {
+                continue;
+            }
+            scan.session_hits.push(CoreSessionHit {
+                protocol: "json".into(),
+                direction: "buffer".into(),
+                summary: text.chars().take(140).collect(),
+                method_or_status: None,
+                path_or_uri: None,
+                host_header: None,
+                correlation_ids: extract_correlation_ids(text),
+                preview_utf8: text.chars().take(1024).collect(),
+                preview_hex: hex::encode(&raw[..raw.len().min(96)]),
+                byte_length: raw.len(),
+                va: base + start.start() as u64,
+                mapping_path: mapping.clone(),
+            });
+        }
+    }
     scan
 }
 

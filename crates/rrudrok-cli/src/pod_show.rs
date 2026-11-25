@@ -244,7 +244,7 @@ pub(super) fn show(
     let mut projected = Vec::new();
     for (i, mut case) in cases.into_iter().enumerate() {
         if !json_out {
-            case.drift_files = crate::render::drift_summary(case.drift_files);
+            case.drift_files = rrudrok_storage::reader::drift_summary(case.drift_files);
             case.chains.sort_by_key(|c| c.is_sandbox_self_reference());
         }
         if !json_out && i > 0 {

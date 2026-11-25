@@ -655,6 +655,11 @@ fn show_diff_and_orthogonal_filters_work_end_to_end() {
         params![uid_b],
     )
     .unwrap();
+    for (uid, comm) in [(uid_a, "agent-a"), (uid_b, "agent-b")] {
+        let basis = serde_json::json!({"comm":comm,"exe_path":"/bin/worker","mm_argv":[comm],"stack_argv":["/bin/worker"]});
+        conn.execute("INSERT INTO container_drift_files(drift_id,node_name,pod_uid,host_pid,comm,drift_kind,backing_source,path,basis_json)
+            VALUES (?1,'n1',?2,123,?1,'identity_mismatch','process_identity','/bin/worker',?3)",params![comm,uid,basis.to_string()]).unwrap();
+    }
     let raw_jwt = "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJrdWJlcm5ldGVzIn0.RAW_UNMASKED_SIG";
     conn.execute(
         "INSERT INTO secret_lineage(secret_id, secret_kind, key_or_label, sha256_prefix, raw_value, jwt_pod_name, jwt_pod_uid, origin_node, origin_pod_uid, origin_pod_name, sighting_count, cross_pod_spread, cross_node_spread, basis_json)
@@ -703,6 +708,30 @@ fn show_diff_and_orthogonal_filters_work_end_to_end() {
     assert_eq!(diff_json["mode"], "auto_replicas");
     assert_eq!(diff_json["pairs"].as_array().unwrap().len(), 1);
 
+    let diffs = diff_json["pairs"][0]["drift_diffs"].as_array().unwrap();
+    assert_eq!(
+        diffs
+            .iter()
+            .filter(|d| d["drift_kind"] == "identity_mismatch")
+            .count(),
+        2
+    );
+    let names = run(&[
+        "show",
+        "-o",
+        out_s,
+        "drift",
+        "--kind",
+        "identity_mismatch",
+        "--width",
+        "180",
+    ]);
+    assert!(
+        names.contains("executable=/bin/worker")
+            && names.contains("displayed name (comm)=agent-b")
+            && names.contains("stack argv[0]=/bin/worker"),
+        "{names}"
+    );
     let chains_text = run(&["show", "-o", out_s, "chains", "--kind", "cri_exec"]);
     assert!(chains_text.contains("cri_exec_chain"), "{chains_text}");
     assert!(chains_text.contains("show chains <ID> --detail") && !chains_text.contains("FROM  "));
@@ -712,6 +741,10 @@ fn show_diff_and_orthogonal_filters_work_end_to_end() {
 
     let sec_text = run(&["show", "-o", out_s, "secrets", "--mismatch-only"]);
     assert!(sec_text.contains("TOKEN_POD_UID_MISMATCH"), "{sec_text}");
+    assert!(
+        sec_text.contains("claim pod UID=uid-victim")
+            && sec_text.contains("holder pod UID=unavailable")
+    );
     assert!(!sec_text.contains(raw_jwt));
     assert!(
         run(&[

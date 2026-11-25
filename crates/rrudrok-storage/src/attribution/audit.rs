@@ -82,12 +82,23 @@ fn api_change(v: &Value) -> Option<Finding> {
     })
 }
 
-pub(super) fn kubernetes(data: &CapturedFile, file: &DcacheFileRecord, out: &mut Vec<Finding>) {
+pub(super) fn kubernetes(
+    data: &CapturedFile,
+    file: &DcacheFileRecord,
+    out: &mut Vec<Finding>,
+) -> usize {
+    let mut records = 0;
     let mut events = BTreeMap::new();
     for (off, line) in data.lines() {
         let Ok(raw) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
+        if raw["apiVersion"] == "audit.k8s.io/v1"
+            && raw["kind"] == "Event"
+            && raw["auditID"].is_string()
+        {
+            records += 1;
+        }
         let Some(mut event) = api_change(&raw) else {
             continue;
         };
@@ -105,6 +116,7 @@ pub(super) fn kubernetes(data: &CapturedFile, file: &DcacheFileRecord, out: &mut
             .or_insert(Some(event));
     }
     out.extend(events.into_values().flatten());
+    records
 }
 
 // Linux audit RAW/ENRICHED records. Quoted values are a single field, even if
@@ -234,7 +246,8 @@ pub(super) fn linux(
     file: &DcacheFileRecord,
     node: &str,
     out: &mut Vec<Finding>,
-) {
+) -> usize {
+    let mut records = 0;
     let mut events: BTreeMap<&str, LinuxEvent> = BTreeMap::new();
     for (off, line) in data.lines() {
         let Some(f) = std::str::from_utf8(line).ok().and_then(fields) else {
@@ -263,6 +276,7 @@ pub(super) fn linux(
         {
             continue;
         }
+        records += 1;
         let event = events.entry(id).or_default();
         if kind == "SYSCALL" {
             event.invalid |= event.syscall.replace((off, f)).is_some();
@@ -275,4 +289,5 @@ pub(super) fn linux(
             .into_iter()
             .filter_map(|(id, e)| linux_finding(id, e, file)),
     );
+    records
 }

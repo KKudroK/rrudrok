@@ -64,6 +64,8 @@ pub struct DriftDiffItem {
     pub elf_classification: Option<String>,
     pub sha256: Option<String>,
     pub preview_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_names: Option<crate::reader::ProcessNames>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1030,6 +1032,7 @@ fn diff_drift_slices(ldrifts: &[DriftFileView], rdrifts: &[DriftFileView]) -> Ve
             d.path.clone(),
             d.elf_classification.clone(),
             d.sha256.clone(),
+            d.process_names(),
         )
     };
     let is_aslr_anon = |d: &DriftFileView| {
@@ -1045,50 +1048,25 @@ fn diff_drift_slices(ldrifts: &[DriftFileView], rdrifts: &[DriftFileView]) -> Ve
         .filter(|d| !is_aslr_anon(d))
         .map(key)
         .collect();
-    let mut seen_emit: BTreeSet<(String, String, String, Option<String>)> = BTreeSet::new();
     let mut diffs = Vec::new();
-    for d in ldrifts {
-        if is_aslr_anon(d) {
-            continue;
-        }
-        if !rset.contains(&key(d))
-            && seen_emit.insert((
-                "left_only".into(),
-                d.drift_kind.clone(),
-                d.path.clone(),
-                d.elf_classification.clone(),
-            ))
-        {
-            diffs.push(DriftDiffItem {
-                side: "left_only".into(),
-                drift_kind: d.drift_kind.clone(),
-                path: d.path.clone(),
-                elf_classification: d.elf_classification.clone(),
-                sha256: d.sha256.clone(),
-                preview_text: d.preview_text.clone(),
-            });
-        }
-    }
-    for d in rdrifts {
-        if is_aslr_anon(d) {
-            continue;
-        }
-        if !lset.contains(&key(d))
-            && seen_emit.insert((
-                "right_only".into(),
-                d.drift_kind.clone(),
-                d.path.clone(),
-                d.elf_classification.clone(),
-            ))
-        {
-            diffs.push(DriftDiffItem {
-                side: "right_only".into(),
-                drift_kind: d.drift_kind.clone(),
-                path: d.path.clone(),
-                elf_classification: d.elf_classification.clone(),
-                sha256: d.sha256.clone(),
-                preview_text: d.preview_text.clone(),
-            });
+    for (side, rows, other) in [
+        ("left_only", ldrifts, &rset),
+        ("right_only", rdrifts, &lset),
+    ] {
+        let mut seen = BTreeSet::new();
+        for d in rows.iter().filter(|d| !is_aslr_anon(d)) {
+            let signature = key(d);
+            if !other.contains(&signature) && seen.insert(signature) {
+                diffs.push(DriftDiffItem {
+                    side: side.into(),
+                    drift_kind: d.drift_kind.clone(),
+                    path: d.path.clone(),
+                    elf_classification: d.elf_classification.clone(),
+                    sha256: d.sha256.clone(),
+                    preview_text: d.preview_text.clone(),
+                    process_names: d.process_names(),
+                });
+            }
         }
     }
     diffs

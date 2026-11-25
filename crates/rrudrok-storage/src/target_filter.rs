@@ -12,6 +12,10 @@ struct TargetIdentity {
     qualified_process: String,
     scope: Option<CaptureScope>,
     kernel_matched: bool,
+    host_pid: Option<i64>,
+    pod_uid: Option<String>,
+    source_prefix: String,
+    unique_node: bool,
 }
 
 /// Some(empty selection) is deliberately different from an absent target filter.
@@ -23,6 +27,44 @@ impl TargetFilter {
         self.selected
             .as_ref()
             .is_some_and(|s| s.node == node && target == Some(s.qualified_target.as_str()))
+    }
+    pub(crate) fn source_target(&self) -> Option<(&str, &str)> {
+        let entry = self.selected.as_ref()?;
+        Some((
+            entry.source_prefix.strip_suffix(':')?,
+            entry.qualified_target.strip_prefix(&entry.source_prefix)?,
+        ))
+    }
+    pub(crate) fn matches_pod(&self, node: &str, uid: &str) -> bool {
+        self.selected.as_ref().is_some_and(|s| {
+            s.node == node
+                && s.pod_uid.as_ref().is_some_and(|want| {
+                    crate::net::normalize_pod_uid(Some(uid)).as_ref() == Some(want)
+                })
+        })
+    }
+
+    pub(crate) fn matches_kernel_row(
+        &self,
+        id: &str,
+        cluster_row: bool,
+        node: Option<&str>,
+        pid: Option<i64>,
+        pod_uid: Option<&str>,
+    ) -> bool {
+        self.selected.as_ref().is_some_and(|s| {
+            s.kernel_matched
+                && node == Some(s.node.as_str())
+                && pid.is_some()
+                && pid == s.host_pid
+                && pod_uid.is_none_or(|uid| s.pod_uid.as_deref() == Some(uid))
+                && (s.source_prefix.is_empty()
+                    || if cluster_row {
+                        s.unique_node
+                    } else {
+                        id.starts_with(&s.source_prefix)
+                    })
+        })
     }
     pub(crate) fn matches_scope_target(&self, scope: &CaptureScope, target: Option<&str>) -> bool {
         self.matches_target(&scope.node_name, target)
@@ -77,12 +119,22 @@ impl AnalysisReader {
             } else {
                 wanted.strip_prefix(&qualified_prefix).unwrap_or(wanted)
             };
-            let mut stmt = conn.prepare("SELECT target_id,process_key,match_status FROM processes WHERE target_id=?1 OR target_id=?2")?;
+            let column = |name| {
+                if caps.has_col("processes", name) {
+                    name
+                } else {
+                    "NULL"
+                }
+            };
+            let sql = format!("SELECT target_id,process_key,match_status,{},{} FROM processes WHERE target_id=?1 OR target_id=?2", column("host_pid"), column("pod_uid"));
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([wanted, bare], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
                 ))
             })?;
             let scope = if caps.has_table("analysis_runs") {
@@ -110,7 +162,7 @@ impl AnalysisReader {
                 None
             };
             for row in rows {
-                let (target, process, status) = row?;
+                let (target, process, status, host_pid, pod_uid) = row?;
                 let qualify = |value: &str| {
                     if prefix.is_empty() {
                         value.to_string()
@@ -125,6 +177,19 @@ impl AnalysisReader {
                     process,
                     scope: scope.clone(),
                     kernel_matched: status == "matched",
+                    host_pid,
+                    pod_uid: crate::net::normalize_pod_uid(pod_uid.as_deref()),
+                    source_prefix: if prefix.is_empty() {
+                        String::new()
+                    } else {
+                        qualified_prefix.clone()
+                    },
+                    unique_node: self
+                        .sub_nodes
+                        .iter()
+                        .filter(|s| s.node_name == node)
+                        .count()
+                        <= 1,
                 });
             }
         }

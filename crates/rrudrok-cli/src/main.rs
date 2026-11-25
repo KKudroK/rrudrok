@@ -282,7 +282,7 @@ enum ShowView {
         query: Option<String>,
         #[arg(
             long,
-            help = "Filter by chain kind (e.g. cri_exec_chain, conntrack_snat_egress, tls_egress_chain, credential_pod_mismatch, privilege_escalation_chain, host_service_chain, host_cron_chain, k8s_controller_chain, runtime_image_match, host_image_build_chain, rbac_binding_chain, audited_file_change, authorized_key_present, k8s_api_change)"
+            help = "Filter by chain kind (e.g. cri_exec_chain, conntrack_snat_egress, tls_egress_chain, credential_pod_mismatch, privilege_escalation_chain, parent_child_credential_snapshot, host_service_chain, host_cron_chain, k8s_controller_chain, runtime_image_match, host_image_build_chain, rbac_binding_chain, audited_file_change, authorized_key_present, k8s_api_change)"
         )]
         kind: Option<String>,
         #[arg(
@@ -580,24 +580,21 @@ fn read_list_page<T>(
     if json_out {
         return read(filter);
     }
-    let data = read(&QueryFilter {
-        offset: 0,
-        limit: usize::MAX,
+    let limit = filter.effective_limit();
+    let mut data = read(&QueryFilter {
+        limit: limit.saturating_add(1),
         ..filter.clone()
     })?;
-    let total = data.len();
-    let start = filter.offset.min(total);
-    let end = start.saturating_add(filter.effective_limit()).min(total);
-    println!(
-        "Showing {} of {} matches (offset {})",
-        end - start,
-        total,
-        start
-    );
-    if end < total {
-        println!("Next: --offset {end}   |   All matches: --all");
+    let has_more = data.len() > limit;
+    data.truncate(limit);
+    println!("Showing {} matches (offset {})", data.len(), filter.offset);
+    if has_more {
+        println!(
+            "Next: --offset {}   |   All matches: --all",
+            filter.offset.saturating_add(limit)
+        );
     }
-    Ok(data.into_iter().skip(start).take(end - start).collect())
+    Ok(data)
 }
 
 fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
@@ -628,6 +625,7 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
         ..
     }) = &cmd.view
     {
+        anyhow::ensure!(cmd.target_id.is_none() && cmd.pid.is_none() && cmd.node.is_none() && cmd.pod.is_none(), "File export requires an exact file selection. Scope filters are supported in the drift listing.");
         let fid = file_id
             .as_deref()
             .or(selector.as_deref())
@@ -651,6 +649,7 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
 
     let reader = AnalysisReader::open(out_dir)?;
     let view = cmd.view.as_ref().unwrap_or(&ShowView::Summary);
+    anyhow::ensure!(cmd.target_id.is_none() || !matches!(view,ShowView::Summary | ShowView::Nodes | ShowView::Diff{..} | ShowView::Between | ShowView::Timeline{..}), "This view has no process-target attribution. Use show pods, chains, drift, sessions or requests with --target-id.");
     match view {
         ShowView::ShareHost {
             kind: Some(HostKind::Sharing),
@@ -767,6 +766,36 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
                 render_chains(&data, col);
+                if data.is_empty() {
+                    let code = match kind.as_deref() {
+                        Some("k8s_api_change") => Some("K8S_AUDIT_COVERAGE"),
+                        Some("audited_file_change") => Some("LINUX_AUDIT_COVERAGE"),
+                        _ => None,
+                    };
+                    if let Some(code) = code {
+                        let notes: Vec<_> = reader
+                            .diagnostics(&QueryFilter {
+                                all: true,
+                                ..Default::default()
+                            })?
+                            .into_iter()
+                            .filter(|d| {
+                                d.code == code
+                                    && f.node.as_ref().is_none_or(|n| {
+                                        d.message
+                                            .split_once(": ")
+                                            .is_some_and(|(node, _)| node.eq_ignore_ascii_case(n))
+                                    })
+                            })
+                            .collect();
+                        if notes.is_empty() {
+                            println!("Audit coverage was not recorded for this selection.");
+                        }
+                        for note in notes {
+                            println!("{}", rrudrok_core::elf_image::safe_text(&note.message));
+                        }
+                    }
+                }
             }
         }
         ShowView::Diff {
@@ -852,14 +881,21 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 kind: kind.clone(),
                 ..base_filter
             };
-            let data = read_list_page(&f, json_out, |query| {
-                let rows = reader.drift(query)?;
-                Ok(if json_out {
-                    rows
-                } else {
-                    render::drift_summary(rows)
-                })
-            })?;
+            let data = if json_out {
+                reader.drift(&f)?
+            } else {
+                let (data, total) = reader.drift_summary_page(&f)?;
+                let end = f.offset.saturating_add(data.len());
+                println!(
+                    "Showing {} of {total} matches (offset {})",
+                    data.len(),
+                    f.offset
+                );
+                if end < total {
+                    println!("Next: --offset {end}   |   All matches: --all");
+                }
+                data
+            };
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {

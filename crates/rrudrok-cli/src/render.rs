@@ -1404,6 +1404,9 @@ fn render_case_process(cp: &CaseProcessEntry, col: &Colorizer) {
     if !cp.cmdline.is_empty() {
         println!("    cmdline : {}", cp.cmdline.join(" "));
     }
+    if !cp.stack_argv.is_empty() && cp.stack_argv != cp.cmdline {
+        println!("    stack argv : {}", cp.stack_argv.join(" "));
+    }
     if !cp.environ.is_empty() {
         println!("    environ : {}", cp.environ.join("  "));
     }
@@ -1538,7 +1541,10 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
             );
             if matches!(
                 c.chain_kind.as_str(),
-                "audited_file_change"
+                "privilege_escalation_chain"
+                    | "parent_child_credential_snapshot"
+                    | "credential_pod_mismatch"
+                    | "audited_file_change"
                     | "k8s_api_change"
                     | "authorized_key_present"
                     | "host_cron_chain"
@@ -1817,6 +1823,22 @@ pub fn render_chains(chains: &[ChainView], col: &Colorizer) {
     render_chain_lines(chains, chains.len(), col);
 }
 
+fn mismatched_holders(s: &SecretLineageView) -> std::collections::BTreeSet<&str> {
+    let recorded = s
+        .basis
+        .as_ref()
+        .and_then(|b| b["mismatched_holder_pods"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    let observed = s
+        .sightings
+        .iter()
+        .filter_map(|sg| sg.pod_uid.as_deref())
+        .filter(|uid| s.jwt_pod_uid.as_deref().is_some_and(|claim| claim != *uid));
+    recorded.chain(observed).collect()
+}
+
 fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colorizer) {
     if !col.detail {
         for s in secrets.iter().take(limit) {
@@ -1832,6 +1854,23 @@ fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colori
             } else {
                 "LOCAL"
             };
+            if mismatch {
+                let holders = mismatched_holders(s);
+                let extra = holders.len().saturating_sub(1);
+                let more = if extra > 0 {
+                    format!(" (+{extra})")
+                } else {
+                    String::new()
+                };
+                println!(
+                    "  {status}  {}  claim pod UID={}  holder pod UID={}{}",
+                    brief(&s.key_or_label, 30),
+                    brief(s.jwt_pod_uid.as_deref().unwrap_or("unavailable"), 48),
+                    brief(holders.first().copied().unwrap_or("unavailable"), 48),
+                    more
+                );
+                continue;
+            }
             let example = s
                 .sightings
                 .first()
@@ -1902,33 +1941,23 @@ fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colori
             s.origin_node.as_deref().unwrap_or("-"),
             origin_pod
         );
-        if let Some(holders) = s
-            .basis
-            .as_ref()
-            .and_then(|b| b.get("mismatched_holder_pods"))
-            .and_then(Value::as_array)
-        {
-            let resolved: Vec<String> = holders
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|uid| {
-                    if let Some(sg) = s
-                        .sightings
-                        .iter()
-                        .find(|sg| sg.pod_uid.as_deref() == Some(uid))
-                    {
-                        let pname = sg.pod_name.as_deref().unwrap_or(uid);
-                        match sg.host_pid {
-                            Some(pid) => format!("{pname} (pid={pid})"),
-                            None => pname.to_string(),
-                        }
-                    } else {
-                        safe_text(uid)
-                    }
-                })
-                .collect();
-            if !resolved.is_empty() {
-                println!("    Mismatched Holder: {}", col.red(&resolved.join(", ")));
+        let holders = mismatched_holders(s);
+        if holder_mismatch {
+            println!(
+                "    Claim Pod UID     : {}",
+                safe_text(s.jwt_pod_uid.as_deref().unwrap_or("unavailable"))
+            );
+            for uid in &holders {
+                let name = s
+                    .sightings
+                    .iter()
+                    .find(|sg| sg.pod_uid.as_deref() == Some(*uid))
+                    .and_then(|sg| sg.pod_name.as_deref());
+                println!(
+                    "    Mismatched Holder: {} ({})",
+                    safe_text(uid),
+                    safe_text(name.unwrap_or("name unavailable"))
+                );
             }
         }
         if let (Some(ns), Some(sa)) = (s.jwt_namespace.as_deref(), s.jwt_service_account.as_deref())
@@ -1951,7 +1980,11 @@ fn render_secret_lines(secrets: &[SecretLineageView], limit: usize, col: &Colori
                 .map(|sg| {
                     let role = if sg.is_origin_pod {
                         "ORIGIN"
-                    } else if holder_mismatch {
+                    } else if sg
+                        .pod_uid
+                        .as_deref()
+                        .is_some_and(|uid| holders.contains(uid))
+                    {
                         "MISMATCH"
                     } else {
                         "PEER_COPY"
@@ -2379,72 +2412,52 @@ pub fn render_controllers(items: &[rrudrok_storage::reader::ControllerView], col
 }
 
 // Present identical recovered fragments once per node, with every physical location traceable.
-pub(super) fn drift_summary(mut rows: Vec<DriftFileView>) -> Vec<DriftFileView> {
-    use std::collections::HashMap;
-    // Within each kind, put an observation with recovered content ahead of a path alone.
-    rows.sort_by_key(|row| {
-        !(row.recovered_bytes.unwrap_or(0) > 0
-            || row.backing_source == "kernel_page_residual"
-            || row.decrypted_status.is_some())
-    });
-    let mut groups = HashMap::new();
-    let mut counts = HashMap::new();
-    let mut ranked: Vec<(usize, bool, DriftFileView)> = Vec::new();
-    for mut row in rows {
-        if let Some((fragment, address)) = partial_key_location(&row) {
-            let key = (row.node_name.clone(), fragment.to_owned());
-            let index = *groups.entry(key).or_insert(ranked.len());
-            if let Some((_, _, first)) = ranked.get_mut(index) {
-                first
-                    .fragment_locations
-                    .entry(address)
-                    .or_default()
-                    .push(row.drift_id);
-                continue;
-            }
-            row.fragment_locations
-                .entry(address)
-                .or_default()
-                .push(row.drift_id.clone());
+fn process_name_evidence(names: &rrudrok_storage::reader::ProcessNames, detail: bool) -> String {
+    let label = |v: Option<&str>| {
+        let value = v.unwrap_or("unavailable");
+        if detail {
+            safe_text(value)
+        } else if value.chars().count() > 46 && value.contains('/') {
+            format!("…/{}", brief(value.rsplit('/').next().unwrap_or(value), 44))
+        } else {
+            brief(value, 46)
         }
-        let ordinal = counts.entry(row.drift_kind.clone()).or_insert(0usize);
-        let background = matches!(
-            row.drift_kind.as_str(),
-            "identity_mismatch" | "modified_exec_vma"
-        );
-        ranked.push((*ordinal, background, row));
-        *ordinal += 1;
+    };
+    let mut pairs = vec![format!(
+        "executable={}  displayed name (comm)={}",
+        label(names.executable.as_deref()),
+        label(names.comm.as_deref())
+    )];
+    let arg_names_differ = names
+        .argv0
+        .as_ref()
+        .zip(names.stack_argv0.as_ref())
+        .is_some_and(|(a, b)| a != b);
+    if arg_names_differ || (detail && (names.argv0.is_some() || names.stack_argv0.is_some())) {
+        pairs.push(format!(
+            "argv[0]={}  stack argv[0]={}",
+            label(names.argv0.as_deref()),
+            label(names.stack_argv0.as_deref())
+        ));
     }
-    ranked.sort_by_key(|(ordinal, background, _)| (*ordinal, *background));
-    ranked.into_iter().map(|(_, _, row)| row).collect()
-}
-
-fn partial_key_location(row: &DriftFileView) -> Option<(&str, u64)> {
-    let extra = row.basis.as_ref()?.get("extra")?;
-    if row.backing_source != "kernel_page_residual"
-        || extra["carved_kind"] != "ssh_authorized_key_residual"
-    {
-        return None;
+    if let Some(module) = &names.go_module {
+        pairs.push(format!("Go module={}", label(Some(module))));
     }
-    let address = extra["reason"]
-        .as_str()?
-        .strip_prefix("partial_openssh_public_key physical=0x")?;
-    let text = row.preview_text.as_deref()?;
-    // Old databases do not record the original length. A capped preview is ambiguous.
-    if !text.is_ascii()
-        || text.is_empty()
-        || !extra["fragment_length"]
-            .as_u64()
-            .map_or(text.len() < 240, |n| n == text.len() as u64)
-    {
-        return None;
-    }
-    Some((text, u64::from_str_radix(address, 16).ok()?))
+    pairs.join("  ")
 }
 
 fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
     if !col.detail {
         for d in items.iter().take(limit) {
+            if let Some(names) = d.process_names() {
+                println!(
+                    "  {}  identity_mismatch  pid={}  {}",
+                    brief(&d.drift_id, 20),
+                    d.host_pid.map_or_else(|| "?".into(), |p| p.to_string()),
+                    process_name_evidence(&names, false)
+                );
+                continue;
+            }
             println!(
                 "  {}  {}  {}  {}{}",
                 brief(&d.drift_id, 20),
@@ -2511,6 +2524,14 @@ fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
         col,
     );
     for d in items.iter().take(limit) {
+        if let Some(names) = d.process_names() {
+            println!(
+                "  {}  {}",
+                safe_text(&d.drift_id),
+                process_name_evidence(&names, true)
+            );
+            continue;
+        }
         if d.backing_source == "kernel_page_residual" {
             println!("  {}  memory fragment  {}", d.drift_id, safe_text(&d.path));
             if let Some(reason) = d
@@ -2841,6 +2862,18 @@ pub fn render_diff(v: &DiffView, col: &Colorizer) {
                 col,
             );
         }
+        if col.detail {
+            for process in &pair.process_diffs {
+                println!(
+                    "    {} pid={}  {}",
+                    diff_side_label(&process.side),
+                    process
+                        .host_pid
+                        .map_or_else(|| "?".into(), |p| p.to_string()),
+                    safe_text(&process.details)
+                );
+            }
+        }
         if !pair.process_path_uid_conflicts.is_empty() {
             println!("\n  [Process EXE Path UID Conflicts]");
             println!("  EXE path references a different Pod UID than the stored process assignment. Side labels use the stored assignment.");
@@ -2873,11 +2906,28 @@ pub fn render_diff(v: &DiffView, col: &Colorizer) {
                         d.drift_kind.clone(),
                         safe_text(&d.path),
                         d.elf_classification.clone().unwrap_or_else(|| "-".into()),
+                        d.process_names
+                            .as_ref()
+                            .map(|n| process_name_evidence(n, col.detail))
+                            .or_else(|| {
+                                d.sha256.as_ref().map(|h| {
+                                    if col.detail {
+                                        format!("sha256={}", safe_text(h))
+                                    } else {
+                                        format!("sha256={}", brief(h, 16))
+                                    }
+                                })
+                            })
+                            .unwrap_or_default(),
                     ]
                 })
                 .collect();
             println!("\n  [Drift Differences]");
-            print_table(&["SIDE", "KIND", "PATH", "ELF_CLASS"], &rows, col);
+            print_table(
+                &["SIDE", "KIND", "PATH", "ELF_CLASS", "EVIDENCE"],
+                &rows,
+                col,
+            );
         }
         if !key_go_diffs.is_empty() {
             let rows: Vec<Vec<String>> = key_go_diffs

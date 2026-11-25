@@ -47,7 +47,9 @@ enum Producer {
     Kubernetes,
 }
 
-fn audit_writers(report: &KernelAnalysisReport) -> BTreeMap<&str, BTreeSet<Producer>> {
+fn audit_writers(
+    report: &KernelAnalysisReport,
+) -> (BTreeSet<Producer>, BTreeMap<&str, BTreeSet<Producer>>) {
     let mut writers = BTreeMap::new();
     for p in &report.processes {
         let Some(exe) = p.exe_path.as_deref() else {
@@ -73,8 +75,9 @@ fn audit_writers(report: &KernelAnalysisReport) -> BTreeMap<&str, BTreeSet<Produ
         writers.insert(p.process_key.as_str(), producer);
     }
     let mut files: BTreeMap<&str, BTreeSet<Producer>> = BTreeMap::new();
+    let observed = writers.values().copied().collect();
     let Some(flags) = report.kernel.isf.field_offset("file", "f_flags") else {
-        return files;
+        return (observed, files);
     };
     for fd in &report.fds {
         let Some(producer) = writers.get(fd.process_key.as_str()) else {
@@ -101,40 +104,36 @@ fn audit_writers(report: &KernelAnalysisReport) -> BTreeMap<&str, BTreeSet<Produ
             files.entry(inode).or_default().insert(*producer);
         }
     }
-    files
+    (observed, files)
 }
 
-// Exclude unrelated binary files also opened for writing by an embedded API server.
-fn looks_like_log(report: &KernelAnalysisReport, file: &DcacheFileRecord, linux: bool) -> bool {
-    let Some(ext) = file.extents.iter().min_by_key(|e| e.file_offset) else {
-        return false;
-    };
-    if ext.file_offset != 0 {
-        return false;
-    }
-    let Ok(bytes) = report
-        .kernel
-        .case
-        .read_physical(ext.phys_addr, ext.length.min(128) as usize)
-    else {
-        return false;
-    };
-    let prefix = bytes.trim_ascii_start();
-    if linux {
-        prefix.starts_with(b"type=") || prefix.starts_with(b"node=")
-    } else {
-        prefix.first() == Some(&b'{')
-    }
+// A known binary header can exclude a database. Missing bytes cannot exclude a log.
+fn known_binary(report: &KernelAnalysisReport, file: &DcacheFileRecord) -> bool {
+    file.extents
+        .iter()
+        .find(|e| e.file_offset == 0)
+        .and_then(|e| {
+            report
+                .kernel
+                .case
+                .read_physical(e.phys_addr, e.length.min(16) as usize)
+                .ok()
+        })
+        .is_some_and(|bytes| {
+            bytes.starts_with(b"SQLite format 3\0") || bytes.starts_with(b"\x7fELF")
+        })
 }
 
 pub(super) fn emit(
+    tx: &rusqlite::Transaction<'_>,
     report: &KernelAnalysisReport,
     node: &str,
     mut findings: Vec<Finding>,
     insert: &mut Statement<'_>,
     seq: &mut usize,
 ) -> Result<()> {
-    let writers = audit_writers(report);
+    let (observed, writers) = audit_writers(report);
+    let mut records = BTreeMap::<Producer, usize>::new();
     let mut configs = config::Schedules::default();
     let mut seen = BTreeSet::new();
     for file in &report.dcache_files {
@@ -144,19 +143,47 @@ pub(super) fn emit(
         if let Some(producers) = writers.get(file.inode_address.as_str()) {
             if producers.len() == 1
                 && !seen.contains(&file.inode_address)
-                && looks_like_log(report, file, producers.contains(&Producer::Linux))
+                && !known_binary(report, file)
             {
                 seen.insert(&file.inode_address);
                 if let Some(data) = CapturedFile::read(report, file) {
                     if producers.contains(&Producer::Linux) {
-                        audit::linux(&data, file, node, &mut findings);
+                        *records.entry(Producer::Linux).or_default() +=
+                            audit::linux(&data, file, node, &mut findings);
                     } else {
-                        audit::kubernetes(&data, file, &mut findings);
+                        *records.entry(Producer::Kubernetes).or_default() +=
+                            audit::kubernetes(&data, file, &mut findings);
                     }
                 }
             }
         }
         config::read(report, file, &mut configs, &mut findings);
+    }
+    for (producer, name, code) in [
+        (Producer::Linux, "Linux audit", "LINUX_AUDIT_COVERAGE"),
+        (
+            Producer::Kubernetes,
+            "Kubernetes audit",
+            "K8S_AUDIT_COVERAGE",
+        ),
+    ] {
+        let count = records.get(&producer).copied().unwrap_or(0);
+        let files = writers
+            .values()
+            .filter(|p| p.len() == 1 && p.contains(&producer))
+            .count();
+        let status = if !observed.contains(&producer) {
+            "verified host service writer unavailable"
+        } else if files == 0 {
+            "writer found, writable files unavailable"
+        } else if count == 0 {
+            "writable files found, no complete supported records recovered"
+        } else {
+            "complete records recovered"
+        };
+        let message = format!("{node}: {name}: {status} ({count} records)");
+        tx.execute("INSERT INTO diagnostics(engine_name,severity,code,message,detail_json) VALUES ('audit','info',?1,?2,?3)",
+            params![code,message,json!({"node":node,"verified_host_writer":observed.contains(&producer),"writable_files":files,"complete_records":count,"source_scope":"host_service"}).to_string()])?;
     }
     configs.attach(&mut findings);
     // A currently executing cron child is still observable when the journal was not captured.

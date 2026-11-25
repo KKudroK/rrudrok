@@ -1059,6 +1059,8 @@ fn v4_precision_regression_active_conntrack_isolated_peer_and_secret_dedup() {
              VALUES (?1, ?2, 'boot-1', '6.8.0', '2026-11-15T00:00:00Z', 'targeted', 0, 1, '.')",
             params![slug, node],
         ).unwrap();
+        c.execute("INSERT INTO cross_layer_chains(chain_id,scope,chain_kind,src_node,confidence,basis_json)
+            VALUES ('event:1','intra_node','recorded_operation',?1,'HIGH','{}')",[node]).unwrap();
         c
     };
 
@@ -1188,6 +1190,13 @@ fn v4_precision_regression_active_conntrack_isolated_peer_and_secret_dedup() {
 
     let reader = AnalysisReader::open(&cluster_dir).unwrap();
     let chains = reader.chains(&QueryFilter::default()).unwrap();
+    for source in ["worker-1", "worker-2", "worker-3"] {
+        assert!(chains
+            .iter()
+            .any(|c| c.chain_id == format!("{source}:event:1")
+                && c.src_node.as_deref() == Some(source)
+                && c.chain_kind == "recorded_operation"));
+    }
     let front_back = chains
         .iter()
         .find(|c| {
@@ -3250,4 +3259,71 @@ fn schema_v9_precomputes_views_and_recovers_without_raw_dump() {
     assert_eq!(res.status, "complete_content");
     assert!(res.kernel_dump_dir.starts_with("saved_blobs:"));
     assert_eq!(fs::read(export_dir.join("recovered.bin")).unwrap(), payload);
+}
+
+#[test]
+fn target_scope_exact_chain_ids_and_historical_pids_use_stored_evidence() {
+    let dir = TestDir::new("scoped_evidence");
+    let db = open_initialized_v4_db(&dir.path.join("analysis.db"));
+    db.execute_batch(r#"INSERT INTO analysis_runs VALUES ('run','0','1','complete','boot','node','6.8','{}',0,'summary.json');
+      INSERT INTO processes(process_key,target_id,host_pid,pod_uid,match_status,detail_file,json_pointer,node_name)
+      VALUES ('p','t',8,'pod-a','matched','detail.json','/0','node');
+      INSERT INTO pod_inventory(node_name,pod_uid,pod_name,pod_namespace,state,confidence,basis_json)
+      VALUES ('node','pod-a','web','apps','live','HIGH','{}'),('node','pod-b','web','other','live','HIGH','{}');
+      INSERT INTO cross_layer_chains(chain_id,scope,chain_kind,src_node,src_pod_uid,src_pod_name,src_pid,confidence,basis_json)
+      VALUES ('chain:1','node','trace','node','pod-a','web',8,'HIGH','{}'),
+             ('chain:10','node','audited_file_change','node',NULL,NULL,NULL,'HIGH','{"pid_at_event":8}'),
+             ('chain:11','node','other','node','pod-b','web',16,'HIGH','{}');
+      INSERT INTO container_drift_files(drift_id,node_name,pod_uid,host_pid,drift_kind,backing_source,path)
+      VALUES ('d1','node','pod-a',8,'drift','file','/a'),('d2','node','pod-b',16,'drift','file','/b');"#).unwrap();
+    drop(db);
+    let reader = AnalysisReader::open(&dir.path).unwrap();
+    let f = QueryFilter {
+        target_id: Some("t".into()),
+        ..Default::default()
+    };
+    assert_eq!(reader.pods(&f).unwrap()[0].pod_uid, "pod-a");
+    assert_eq!(reader.drift(&f).unwrap().len(), 1);
+    let rows = reader.chains(&f).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].chain_id, "chain:1");
+    let missing = QueryFilter {
+        target_id: Some("unknown".into()),
+        ..Default::default()
+    };
+    assert!(
+        reader.pods(&missing).unwrap().is_empty()
+            && reader.drift(&missing).unwrap().is_empty()
+            && reader.chains(&missing).unwrap().is_empty()
+    );
+    assert_eq!(
+        reader
+            .chains(&QueryFilter {
+                query: Some("chain:1".into()),
+                limit: 1,
+                ..Default::default()
+            })
+            .unwrap()[0]
+            .chain_id,
+        "chain:1"
+    );
+    assert_eq!(
+        reader
+            .chains(&QueryFilter {
+                pod: Some("other/web".into()),
+                ..Default::default()
+            })
+            .unwrap()[0]
+            .chain_id,
+        "chain:11"
+    );
+    let historical = reader
+        .chains(&QueryFilter {
+            kind: Some("audited_file_change".into()),
+            pid: Some(8),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(historical.len(), 1);
+    assert!(historical[0].src_pid.is_none());
 }
