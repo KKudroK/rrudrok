@@ -1810,6 +1810,47 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
     }
 }
 
+pub fn render_attack(rows: &[rrudrok_storage::attack::AttackMapping], col: &Colorizer) {
+    use rrudrok_storage::attack::MappingStatus;
+    println!("{}", col.bold("ATT&CK behavior mappings"));
+    if rows.is_empty() {
+        println!("No matching evidence in this selection. Supported: T1612, T1053.003, T1053.007.");
+        return;
+    }
+    for row in rows {
+        let status = match row.status {
+            MappingStatus::Observed => col.green("OBSERVED"),
+            MappingStatus::InsufficientEvidence => col.yellow("INSUFFICIENT EVIDENCE"),
+        };
+        println!("{}  {}  {}", row.technique.id, row.technique.name, status);
+        println!("  {}", safe_text(&row.behavior));
+        println!(
+            "  Node {} | Evidence {}",
+            safe_text(&row.node),
+            safe_text(&row.evidence_ids.join(", "))
+        );
+        if col.detail || row.status == MappingStatus::InsufficientEvidence {
+            println!("  {}", row.limitation);
+        }
+        if col.detail {
+            println!(
+                "  Run {} | Boot {} | Pod UID {}",
+                safe_text(&row.run_id),
+                safe_text(row.boot_id.as_deref().unwrap_or("unknown")),
+                safe_text(row.pod_uid.as_deref().unwrap_or("unknown"))
+            );
+            println!(
+                "  ATT&CK definition v{}  {}",
+                row.technique.definition_version, row.technique.url
+            );
+            if let Some(basis) = &row.basis {
+                println!("  Evidence basis {}", safe_text(&basis.to_string()));
+            }
+        }
+    }
+    println!("OBSERVED describes behavior. Use show chains <evidence ID> --detail to inspect its source.");
+}
+
 pub fn render_chains(chains: &[ChainView], col: &Colorizer) {
     if chains.is_empty() {
         println!("0 chains");

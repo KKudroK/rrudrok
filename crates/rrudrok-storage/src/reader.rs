@@ -3621,6 +3621,14 @@ impl AnalysisReader {
     }
 
     pub fn chains(&self, filter: &QueryFilter) -> Result<Vec<ChainView>> {
+        self.chains_by_stored_kind(filter, &[])
+    }
+
+    pub(crate) fn chains_by_stored_kind(
+        &self,
+        filter: &QueryFilter,
+        kinds: &[&str],
+    ) -> Result<Vec<ChainView>> {
         if !self.caps.has_table("cross_layer_chains") {
             return Ok(Vec::new());
         }
@@ -3652,6 +3660,7 @@ impl AnalysisReader {
                     correlation_ids_json, payload_summary, confidence, basis_json
              FROM cross_layer_chains
              WHERE {id_condition} AND (:scope IS NULL OR scope=:scope COLLATE NOCASE)
+               AND (:kinds IS NULL OR chain_kind IN (SELECT value FROM json_each(:kinds)))
              ORDER BY CASE WHEN chain_kind='workload_file_impact' AND src_comm='pause' AND dst_comm='pause'
                AND src_pid IS NOT NULL AND src_pid=dst_pid AND src_node IS dst_node AND src_pod_uid IS dst_pod_uid THEN 2
                WHEN chain_kind='host_service_chain' AND dst_endpoint IS NULL THEN 1 ELSE 0 END,
@@ -3659,6 +3668,7 @@ impl AnalysisReader {
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::named_params!{
             ":id":exact_id, ":scope":filter.scope,
+            ":kinds":if kinds.is_empty() { None } else { Some(serde_json::to_string(kinds)?) },
             ":lim":if sql_page { i64::try_from(filter.effective_limit()).unwrap_or(i64::MAX) } else { -1 },
             ":off":if sql_page { i64::try_from(filter.offset).unwrap_or(i64::MAX) } else { 0 },
         })?;
@@ -3717,10 +3727,17 @@ impl AnalysisReader {
             }) {
                 continue;
             }
-            let basis = r
+            let parsed_basis = r
                 .get::<_, Option<String>>(26)?
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                .map(|s| serde_json::from_str::<Value>(&s))
+                .transpose();
+            let basis = if kinds.is_empty() {
+                parsed_basis.unwrap_or(None)
+            } else {
+                parsed_basis.with_context(|| {
+                    format!("Invalid evidence JSON in chain {}", safe_text(&chain_id))
+                })?
+            };
             let stored_kind: String = r.get(2)?;
             if let Some(pid) = filter.pid {
                 let event_pid = if stored_kind == "audited_file_change" {

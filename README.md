@@ -33,6 +33,7 @@ rrudrok show share-host --pod namespace/pod --detail
 # 3단계. 교차 계층 파드 통신·세션·변조·타임라인
 rrudrok show between
 rrudrok show chains --detail
+rrudrok show attack
 rrudrok show requests --all
 rrudrok show sessions --protocol tls
 rrudrok show drift --detail
@@ -62,6 +63,19 @@ rrudrok show timeline
 세부 동작 원리는 [쿠버네티스 메모리 분석 로직](docs/analysis_logic.md)과 각 기능 문서([런타임 제어 소켓 추적](docs/CONTROL_SOCKETS.md), [호스트 공유 상태와 접근 경로](docs/ISOLATION_HOST_ACCESS.md), [ServiceAccount 토큰과 API 요청 분석](docs/API_USAGE.md), [Go 요청 분석](docs/go_request_analysis.md))에 정리되어 있습니다.
 
 ## 분석 실행과 조회 옵션
+
+### ATT&CK 행동 조회
+
+`rrudrok show -o result attack`은 기존 분석 결과를 읽습니다. 호스트에서 컨테이너 이미지를 직접 만든 행동(`T1612`), 호스트 cron이 명령을 시작한 행동(`T1053.003`), 쿠버네티스 예약 작업이 Job을 통해 파드를 관리한 관계(`T1053.007`)를 검사합니다.
+
+```bash
+rrudrok show -o result attack --technique T1612 --pod origin-service
+rrudrok show -o result attack --technique T1053.007 --detail --json
+```
+
+`OBSERVED`는 해당 행동의 근거를 찾았다는 뜻입니다. 같은 이미지가 실행된 흔적만 있고 그 노드에서 만든 기록이 없으면 `INSUFFICIENT EVIDENCE`로 표시합니다. 대상이 정상적인 관리 작업인지 공격에 쓰였는지는 추가 문맥이 필요합니다. 해당 규칙에 쓸 기록이 전혀 없으면 빈 목록을 반환합니다. 상세 결과에는 수집본을 식별하는 실행 번호, 노드, 부팅 번호, 근거가 들어 있습니다. 같은 결과 폴더에서 `show chains <증거 번호> --detail`로 원래 기록을 열 수 있습니다.
+
+규칙은 기법 정의 버전을 함께 제공합니다. [CISA 매핑 지침](https://www.cisa.gov/sites/default/files/2023-01/Best%20Practices%20for%20MITRE%20ATTCK%20Mapping.pdf) · [MITRE 이미지 빌드](https://attack.mitre.org/techniques/T1612/) · [호스트 예약 작업](https://attack.mitre.org/techniques/T1053/003/) · [쿠버네티스 예약 작업](https://attack.mitre.org/techniques/T1053/007/)
 
 ### 1. 단일 노드 또는 다중 노드 덤프 분석
 

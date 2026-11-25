@@ -276,6 +276,11 @@ enum ShowView {
     /// Cross-node and intra-node pod communication relations
     #[command(visible_alias = "relations")]
     Between,
+    /// Map recorded behavior to MITRE ATT&CK and show its evidence
+    Attack {
+        #[arg(long, help = "Select one technique: T1612, T1053.003 or T1053.007")]
+        technique: Option<String>,
+    },
     /// Cross-layer semantic evidence chains (runtime -> FD -> socket/conntrack -> peer / dead-pod RAM)
     #[command(visible_alias = "chain")]
     Chains {
@@ -752,6 +757,16 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
                 render_between(&data, col);
+            }
+        }
+        ShowView::Attack { technique } => {
+            let data = read_list_page(&base_filter, json_out, |f| {
+                reader.attack_mappings(f, technique.as_deref())
+            })?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render::render_attack(&data, col);
             }
         }
         ShowView::Chains { query, kind, scope } => {
