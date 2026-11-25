@@ -1,10 +1,12 @@
 //! Storage, multi-node cluster orchestration, Schema v4/v2 queries, and file recovery.
 
 pub mod api_usage;
-mod build_journal;
+mod attribution;
+mod captured_file;
 pub mod cluster;
 pub mod control_socket;
 pub mod credentials;
+mod host_journal;
 pub(crate) mod image_identity;
 pub mod isolation;
 pub use isolation::{HostAccessView, IsolationView};

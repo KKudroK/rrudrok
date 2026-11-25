@@ -1757,4 +1757,12 @@ fn recovered_image_index_links_a_reported_runtime_image_only_with_complete_file_
     };
     assert!(by_kind("host_image_build_chain").is_empty());
     assert_eq!(by_kind("legacy_image_artifact_link").len(), 1);
+    rusqlite::Connection::open(out.join("analysis.db")).unwrap().execute(
+        "UPDATE cross_layer_chains SET chain_kind='host_cron_chain', basis_json=?1 WHERE chain_kind='host_image_build_chain'",
+        [r#"{"preview":"* * * * * root /bin/example"}"#],
+    ).unwrap();
+    assert!(by_kind("host_cron_chain").is_empty());
+    let legacy = by_kind("legacy_schedule_candidate");
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].confidence, "LOW");
 }

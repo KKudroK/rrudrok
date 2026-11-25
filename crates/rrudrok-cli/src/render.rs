@@ -1536,6 +1536,18 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
                 brief(&c.chain_kind, 44),
                 col.badge(&c.confidence)
             );
+            if matches!(
+                c.chain_kind.as_str(),
+                "audited_file_change"
+                    | "k8s_api_change"
+                    | "authorized_key_present"
+                    | "host_cron_chain"
+            ) {
+                if let Some(summary) = c.payload_summary.as_deref() {
+                    println!("    {}", brief(summary, 103));
+                    continue;
+                }
+            }
             let source = format_chain_side(c, false, false);
             let target = format_chain_side(c, true, false);
             println!("    {}  |  {}", brief(&source, 51), brief(&target, 51));
@@ -1608,6 +1620,46 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
                 println!("    basis           : {}", basis_parts.join("  "));
             }
             if col.detail {
+                if let Some(file) = b.pointer("/source/path").and_then(Value::as_str) {
+                    let location =
+                        if let Some(offset) = b.pointer("/source/offset").and_then(Value::as_u64) {
+                            format!(" at byte {offset:#x}")
+                        } else if let Some(line) = b.get("line").and_then(Value::as_u64) {
+                            format!(" at line {line}")
+                        } else {
+                            String::new()
+                        };
+                    println!("    source record   : {}{}", safe_text(file), location);
+                }
+                if let Some(id) = b
+                    .get("audit_id")
+                    .or_else(|| b.get("event"))
+                    .and_then(Value::as_str)
+                {
+                    println!("    audit event     : {}", safe_text(id));
+                }
+                if let Some(fp) = b.get("key_sha256_hex").and_then(Value::as_str) {
+                    println!("    key SHA-256     : {}", safe_text(fp));
+                }
+                if let Some(lines) = b.get("matching_schedules").and_then(Value::as_array) {
+                    for row in lines.iter().take(3) {
+                        if let (Some(path), Some(line), Some(text)) = (
+                            row["path"].as_str(),
+                            row["line"].as_u64(),
+                            row["text"].as_str(),
+                        ) {
+                            println!(
+                                "    candidate line  : {}:{}  {}",
+                                safe_text(path),
+                                line,
+                                brief(&safe_text(text), 100)
+                            );
+                        }
+                    }
+                    if lines.len() > 3 {
+                        println!("    {} more candidate lines in --json", lines.len() - 3);
+                    }
+                }
                 if let Some(cv) = b.get("command_verification").and_then(Value::as_object) {
                     let parts: Vec<String> = cv
                         .iter()

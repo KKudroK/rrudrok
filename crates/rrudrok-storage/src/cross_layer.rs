@@ -6346,14 +6346,7 @@ pub(crate) fn populate_common_forensic_chains(
         }
     }
 
-    emit_host_service_and_cron_chains(
-        tx,
-        node_name,
-        kernel_report,
-        &proc_by_pid,
-        &mut stmt_chain,
-        &mut seq,
-    )?;
+    emit_host_service_chains(tx, node_name, kernel_report, &mut stmt_chain, &mut seq)?;
     emit_k8s_controller_chains(
         tx,
         node_name,
@@ -6362,11 +6355,19 @@ pub(crate) fn populate_common_forensic_chains(
         &mut stmt_chain,
         &mut seq,
     )?;
+    let events = crate::host_journal::local_events(kernel_report);
+    crate::attribution::emit(
+        kernel_report,
+        node_name,
+        events.cron,
+        &mut stmt_chain,
+        &mut seq,
+    )?;
     emit_host_image_build_chains(
         tx,
         node_name,
         &pod_by_uid,
-        &crate::build_journal::local_builds(kernel_report),
+        &events.builds,
         &mut stmt_chain,
         &mut seq,
     )?;
@@ -6503,10 +6504,8 @@ fn is_standard_host_system_service(
 #[derive(Clone)]
 struct DriftPersistenceRow {
     drift_id: String,
-    backing_source: String,
     path: String,
     preview_text: Option<String>,
-    host_pid: Option<i64>,
 }
 
 fn load_drift_rows_by_kind(
@@ -6515,7 +6514,7 @@ fn load_drift_rows_by_kind(
     drift_kind: &str,
 ) -> Result<Vec<DriftPersistenceRow>> {
     let mut s = tx.prepare(
-        "SELECT drift_id, backing_source, path, preview_text, host_pid
+        "SELECT drift_id, path, preview_text
          FROM container_drift_files WHERE drift_kind = ?1 AND node_name = ?2 ORDER BY drift_id",
     )?;
     let mut rows = s.query([drift_kind, node])?;
@@ -6523,20 +6522,17 @@ fn load_drift_rows_by_kind(
     while let Some(r) = rows.next()? {
         out.push(DriftPersistenceRow {
             drift_id: r.get(0)?,
-            backing_source: r.get(1)?,
-            path: r.get(2)?,
-            preview_text: r.get(3)?,
-            host_pid: r.get(4)?,
+            path: r.get(1)?,
+            preview_text: r.get(2)?,
         });
     }
     Ok(out)
 }
 
-fn emit_host_service_and_cron_chains(
+fn emit_host_service_chains(
     tx: &Transaction,
     node_name: &str,
     kernel_report: &KernelAnalysisReport,
-    proc_by_pid: &HashMap<i64, &ProcessRecord>,
     stmt_chain: &mut Statement<'_>,
     seq: &mut usize,
 ) -> Result<()> {
@@ -6547,15 +6543,6 @@ fn emit_host_service_and_cron_chains(
             d.path.starts_with("/etc/systemd/system/") || d.path.starts_with("carved:systemd:")
         })
         .collect();
-    let cron_units: Vec<&DriftPersistenceRow> = persistence_rows
-        .iter()
-        .filter(|d| {
-            d.path.starts_with("/etc/cron.d/")
-                || d.path.starts_with("/var/spool/cron/")
-                || d.path.starts_with("carved:cron:")
-        })
-        .collect();
-
     let mut seen_service_pids: HashSet<i64> = HashSet::new();
 
     for proc_rec in &kernel_report.processes {
@@ -6676,116 +6663,6 @@ fn emit_host_service_and_cron_chains(
 
     // Unmatched host service unit configs remain in `container_drift_files` (`show drift`).
 
-    // F02-B: Cron daemon spawning a live child process (`cron -> child`)
-    let cron_daemons: Vec<&ProcessRecord> = kernel_report
-        .processes
-        .iter()
-        .filter(|p| p.pod_uid.is_none() && matches!(p.comm.as_str(), "cron" | "crond"))
-        .collect();
-    let cron_pids: HashSet<i64> = cron_daemons.iter().map(|p| p.host_pid).collect();
-    let cron_children: Vec<&ProcessRecord> = kernel_report
-        .processes
-        .iter()
-        .filter(|p| p.pod_uid.is_none() && cron_pids.contains(&p.ppid))
-        .collect();
-
-    let real_cron_paths: HashSet<String> = cron_units
-        .iter()
-        .filter(|c| !c.path.starts_with("carved:cron:"))
-        .map(|c| c.path.clone())
-        .collect();
-    let mut best_cron_by_key: HashMap<String, &DriftPersistenceRow> = HashMap::new();
-    for c in cron_units {
-        let preview_t = c.preview_text.as_deref().unwrap_or("").trim();
-        if c.path.starts_with("carved:cron:") && real_cron_paths.contains(preview_t) {
-            continue;
-        }
-        let canon = if c.path.starts_with("/etc/cron.d/") || c.path.starts_with("/var/spool/cron/")
-        {
-            c.path.clone()
-        } else if real_cron_paths
-            .iter()
-            .any(|rp| preview_t.contains(rp.as_str()))
-        {
-            continue;
-        } else {
-            c.path.clone()
-        };
-        let replace = best_cron_by_key
-            .get(&canon)
-            .is_none_or(|prev| preview_t.len() > prev.preview_text.as_deref().unwrap_or("").len());
-        if replace {
-            best_cron_by_key.insert(canon, c);
-        }
-    }
-    let mut deduped_crons: Vec<(&str, &DriftPersistenceRow)> = best_cron_by_key
-        .into_values()
-        .map(|v| (v.path.as_str(), v))
-        .collect();
-    deduped_crons.sort_by(|a, b| a.0.cmp(b.0));
-
-    for (_, c) in deduped_crons {
-        let preview = c.preview_text.as_deref().unwrap_or("");
-        let Some(child) = cron_children.iter().find(|p| {
-            let cmd = p.exe_path.as_deref().unwrap_or(&p.comm);
-            preview.split_whitespace().any(|word| {
-                word.starts_with('/') && (word == cmd || p.argv.iter().any(|a| a == word))
-            })
-        }) else {
-            // Standalone cron files without an observed child execution remain in `show drift`.
-            continue;
-        };
-        let parent_cron = proc_by_pid
-            .get(&child.ppid)
-            .copied()
-            .or_else(|| cron_daemons.first().copied());
-        let src_pid = parent_cron.map(|p| p.host_pid).or(c.host_pid);
-        *seq += 1;
-        stmt_chain.execute(params![
-            format!("chain:common:{seq}"),
-            "intra_node",
-            "host_cron_chain",
-            node_name,
-            Option::<String>::None,
-            Some("host"),
-            Option::<String>::None,
-            src_pid,
-            parent_cron.map(|p| p.comm.clone()),
-            Some(format!("cron config {}", c.path)),
-            Option::<i64>::None,
-            Some(c.path.as_str()),
-            Option::<String>::None,
-            Some(node_name),
-            Option::<String>::None,
-            Some("host"),
-            Option::<String>::None,
-            Some(child.host_pid),
-            Some(child.comm.clone()),
-            child.exe_path.as_deref(),
-            Option::<i64>::None,
-            Some(c.path.as_str()),
-            serde_json::to_string(&vec![&c.path])?,
-            "[]",
-            Some(format!(
-                "Host cron job {} ({}) spawned pid={} {}: {}",
-                c.path,
-                c.backing_source,
-                child.host_pid,
-                child.comm,
-                preview.chars().take(160).collect::<String>(),
-            )),
-            "HIGH",
-            json!({
-                "drift_id": c.drift_id,
-                "path": c.path,
-                "backing_source": c.backing_source,
-                "preview": preview,
-                "cron_pid": parent_cron.map(|p| p.host_pid),
-                "child_pid": child.host_pid,
-            })
-            .to_string(),
-        ])?;
-    }
     Ok(())
 }
 
@@ -7011,7 +6888,7 @@ fn emit_host_image_build_chains(
     tx: &Transaction,
     node: &str,
     pods: &HashMap<String, PodInfo>,
-    events: &[crate::build_journal::BuildEvent],
+    events: &[crate::host_journal::BuildEvent],
     insert: &mut Statement<'_>,
     seq: &mut usize,
 ) -> Result<()> {

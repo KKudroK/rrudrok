@@ -1,4 +1,4 @@
-//! Local image build events from the host journal's indexed entries.
+//! Authenticated service events from the host journal's indexed entries.
 //! Layout: https://systemd.io/JOURNAL_FILE_FORMAT/
 use rrudrok_kernel::KernelAnalysisReport;
 use serde::Serialize;
@@ -20,59 +20,9 @@ fn number(data: &[u8], offset: usize) -> Option<u64> {
     ))
 }
 
-// Only ranges actually read from the capture may contribute journal fields.
-struct Journal {
-    size: usize,
-    // Each run contains adjacent logical bytes, even across physical page boundaries.
-    runs: Vec<(usize, Vec<u8>)>,
-}
+use crate::captured_file::CapturedFile;
 
-impl Journal {
-    fn read(
-        report: &KernelAnalysisReport,
-        file: &rrudrok_kernel::dcache::DcacheFileRecord,
-    ) -> Option<Self> {
-        let size = usize::try_from(file.size_bytes).ok()?;
-        let mut runs: Vec<(usize, Vec<u8>)> = Vec::new();
-        let mut extents: Vec<_> = file.extents.iter().collect();
-        extents.sort_by_key(|e| e.file_offset);
-        for e in extents {
-            let start = usize::try_from(e.file_offset).ok()?;
-            let length = usize::try_from(e.length)
-                .ok()?
-                .min(size.saturating_sub(start));
-            if length == 0 {
-                continue;
-            }
-            let Ok(bytes) = report.kernel.case.read_physical(e.phys_addr, length) else {
-                continue;
-            };
-            if let Some((offset, run)) = runs.last_mut() {
-                let end = offset.checked_add(run.len())?;
-                if end > start {
-                    return None;
-                }
-                if end == start {
-                    run.extend_from_slice(&bytes);
-                    continue;
-                }
-            }
-            runs.push((start, bytes));
-        }
-        Some(Self { size, runs })
-    }
-
-    fn get(&self, start: usize, size: usize) -> Option<&[u8]> {
-        let i = self
-            .runs
-            .partition_point(|(offset, _)| *offset <= start)
-            .checked_sub(1)?;
-        let (offset, run) = &self.runs[i];
-        run.get(start - offset..)?.get(..size)
-    }
-}
-
-fn object(data: &Journal, offset: u64, kind: u8) -> Option<&[u8]> {
+fn object(data: &CapturedFile, offset: u64, kind: u8) -> Option<&[u8]> {
     let offset = usize::try_from(offset).ok()?;
     let tail = data.get(offset, 16)?;
     if offset % 8 != 0 || tail.first() != Some(&kind) || tail.get(1) != Some(&0) {
@@ -90,7 +40,19 @@ fn pointer(bytes: &[u8], compact: bool) -> Option<u64> {
     }
 }
 
-fn build_config(data: &Journal, entry: &[u8], compact: bool, boot: &[u8]) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+enum Event {
+    Build(String),
+    Cron(String, String),
+}
+
+#[derive(Default)]
+pub(super) struct HostEvents {
+    pub builds: Vec<BuildEvent>,
+    pub cron: Vec<crate::attribution::Finding>,
+}
+
+fn service_event(data: &CapturedFile, entry: &[u8], compact: bool, boot: &[u8]) -> Option<Event> {
     if entry.get(40..56)? != boot {
         return None;
     }
@@ -107,7 +69,9 @@ fn build_config(data: &Journal, entry: &[u8], compact: bool, boot: &[u8]) -> Opt
         let key = &field[..eq];
         if matches!(
             key,
-            b"_EXE"
+            b"MESSAGE"
+                | b"_SYSTEMD_UNIT"
+                | b"_EXE"
                 | b"_TRANSPORT"
                 | b"PODMAN_TYPE"
                 | b"PODMAN_EVENT"
@@ -121,6 +85,22 @@ fn build_config(data: &Journal, entry: &[u8], compact: bool, boot: &[u8]) -> Opt
         }
     }
     let field = |key: &[u8]| fields.get(key).copied();
+    if field(b"_TRANSPORT") == Some("syslog")
+        && matches!(field(b"_EXE"), Some("/usr/sbin/cron" | "/usr/sbin/crond"))
+        && matches!(
+            field(b"_SYSTEMD_UNIT"),
+            Some("cron.service" | "crond.service")
+        )
+    {
+        let (user, command) = field(b"MESSAGE")?
+            .strip_prefix('(')?
+            .split_once(") CMD (")?;
+        let command = command.strip_suffix(')')?;
+        if !user.is_empty() && !command.is_empty() {
+            return Some(Event::Cron(user.to_owned(), command.to_owned()));
+        }
+        return None;
+    }
     if field(b"_TRANSPORT") != Some("journal")
         || field(b"PODMAN_TYPE") != Some("image")
         || field(b"PODMAN_EVENT") != Some("build")
@@ -134,10 +114,10 @@ fn build_config(data: &Journal, entry: &[u8], compact: bool, boot: &[u8]) -> Opt
         .or_else(|| field(b"PODMAN_NAME"))?;
     let tagged = format!("sha256:{}", id.strip_prefix("sha256:").unwrap_or(id));
     super::image_identity::manifest_digest(&tagged)?;
-    Some(tagged)
+    Some(Event::Build(tagged))
 }
 
-fn visit_builds(data: &Journal, boot: &[u8], mut emit: impl FnMut(String, u64, u64)) {
+fn visit_events(data: &CapturedFile, boot: &[u8], mut emit: impl FnMut(Event, u64, u64)) {
     let Some(head) = data.get(0, 208) else {
         return;
     };
@@ -182,7 +162,7 @@ fn visit_builds(data: &Journal, boot: &[u8], mut emit: impl FnMut(String, u64, u
             }
             previous = pos;
             if let Some(entry) = object(data, pos, 3) {
-                if let Some(id) = build_config(data, entry, compact, boot) {
+                if let Some(id) = service_event(data, entry, compact, boot) {
                     if let Some(time) = number(entry, 24) {
                         emit(id, pos, time);
                     }
@@ -196,7 +176,7 @@ fn visit_builds(data: &Journal, boot: &[u8], mut emit: impl FnMut(String, u64, u
     }
 }
 
-pub(crate) fn local_builds(report: &KernelAnalysisReport) -> Vec<BuildEvent> {
+pub(crate) fn local_events(report: &KernelAnalysisReport) -> HostEvents {
     let host_ns = report
         .processes
         .iter()
@@ -223,31 +203,42 @@ pub(crate) fn local_builds(report: &KernelAnalysisReport) -> Vec<BuildEvent> {
         .filter_map(|fd| fd.inode_address.as_deref())
         .collect();
     let Ok(boot) = hex::decode(report.boot_id.replace('-', "")) else {
-        return vec![];
+        return HostEvents::default();
     };
-    let mut builds = Vec::new();
+    let mut events = HostEvents::default();
     let mut seen = HashSet::new();
     for file in &report.dcache_files {
         if !journals.contains(file.inode_address.as_str()) || file.extents.is_empty() {
             continue;
         }
-        let Some(bytes) = Journal::read(report, file) else {
+        let Some(bytes) = CapturedFile::read(report, file) else {
             continue;
         };
-        visit_builds(&bytes, &boot, |id, pos, time| {
+        let mut jobs = BTreeMap::<(String, String), Vec<(u64, u64)>>::new();
+        visit_events(&bytes, &boot, |id, pos, time| {
             if seen.insert((file.inode_address.as_str(), pos)) {
-                builds.push(BuildEvent {
-                    config_digest: id,
-                    journal_path: file.path.clone(),
-                    file_id: file.file_id.clone(),
-                    entry_offset: pos,
-                    realtime_usec: time,
-                    boot_id: report.boot_id.clone(),
-                });
+                match id {
+                    Event::Cron(user, command) => {
+                        jobs.entry((user, command)).or_default().push((pos, time))
+                    }
+                    Event::Build(config_digest) => events.builds.push(BuildEvent {
+                        config_digest,
+                        journal_path: file.path.clone(),
+                        file_id: file.file_id.clone(),
+                        entry_offset: pos,
+                        realtime_usec: time,
+                        boot_id: report.boot_id.clone(),
+                    }),
+                }
             }
         });
+        events
+            .cron
+            .extend(jobs.into_iter().map(|((user, command), entries)| {
+                crate::attribution::cron_execution(user, command, file, entries, &report.boot_id)
+            }));
     }
-    builds
+    events
 }
 
 #[cfg(test)]
@@ -305,16 +296,16 @@ mod tests {
             let size = (buf.len() - entry) as u64;
             buf[entry + 8..entry + 16].copy_from_slice(&size.to_le_bytes());
             let size = buf.len();
-            let mut journal = Journal {
+            let mut journal = CapturedFile {
                 size,
                 runs: vec![(0, buf)],
             };
-            let ids = |j: &Journal, boot| {
+            let ids = |j: &CapturedFile, boot| {
                 let mut found = Vec::new();
-                visit_builds(j, &[boot; 16], |id, _, _| found.push(id));
+                visit_events(j, &[boot; 16], |id, _, _| found.push(id));
                 found
             };
-            assert_eq!(ids(&journal, 17), [format!("sha256:{id}")]);
+            assert_eq!(ids(&journal, 17), [Event::Build(format!("sha256:{id}"))]);
             assert!(ids(&journal, 18).is_empty());
             let field_end =
                 links[3] as usize + if compact { 72 } else { 64 } + "PODMAN_EVENT=build".len();

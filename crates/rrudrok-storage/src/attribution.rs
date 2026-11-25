@@ -1,0 +1,245 @@
+//! Attribute a recorded action to its actor without inferring an actor from a file owner.
+mod audit;
+mod config;
+
+use crate::captured_file::CapturedFile;
+use anyhow::Result;
+use rrudrok_kernel::{dcache::DcacheFileRecord, KernelAnalysisReport};
+use rusqlite::{params, Statement};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug)]
+pub(super) struct Finding {
+    kind: &'static str,
+    actor: String,
+    subject: String,
+    summary: String,
+    basis: Value,
+}
+
+fn source(kind: &str, file: &DcacheFileRecord, offset: Option<u64>) -> Value {
+    json!({"type":kind,"file_id":file.file_id,"path":file.path,"inode_address":file.inode_address,"offset":offset})
+}
+
+pub(super) fn cron_execution(
+    user: String,
+    command: String,
+    file: &DcacheFileRecord,
+    observations: Vec<(u64, u64)>,
+    boot: &str,
+) -> Finding {
+    let count = observations.len();
+    let first = observations.first().map(|r| r.0);
+    Finding {
+        kind: "host_cron_chain",
+        actor: user.clone(),
+        subject: command.clone(),
+        summary: format!("Cron dispatched the command as {user} ({count} recorded): {command}"),
+        basis: json!({"source":source("cron_journal",file,first),"user":user,"command":command,
+            "boot_id":boot,"dispatch_count":count,"offset_and_realtime_usec":observations}),
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+enum Producer {
+    Linux,
+    Kubernetes,
+}
+
+fn audit_writers(report: &KernelAnalysisReport) -> BTreeMap<&str, BTreeSet<Producer>> {
+    let mut writers = BTreeMap::new();
+    for p in &report.processes {
+        let Some(exe) = p.exe_path.as_deref() else {
+            continue;
+        };
+        if p.container_id.is_some() || p.pod_uid.is_some() {
+            continue;
+        }
+        let service = p
+            .cgroup_path
+            .as_deref()
+            .and_then(|path| path.strip_prefix("/system.slice/"));
+        let producer = match (service, exe.rsplit('/').next()) {
+            (Some("auditd.service"), Some("auditd"))
+                if matches!(exe, "/usr/sbin/auditd" | "/sbin/auditd") =>
+            {
+                Producer::Linux
+            }
+            (Some("k3s.service"), Some("k3s")) if p.comm == "k3s-server" => Producer::Kubernetes,
+            (Some("kube-apiserver.service"), Some("kube-apiserver")) => Producer::Kubernetes,
+            _ => continue,
+        };
+        writers.insert(p.process_key.as_str(), producer);
+    }
+    let mut files: BTreeMap<&str, BTreeSet<Producer>> = BTreeMap::new();
+    let Some(flags) = report.kernel.isf.field_offset("file", "f_flags") else {
+        return files;
+    };
+    for fd in &report.fds {
+        let Some(producer) = writers.get(fd.process_key.as_str()) else {
+            continue;
+        };
+        if fd.kind != "file" {
+            continue;
+        }
+        let Some(file) = u64::from_str_radix(fd.file_address.trim_start_matches("0x"), 16)
+            .ok()
+            .and_then(|p| p.checked_add(flags))
+        else {
+            continue;
+        };
+        if !report
+            .kernel
+            .layer
+            .read_u32(file)
+            .is_ok_and(|f| matches!(f & 3, 1 | 2))
+        {
+            continue;
+        }
+        if let Some(inode) = fd.inode_address.as_deref() {
+            files.entry(inode).or_default().insert(*producer);
+        }
+    }
+    files
+}
+
+// Exclude unrelated binary files also opened for writing by an embedded API server.
+fn looks_like_log(report: &KernelAnalysisReport, file: &DcacheFileRecord, linux: bool) -> bool {
+    let Some(ext) = file.extents.iter().min_by_key(|e| e.file_offset) else {
+        return false;
+    };
+    if ext.file_offset != 0 {
+        return false;
+    }
+    let Ok(bytes) = report
+        .kernel
+        .case
+        .read_physical(ext.phys_addr, ext.length.min(128) as usize)
+    else {
+        return false;
+    };
+    let prefix = bytes.trim_ascii_start();
+    if linux {
+        prefix.starts_with(b"type=") || prefix.starts_with(b"node=")
+    } else {
+        prefix.first() == Some(&b'{')
+    }
+}
+
+pub(super) fn emit(
+    report: &KernelAnalysisReport,
+    node: &str,
+    mut findings: Vec<Finding>,
+    insert: &mut Statement<'_>,
+    seq: &mut usize,
+) -> Result<()> {
+    let writers = audit_writers(report);
+    let mut configs = config::Schedules::default();
+    let mut seen = BTreeSet::new();
+    for file in &report.dcache_files {
+        if file.unlinked != 0 || file.extents.is_empty() {
+            continue;
+        }
+        if let Some(producers) = writers.get(file.inode_address.as_str()) {
+            if producers.len() == 1
+                && !seen.contains(&file.inode_address)
+                && looks_like_log(report, file, producers.contains(&Producer::Linux))
+            {
+                seen.insert(&file.inode_address);
+                if let Some(data) = CapturedFile::read(report, file) {
+                    if producers.contains(&Producer::Linux) {
+                        audit::linux(&data, file, node, &mut findings);
+                    } else {
+                        audit::kubernetes(&data, file, &mut findings);
+                    }
+                }
+            }
+        }
+        config::read(report, file, &mut configs, &mut findings);
+    }
+    configs.attach(&mut findings);
+    // A currently executing cron child is still observable when the journal was not captured.
+    let parents: BTreeMap<_, _> = report
+        .processes
+        .iter()
+        .filter(|p| {
+            p.pod_uid.is_none()
+                && p.container_id.is_none()
+                && matches!(
+                    p.exe_path.as_deref(),
+                    Some("/usr/sbin/cron" | "/usr/sbin/crond")
+                )
+        })
+        .map(|p| (p.host_pid, p))
+        .collect();
+    for p in &report.processes {
+        let Some(parent) = parents.get(&p.ppid) else {
+            continue;
+        };
+        let Some(exe) = p.exe_path.as_deref() else {
+            continue;
+        };
+        if p.pod_uid.is_some()
+            || p.container_id.is_some()
+            || Some(exe) == parent.exe_path.as_deref()
+            || p.starttime_ticks < parent.starttime_ticks
+        {
+            continue;
+        }
+        findings.push(Finding {
+            kind: "host_cron_chain",
+            actor: parent.comm.clone(),
+            subject: exe.to_owned(),
+            summary: format!("Cron has a live child: pid={} {}", p.host_pid, exe),
+            basis: json!({"source":"kernel_parent","parent_process_key":parent.process_key,
+                "process_key":p.process_key,"argv":p.argv}),
+        });
+    }
+    for finding in findings {
+        let mut paths: Vec<&str> = finding
+            .basis
+            .pointer("/source/path")
+            .and_then(Value::as_str)
+            .into_iter()
+            .collect();
+        if let Some(schedules) = finding.basis["matching_schedules"].as_array() {
+            paths.extend(schedules.iter().filter_map(|v| v["path"].as_str()));
+        }
+        paths.dedup();
+        *seq += 1;
+        insert.execute(params![
+            format!("chain:common:{seq}"),
+            "intra_node",
+            finding.kind,
+            node,
+            None::<String>,
+            None::<String>, // The node observed the record; the actor's Pod is unknown.
+            None::<String>,
+            None::<i64>,
+            None::<String>,
+            finding.actor,
+            None::<i64>,
+            None::<String>,
+            None::<String>,
+            node,
+            None::<String>,
+            None::<String>,
+            None::<String>,
+            None::<i64>,
+            None::<String>,
+            finding.subject,
+            None::<i64>,
+            None::<String>,
+            json!(paths).to_string(),
+            "[]",
+            finding.summary,
+            "HIGH",
+            finding.basis.to_string()
+        ])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

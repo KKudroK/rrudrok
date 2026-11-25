@@ -456,8 +456,12 @@ pub fn scan_processes(
                         &comm,
                         cgroup_path.as_deref(),
                     );
-                let journal = is_journal_executable(exe_path.as_deref());
-                if journal || is_cron || is_non_distro_bin || is_non_distro_service {
+                let log_writer = is_journal_executable(exe_path.as_deref())
+                    || matches!(
+                        exe_path.as_deref(),
+                        Some("/usr/sbin/auditd" | "/sbin/auditd")
+                    );
+                if log_writer || is_cron || is_non_distro_bin || is_non_distro_service {
                     if let Some(f_off) = files_off {
                         if let Ok(files_va) = kernel.layer.read_u64(cur + f_off) {
                             if is_kvaddr(files_va) {
@@ -466,7 +470,7 @@ pub fn scan_processes(
                                     &process_key,
                                     pid,
                                     files_va,
-                                    if journal { 4096 } else { 64 },
+                                    if log_writer { 4096 } else { 64 },
                                     &mut fds,
                                 );
                             }
@@ -557,6 +561,7 @@ fn is_host_cri_daemon_candidate(pod_uid: Option<&str>, comm: &str, exe_path: Opt
                 | "k3s-server"
                 | "k3s-agent"
                 | "kubelet"
+                | "kube-apiserver"
                 | "crio"
                 | "cri-o"
                 | "dockerd"

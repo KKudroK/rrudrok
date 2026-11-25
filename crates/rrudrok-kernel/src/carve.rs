@@ -1150,7 +1150,7 @@ fn extract_printable_block(
 }
 
 // OpenSSH encodes the algorithm and its key fields as length-prefixed byte strings.
-fn ssh_public_key_fingerprint(algo: &str, encoded: &str) -> Option<String> {
+pub fn ssh_public_key_fingerprint(algo: &str, encoded: &str) -> Option<String> {
     fn field<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
         let (size, rest) = bytes.split_at_checked(4)?;
         let len = u32::from_be_bytes(size.try_into().ok()?) as usize;

@@ -3516,7 +3516,14 @@ impl AnalysisReader {
                     .as_ref()
                     .and_then(|v| v.get("local_build_event"))
                     .is_none();
-            let chain_kind = if legacy_build {
+            let legacy_cron = stored_kind == "host_cron_chain"
+                && !basis.as_ref().is_some_and(|v| {
+                    v.get("source").and_then(Value::as_str) == Some("kernel_parent")
+                        || v.pointer("/source/type").and_then(Value::as_str) == Some("cron_journal")
+                });
+            let chain_kind = if legacy_cron {
+                "legacy_schedule_candidate".to_owned()
+            } else if legacy_build {
                 "legacy_image_artifact_link".to_owned()
             } else {
                 stored_kind
@@ -3558,11 +3565,18 @@ impl AnalysisReader {
                 .map(|s| safe_text(&s))
                 .collect();
             let mut payload_summary = r.get::<_, Option<String>>(24)?.map(|s| safe_text(&s));
-            if legacy_build {
+            if legacy_cron {
+                payload_summary =
+                    Some("Legacy schedule candidate based on a shared command token".into());
+            } else if legacy_build {
                 payload_summary =
                     Some("Legacy artifact association; local build not verified".to_string());
             }
-            let confidence: String = r.get(25)?;
+            let confidence: String = if legacy_cron {
+                "LOW".into()
+            } else {
+                r.get(25)?
+            };
             if let Some(ref q) = filter.query {
                 let ql = q.to_ascii_lowercase();
                 let hit = chain_id.to_ascii_lowercase().contains(&ql)

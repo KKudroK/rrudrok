@@ -282,7 +282,7 @@ enum ShowView {
         query: Option<String>,
         #[arg(
             long,
-            help = "Filter by chain kind (e.g. cri_exec_chain, conntrack_snat_egress, tls_egress_chain, credential_pod_mismatch, privilege_escalation_chain, host_service_chain, host_cron_chain, k8s_controller_chain, runtime_image_match, host_image_build_chain, rbac_binding_chain)"
+            help = "Filter by chain kind (e.g. cri_exec_chain, conntrack_snat_egress, tls_egress_chain, credential_pod_mismatch, privilege_escalation_chain, host_service_chain, host_cron_chain, k8s_controller_chain, runtime_image_match, host_image_build_chain, rbac_binding_chain, audited_file_change, authorized_key_present, k8s_api_change)"
         )]
         kind: Option<String>,
         #[arg(
