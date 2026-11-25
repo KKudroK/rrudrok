@@ -35,11 +35,13 @@
 | 명령어 | 역할 | 주요 옵션 |
 |---|---|---|
 | `rrudrok init [PATH]` | 노드별 입력 경로를 적는 `case.json` 템플릿 생성 (기본 `case.json`, 기존 파일 보존) | - |
-| `rrudrok analyze` | 단일·다중 노드 메모리 덤프 분석 실행 (`--daemon-core` 호스트 CRI 데몬 Go 런타임 및 커널 상주 VMA 분석 포함) | `--case <FILE>`, `-o/--out <DIR>`, `--check-inputs`, `--verify-hashes`, `--timeout <SEC>`, `--kernel-dump`, `--isf`, `--pod-manifest`, `--pod-core-dir`, `--daemon-core`, `--control-socket-path` |
+| `rrudrok analyze` | 단일 및 다중 노드 메모리 덤프 분석 실행 (`--daemon-core` 호스트 CRI 데몬 Go 런타임 및 커널 상주 VMA 분석 포함) | `--case <FILE>`, `-o/--out <DIR>`, `--check-inputs`, `--verify-hashes`, `--skip-aead-core-scan`, `--timeout <SEC>`, `--kernel-dump`, `--isf`, `--pod-manifest`, `--pod-core-dir`, `--daemon-core`, `--control-socket-path` |
 | `rrudrok use <OUT_DIR>` | 현재 작업 폴더에 기본 결과 디렉터리(`.rrudrok.json`) 저장 | - |
 | `rrudrok show [SUBCOMMAND]` | 저장된 K8s 분석 결과 조회 (하위 명령 생략 시 `summary`) | 아래 공통 옵션 및 단계별 명령 참고 |
 
 전역 출력 옵션(모든 명령 공통): `--json`, `--quiet`, `--color <auto|always|never>`, `--width <40..500>`
+`--skip-aead-core-scan`은 Pod Core 전체의 정렬 간격 AEAD 암호문 탐색만 생략한다. 페이지 캐시와 정확한 포인터 참조로 찾은 암호문 검사, 세션, 자격 증명, 증거 연결 분석은 계속 수행한다. 건너뛴 후보는 `decrypted_status=not_attempted_policy`로 남으며, `details/result.json`에 선택한 정책을 기록한다. 이 옵션을 생략하면 기존 전체 탐색을 수행한다.
+참고: 기존 사용법 호환을 위해 `rrudrok inspect <ID>`와 `rrudrok show cases`는 숨김 호환 명령(`--help` 기본 목록 제외)으로 유지한다.
 
 ---
 

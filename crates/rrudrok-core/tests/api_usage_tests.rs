@@ -100,6 +100,30 @@ fn http1_long_headers_use_exact_bearer_and_evidence_addresses() {
         assert!(bearer_token(&r[0]).is_none(), "{header}");
     }
 }
+
+#[test]
+fn complete_json_create_request_keeps_only_object_identity() {
+    let body = r#"{"kind":"ServiceAccount","metadata":{"name":"new-sa","namespace":"team"},"secrets":[{"name":"private-value"}]}"#;
+    let request = format!(
+        "POST /api/v1/namespaces/team/serviceaccounts HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(), body
+    );
+    let rows = parse_http1_requests(request.as_bytes(), 0x1000);
+    assert_eq!(rows.len(), 1);
+    let identity = rows[0].body_object.as_ref().unwrap();
+    assert_eq!(identity.kind.as_deref(), Some("ServiceAccount"));
+    assert_eq!(identity.name.as_deref(), Some("new-sa"));
+    assert_eq!(identity.namespace.as_deref(), Some("team"));
+    assert_eq!(rows[0].evidence.len(), 2);
+    assert!(!serde_json::to_string(&rows[0])
+        .unwrap()
+        .contains("private-value"));
+
+    let truncated = &request.as_bytes()[..request.len() - 1];
+    assert!(parse_http1_requests(truncated, 0x1000)[0]
+        .body_object
+        .is_none());
+}
 #[test]
 fn http1_body_boundaries_prevent_embedded_request_false_positives() {
     let body = "GET /api/v1/secrets HTTP/1.1\r\nAuthorization: Bearer decoy\r\n\r\n";

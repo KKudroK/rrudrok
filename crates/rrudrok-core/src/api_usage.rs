@@ -32,9 +32,18 @@ pub struct RequestArtifact {
     pub url: String,
     pub headers: BTreeMap<String, Vec<String>>,
     pub response: Option<ResponseArtifact>,
+    pub body_object: Option<ApiObjectIdentity>,
     pub source: String,
     pub evidence: Vec<ApiEvidence>,
     pub reasons: Vec<String>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApiObjectIdentity {
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    pub namespace: Option<String>,
+    pub uid: Option<String>,
+    pub service_account_name: Option<String>,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResponseArtifact {
@@ -340,6 +349,34 @@ fn artifact(base: u64, start: usize, length: usize, source: &str) -> RequestArti
         ..Default::default()
     }
 }
+
+fn bounded_identity(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 253 && !s.chars().any(char::is_control))
+        .map(str::to_string)
+}
+
+fn request_body_identity(body: &[u8]) -> Option<ApiObjectIdentity> {
+    if body.is_empty() || body.len() > 1024 * 1024 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let metadata = value.get("metadata");
+    let identity = ApiObjectIdentity {
+        kind: bounded_identity(value.get("kind")),
+        name: bounded_identity(metadata.and_then(|m| m.get("name"))),
+        namespace: bounded_identity(metadata.and_then(|m| m.get("namespace"))),
+        uid: bounded_identity(metadata.and_then(|m| m.get("uid"))),
+        service_account_name: bounded_identity(
+            value
+                .pointer("/spec/template/spec/serviceAccountName")
+                .or_else(|| value.pointer("/spec/serviceAccountName")),
+        ),
+    };
+    (identity.kind.is_some() || identity.name.is_some() || identity.service_account_name.is_some())
+        .then_some(identity)
+}
 fn header_name(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
@@ -499,6 +536,28 @@ pub fn parse_http1_requests(input: &[u8], base: u64) -> Vec<RequestArtifact> {
         }
         if input.len() > MAX_INPUT {
             r.reasons.push("input_budget_exceeded".into());
+        }
+        if encoding.is_none()
+            && lengths.is_some()
+            && r.headers.get("content-type").is_some_and(|values| {
+                values
+                    .iter()
+                    .any(|v| v.to_ascii_lowercase().starts_with("application/json"))
+            })
+        {
+            if let Some(end) = end {
+                if end > cursor {
+                    if let Some(identity) = request_body_identity(&bytes[cursor..end]) {
+                        r.body_object = Some(identity);
+                        r.evidence.push(ApiEvidence {
+                            input_id: String::new(),
+                            address: base.saturating_add(cursor as u64),
+                            length: (end - cursor) as u64,
+                            kind: "raw_http1_json_identity".into(),
+                        });
+                    }
+                }
+            }
         }
         out.push(r);
         match end {

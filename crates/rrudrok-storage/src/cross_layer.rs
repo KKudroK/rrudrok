@@ -4083,6 +4083,7 @@ pub(crate) fn populate_symmetric_aead_decryption_with_targets(
     pod_targets: &[PodTarget],
     runtime_results: &[TargetAnalysisResult],
     mut blob_pack: Option<&mut BinPackWriter>,
+    skip_aead_core_scan: bool,
 ) -> Result<()> {
     let mut pod_by_uid: HashMap<String, PodInfo> = HashMap::new();
     let mut ip_to_pod: HashMap<String, String> = HashMap::new();
@@ -4931,16 +4932,20 @@ pub(crate) fn populate_symmetric_aead_decryption_with_targets(
                     }
                 }
 
+                let skip_residual_cache = prev_backing == "vfs_residual"
+                    && (path.contains("/gocache/")
+                        || path.contains("/go-build")
+                        || path.starts_with("/usr/lib/")
+                        || path.starts_with("/lib/")
+                        || path.contains("/secrets/kubernetes.io/serviceaccount/"));
+                let skipped_by_option = skip_aead_core_scan
+                    && verified_by_sha.is_empty()
+                    && exp_sz <= 65_536
+                    && !skip_residual_cache;
                 let chosen_hit: Option<CoreCipherOwnedHit> = if verified_by_sha.len() == 1 {
                     verified_by_sha.into_values().next()
-                } else if verified_by_sha.is_empty() && exp_sz <= 65_536 {
+                } else if verified_by_sha.is_empty() && exp_sz <= 65_536 && !skip_aead_core_scan {
                     // Pass 2: fast parallel 8-byte aligned heap scan (only for <= 64 KiB, skip benign build/runtime caches)
-                    let skip_residual_cache = prev_backing == "vfs_residual"
-                        && (path.contains("/gocache/")
-                            || path.contains("/go-build")
-                            || path.starts_with("/usr/lib/")
-                            || path.starts_with("/lib/")
-                            || path.contains("/secrets/kubernetes.io/serviceaccount/"));
                     if skip_residual_cache {
                         None
                     } else {
@@ -5203,6 +5208,19 @@ pub(crate) fn populate_symmetric_aead_decryption_with_targets(
                         prev_hex,
                         basis.to_string(),
                         basis_obj.to_string(),
+                    ])?;
+                } else if skipped_by_option {
+                    stmt_upd_drift.execute(params![
+                        drift_id,
+                        "not_attempted_policy",
+                        Option::<String>::None,
+                        Option::<String>::None,
+                        json!({
+                            "reason": "aead_core_scan_disabled",
+                            "source": "pod_core",
+                            "expected_size": exp_sz,
+                        })
+                        .to_string(),
                     ])?;
                 }
                 continue;

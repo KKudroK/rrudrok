@@ -227,6 +227,14 @@ pub fn write_analysis_outputs_with_progress(
     p: &WriteParams<'_>,
     progress: &rrudrok_core::progress::Reporter,
 ) -> Result<SingleNodeWriteSummary> {
+    write_analysis_outputs_with_progress_options(p, progress, false)
+}
+
+pub fn write_analysis_outputs_with_progress_options(
+    p: &WriteParams<'_>,
+    progress: &rrudrok_core::progress::Reporter,
+    skip_aead_core_scan: bool,
+) -> Result<SingleNodeWriteSummary> {
     let stage = progress.start("storage", "input fingerprints / evidence records");
     fs::create_dir_all(p.out_dir)?;
     fs::create_dir_all(p.out_dir.join("details/memory_reads"))?;
@@ -546,6 +554,30 @@ pub fn write_analysis_outputs_with_progress(
         inserted_input_ids.insert(mid);
     }
 
+    let mut external_manifests = HashSet::new();
+    for t in p.pod_targets {
+        if !t.target_id.starts_with("container:")
+            || !external_manifests.insert(t.manifest_path.clone())
+        {
+            continue;
+        }
+        let input_id = format!("container:manifest:{}", external_manifests.len() - 1);
+        let sha = rrudrok_core::capture::sha256_file(&t.manifest_path)?;
+        let size = fs::metadata(&t.manifest_path)?.len();
+        tx.execute(
+            "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, capture_status)
+             VALUES (?1, ?2, 'container_core_manifest', ?3, ?4, ?5, 'provided')",
+            params![
+                input_id,
+                p.run_id,
+                t.manifest_path.to_string_lossy().as_ref(),
+                sha,
+                size as i64,
+            ],
+        )?;
+        inserted_input_ids.insert(input_id);
+    }
+
     let mut target_input_ids: HashMap<String, String> = HashMap::new();
     for t in p.pod_targets {
         let input_id = format!("core:{}", t.target_id);
@@ -561,7 +593,7 @@ pub fn write_analysis_outputs_with_progress(
             params![
                 input_id,
                 p.run_id,
-                "poddump_core",
+                if t.target_id.starts_with("container:") { "container_core" } else { "poddump_core" },
                 t.core_path.to_string_lossy().as_ref(),
                 c_sha,
                 c_sz as i64,
@@ -648,7 +680,10 @@ pub fn write_analysis_outputs_with_progress(
             cap_finished_utc,
             capture_policy,
             if is_atomic { 1 } else { 0 },
-            p.pod_targets.len() as i64,
+            p.pod_targets
+                .iter()
+                .filter(|t| !t.target_id.starts_with("container:"))
+                .count() as i64,
             Option::<String>::None,
             policy_summary_json,
         ],
@@ -691,8 +726,21 @@ pub fn write_analysis_outputs_with_progress(
                 .map(|vec| {
                     vec.iter()
                         .filter(|t| {
+                            if t.target_id.starts_with("container:") && t.starttime_ticks == 0 {
+                                // Historical external Cores remain core_only; PID alone is unsafe.
+                                return false;
+                            }
                             if !ticks_match(Some(kp.starttime_ticks), t.starttime_ticks) {
                                 return false;
+                            }
+                            if t.target_id.starts_with("container:") {
+                                if let (Some(kcg), Some(tcg)) =
+                                    (kp.cgroup_path.as_deref(), t.cgroup.as_deref())
+                                {
+                                    if kcg != tcg {
+                                        return false;
+                                    }
+                                }
                             }
                             if let (Some(ku), Some(tu)) = (
                                 k_pod.as_deref(),
@@ -2415,7 +2463,7 @@ pub fn write_analysis_outputs_with_progress(
         &mut inserted_records,
     )?;
     stage.finish("complete");
-    let stage = progress.start("storage", "sessions / secrets / evidence chains");
+    let stage = progress.start("storage", "session handles and buffers");
     crate::cross_layer::populate_handles_and_sessions(
         &tx,
         &node_name,
@@ -2426,7 +2474,11 @@ pub fn write_analysis_outputs_with_progress(
         &mut record_count,
         &mut inserted_records,
     )?;
+    stage.finish("complete");
+    let stage = progress.start("storage", "credentials and API requests");
     record_count += crate::credentials::populate_credentials(&tx, p)?;
+    stage.finish("complete");
+    let stage = progress.start("storage", "AEAD recovery");
     crate::cross_layer::populate_symmetric_aead_decryption_with_targets(
         &tx,
         &node_name,
@@ -2434,7 +2486,10 @@ pub fn write_analysis_outputs_with_progress(
         p.pod_targets,
         p.runtime_results,
         Some(&mut blob_pack),
+        skip_aead_core_scan,
     )?;
+    stage.finish("complete");
+    let stage = progress.start("storage", "control socket evidence");
     let control_summary = crate::control_socket::persist_control_trace(
         &tx,
         &p.kernel_report.control_trace,
@@ -2442,12 +2497,16 @@ pub fn write_analysis_outputs_with_progress(
         &mut blob_pack,
     )?;
     record_count += control_summary.records;
+    stage.finish("complete");
+    let stage = progress.start("storage", "isolation evidence");
     record_count += crate::isolation::persist_isolation(
         &tx,
         &p.kernel_report.isolation,
         &p.kernel_report.control_trace,
         &mut details_pack,
     )?;
+    stage.finish("complete");
+    let stage = progress.start("storage", "cross-layer evidence chains");
     crate::cross_layer::populate_cross_layer_chains_with_runtime(
         &tx,
         &node_name,
@@ -2521,6 +2580,7 @@ pub fn write_analysis_outputs_with_progress(
             { "engine_name": "kernel", "status": kernel_status },
         ],
         "post_analysis_hash_verified": p.verify_hashes,
+        "aead_core_scan": if skip_aead_core_scan { "skipped" } else { "enabled" },
     });
     let (r_sz, r_sha) = write_atomic_json(&p.out_dir.join("details/result.json"), &result_val)?;
     register_artifact(&tx, "details/result.json", "summary", r_sz, &r_sha)?;

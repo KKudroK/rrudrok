@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Context, Result};
 use rrudrok_core::capture::DumpCase;
-use rrudrok_core::elf_core::load_pod_manifest_detailed;
+use rrudrok_core::elf_core::{load_container_core_manifest, load_pod_manifest_detailed};
 use rrudrok_storage::{AnalysisReader, NodeInputSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -28,6 +28,8 @@ pub struct CaseNode {
     pub pod_manifests: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pod_core_dirs: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub container_core_manifests: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub daemon_cores: Vec<PathBuf>,
 }
@@ -57,6 +59,11 @@ pub fn load_case(path: &Path, verify_hashes: bool) -> Result<(String, Vec<NodeIn
             isf_candidates: vec![resolve(base, &n.isf)],
             pod_manifest_paths: n.pod_manifests.iter().map(|p| resolve(base, p)).collect(),
             pod_core_dirs: n.pod_core_dirs.iter().map(|p| resolve(base, p)).collect(),
+            container_core_manifests: n
+                .container_core_manifests
+                .iter()
+                .map(|p| resolve(base, p))
+                .collect(),
             daemon_core_paths: n.daemon_cores.iter().map(|p| resolve(base, p)).collect(),
             verify_hashes,
             ..Default::default()
@@ -71,6 +78,7 @@ pub fn validate_specs(specs: &[NodeInputSpec]) -> Result<()> {
     let mut nodes = HashSet::new();
     let mut manifests = HashSet::new();
     for spec in specs {
+        let mut target_ids = HashSet::new();
         let kernel = DumpCase::open(&spec.kernel_dump_dir, false)?;
         if !nodes.insert(kernel.source_node_name().to_ascii_lowercase()) {
             bail!(
@@ -88,6 +96,11 @@ pub fn validate_specs(specs: &[NodeInputSpec]) -> Result<()> {
                 bail!("Duplicate PodDump manifest: {}", path.display());
             }
             let pod = load_pod_manifest_detailed(path, &spec.pod_core_dirs, false)?;
+            for target in &pod.targets {
+                if !target_ids.insert(target.target_id.clone()) {
+                    bail!("Duplicate Core target identity: {}", target.target_id);
+                }
+            }
             if let Some(boot) = pod.boot_id.as_deref().filter(|s| !s.is_empty()) {
                 let kboot = kernel.source_boot_id();
                 if !kboot.is_empty() && !boot.eq_ignore_ascii_case(kboot) {
@@ -110,6 +123,38 @@ pub fn validate_specs(specs: &[NodeInputSpec]) -> Result<()> {
                 }
             }
         }
+        for path in &spec.container_core_manifests {
+            if !manifests.insert(fs::canonicalize(path)?) {
+                bail!("Duplicate Core manifest: {}", path.display());
+            }
+            let (manifest, targets) = load_container_core_manifest(path, spec.verify_hashes)?;
+            if !manifest
+                .boot_id
+                .eq_ignore_ascii_case(kernel.source_boot_id())
+            {
+                bail!(
+                    "Container Core boot_id does not match node '{}': {}",
+                    kernel.source_node_name(),
+                    path.display()
+                );
+            }
+            if !kernel.is_raw_lime_only()
+                && !manifest
+                    .node
+                    .eq_ignore_ascii_case(kernel.source_node_name())
+            {
+                bail!(
+                    "Container Core node does not match '{}': {}",
+                    kernel.source_node_name(),
+                    path.display()
+                );
+            }
+            for target in targets {
+                if !target_ids.insert(target.target_id.clone()) {
+                    bail!("Duplicate Core target identity: {}", target.target_id);
+                }
+            }
+        }
         for path in &spec.daemon_core_paths {
             if !path.is_file() {
                 bail!("Daemon core does not exist: {}", path.display());
@@ -129,6 +174,7 @@ pub fn init_case(path: &Path) -> Result<()> {
             isf: "evidence/symbols/kernel.isf.json".into(),
             pod_manifests: vec!["evidence/node_1/pod/manifest.json".into()],
             pod_core_dirs: vec![],
+            container_core_manifests: vec![],
             daemon_cores: vec![],
         }],
     };
@@ -157,6 +203,7 @@ pub fn save_case_scope(out: &Path, cluster: Option<&str>, specs: &[NodeInputSpec
                 "kernel_manifest_sha256": kernel.manifest_sha256,
                 "kernel_dump": fs::canonicalize(&spec.kernel_dump_dir)?,
                 "pod_manifests": spec.pod_manifest_paths,
+                "container_core_manifests": spec.container_core_manifests,
                 "isf_candidates": spec.isf_candidates,
             }))
         })
