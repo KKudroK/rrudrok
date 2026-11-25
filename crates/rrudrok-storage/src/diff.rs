@@ -1,7 +1,7 @@
 //! Replica baseline comparison and Pod-to-Pod differential analysis (`rrudrok show diff`).
 
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -19,14 +19,14 @@ pub struct DiffOptions {
     pub node: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffView {
     pub mode: String,
     pub pairs: Vec<PodDiffPair>,
     pub unmatched_groups: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PodRefSummary {
     pub node_name: String,
     pub pod_uid: String,
@@ -35,7 +35,7 @@ pub struct PodRefSummary {
     pub state: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessDiffItem {
     pub kind: String,
     pub side: String,
@@ -46,7 +46,7 @@ pub struct ProcessDiffItem {
     pub details: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessPathUidConflict {
     pub side: String,
     pub host_pid: i64,
@@ -56,7 +56,7 @@ pub struct ProcessPathUidConflict {
     pub exe_path: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriftDiffItem {
     pub side: String,
     pub drift_kind: String,
@@ -64,9 +64,11 @@ pub struct DriftDiffItem {
     pub elf_classification: Option<String>,
     pub sha256: Option<String>,
     pub preview_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_names: Option<crate::reader::ProcessNames>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoObjectFieldDiff {
     pub type_name: String,
     pub category: Option<String>,
@@ -76,7 +78,7 @@ pub struct GoObjectFieldDiff {
     pub side: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoroutineDiffSummary {
     pub left_count: usize,
     pub right_count: usize,
@@ -84,14 +86,14 @@ pub struct GoroutineDiffSummary {
     pub right_only_funcs: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkDiffItem {
     pub side: String,
     pub kind: String,
     pub summary: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CredentialDiffItem {
     pub side: String,
     pub secret_id: String,
@@ -101,7 +103,7 @@ pub struct CredentialDiffItem {
     pub details: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PodDiffPair {
     pub workload_stem: String,
     pub baseline: PodRefSummary,
@@ -117,6 +119,334 @@ pub struct PodDiffPair {
 }
 
 pub fn compute_diff(reader: &AnalysisReader, opts: &DiffOptions) -> Result<DiffView> {
+    if reader.caps.has_table("pod_diff_profiles") {
+        let profiles =
+            reader.read_pod_diff_profiles(opts.namespace.as_deref(), opts.node.as_deref())?;
+        return diff_from_profiles(profiles, opts);
+    }
+    synthesize_diff(reader, opts)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkSignatureItem {
+    pub kind: String,
+    pub key: String,
+    pub summary: String,
+}
+
+pub type GoObjectsByType = BTreeMap<String, Vec<(Option<String>, BTreeMap<String, String>)>>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PodDiffProfile {
+    pub pod_ref: PodRefSummary,
+    pub live_proc_count: i64,
+    pub target_dump_count: i64,
+    pub workload_stem: Option<String>,
+    pub anomaly_score: usize,
+    pub proc_sigs: Vec<ProcSig>,
+    pub drift_items: Vec<DriftFileView>,
+    pub go_objects_by_type: GoObjectsByType,
+    pub goroutine_count: usize,
+    pub goroutine_funcs: BTreeSet<String>,
+    pub network_sigs: Vec<NetworkSignatureItem>,
+    pub notable_secrets: BTreeMap<String, SecretLineageView>,
+}
+
+fn deduplicate_pods(mut pods: Vec<PodView>) -> Vec<PodView> {
+    let mut by_key: HashMap<(String, String), PodView> = HashMap::new();
+    for p in pods.drain(..) {
+        let k = (p.node_name.clone(), p.pod_uid.clone());
+        by_key
+            .entry(k)
+            .and_modify(|cur| {
+                let cand_rank = (
+                    !is_dead_state(&p.state),
+                    p.target_dump_count,
+                    p.live_proc_count,
+                );
+                let cur_rank = (
+                    !is_dead_state(&cur.state),
+                    cur.target_dump_count,
+                    cur.live_proc_count,
+                );
+                if cand_rank > cur_rank {
+                    *cur = p.clone();
+                }
+            })
+            .or_insert(p);
+    }
+    let mut out: Vec<PodView> = by_key.into_values().collect();
+    out.sort_by(|a, b| {
+        a.node_name
+            .cmp(&b.node_name)
+            .then_with(|| a.pod_uid.cmp(&b.pod_uid))
+    });
+    out
+}
+
+pub fn extract_pod_diff_profiles(reader: &AnalysisReader) -> Result<Vec<PodDiffProfile>> {
+    let pods = deduplicate_pods(reader.pods(&QueryFilter {
+        all: true,
+        ..Default::default()
+    })?);
+    let known_pod_ips: BTreeSet<String> = pods
+        .iter()
+        .filter_map(|p| normalize_ip(p.pod_ip.as_deref()))
+        .collect();
+    let mut out = Vec::with_capacity(pods.len());
+    for pod in pods {
+        let workload_stem = pod.pod_name.as_deref().and_then(derive_workload_stem);
+        let score = anomaly_score(reader, &pod)?;
+        let proc_sigs = collect_proc_sigs(reader, &pod)?;
+        let drift_items = reader
+            .drift(&QueryFilter {
+                all: true,
+                pod: Some(pod.pod_uid.clone()),
+                ..Default::default()
+            })?
+            .into_iter()
+            .filter(|d| {
+                !(d.drift_kind == "modified_exec_vma" && d.path.starts_with("anon_exec:0x"))
+            })
+            .collect();
+        let go_objects_by_type = collect_go_object_map(reader, &pod)?;
+        let g = reader.goroutines(&QueryFilter {
+            all: true,
+            pod: Some(pod.pod_uid.clone()),
+            ..Default::default()
+        })?;
+        let goroutine_count = g.goroutines.len();
+        let goroutine_funcs: BTreeSet<String> = g
+            .goroutines
+            .iter()
+            .filter_map(|gr| gr.top_func_name.clone())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let network_sigs = pod_network_signatures(reader, &pod, &known_pod_ips)?
+            .into_iter()
+            .map(|((kind, key), summary)| NetworkSignatureItem { kind, key, summary })
+            .collect();
+        let notable_secrets = collect_pod_notable_secrets(reader, &pod)?;
+        out.push(PodDiffProfile {
+            pod_ref: pod_ref(&pod),
+            live_proc_count: pod.live_proc_count,
+            target_dump_count: pod.target_dump_count,
+            workload_stem,
+            anomaly_score: score,
+            proc_sigs,
+            drift_items,
+            go_objects_by_type,
+            goroutine_count,
+            goroutine_funcs,
+            network_sigs,
+            notable_secrets,
+        });
+    }
+    Ok(out)
+}
+
+fn resolve_profile_selector<'a>(
+    profiles: &'a [PodDiffProfile],
+    selector: &str,
+) -> Result<&'a PodDiffProfile> {
+    let sel_lower = selector.to_ascii_lowercase();
+    if let Some(exact_uid) = profiles
+        .iter()
+        .find(|p| p.pod_ref.pod_uid.eq_ignore_ascii_case(selector))
+    {
+        return Ok(exact_uid);
+    }
+    let is_live_pod = |p: &PodDiffProfile| -> bool {
+        !is_dead_state(&p.pod_ref.state) && (p.live_proc_count > 0 || p.target_dump_count > 0)
+    };
+    let matches: Vec<&PodDiffProfile> = profiles
+        .iter()
+        .filter(|p| {
+            let full_name = format!(
+                "{}/{}",
+                p.pod_ref.pod_namespace.as_deref().unwrap_or(""),
+                p.pod_ref.pod_name.as_deref().unwrap_or("")
+            )
+            .to_ascii_lowercase();
+            p.pod_ref
+                .pod_uid
+                .to_ascii_lowercase()
+                .starts_with(&sel_lower)
+                || p.pod_ref
+                    .pod_name
+                    .as_deref()
+                    .is_some_and(|n| n.to_ascii_lowercase() == sel_lower)
+                || full_name == sel_lower
+        })
+        .collect();
+    if matches.len() == 1 {
+        return Ok(matches[0]);
+    }
+    if matches.len() > 1 {
+        let live: Vec<&PodDiffProfile> =
+            matches.iter().copied().filter(|p| is_live_pod(p)).collect();
+        if live.len() == 1 {
+            return Ok(live[0]);
+        }
+    }
+    let substr: Vec<&PodDiffProfile> = profiles
+        .iter()
+        .filter(|p| {
+            p.pod_ref
+                .pod_name
+                .as_deref()
+                .is_some_and(|n| n.to_ascii_lowercase().contains(&sel_lower))
+        })
+        .collect();
+    if substr.len() == 1 {
+        return Ok(substr[0]);
+    }
+    if substr.len() > 1 {
+        let live: Vec<&PodDiffProfile> =
+            substr.iter().copied().filter(|p| is_live_pod(p)).collect();
+        if live.len() == 1 {
+            return Ok(live[0]);
+        }
+    }
+    anyhow::bail!(
+        "Pod selector '{}' did not resolve uniquely (found {} exact, {} partial matches)",
+        selector,
+        matches.len(),
+        substr.len()
+    );
+}
+
+fn diff_two_profiles(stem: &str, left: &PodDiffProfile, right: &PodDiffProfile) -> PodDiffPair {
+    let process_diffs = diff_processes(&left.proc_sigs, &right.proc_sigs);
+    let mut process_path_uid_conflicts = path_uid_conflicts(&left.proc_sigs, "baseline");
+    process_path_uid_conflicts.extend(path_uid_conflicts(&right.proc_sigs, "target"));
+    let drift_diffs = diff_drift_slices(&left.drift_items, &right.drift_items);
+    let go_object_diffs = diff_go_object_maps(&left.go_objects_by_type, &right.go_objects_by_type);
+    let goroutine_diffs = GoroutineDiffSummary {
+        left_count: left.goroutine_count,
+        right_count: right.goroutine_count,
+        left_only_funcs: left
+            .goroutine_funcs
+            .difference(&right.goroutine_funcs)
+            .cloned()
+            .collect(),
+        right_only_funcs: right
+            .goroutine_funcs
+            .difference(&left.goroutine_funcs)
+            .cloned()
+            .collect(),
+    };
+    let lsigs: BTreeMap<(String, String), String> = left
+        .network_sigs
+        .iter()
+        .map(|s| ((s.kind.clone(), s.key.clone()), s.summary.clone()))
+        .collect();
+    let rsigs: BTreeMap<(String, String), String> = right
+        .network_sigs
+        .iter()
+        .map(|s| ((s.kind.clone(), s.key.clone()), s.summary.clone()))
+        .collect();
+    let network_diffs = diff_network_maps(&lsigs, &rsigs);
+    let credential_diffs = diff_secret_maps(&left.notable_secrets, &right.notable_secrets);
+    let total_differences = process_diffs.len()
+        + drift_diffs.len()
+        + go_object_diffs.len()
+        + goroutine_diffs.left_only_funcs.len()
+        + goroutine_diffs.right_only_funcs.len()
+        + network_diffs.len()
+        + credential_diffs.len();
+
+    PodDiffPair {
+        workload_stem: stem.to_string(),
+        baseline: left.pod_ref.clone(),
+        target: right.pod_ref.clone(),
+        total_differences,
+        process_diffs,
+        process_path_uid_conflicts,
+        drift_diffs,
+        go_object_diffs,
+        goroutine_diffs,
+        network_diffs,
+        credential_diffs,
+    }
+}
+
+pub fn diff_from_profiles(profiles: Vec<PodDiffProfile>, opts: &DiffOptions) -> Result<DiffView> {
+    match (&opts.left, &opts.right) {
+        (Some(l_sel), Some(r_sel)) => {
+            let left = resolve_profile_selector(&profiles, l_sel)?;
+            let right = resolve_profile_selector(&profiles, r_sel)?;
+            let stem = left
+                .workload_stem
+                .clone()
+                .unwrap_or_else(|| "explicit_pair".to_string());
+            let pair = diff_two_profiles(&stem, left, right);
+            Ok(DiffView {
+                mode: "explicit".to_string(),
+                pairs: vec![pair],
+                unmatched_groups: Vec::new(),
+            })
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("Both <LEFT> and <RIGHT> pod selectors must be provided, or omit both for automatic replica baseline diff");
+        }
+        (None, None) => {
+            let mut groups: BTreeMap<(String, String), Vec<PodDiffProfile>> = BTreeMap::new();
+            for p in profiles {
+                if is_dead_state(&p.pod_ref.state) {
+                    continue;
+                }
+                let ns = p
+                    .pod_ref
+                    .pod_namespace
+                    .clone()
+                    .unwrap_or_else(|| "default".into());
+                if opts.namespace.is_none() && ns == "kube-system" {
+                    continue;
+                }
+                let Some(ref pname) = p.pod_ref.pod_name else {
+                    continue;
+                };
+                if is_infra_name(pname) {
+                    continue;
+                }
+                let Some(ref stem) = p.workload_stem else {
+                    continue;
+                };
+                groups.entry((ns, stem.clone())).or_default().push(p);
+            }
+
+            let mut pairs = Vec::new();
+            let mut unmatched_groups = Vec::new();
+            for ((ns, stem), mut group) in groups {
+                if group.len() < 2 {
+                    unmatched_groups.push(format!("{ns}/{stem} (replicas={})", group.len()));
+                    continue;
+                }
+                group.sort_by(|a, b| {
+                    a.anomaly_score
+                        .cmp(&b.anomaly_score)
+                        .then_with(|| a.pod_ref.pod_name.cmp(&b.pod_ref.pod_name))
+                });
+                let baseline = group.remove(0);
+                for target in group {
+                    pairs.push(diff_two_profiles(
+                        &format!("{ns}/{stem}"),
+                        &baseline,
+                        &target,
+                    ));
+                }
+            }
+            Ok(DiffView {
+                mode: "auto_replicas".to_string(),
+                pairs,
+                unmatched_groups,
+            })
+        }
+    }
+}
+
+pub fn synthesize_diff(reader: &AnalysisReader, opts: &DiffOptions) -> Result<DiffView> {
     let mut pod_filter = QueryFilter {
         all: true,
         node: opts.node.clone(),
@@ -452,8 +782,8 @@ fn anomaly_score(reader: &AnalysisReader, pod: &PodView) -> Result<usize> {
     Ok(score)
 }
 
-#[derive(Clone, Debug)]
-struct ProcSig {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProcSig {
     process_key: String,
     host_pid: i64,
     pod_uid: Option<String>,
@@ -695,27 +1025,14 @@ fn diff_processes(lprocs: &[ProcSig], rprocs: &[ProcSig]) -> Vec<ProcessDiffItem
     diffs
 }
 
-fn diff_drift(
-    reader: &AnalysisReader,
-    left: &PodView,
-    right: &PodView,
-) -> Result<Vec<DriftDiffItem>> {
-    let ldrifts: Vec<DriftFileView> = reader.drift(&QueryFilter {
-        all: true,
-        pod: Some(left.pod_uid.clone()),
-        ..Default::default()
-    })?;
-    let rdrifts: Vec<DriftFileView> = reader.drift(&QueryFilter {
-        all: true,
-        pod: Some(right.pod_uid.clone()),
-        ..Default::default()
-    })?;
+fn diff_drift_slices(ldrifts: &[DriftFileView], rdrifts: &[DriftFileView]) -> Vec<DriftDiffItem> {
     let key = |d: &DriftFileView| {
         (
             d.drift_kind.clone(),
             d.path.clone(),
             d.elf_classification.clone(),
             d.sha256.clone(),
+            d.process_names(),
         )
     };
     let is_aslr_anon = |d: &DriftFileView| {
@@ -731,53 +1048,46 @@ fn diff_drift(
         .filter(|d| !is_aslr_anon(d))
         .map(key)
         .collect();
-    let mut seen_emit: BTreeSet<(String, String, String, Option<String>)> = BTreeSet::new();
     let mut diffs = Vec::new();
-    for d in &ldrifts {
-        if is_aslr_anon(d) {
-            continue;
-        }
-        if !rset.contains(&key(d))
-            && seen_emit.insert((
-                "left_only".into(),
-                d.drift_kind.clone(),
-                d.path.clone(),
-                d.elf_classification.clone(),
-            ))
-        {
-            diffs.push(DriftDiffItem {
-                side: "left_only".into(),
-                drift_kind: d.drift_kind.clone(),
-                path: d.path.clone(),
-                elf_classification: d.elf_classification.clone(),
-                sha256: d.sha256.clone(),
-                preview_text: d.preview_text.clone(),
-            });
+    for (side, rows, other) in [
+        ("left_only", ldrifts, &rset),
+        ("right_only", rdrifts, &lset),
+    ] {
+        let mut seen = BTreeSet::new();
+        for d in rows.iter().filter(|d| !is_aslr_anon(d)) {
+            let signature = key(d);
+            if !other.contains(&signature) && seen.insert(signature) {
+                diffs.push(DriftDiffItem {
+                    side: side.into(),
+                    drift_kind: d.drift_kind.clone(),
+                    path: d.path.clone(),
+                    elf_classification: d.elf_classification.clone(),
+                    sha256: d.sha256.clone(),
+                    preview_text: d.preview_text.clone(),
+                    process_names: d.process_names(),
+                });
+            }
         }
     }
-    for d in &rdrifts {
-        if is_aslr_anon(d) {
-            continue;
-        }
-        if !lset.contains(&key(d))
-            && seen_emit.insert((
-                "right_only".into(),
-                d.drift_kind.clone(),
-                d.path.clone(),
-                d.elf_classification.clone(),
-            ))
-        {
-            diffs.push(DriftDiffItem {
-                side: "right_only".into(),
-                drift_kind: d.drift_kind.clone(),
-                path: d.path.clone(),
-                elf_classification: d.elf_classification.clone(),
-                sha256: d.sha256.clone(),
-                preview_text: d.preview_text.clone(),
-            });
-        }
-    }
-    Ok(diffs)
+    diffs
+}
+
+fn diff_drift(
+    reader: &AnalysisReader,
+    left: &PodView,
+    right: &PodView,
+) -> Result<Vec<DriftDiffItem>> {
+    let ldrifts: Vec<DriftFileView> = reader.drift(&QueryFilter {
+        all: true,
+        pod: Some(left.pod_uid.clone()),
+        ..Default::default()
+    })?;
+    let rdrifts: Vec<DriftFileView> = reader.drift(&QueryFilter {
+        all: true,
+        pod: Some(right.pod_uid.clone()),
+        ..Default::default()
+    })?;
+    Ok(diff_drift_slices(&ldrifts, &rdrifts))
 }
 
 fn is_ephemeral_field_or_ptr(field_path: &str, val_str: &str) -> bool {
@@ -953,48 +1263,34 @@ fn summarize_struct_fields(fields: &BTreeMap<String, String>) -> String {
     }
 }
 
-fn diff_go_objects(
-    reader: &AnalysisReader,
-    left: &PodView,
-    right: &PodView,
-) -> Result<Vec<GoObjectFieldDiff>> {
-    let lobjs = reader.objects(&QueryFilter {
+fn collect_go_object_map(reader: &AnalysisReader, pod: &PodView) -> Result<GoObjectsByType> {
+    let objs = reader.objects(&QueryFilter {
         all: true,
-        pod: Some(left.pod_uid.clone()),
+        pod: Some(pod.pod_uid.clone()),
         detail: true,
         ..Default::default()
     })?;
-    let robjs = reader.objects(&QueryFilter {
-        all: true,
-        pod: Some(right.pod_uid.clone()),
-        detail: true,
-        ..Default::default()
-    })?;
-
-    type ObjEntry = (Option<String>, BTreeMap<String, String>);
-    let mut l_by_type: BTreeMap<String, Vec<ObjEntry>> = BTreeMap::new();
-    for o in &lobjs {
+    let mut by_type: GoObjectsByType = BTreeMap::new();
+    for o in &objs {
         if is_runtime_boilerplate_object(&o.object_kind, o.type_name.as_deref()) {
             continue;
         }
         let tname = clean_type_name(o.type_name.as_deref());
-        let (cat, fields) = extract_obj_fields(o);
-        if !fields.is_empty() {
-            l_by_type.entry(tname).or_default().push((cat, fields));
-        }
-    }
-    let mut r_by_type: BTreeMap<String, Vec<ObjEntry>> = BTreeMap::new();
-    for o in &robjs {
-        if is_runtime_boilerplate_object(&o.object_kind, o.type_name.as_deref()) {
+        if is_diff_noise_type(&tname) {
             continue;
         }
-        let tname = clean_type_name(o.type_name.as_deref());
         let (cat, fields) = extract_obj_fields(o);
         if !fields.is_empty() {
-            r_by_type.entry(tname).or_default().push((cat, fields));
+            by_type.entry(tname).or_default().push((cat, fields));
         }
     }
+    Ok(by_type)
+}
 
+fn diff_go_object_maps(
+    l_by_type: &GoObjectsByType,
+    r_by_type: &GoObjectsByType,
+) -> Vec<GoObjectFieldDiff> {
     let mut all_types: BTreeSet<String> = l_by_type.keys().cloned().collect();
     all_types.extend(r_by_type.keys().cloned());
 
@@ -1069,7 +1365,17 @@ fn diff_go_objects(
             });
         }
     }
-    Ok(diffs)
+    diffs
+}
+
+fn diff_go_objects(
+    reader: &AnalysisReader,
+    left: &PodView,
+    right: &PodView,
+) -> Result<Vec<GoObjectFieldDiff>> {
+    let l_by_type = collect_go_object_map(reader, left)?;
+    let r_by_type = collect_go_object_map(reader, right)?;
+    Ok(diff_go_object_maps(&l_by_type, &r_by_type))
 }
 
 fn diff_goroutines(
@@ -1193,6 +1499,32 @@ fn pod_network_signatures(
     Ok(sigs)
 }
 
+fn diff_network_maps(
+    lsigs: &BTreeMap<(String, String), String>,
+    rsigs: &BTreeMap<(String, String), String>,
+) -> Vec<NetworkDiffItem> {
+    let mut diffs = Vec::new();
+    for (k, v) in lsigs {
+        if !rsigs.contains_key(k) {
+            diffs.push(NetworkDiffItem {
+                side: "left_only".into(),
+                kind: k.0.clone(),
+                summary: v.clone(),
+            });
+        }
+    }
+    for (k, v) in rsigs {
+        if !lsigs.contains_key(k) {
+            diffs.push(NetworkDiffItem {
+                side: "right_only".into(),
+                kind: k.0.clone(),
+                summary: v.clone(),
+            });
+        }
+    }
+    diffs
+}
+
 fn diff_network(
     reader: &AnalysisReader,
     left: &PodView,
@@ -1208,38 +1540,63 @@ fn diff_network(
         .collect();
     let lsigs = pod_network_signatures(reader, left, &known_pod_ips)?;
     let rsigs = pod_network_signatures(reader, right, &known_pod_ips)?;
+    Ok(diff_network_maps(&lsigs, &rsigs))
+}
+
+fn diff_secret_maps(
+    lmap: &BTreeMap<String, SecretLineageView>,
+    rmap: &BTreeMap<String, SecretLineageView>,
+) -> Vec<CredentialDiffItem> {
     let mut diffs = Vec::new();
-    for (k, v) in &lsigs {
-        if !rsigs.contains_key(k) {
-            diffs.push(NetworkDiffItem {
+    for (sig, s) in lmap {
+        if !rmap.contains_key(sig) {
+            let ac = s
+                .basis
+                .as_ref()
+                .and_then(|b| b.get("anomaly_code"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            diffs.push(CredentialDiffItem {
                 side: "left_only".into(),
-                kind: k.0.clone(),
-                summary: v.clone(),
+                secret_id: s.secret_id.clone(),
+                secret_kind: s.secret_kind.clone(),
+                key_or_label: s.key_or_label.clone(),
+                anomaly_code: ac,
+                details: format!("sightings={}", s.sighting_count),
             });
         }
     }
-    for (k, v) in &rsigs {
-        if !lsigs.contains_key(k) {
-            diffs.push(NetworkDiffItem {
+    for (sig, s) in rmap {
+        if !lmap.contains_key(sig) {
+            let ac = s
+                .basis
+                .as_ref()
+                .and_then(|b| b.get("anomaly_code"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            diffs.push(CredentialDiffItem {
                 side: "right_only".into(),
-                kind: k.0.clone(),
-                summary: v.clone(),
+                secret_id: s.secret_id.clone(),
+                secret_kind: s.secret_kind.clone(),
+                key_or_label: s.key_or_label.clone(),
+                anomaly_code: ac,
+                details: format!("sightings={}", s.sighting_count),
             });
         }
     }
-    Ok(diffs)
+    diffs
 }
 
 fn collect_pod_notable_secrets(
     reader: &AnalysisReader,
     pod: &PodView,
-) -> Result<HashMap<String, SecretLineageView>> {
+) -> Result<BTreeMap<String, SecretLineageView>> {
     let secs = reader.secrets(&QueryFilter {
         all: true,
         pod: Some(pod.pod_uid.clone()),
         ..Default::default()
     })?;
-    let mut out = HashMap::new();
+    let mut out = BTreeMap::new();
     for s in secs {
         let holder_mismatch = s
             .basis
@@ -1266,42 +1623,5 @@ fn diff_credentials(
 ) -> Result<Vec<CredentialDiffItem>> {
     let lmap = collect_pod_notable_secrets(reader, left)?;
     let rmap = collect_pod_notable_secrets(reader, right)?;
-    let mut diffs = Vec::new();
-    for (sig, s) in &lmap {
-        if !rmap.contains_key(sig) {
-            let ac = s
-                .basis
-                .as_ref()
-                .and_then(|b| b.get("anomaly_code"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            diffs.push(CredentialDiffItem {
-                side: "left_only".into(),
-                secret_id: s.secret_id.clone(),
-                secret_kind: s.secret_kind.clone(),
-                key_or_label: s.key_or_label.clone(),
-                anomaly_code: ac,
-                details: format!("sightings={}", s.sighting_count),
-            });
-        }
-    }
-    for (sig, s) in &rmap {
-        if !lmap.contains_key(sig) {
-            let ac = s
-                .basis
-                .as_ref()
-                .and_then(|b| b.get("anomaly_code"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            diffs.push(CredentialDiffItem {
-                side: "right_only".into(),
-                secret_id: s.secret_id.clone(),
-                secret_kind: s.secret_kind.clone(),
-                key_or_label: s.key_or_label.clone(),
-                anomaly_code: ac,
-                details: format!("sightings={}", s.sighting_count),
-            });
-        }
-    }
-    Ok(diffs)
+    Ok(diff_secret_maps(&lmap, &rmap))
 }

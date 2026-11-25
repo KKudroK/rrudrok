@@ -6,7 +6,7 @@ use crate::{
 use anyhow::Result;
 use rrudrok_core::{control_socket::ControlTrace, isolation::*};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,7 +15,7 @@ use std::{
     path::Path,
 };
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IsolationView {
     pub feature_status: String,
     pub reasons: Vec<String>,
@@ -24,7 +24,7 @@ pub struct IsolationView {
     pub summary: BTreeMap<String, String>,
     pub total_matched: usize,
 }
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HostAccessView {
     pub feature_status: String,
     pub reasons: Vec<String>,

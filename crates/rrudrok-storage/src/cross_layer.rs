@@ -17,6 +17,7 @@ use rrudrok_kernel::cri_wire::{decode_http2_plain_streams, is_cri_socket_path};
 use rrudrok_kernel::network::{KernelSocketRecord, NetworkScanResult};
 use rrudrok_kernel::processes::{KernelFdRecord, ProcessRecord};
 use rrudrok_kernel::slab::ResidualTlsSkbRecord;
+use rrudrok_kernel::KernelAnalysisReport;
 use rrudrok_runtime::core_scan::extract_correlation_ids;
 use rrudrok_runtime::tls_carve::RuntimeTlsMaterial;
 use rrudrok_runtime::TargetAnalysisResult;
@@ -31,6 +32,14 @@ use crate::net::{
     normalize_pod_uid, normalize_tcp_state,
 };
 use crate::writer::{BinPackWriter, JsonlPackWriter};
+
+const INSERT_CHAIN: &str = "INSERT OR REPLACE INTO cross_layer_chains(
+            chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state,
+            src_pid, src_comm, src_runtime_actor, src_fd, src_endpoint, service_vip,
+            dst_node, dst_pod_uid, dst_pod_name, dst_pod_state, dst_pid, dst_comm,
+            dst_runtime_actor, dst_fd, dst_endpoint, data_artifacts_json, correlation_ids_json,
+            payload_summary, confidence, basis_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)";
 
 #[derive(Clone, Debug)]
 struct ProcInfo {
@@ -5780,15 +5789,7 @@ pub(crate) fn populate_cross_layer_chains_with_runtime(
         }
     }
 
-    let mut stmt_chain = tx.prepare(
-        "INSERT OR REPLACE INTO cross_layer_chains(
-            chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state,
-            src_pid, src_comm, src_runtime_actor, src_fd, src_endpoint, service_vip,
-            dst_node, dst_pod_uid, dst_pod_name, dst_pod_state, dst_pid, dst_comm,
-            dst_runtime_actor, dst_fd, dst_endpoint, data_artifacts_json, correlation_ids_json,
-            payload_summary, confidence, basis_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
-    )?;
+    let mut stmt_chain = tx.prepare(INSERT_CHAIN)?;
     let mut chain_seq = 0usize;
     type ChainPairKey = (
         Option<String>,
@@ -6127,6 +6128,952 @@ pub(crate) fn populate_cross_layer_chains_with_runtime(
     Ok(())
 }
 
+/// Populate scenario-agnostic common forensic correlation chains (F01-F03) during `analyze`.
+pub(crate) fn populate_common_forensic_chains(
+    tx: &Transaction,
+    node_name: &str,
+    kernel_report: &KernelAnalysisReport,
+) -> Result<()> {
+    let mut pod_by_uid: HashMap<String, PodInfo> = HashMap::new();
+    {
+        let mut s = tx.prepare(
+            "SELECT pod_uid, pod_name, pod_namespace, pod_ip, state, netns_inum FROM pod_inventory",
+        )?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            if let Some(uid) = normalize_pod_uid(Some(&r.get::<_, String>(0)?)) {
+                pod_by_uid.insert(
+                    uid.clone(),
+                    PodInfo {
+                        pod_uid: uid,
+                        pod_name: r.get(1)?,
+                        pod_namespace: r.get(2)?,
+                        pod_ip: normalize_ip(r.get::<_, Option<String>>(3)?.as_deref()),
+                        state: r.get(4)?,
+                        netns_inum: r.get(5)?,
+                    },
+                );
+            }
+        }
+    }
+
+    let proc_by_pid: HashMap<i64, &ProcessRecord> = kernel_report
+        .processes
+        .iter()
+        .map(|p| (p.host_pid, p))
+        .collect();
+
+    let mut stmt_chain = tx.prepare(INSERT_CHAIN)?;
+    let mut seq = 0usize;
+
+    // F01: Privilege / UID=0 escalation transitions (`uid != euid` SUID/caps or non-root parent -> root child)
+    let mut iso_by_tgid: BTreeMap<i64, &rrudrok_core::isolation::TaskIsolationRecord> =
+        BTreeMap::new();
+    for task in &kernel_report.isolation.tasks {
+        iso_by_tgid
+            .entry(task.host_tgid)
+            .and_modify(|cur| {
+                if task.host_tid == task.host_tgid && cur.host_tid != cur.host_tgid {
+                    *cur = task;
+                }
+            })
+            .or_insert(task);
+    }
+
+    for (&tgid, &task) in &iso_by_tgid {
+        let uid = task.credentials.uid.value;
+        let euid = task.credentials.euid.value;
+        let suid = task.credentials.suid.value;
+        if euid != Some(0) {
+            continue;
+        }
+        let proc_rec = proc_by_pid
+            .get(&tgid)
+            .copied()
+            .filter(|p| p.process_key == task.process_key);
+        let ppid = proc_rec.map(|p| p.ppid).filter(|&pp| pp > 0);
+        let parent_proc = ppid.and_then(|pp| proc_by_pid.get(&pp).copied());
+        let parent_iso = parent_proc.and_then(|p| {
+            iso_by_tgid
+                .get(&p.host_pid)
+                .copied()
+                .filter(|t| t.process_key == p.process_key)
+        });
+        let puid = normalize_pod_uid(
+            task.pod_uid
+                .as_deref()
+                .or_else(|| proc_rec.and_then(|p| p.pod_uid.as_deref())),
+        );
+        let pod_info = puid.as_deref().and_then(|u| pod_by_uid.get(u));
+        let pod_name = task
+            .pod_name
+            .clone()
+            .or_else(|| pod_info.and_then(|p| p.pod_name.clone()));
+        let pod_state = pod_info.map(|p| p.state.clone());
+        let exe = proc_rec
+            .and_then(|p| p.exe_path.clone())
+            .or_else(|| proc_rec.and_then(|p| p.argv.first().cloned()));
+        let eff_caps = task
+            .credentials
+            .capabilities
+            .effective
+            .value
+            .map(|v| format!("{v:#x}"))
+            .unwrap_or_else(|| "unknown".into());
+        if puid.is_none()
+            && is_standard_host_suid_tool(proc_rec.and_then(|p| p.exe_path.as_deref()))
+        {
+            continue;
+        }
+
+        let code_regions = || {
+            kernel_report
+                .code_anomalies
+                .iter()
+                .filter(|region| region.host_pid == tgid && region.process_key == task.process_key)
+                .map(|region| {
+                    json!({
+                        "kind": region.anomaly_kind,
+                        "start": format!("{:#x}", region.vm_start),
+                        "end": format!("{:#x}", region.vm_end),
+                        "path": region.path,
+                        "page_sha256": region.page_sha256,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        if let Some(u) = uid.filter(|&u| u > 0) {
+            seq += 1;
+            let mut arts = Vec::new();
+            if let Some(ref e) = exe {
+                arts.push(e.clone());
+            }
+            let summary = format!(
+                "Credential state uid={u}, euid=0 (suid={}) in pid={tgid} comm={}{} eff_caps={eff_caps}",
+                suid.map(|s| s.to_string()).unwrap_or_else(|| "?".into()),
+                task.comm,
+                exe.as_deref().map(|e| format!(" exe={e}")).unwrap_or_default(),
+            );
+            stmt_chain.execute(params![
+                format!("chain:common:{seq}"),
+                "intra_node",
+                "privilege_escalation_chain",
+                node_name,
+                puid,
+                pod_name,
+                pod_state,
+                Some(tgid),
+                Some(task.comm.as_str()),
+                Some(task.process_key.clone()),
+                Option::<i64>::None,
+                exe.as_deref(),
+                Option::<String>::None,
+                Some(node_name),
+                puid,
+                pod_name,
+                pod_state,
+                Some(tgid),
+                Some(task.comm.clone()),
+                Some(format!("pid={tgid} euid=0")),
+                Option::<i64>::None,
+                exe.as_deref(),
+                serde_json::to_string(&arts)?,
+                "[]",
+                Some(summary),
+                "HIGH",
+                json!({
+                    "transition_kind": "suid_or_cap_uid_mismatch",
+                    "code_regions": code_regions(),
+                    "process_key": task.process_key,
+                    "container_id": task.container_id,
+                    "kernel_uid": u,
+                    "kernel_euid": 0,
+                    "kernel_suid": suid,
+                    "effective_caps": eff_caps,
+                    "exe_path": exe,
+                    "parent_pid": ppid,
+                })
+                .to_string(),
+            ])?;
+        } else if let Some(parent) = parent_iso {
+            if let Some(pu) = parent.credentials.euid.value.filter(|&pu| pu > 0) {
+                seq += 1;
+                let mut arts = Vec::new();
+                if let Some(ref e) = exe {
+                    arts.push(e.clone());
+                }
+                let parent_uid = normalize_pod_uid(
+                    parent
+                        .pod_uid
+                        .as_deref()
+                        .or_else(|| parent_proc.and_then(|p| p.pod_uid.as_deref())),
+                );
+                let parent_pod = parent_uid.as_ref().and_then(|uid| pod_by_uid.get(uid));
+                let summary = format!(
+                    "Parent pid={} ({} euid={pu}) and child pid={tgid} ({} euid=0) at capture{} eff_caps={eff_caps}",
+                    parent.host_tgid,
+                    parent.comm,
+                    task.comm,
+                    exe.as_deref().map(|e| format!(" exe={e}")).unwrap_or_default(),
+                );
+                stmt_chain.execute(params![
+                    format!("chain:common:{seq}"),
+                    "intra_node",
+                    "parent_child_credential_snapshot",
+                    node_name,
+                    parent_uid,
+                    parent
+                        .pod_name
+                        .as_ref()
+                        .or_else(|| parent_pod.and_then(|p| p.pod_name.as_ref())),
+                    parent_pod.map(|p| &p.state),
+                    Some(parent.host_tgid),
+                    Some(parent.comm.clone()),
+                    Some(parent.process_key.clone()),
+                    Option::<i64>::None,
+                    parent_proc.and_then(|p| p.exe_path.as_deref()),
+                    Option::<String>::None,
+                    Some(node_name),
+                    puid,
+                    pod_name,
+                    pod_state,
+                    Some(tgid),
+                    Some(task.comm.clone()),
+                    Some(format!("pid={tgid} euid=0")),
+                    Option::<i64>::None,
+                    exe.as_deref(),
+                    serde_json::to_string(&arts)?,
+                    "[]",
+                    Some(summary),
+                    "MEDIUM",
+                    json!({
+                        "transition_kind": "parent_child_credential_snapshot",
+                        "code_regions": code_regions(),
+                        "process_key": task.process_key,
+                        "container_id": task.container_id,
+                        "parent_pid": parent.host_tgid,
+                        "parent_euid": pu,
+                        "child_pid": tgid,
+                        "child_euid": 0,
+                        "effective_caps": eff_caps,
+                        "exe_path": exe,
+                    })
+                    .to_string(),
+                ])?;
+            }
+        }
+    }
+
+    emit_host_service_chains(tx, node_name, kernel_report, &mut stmt_chain, &mut seq)?;
+    emit_k8s_controller_chains(
+        tx,
+        node_name,
+        &pod_by_uid,
+        &proc_by_pid,
+        &mut stmt_chain,
+        &mut seq,
+    )?;
+    let events = crate::host_journal::local_events(kernel_report);
+    crate::attribution::emit(
+        tx,
+        kernel_report,
+        node_name,
+        events.cron,
+        &mut stmt_chain,
+        &mut seq,
+    )?;
+    emit_host_image_build_chains(
+        tx,
+        node_name,
+        &pod_by_uid,
+        &events.builds,
+        &mut stmt_chain,
+        &mut seq,
+    )?;
+    emit_rbac_binding_chains(tx, node_name, &pod_by_uid, &mut stmt_chain, &mut seq)?;
+
+    Ok(())
+}
+
+fn is_standard_host_suid_tool(exe: Option<&str>) -> bool {
+    exe.is_some_and(|p| {
+        matches!(
+            p.trim(),
+            "/usr/bin/sudo"
+                | "/bin/su"
+                | "/usr/bin/su"
+                | "/usr/bin/passwd"
+                | "/usr/bin/chsh"
+                | "/usr/bin/chfn"
+                | "/usr/bin/newgrp"
+                | "/bin/mount"
+                | "/usr/bin/mount"
+                | "/bin/umount"
+                | "/usr/bin/umount"
+                | "/usr/bin/pkexec"
+                | "/usr/bin/gpasswd"
+        )
+    })
+}
+
+#[derive(Clone)]
+struct DriftPersistenceRow {
+    drift_id: String,
+    path: String,
+}
+
+pub(super) fn host_unit(cgroup: &str) -> Option<&str> {
+    cgroup
+        .strip_prefix("/system.slice/")?
+        .split('/')
+        .find(|part| part.ends_with(".service"))
+}
+
+fn host_service_units(
+    tx: &rusqlite::Transaction<'_>,
+    node_name: &str,
+) -> Result<HashMap<String, Option<DriftPersistenceRow>>> {
+    let mut stmt = tx.prepare(
+        "SELECT drift_id,path FROM container_drift_files WHERE node_name=?1
+        AND drift_kind='host_persistence_config' AND pod_uid IS NULL AND container_id IS NULL",
+    )?;
+    let records = stmt.query_map([node_name], |r| {
+        Ok(DriftPersistenceRow {
+            drift_id: r.get(0)?,
+            path: r.get(1)?,
+        })
+    })?;
+    // Multiple files with the same unit name leave the effective configuration unresolved.
+    let mut units = HashMap::new();
+    for record in records {
+        let row = record?;
+        if let Some(name) = crate::drift::service_file_name(&row.path) {
+            units
+                .entry(name.to_owned())
+                .and_modify(|v| *v = None)
+                .or_insert(Some(row));
+        }
+    }
+    Ok(units)
+}
+
+fn emit_host_service_chains(
+    tx: &rusqlite::Transaction<'_>,
+    node_name: &str,
+    kernel_report: &KernelAnalysisReport,
+    stmt_chain: &mut rusqlite::Statement<'_>,
+    seq: &mut usize,
+) -> Result<()> {
+    let units = host_service_units(tx, node_name)?;
+    let mut seen_service_pids: HashSet<i64> = HashSet::new();
+
+    for proc_rec in &kernel_report.processes {
+        if proc_rec.mm_address == 0 || proc_rec.pod_uid.is_some() {
+            continue;
+        }
+        let cmd = proc_rec
+            .exe_path
+            .as_deref()
+            .or_else(|| proc_rec.argv.first().map(String::as_str));
+        let Some(unit_name) = proc_rec.cgroup_path.as_deref().and_then(host_unit) else {
+            continue;
+        };
+        if proc_rec.container_id.is_some() || !seen_service_pids.insert(proc_rec.host_pid) {
+            continue;
+        }
+        let matching_unit = units.get(unit_name).and_then(Option::as_ref);
+        let mut arts: Vec<String> = Vec::new();
+        if let Some(c) = cmd {
+            arts.push(c.to_string());
+        }
+        if let Some(u) = matching_unit {
+            arts.push(u.path.clone());
+        }
+        let open_files: Vec<String> = kernel_report
+            .fds
+            .iter()
+            .filter(|fd| {
+                fd.host_pid == proc_rec.host_pid && fd.kind == "file" && !fd.path.is_empty()
+            })
+            .map(|fd| fd.path.clone())
+            .take(4)
+            .collect();
+        arts.extend(open_files.iter().cloned());
+
+        let summary = format!(
+            "Host systemd service {} pid={} comm={} exe={}{}",
+            unit_name,
+            proc_rec.host_pid,
+            proc_rec.comm,
+            cmd.unwrap_or("-"),
+            matching_unit
+                .map(|u| format!(" unit={}", u.path))
+                .unwrap_or_default(),
+        );
+        *seq += 1;
+        stmt_chain.execute(params![
+            format!("chain:common:{seq}"),
+            "intra_node",
+            "host_service_chain",
+            node_name,
+            Option::<String>::None,
+            Some("host"),
+            Option::<String>::None,
+            Some(proc_rec.host_pid),
+            Some(proc_rec.comm.clone()),
+            Some(format!("systemd {unit_name}")),
+            Option::<i64>::None,
+            cmd,
+            Option::<String>::None,
+            Some(node_name),
+            Option::<String>::None,
+            Some("host"),
+            Option::<String>::None,
+            Some(proc_rec.host_pid),
+            Some(proc_rec.comm.clone()),
+            matching_unit.map(|u| u.path.as_str()),
+            Option::<i64>::None,
+            matching_unit.map(|u| u.path.as_str()),
+            serde_json::to_string(&arts)?,
+            "[]",
+            Some(summary),
+            if matching_unit.is_some() {
+                "HIGH"
+            } else {
+                "MEDIUM"
+            },
+            json!({
+                "cgroup_path": proc_rec.cgroup_path,
+                "exe_path": cmd,
+                "argv": proc_rec.argv,
+                "matched_unit_id": matching_unit.map(|u| u.drift_id.as_str()),
+                "open_files": open_files,
+            })
+            .to_string(),
+        ])?;
+    }
+
+    // Unmatched host service unit configs remain in `container_drift_files` (`show drift`).
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_k8s_controller_chains(
+    tx: &Transaction,
+    node_name: &str,
+    pod_by_uid: &HashMap<String, PodInfo>,
+    proc_by_pid: &HashMap<i64, &ProcessRecord>,
+    stmt_chain: &mut Statement<'_>,
+    seq: &mut usize,
+) -> Result<()> {
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+    struct ObjectId {
+        kind: String,
+        namespace: String,
+        name: String,
+        uid: String,
+    }
+    fn object_id(kind: &str, ns: &str, meta: &Value) -> Option<ObjectId> {
+        let name = meta["name"].as_str()?.trim();
+        let uid = meta["uid"].as_str()?.trim();
+        if [kind, ns, name, uid].contains(&"") {
+            return None;
+        }
+        Some(ObjectId {
+            kind: kind.into(),
+            namespace: ns.into(),
+            name: name.into(),
+            uid: uid.into(),
+        })
+    }
+    let mut parents: BTreeMap<ObjectId, BTreeSet<ObjectId>> = BTreeMap::new();
+    let mut records = tx.prepare(
+        "SELECT detail_json FROM carved_artifacts WHERE node_name=?1 AND kind IN ('k8s_pod_json','k8s_controller_json') ORDER BY id",
+    )?;
+    let mut rows = records.query([node_name])?;
+    while let Some(row) = rows.next()? {
+        let Some(raw) = carved_object(row.get(0)?) else {
+            continue;
+        };
+        let meta = &raw["metadata"];
+        let (Some(kind), Some(ns)) = (raw["kind"].as_str(), meta["namespace"].as_str()) else {
+            continue;
+        };
+        let Some(child) = object_id(kind, ns, meta) else {
+            continue;
+        };
+        let owners = parents.entry(child).or_default();
+        for reference in meta["ownerReferences"].as_array().into_iter().flatten() {
+            if reference["controller"].as_bool() == Some(true) {
+                if let Some(parent) = reference["kind"]
+                    .as_str()
+                    .and_then(|k| object_id(k, ns, reference))
+                {
+                    owners.insert(parent);
+                }
+            }
+        }
+    }
+    for child in parents.keys().filter(|c| c.kind == "Pod") {
+        let uid = &child.uid;
+        let Some(pod) = pod_by_uid.get(uid) else {
+            continue;
+        };
+        if pod
+            .pod_namespace
+            .as_ref()
+            .is_some_and(|ns| ns != &child.namespace)
+            || pod
+                .pod_name
+                .as_ref()
+                .is_some_and(|name| name != &child.name)
+        {
+            continue;
+        }
+        let mut path = vec![child];
+        let mut visited = HashSet::from([&child.uid]);
+        let mut current = child;
+        while let Some(owners) = parents.get(current) {
+            if owners.len() != 1 {
+                break;
+            }
+            let parent = owners.first().unwrap();
+            if !visited.insert(&parent.uid) {
+                path.clear();
+                break;
+            }
+            path.push(parent);
+            current = parent;
+        }
+        if path.len() < 2 {
+            continue;
+        }
+        let ObjectId {
+            kind,
+            namespace: ns,
+            name,
+            uid: owner_uid,
+        } = current;
+        let summary = path
+            .iter()
+            .rev()
+            .map(|id| format!("{} {}/{} uid={}", id.kind, id.namespace, id.name, id.uid))
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        let pod_proc = proc_by_pid
+            .values()
+            .filter(|p| p.pod_uid.as_deref() == Some(uid.as_str()) && p.comm != "pause")
+            .min_by_key(|p| p.host_pid);
+        *seq += 1;
+        stmt_chain.execute(params![
+                format!("chain:common:{seq}"),
+                "intra_node",
+                "k8s_controller_chain",
+                node_name,
+                Option::<String>::None,
+                Some(format!("{ns}/{name}")),
+                Option::<String>::None,
+                Option::<i64>::None,
+                Option::<String>::None,
+                Some(format!("{kind} {ns}/{name}")),
+                Option::<i64>::None,
+                Option::<String>::None,
+                Option::<String>::None,
+                Some(node_name),
+                Some(&pod.pod_uid),
+                pod.pod_name.as_deref(),
+                Some(pod.state.as_str()),
+                pod_proc.map(|p| p.host_pid),
+                pod_proc.map(|p| p.comm.as_str()),
+                pod.pod_name.as_deref(),
+                Option::<i64>::None,
+                Option::<String>::None,
+                serde_json::to_string(&[&summary])?,
+                "[]",
+                Some(&summary),
+                "HIGH",
+                json!({"controller_kind":kind,"controller_name":name,"controller_uid":owner_uid,
+                    "controller_namespace":ns,"pod_uid":uid,"source":"metadata.ownerReferences","pod_to_controller":path})
+                .to_string(),
+            ])?;
+    }
+    Ok(())
+}
+
+// A pullable runtime image ID names the manifest. Bare runtime IDs may name a configuration.
+#[derive(PartialOrd, Ord, PartialEq, Eq)]
+struct RuntimeImage {
+    uid: String,
+    digest: String,
+    manifest_ref: bool,
+}
+
+fn pod_image_references(
+    tx: &Transaction,
+    node: &str,
+    pods: &HashMap<String, PodInfo>,
+) -> Result<BTreeMap<RuntimeImage, i64>> {
+    let mut refs = BTreeMap::new();
+    let mut observed = tx.prepare("SELECT EXISTS(SELECT 1 FROM processes WHERE node_name=?1 AND pod_uid=?2 AND container_id=?3)")?;
+    let mut stmt = tx.prepare(
+        "SELECT detail_json,id,kind FROM carved_artifacts WHERE node_name=?1 AND kind IN ('k8s_pod_json','cached_pod_status') ORDER BY id",
+    )?;
+    let mut rows = stmt.query([node])?;
+    while let Some(row) = rows.next()? {
+        let Some(obj) = carved_object(row.get(0)?) else {
+            continue;
+        };
+        if obj["kind"] != "Pod" {
+            continue;
+        }
+        let Some(uid) = obj.pointer("/metadata/uid").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(pod) = pods.get(uid) else { continue };
+        if pod.pod_namespace.as_deref().is_some_and(|ns| {
+            Some(ns) != obj.pointer("/metadata/namespace").and_then(Value::as_str)
+        }) {
+            continue;
+        }
+        let cached = row.get::<_, String>(2)? == "cached_pod_status";
+        for field in [
+            "containerStatuses",
+            "initContainerStatuses",
+            "ephemeralContainerStatuses",
+        ] {
+            for status in obj["status"][field].as_array().into_iter().flatten() {
+                if cached {
+                    let Some((_, cid)) = status["containerID"]
+                        .as_str()
+                        .and_then(|s| s.split_once("://"))
+                    else {
+                        continue;
+                    };
+                    if !observed.query_row(params![node, uid, cid], |r| r.get::<_, bool>(0))? {
+                        continue;
+                    }
+                }
+                let Some(id) = status["imageID"].as_str() else {
+                    continue;
+                };
+                let (reference, manifest_ref) = match id.rsplit_once('@') {
+                    Some(("", _)) => continue,
+                    Some((_, digest)) => (digest, true),
+                    None => (id, false),
+                };
+                if let Some(digest) = crate::image_identity::manifest_digest(reference) {
+                    refs.entry(RuntimeImage {
+                        uid: uid.to_owned(),
+                        digest: digest.to_owned(),
+                        manifest_ref,
+                    })
+                    .or_insert(row.get(1)?);
+                }
+            }
+        }
+    }
+    Ok(refs)
+}
+
+fn emit_host_image_build_chains(
+    tx: &Transaction,
+    node: &str,
+    pods: &HashMap<String, PodInfo>,
+    events: &[crate::host_journal::BuildEvent],
+    insert: &mut Statement<'_>,
+    seq: &mut usize,
+) -> Result<()> {
+    let images = pod_image_references(tx, node, pods)?;
+    let mut emit = |kind: &str,
+                    pod: Option<&PodInfo>,
+                    path: &str,
+                    summary: String,
+                    basis: Value|
+     -> Result<()> {
+        *seq += 1;
+        insert.execute(params![
+            format!("chain:common:{seq}"),
+            "intra_node",
+            kind,
+            node,
+            None::<String>,
+            "host",
+            None::<String>,
+            None::<i64>,
+            None::<String>,
+            None::<String>,
+            None::<i64>,
+            path,
+            None::<String>,
+            node,
+            pod.map(|p| &p.pod_uid),
+            pod.and_then(|p| p.pod_name.as_deref()),
+            pod.map(|p| &p.state),
+            None::<i64>,
+            None::<String>,
+            pod.and_then(|p| p.pod_name.as_deref()),
+            None::<i64>,
+            None::<String>,
+            json!([path]).to_string(),
+            "[]",
+            summary,
+            "HIGH",
+            basis.to_string()
+        ])?;
+        Ok(())
+    };
+    let mut config_pods = BTreeMap::<String, BTreeMap<&str, Value>>::new();
+    let mut stmt = tx.prepare("SELECT drift_id,path,json_extract(basis_json,'$.extra.image_document')
+        FROM container_drift_files WHERE node_name=?1 AND drift_kind='oci_image_document' ORDER BY path,drift_id")?;
+    let mut rows = stmt.query([node])?;
+    let mut matched = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        let document: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        let config = document["config"].as_str();
+        for (image, record) in &images {
+            let digest = image.digest.as_str();
+            let role = if image.manifest_ref
+                && document["manifests"]
+                    .as_array()
+                    .is_some_and(|ds| ds.iter().any(|d| d.as_str() == Some(digest)))
+            {
+                "manifest"
+            } else if !image.manifest_ref && config == Some(digest) {
+                "config"
+            } else {
+                continue;
+            };
+            let drift: String = row.get(0)?;
+            let proof = json!({"digest":digest,"digest_kind":role,"drift_id":drift,"pod_status_record":record});
+            if let Some(config) = config {
+                config_pods
+                    .entry(config.to_owned())
+                    .or_default()
+                    .entry(&image.uid)
+                    .or_insert_with(|| proof.clone());
+            }
+            if matched.insert((&image.uid, digest, role)) {
+                let path: String = row.get(1)?;
+                emit(
+                    "runtime_image_match",
+                    pods.get(&image.uid),
+                    &path,
+                    format!("Runtime image {role} matches the OCI document"),
+                    proof,
+                )?;
+            }
+        }
+    }
+    for event in events {
+        let mut users = config_pods
+            .get(&event.config_digest)
+            .cloned()
+            .unwrap_or_default();
+        for (image, record) in &images {
+            if !image.manifest_ref && image.digest == event.config_digest {
+                users
+                    .entry(&image.uid)
+                    .or_insert_with(|| json!({"digest":image.digest,"pod_status_record":record}));
+            }
+        }
+        let summary = "Podman recorded a completed image build on this node";
+        let basis = json!({"local_build_event":event, "source":"podman_journal"});
+        if users.is_empty() {
+            emit(
+                "host_image_build_chain",
+                None,
+                &event.journal_path,
+                summary.into(),
+                basis,
+            )?;
+        } else {
+            for (uid, proof) in users {
+                let mut basis = basis.clone();
+                basis["runtime_image"] = proof;
+                emit(
+                    "host_image_build_chain",
+                    pods.get(uid),
+                    &event.journal_path,
+                    format!("{summary}; image matches the Pod"),
+                    basis,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn carved_object(detail: Option<String>) -> Option<Value> {
+    let wrapper: Value = serde_json::from_str(&detail?).ok()?;
+    serde_json::from_str(wrapper.get("raw_json")?.as_str()?).ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_rbac_binding_chains(
+    tx: &Transaction,
+    node_name: &str,
+    pod_by_uid: &HashMap<String, PodInfo>,
+    stmt_chain: &mut Statement<'_>,
+    seq: &mut usize,
+) -> Result<()> {
+    let mut accounts: HashMap<String, HashSet<(String, String)>> = HashMap::new();
+    let mut pods =
+        tx.prepare("SELECT detail_json FROM carved_artifacts WHERE kind='k8s_pod_json'")?;
+    let mut rows = pods.query([])?;
+    while let Some(row) = rows.next()? {
+        let Some(obj) = carved_object(row.get(0)?) else {
+            continue;
+        };
+        if let (Some(uid), Some(ns), Some(sa)) = (
+            normalize_pod_uid(obj.pointer("/metadata/uid").and_then(Value::as_str)),
+            obj.pointer("/metadata/namespace").and_then(Value::as_str),
+            obj.pointer("/spec/serviceAccountName")
+                .and_then(Value::as_str),
+        ) {
+            accounts
+                .entry(uid)
+                .or_default()
+                .insert((ns.to_owned(), sa.to_owned()));
+        }
+    }
+    let mut claims = tx.prepare("SELECT DISTINCT jwt_pod_uid,jwt_namespace,jwt_service_account FROM secret_lineage
+        WHERE jwt_pod_uid IS NOT NULL AND jwt_namespace IS NOT NULL AND jwt_service_account IS NOT NULL")?;
+    let mut rows = claims.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(uid) = normalize_pod_uid(Some(&row.get::<_, String>(0)?)) {
+            accounts
+                .entry(uid)
+                .or_default()
+                .insert((row.get(1)?, row.get(2)?));
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut bindings = tx.prepare(
+        "SELECT detail_json FROM carved_artifacts WHERE kind='k8s_rbac_json' ORDER BY rowid",
+    )?;
+    let mut rows = bindings.query([])?;
+    while let Some(row) = rows.next()? {
+        let Some(obj) = carved_object(row.get(0)?) else {
+            continue;
+        };
+        let (
+            Some(binding_kind @ ("RoleBinding" | "ClusterRoleBinding")),
+            Some(binding_name),
+            Some(subjects),
+        ) = (
+            obj["kind"].as_str(),
+            obj.pointer("/metadata/name").and_then(Value::as_str),
+            obj["subjects"].as_array(),
+        )
+        else {
+            continue;
+        };
+        let ns = obj.pointer("/metadata/namespace").and_then(Value::as_str);
+        let src_label = format!(
+            "{binding_kind}/{}{binding_name}",
+            ns.map(|n| format!("{n}/")).unwrap_or_default()
+        );
+        let role_ref_label = obj
+            .pointer("/roleRef/kind")
+            .and_then(Value::as_str)
+            .zip(obj.pointer("/roleRef/name").and_then(Value::as_str))
+            .map(|(kind, name)| format!("{kind}/{name}"));
+        for subject in subjects {
+            let (Some(kind), Some(name)) = (subject["kind"].as_str(), subject["name"].as_str())
+            else {
+                continue;
+            };
+            let sub_ns = subject["namespace"].as_str().or_else(|| {
+                (kind == "ServiceAccount" && binding_kind == "RoleBinding")
+                    .then_some(ns)
+                    .flatten()
+            });
+            let subject_label = match sub_ns {
+                Some(n) => format!("{kind}:{n}/{name}"),
+                None => format!("{kind}:{name}"),
+            };
+            if !seen.insert((
+                src_label.clone(),
+                obj.pointer("/metadata/uid")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                role_ref_label.clone(),
+                subject_label.clone(),
+            )) {
+                continue;
+            }
+            let mut targets: Vec<Option<&PodInfo>> = Vec::new();
+            if let (true, Some(n)) = (kind == "ServiceAccount", sub_ns) {
+                let account = (n.to_owned(), name.to_owned());
+                targets.extend(
+                    pod_by_uid
+                        .values()
+                        .filter(|p| {
+                            p.pod_namespace.as_deref() == Some(n)
+                                && accounts
+                                    .get(&p.pod_uid)
+                                    .is_some_and(|ids| ids.len() == 1 && ids.contains(&account))
+                        })
+                        .map(Some),
+                );
+            }
+            targets.sort_by_key(|p| p.map(|p| &p.pod_uid));
+            if targets.is_empty() {
+                targets.push(None);
+            }
+            let preview = format!(
+                "{src_label} binds {subject_label} to {}",
+                role_ref_label.as_deref().unwrap_or("unknown role")
+            );
+            for linked_pod in targets {
+                *seq += 1;
+                stmt_chain.execute(params![
+                format!("chain:common:{seq}"),
+                "intra_node",
+                "rbac_binding_chain",
+                node_name,
+                Option::<String>::None,
+                Some(src_label.as_str()),
+                Option::<String>::None,
+                Option::<i64>::None,
+                Option::<String>::None,
+                role_ref_label.as_deref().or(Some(src_label.as_str())),
+                Option::<i64>::None,
+                Option::<String>::None,
+                Option::<String>::None,
+                Some(node_name),
+                linked_pod.map(|p| p.pod_uid.as_str()),
+                linked_pod
+                    .and_then(|p| p.pod_name.as_deref())
+                    .or(Some(subject_label.as_str())),
+                linked_pod.map(|p| p.state.as_str()),
+                Option::<i64>::None,
+                Option::<String>::None,
+                Some(subject_label.as_str()),
+                Option::<i64>::None,
+                Some(subject_label.as_str()),
+                serde_json::to_string(&vec![&preview])?,
+                "[]",
+                Some(format!("RBAC binding: {preview}")),
+                if linked_pod.is_some() { "HIGH" } else { "MEDIUM" },
+                json!({
+                    "source": "k8s_rbac_json",
+                    "binding_kind": binding_kind,
+                    "binding_name": binding_name,
+                    "role_ref": role_ref_label,
+                    "subject_kind":kind,"subject_name":name,"subject_namespace":sub_ns,"subject":subject_label,
+                    "summary": preview,
+                })
+                .to_string(),
+            ])?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_workload_file_impact_chains(
     tx: &Transaction,
@@ -6204,6 +7151,10 @@ fn emit_workload_file_impact_chains(
                 .iter()
                 .any(|ext| pl.ends_with(ext));
             let dkind: String = r.get(5)?;
+            // Anonymous executable mappings have no file identity to attribute here.
+            if dkind == "modified_exec_vma" && path.starts_with("anon_exec:") {
+                continue;
+            }
             if !is_exec && !unlinked && !is_enc && dec_stat.is_none() && dkind != "memfd_fileless" {
                 continue;
             }
@@ -6222,7 +7173,14 @@ fn emit_workload_file_impact_chains(
         }
     }
 
-    for (puid, hits) in by_pod {
+    for (puid, mut hits) in by_pod {
+        hits.sort_by_key(|hit| {
+            (
+                hit.host_pid.is_none(),
+                hit.comm.as_deref() == Some("pause"),
+                hit.host_pid,
+            )
+        });
         let pod = pod_by_uid.get(&puid);
         let pod_name = hits
             .iter()
@@ -6232,8 +7190,8 @@ fn emit_workload_file_impact_chains(
         let rep_pid = hits.iter().find_map(|h| h.host_pid);
         let pmeta = rep_pid.and_then(|p| proc_by_pid.get(&p));
         let comm = hits
-            .iter()
-            .find_map(|h| h.comm.clone())
+            .first()
+            .and_then(|h| h.comm.clone())
             .or_else(|| pmeta.map(|p| p.comm.clone()));
         let actor = actor_by_pod.get(&puid).cloned();
         let mut arts: Vec<String> = Vec::new();
@@ -9635,15 +10593,7 @@ pub(crate) fn populate_credential_mismatch_chains_from_db(
         return Ok(());
     }
 
-    let mut stmt_chain = tx.prepare(
-        "INSERT OR REPLACE INTO cross_layer_chains(
-            chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state,
-            src_pid, src_comm, src_runtime_actor, src_fd, src_endpoint, service_vip,
-            dst_node, dst_pod_uid, dst_pod_name, dst_pod_state, dst_pid, dst_comm,
-            dst_runtime_actor, dst_fd, dst_endpoint, data_artifacts_json, correlation_ids_json,
-            payload_summary, confidence, basis_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
-    )?;
+    let mut stmt_chain = tx.prepare(INSERT_CHAIN)?;
     let mut seq = 0usize;
     let mut seen_pair: HashSet<(String, String, String)> = HashSet::new();
     for m in mismatches {
@@ -10071,28 +11021,26 @@ pub(crate) fn populate_cluster_cross_layer(
         }
 
         if has_table("cross_layer_chains") {
-            if let Ok(mut s) = ndb.prepare(
+            let mut s = ndb.prepare(
                 "SELECT chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state,
                         src_pid, src_comm, src_runtime_actor, src_fd, src_endpoint, service_vip,
                         dst_node, dst_pod_uid, dst_pod_name, dst_pod_state, dst_pid, dst_comm,
                         dst_runtime_actor, dst_fd, dst_endpoint, data_artifacts_json, correlation_ids_json,
                         payload_summary, confidence, basis_json
                  FROM cross_layer_chains
-                 WHERE chain_kind IN (
-                    'cri_exec_chain', 'cri_control_chain', 'workload_file_impact', 'conntrack_snat_egress',
-                    'conntrack_dnat_chain', 'intra_pod_loopback', 'intra_pod_unix', 'tls_egress_chain'
-                 )",
-            ) {
-                if let Ok(mut rows) = s.query([]) {
-                    while let Ok(Some(r)) = rows.next() {
-                        let cid: String = r.get(0)?;
-                        let orig_scope: String = r.get(1)?;
-                        let merged_scope = if orig_scope == "single_node" {
-                            "node"
-                        } else {
-                            orig_scope.as_str()
-                        };
-                        tx.execute(
+                 WHERE chain_kind <> 'credential_pod_mismatch'",
+            )?;
+            // Credential mismatches are recomputed from the merged sightings below.
+            let mut rows = s.query([])?;
+            while let Some(r) = rows.next()? {
+                let cid: String = r.get(0)?;
+                let orig_scope: String = r.get(1)?;
+                let merged_scope = if orig_scope == "single_node" {
+                    "node"
+                } else {
+                    orig_scope.as_str()
+                };
+                tx.execute(
                             "INSERT OR REPLACE INTO cross_layer_chains(
                                 chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state,
                                 src_pid, src_comm, src_runtime_actor, src_fd, src_endpoint, service_vip,
@@ -10130,8 +11078,6 @@ pub(crate) fn populate_cluster_cross_layer(
                                 r.get::<_, Option<String>>(26)?,
                             ],
                         )?;
-                    }
-                }
             }
         }
     }
@@ -10183,15 +11129,7 @@ pub(crate) fn populate_cluster_cross_layer(
         }
     }
 
-    let mut stmt_chain = tx.prepare(
-        "INSERT OR REPLACE INTO cross_layer_chains(
-            chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state,
-            src_pid, src_comm, src_runtime_actor, src_fd, src_endpoint, service_vip,
-            dst_node, dst_pod_uid, dst_pod_name, dst_pod_state, dst_pid, dst_comm,
-            dst_runtime_actor, dst_fd, dst_endpoint, data_artifacts_json, correlation_ids_json,
-            payload_summary, confidence, basis_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
-    )?;
+    let mut stmt_chain = tx.prepare(INSERT_CHAIN)?;
     let mut chain_seq = 0usize;
     let mut workload_adj: HashMap<String, HashSet<String>> = HashMap::new();
 
@@ -11060,6 +11998,167 @@ mod request_tests {
     use crate::writer::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V4};
 
     #[test]
+    fn joins_require_object_identity_and_preserve_each_subject_and_artifact() {
+        let mut db = Connection::open_in_memory().unwrap();
+        for schema in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4] {
+            db.execute_batch(schema).unwrap();
+        }
+        let tx = db.transaction().unwrap();
+        let uid = "11111111-1111-1111-1111-111111111111";
+        let decoy = "22222222-2222-2222-2222-222222222222";
+        let pods: HashMap<_, _> = [(uid, "web-worker"), (decoy, "web-debug")]
+            .into_iter()
+            .map(|(id, name)| {
+                (
+                    id.to_owned(),
+                    PodInfo {
+                        pod_uid: id.into(),
+                        pod_name: Some(name.into()),
+                        pod_namespace: Some("work".into()),
+                        state: "SANDBOX_ALIVE".into(),
+                        netns_inum: None,
+                        pod_ip: None,
+                    },
+                )
+            })
+            .collect();
+        let carve = |kind: &str, obj: Value| {
+            tx.execute("INSERT INTO carved_artifacts(node_name,source,kind,detail_json) VALUES('node','memory',?1,?2)",
+                params![kind,json!({"raw_json":obj.to_string()}).to_string()]).unwrap();
+        };
+        carve(
+            "k8s_pod_json",
+            json!({"kind":"Pod","metadata":{"namespace":"work","name":"web-worker","uid":uid,"ownerReferences":[{"controller":true,"uid":"owner-1","kind":"Job","name":"web"}]},"spec":{"serviceAccountName":"reader"}}),
+        );
+        carve(
+            "k8s_rbac_json",
+            json!({"kind":"RoleBinding","metadata":{"name":"allow","namespace":"work"},"roleRef":{"kind":"Role","name":"read"},"subjects":[{"kind":"Group","name":"staff"},{"kind":"ServiceAccount","name":"reader"},{"kind":"ServiceAccount","name":"missing"}]}),
+        );
+        for (id, pod) in [("owned", Some(uid)), ("unrelated", None)] {
+            tx.execute("INSERT INTO container_drift_files(drift_id,node_name,pod_uid,drift_kind,backing_source,path) VALUES(?1,'node',?2,'host_build_artifact','kernel_fd',?3)",params![id,pod,format!("/tmp/web-debug/{id}")]).unwrap();
+        }
+        let mut insert = tx.prepare(INSERT_CHAIN).unwrap();
+        let mut seq = 0;
+        emit_rbac_binding_chains(&tx, "node", &pods, &mut insert, &mut seq).unwrap();
+        emit_k8s_controller_chains(&tx, "node", &pods, &HashMap::new(), &mut insert, &mut seq)
+            .unwrap();
+        emit_host_image_build_chains(&tx, "node", &pods, &[], &mut insert, &mut seq).unwrap();
+        let dest = |actor: &str| {
+            tx.query_row(
+                "SELECT dst_pod_uid FROM cross_layer_chains WHERE dst_runtime_actor=?1",
+                [actor],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(seq, 4);
+        assert_eq!(dest("Group:staff"), None);
+        assert_eq!(dest("ServiceAccount:work/missing"), None);
+        assert_eq!(dest("ServiceAccount:work/reader").as_deref(), Some(uid));
+        let controller:String=tx.query_row("SELECT dst_pod_uid FROM cross_layer_chains WHERE chain_kind='k8s_controller_chain'",[],|r|r.get(0)).unwrap();
+        assert_eq!(controller, uid);
+        let builds: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM cross_layer_chains WHERE chain_kind='host_image_build_chain'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(builds, 0);
+    }
+
+    #[test]
+    fn follows_observed_controller_uids_and_matches_only_runtime_manifest_digests() {
+        let mut db = Connection::open_in_memory().unwrap();
+        for schema in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4] {
+            db.execute_batch(schema).unwrap();
+        }
+        let tx = db.transaction().unwrap();
+        let uid = "11111111-1111-1111-1111-111111111111";
+        let pods = HashMap::from([(
+            uid.to_string(),
+            PodInfo {
+                pod_uid: uid.into(),
+                pod_namespace: Some("team".into()),
+                pod_name: Some("worker".into()),
+                state: "active".into(),
+                netns_inum: None,
+                pod_ip: None,
+            },
+        )]);
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let other = format!("sha256:{}", "cd".repeat(32));
+        let carve = |node: &str, kind: &str, obj: Value| {
+            tx.execute("INSERT INTO carved_artifacts(node_name,source,kind,detail_json) VALUES(?1,'memory',?2,?3)",
+                params![node,kind,json!({"raw_json":obj.to_string()}).to_string()]).unwrap();
+        };
+        carve(
+            "node",
+            "k8s_pod_json",
+            json!({"kind":"Pod","metadata":{"namespace":"team","name":"worker","uid":uid,"ownerReferences":[
+            {"controller":true,"kind":"Job","name":"batch","uid":"job-1"}]},
+            "status":{"containerStatuses":[{"imageID":format!("demo@{digest}")},{"imageID":other}]}}),
+        );
+        for (node, ns, job, controller) in [
+            ("node", "team", "job-1", "schedule-1"),
+            ("other", "team", "job-1", "wrong-node"),
+            ("node", "other", "job-1", "wrong-ns"),
+            ("node", "team", "job-2", "wrong-uid"),
+        ] {
+            carve(
+                node,
+                "k8s_controller_json",
+                json!({"kind":"Job","metadata":{"name":"batch","uid":job,"namespace":ns,
+                "ownerReferences":[{"controller":true,"uid":controller,"name":"schedule","kind":"CronJob"}]}}),
+            );
+        }
+        let index = json!({"schemaVersion":2,"manifests":[
+            {"size":100,"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":digest},
+            {"size":100,"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":other},
+            {"size":100,"mediaType":"text/plain","digest":format!("sha256:{}","00".repeat(32))}]});
+        let digests = crate::image_identity::index_manifests(index.to_string().as_bytes());
+        assert_eq!(digests.len(), 2);
+        assert!(
+            crate::image_identity::index_manifests(br#"{"schemaVersion":2,"manifests":["#)
+                .is_empty()
+        );
+        tx.execute("INSERT INTO container_drift_files(drift_id,node_name,drift_kind,backing_source,path,basis_json) VALUES('index','node','oci_image_document','kernel_dcache','/tmp/build/index.json',?1)",
+            [json!({"extra":{"image_document":{"manifests":digests}}}).to_string()]).unwrap();
+        let mut insert = tx.prepare(INSERT_CHAIN).unwrap();
+        let mut seq = 0;
+        emit_k8s_controller_chains(&tx, "node", &pods, &HashMap::new(), &mut insert, &mut seq)
+            .unwrap();
+        emit_host_image_build_chains(&tx, "node", &pods, &[], &mut insert, &mut seq).unwrap();
+        assert_eq!(seq, 2);
+        let basis = |kind: &str| -> Value {
+            let raw: String = tx
+                .query_row(
+                    "SELECT basis_json FROM cross_layer_chains WHERE chain_kind=?1",
+                    [kind],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        let controller = basis("k8s_controller_chain");
+        assert_eq!(controller["controller_uid"], "schedule-1");
+        assert_eq!(controller["pod_to_controller"][1]["uid"], "job-1");
+        assert_eq!(basis("runtime_image_match")["digest"], digest);
+
+        // Conflicting ownership can support the direct Pod-to-Job link only.
+        carve(
+            "node",
+            "k8s_controller_json",
+            json!({"kind":"Job","metadata":{"name":"batch","uid":"job-1","namespace":"team",
+            "ownerReferences":[{"controller":true,"uid":"conflict","name":"schedule","kind":"CronJob"}]}}),
+        );
+        tx.execute("DELETE FROM cross_layer_chains", []).unwrap();
+        emit_k8s_controller_chains(&tx, "node", &pods, &HashMap::new(), &mut insert, &mut seq)
+            .unwrap();
+        assert_eq!(basis("k8s_controller_chain")["controller_uid"], "job-1");
+    }
+
+    #[test]
     fn typed_requests_require_current_response_process_identity_and_both_endpoints() {
         for (start, ambiguous_peer) in [(100, false), (0, false), (100, true)] {
             let mut db = Connection::open_in_memory().unwrap();
@@ -11738,5 +12837,41 @@ mod request_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod host_unit_tests {
+    use super::*;
+    use crate::writer::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V4};
+
+    #[test]
+    fn choose_only_an_unambiguous_host_unit_in_the_process_cgroup() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        for schema in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4] {
+            db.execute_batch(schema).unwrap();
+        }
+        let tx = db.transaction().unwrap();
+        for (id, path, pod) in [
+            ("a", "/etc/systemd/system/metrics-a.service", None),
+            ("b", "/usr/lib/systemd/system/network-metrics.service", None),
+            (
+                "c",
+                "/etc/systemd/system/network-metrics.service",
+                Some("other"),
+            ),
+            ("d", "/run/systemd/system/metrics-a.service", None),
+        ] {
+            tx.execute("INSERT INTO container_drift_files(drift_id,node_name,pod_uid,drift_kind,backing_source,path,preview_text) VALUES (?1,'n',?2,'host_persistence_config','dcache',?3,'ExecStart=/bin/shared')",params![id,pod,path]).unwrap();
+        }
+        let index = host_service_units(&tx, "n").unwrap();
+        let unit = host_unit("/system.slice/network-metrics.service/workers").unwrap();
+        assert_eq!(index[unit].as_ref().unwrap().drift_id, "b");
+        assert!(index["metrics-a.service"].is_none());
+        assert!(host_unit("/user.slice/task").is_none());
+        assert!(crate::drift::service_file_name(
+            "/etc/systemd/system/example.wants/network-metrics.service"
+        )
+        .is_none());
     }
 }

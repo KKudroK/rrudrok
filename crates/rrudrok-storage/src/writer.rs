@@ -23,6 +23,7 @@ use crate::pod_inventory::{derive_intra_node_relations, populate_pod_inventory_a
 
 pub const SCHEMA_V1: &str = include_str!("../sql/schema.sql");
 pub const SCHEMA_V2: &str = include_str!("../sql/schema_v2.sql");
+pub const SCHEMA_V9: &str = include_str!("../sql/schema_v9.sql");
 pub const SCHEMA_V8: &str = include_str!("../sql/schema_v8.sql");
 pub const SCHEMA_V7: &str = include_str!("../sql/schema_v7.sql");
 pub const SCHEMA_V6: &str = include_str!("../sql/schema_v6.sql");
@@ -254,6 +255,7 @@ pub fn write_analysis_outputs_with_progress_options(
     conn.execute_batch(SCHEMA_V6)?;
     conn.execute_batch(SCHEMA_V7)?;
     conn.execute_batch(SCHEMA_V8)?;
+    conn.execute_batch(SCHEMA_V9)?;
 
     let case = &p.kernel_report.kernel.case;
     let node_name = if p.kernel_report.node_name.is_empty() {
@@ -2474,6 +2476,7 @@ pub fn write_analysis_outputs_with_progress_options(
         Some(&p.kernel_report.control_trace),
         p.runtime_results,
     )?;
+    crate::cross_layer::populate_common_forensic_chains(&tx, &node_name, p.kernel_report)?;
     stage.finish("complete");
     let stage = progress.start("storage", "flush records / commit database");
 
@@ -2515,7 +2518,7 @@ pub fn write_analysis_outputs_with_progress_options(
         }));
     }
     let manifest_val = json!({
-        "storage_version": 8,
+        "storage_version": 9,
         "packs": packs,
         "record_count": record_count,
     });
@@ -2536,10 +2539,6 @@ pub fn write_analysis_outputs_with_progress_options(
     let (r_sz, r_sha) = write_atomic_json(&p.out_dir.join("details/result.json"), &result_val)?;
     register_artifact(&tx, "details/result.json", "summary", r_sz, &r_sha)?;
 
-    tx.execute(
-        "INSERT OR REPLACE INTO storage_state(key, value) VALUES ('catalog_complete', '1')",
-        [],
-    )?;
     let cri_wire_count: usize = p
         .kernel_report
         .network
@@ -2568,6 +2567,7 @@ pub fn write_analysis_outputs_with_progress_options(
     )?;
 
     tx.commit()?;
+    crate::reader::materialize_schema_v9_views(p.out_dir, &mut conn)?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
     stage.finish("complete");
 

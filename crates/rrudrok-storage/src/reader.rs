@@ -2,8 +2,8 @@
 
 use anyhow::{Context, Result};
 use rrudrok_core::elf_image::safe_text;
-use rusqlite::{params, Connection, OpenFlags};
-use serde::Serialize;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -192,7 +192,7 @@ pub struct NodeView {
     pub sub_output_dir: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PodView {
     pub node_name: String,
     pub pod_uid: String,
@@ -212,7 +212,7 @@ pub struct PodView {
     pub basis: Value,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PodDetailView {
     pub pod: PodView,
     pub processes: Vec<ProcessView>,
@@ -220,7 +220,7 @@ pub struct PodDetailView {
     pub dead_tasks: Vec<SlabDeadTaskView>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HorizontalRelationView {
     pub relation_id: String,
     pub relation_kind: String,
@@ -243,7 +243,7 @@ pub struct HorizontalRelationView {
     pub basis: Value,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BetweenView {
     pub relations: Vec<HorizontalRelationView>,
     pub no_cross_link_nodes: Vec<String>,
@@ -251,7 +251,7 @@ pub struct BetweenView {
     pub hidden_infra_count: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessView {
     pub process_key: String,
     pub node_name: String,
@@ -270,7 +270,7 @@ pub struct ProcessView {
     pub runtime_version: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessDetailView {
     pub process: ProcessView,
     pub identity_record: Option<Value>,
@@ -284,7 +284,7 @@ pub struct ProcessDetailView {
     pub diagnostics: Vec<DiagnosticView>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SocketView {
     pub node_name: String,
     pub sock_address: String,
@@ -301,7 +301,7 @@ pub struct SocketView {
     pub payload_preview: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimewaitView {
     pub node_name: String,
     pub sk_address: String,
@@ -313,7 +313,7 @@ pub struct TimewaitView {
     pub netns_inum: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConntrackView {
     pub node_name: String,
     pub ct_address: String,
@@ -329,7 +329,7 @@ pub struct ConntrackView {
     pub status_bits: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArpView {
     pub node_name: String,
     pub neighbour_address: String,
@@ -339,7 +339,7 @@ pub struct ArpView {
     pub interface: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetView {
     pub sockets: Vec<SocketView>,
     pub timewait_sockets: Vec<TimewaitView>,
@@ -347,7 +347,7 @@ pub struct NetView {
     pub arp_neighbors: Vec<ArpView>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FdView {
     pub node_name: String,
     pub process_key: String,
@@ -360,7 +360,7 @@ pub struct FdView {
     pub sk_address: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreadView {
     pub node_name: String,
     pub process_key: String,
@@ -371,7 +371,7 @@ pub struct ThreadView {
     pub rsp: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreadActivityView {
     pub node_name: String,
     pub process_key: String,
@@ -381,7 +381,7 @@ pub struct ThreadActivityView {
     pub target_fd: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyscallBufferView {
     pub node_name: String,
     pub process_key: String,
@@ -394,14 +394,14 @@ pub struct SyscallBufferView {
     pub preview_utf8: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreadsView {
     pub threads: Vec<ThreadView>,
     pub activities: Vec<ThreadActivityView>,
     pub syscall_buffers: Vec<SyscallBufferView>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DcacheFileView {
     pub node_name: String,
     pub file_id: String,
@@ -413,7 +413,7 @@ pub struct DcacheFileView {
     pub status: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrintkView {
     pub node_name: String,
     pub seq: String,
@@ -424,7 +424,7 @@ pub struct PrintkView {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlabDeadTaskView {
     pub node_name: String,
     pub task_address: String,
@@ -440,7 +440,7 @@ pub struct SlabDeadTaskView {
     pub spoofed_kthread: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlabNamespaceView {
     pub node_name: String,
     pub nsproxy_address: String,
@@ -450,13 +450,13 @@ pub struct SlabNamespaceView {
     pub status: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlabView {
     pub dead_tasks: Vec<SlabDeadTaskView>,
     pub namespaces: Vec<SlabNamespaceView>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VfsView {
     pub node_name: String,
     pub inode_address: String,
@@ -468,7 +468,7 @@ pub struct VfsView {
     pub preview: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoroutineView {
     pub node_name: String,
     pub target_id: String,
@@ -482,13 +482,13 @@ pub struct GoroutineView {
     pub detail: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoroutinesView {
     pub goroutines: Vec<GoroutineView>,
     pub unsupported_targets: Vec<UnsupportedTargetInfo>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnsupportedTargetInfo {
     pub target_id: String,
     pub runtime_family: Option<String>,
@@ -497,7 +497,7 @@ pub struct UnsupportedTargetInfo {
     pub message: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeUnitView {
     pub node_name: String,
     pub unit_id: String,
@@ -507,17 +507,17 @@ pub struct CodeUnitView {
     pub kind: String,
     pub start_addr: Option<String>,
     pub end_addr: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_file: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_line: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialect: Option<String>,
     pub representations: Vec<String>,
     pub detail: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeObjectView {
     pub node_name: String,
     pub object_id: String,
@@ -533,7 +533,7 @@ pub struct RuntimeObjectView {
     pub detail: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimelineEntry {
     pub clock_domain: String,
     pub timestamp_raw: String,
@@ -544,7 +544,7 @@ pub struct TimelineEntry {
     pub time_basis: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticView {
     pub node_name: String,
     pub engine_name: String,
@@ -595,7 +595,7 @@ pub struct FindView {
     pub diagnostics: Vec<DiagnosticView>,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CaptureBoundarySummary {
     pub policy_mode: String,
     pub excluded_namespaces: Vec<String>,
@@ -609,14 +609,14 @@ pub struct CaptureBoundarySummary {
     pub policy_note: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlabDecayField {
     pub name: String,
     pub intact: bool,
     pub value: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlabDecayEntry {
     pub node_name: String,
     pub task_address: String,
@@ -637,7 +637,7 @@ pub struct SlabDecayEntry {
     pub fields: Vec<SlabDecayField>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreadActivityDetail {
     pub tid: i64,
     pub syscall_name: Option<String>,
@@ -647,7 +647,7 @@ pub struct ThreadActivityDetail {
     pub target_fd: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeAnomalyEntry {
     pub host_pid: i64,
     pub comm: String,
@@ -661,17 +661,19 @@ pub struct CodeAnomalyEntry {
     pub detail: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaseProcessEntry {
     pub process: ProcessView,
     pub exe_path: Option<String>,
     pub cmdline: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack_argv: Vec<String>,
     pub environ: Vec<String>,
     pub active_syscalls: Vec<ThreadActivityDetail>,
     pub code_anomalies: Vec<CodeAnomalyEntry>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TtyRecoveryEntry {
     pub node_name: String,
     pub tty_address: String,
@@ -688,7 +690,7 @@ pub struct TtyRecoveryEntry {
     pub recovered_bytes: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaseRuntimeObjectEntry {
     pub target_id: String,
     pub comm: Option<String>,
@@ -706,7 +708,17 @@ pub struct CaseRuntimeObjectEntry {
     pub detail: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControllerView {
+    pub node_name: String,
+    pub id: i64,
+    pub source: String,
+    pub host_pid: Option<i64>,
+    pub summary: String,
+    pub definition: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CarvedArtifactView {
     pub node_name: String,
     pub kind: String,
@@ -721,14 +733,14 @@ pub struct CarvedArtifactView {
     pub detail: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvidenceGapEntry {
     pub code: String,
     pub severity: String,
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PodCaseView {
     pub api: crate::api_usage::ApiUsageView,
     pub share_host: crate::isolation::IsolationView,
@@ -764,7 +776,7 @@ pub struct PodCaseView {
     pub drift_files: Vec<DriftFileView>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChainView {
     pub chain_id: String,
     pub scope: String,
@@ -795,7 +807,19 @@ pub struct ChainView {
     pub basis: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+impl ChainView {
+    pub fn is_sandbox_self_reference(&self) -> bool {
+        self.chain_kind == "workload_file_impact"
+            && self.src_comm.as_deref() == Some("pause")
+            && self.dst_comm.as_deref() == Some("pause")
+            && self.src_pid.is_some()
+            && self.src_pid == self.dst_pid
+            && self.src_node == self.dst_node
+            && self.src_pod_uid == self.dst_pod_uid
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecretSightingView {
     pub node_name: String,
     pub pod_uid: Option<String>,
@@ -809,7 +833,7 @@ pub struct SecretSightingView {
     pub context_preview: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecretLineageView {
     pub secret_id: String,
     pub secret_kind: String,
@@ -831,11 +855,11 @@ pub struct SecretLineageView {
     pub cross_node_spread: bool,
     pub sightings: Vec<SecretSightingView>,
     pub basis: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_usage: Option<crate::api_usage::ApiUsageView>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionBufferView {
     pub session_id: String,
     pub node_name: String,
@@ -867,7 +891,7 @@ pub struct SessionBufferView {
     pub basis: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriftFileView {
     pub drift_id: String,
     pub node_name: String,
@@ -891,14 +915,53 @@ pub struct DriftFileView {
     pub reconstructed_unit_count: i64,
     pub preview_text: Option<String>,
     pub basis: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decrypted_status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decrypted_preview_utf8: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decrypted_preview_hex: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decrypted_basis: Option<Value>,
+    // Populated only for grouped terminal output. Stored dossiers retain their original records.
+    #[serde(skip)]
+    pub fragment_locations: BTreeMap<u64, Vec<String>>,
+}
+
+/// Names read from separate sources at capture. None of these fields records a rename.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, Ord, PartialOrd, PartialEq)]
+pub struct ProcessNames {
+    pub executable: Option<String>,
+    pub comm: Option<String>,
+    pub argv0: Option<String>,
+    pub stack_argv0: Option<String>,
+    pub go_module: Option<String>,
+}
+
+impl DriftFileView {
+    pub fn process_names(&self) -> Option<ProcessNames> {
+        if self.drift_kind != "identity_mismatch" {
+            return None;
+        }
+        let field = |pointer| {
+            self.basis
+                .as_ref()?
+                .pointer(pointer)?
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        };
+        Some(ProcessNames {
+            executable: field("/exe_path").or_else(|| {
+                (self.backing_source == "process_identity" && self.path.starts_with('/'))
+                    .then(|| self.path.clone())
+            }),
+            comm: field("/comm").or_else(|| self.comm.clone()),
+            argv0: field("/mm_argv/0"),
+            stack_argv0: field("/stack_argv/0"),
+            go_module: field("/go_module_path"),
+        })
+    }
 }
 
 /// Return true for runtime standard-library boilerplate types hidden by default in object views.
@@ -1056,6 +1119,69 @@ fn slice_vec<T>(mut v: Vec<T>, filter: &QueryFilter) -> Vec<T> {
     v.drain(start..end).collect()
 }
 
+pub fn drift_summary(mut rows: Vec<DriftFileView>) -> Vec<DriftFileView> {
+    use std::collections::HashMap;
+    // Within each kind, put an observation with recovered content ahead of a path alone.
+    rows.sort_by_key(|row| {
+        !(row.recovered_bytes.unwrap_or(0) > 0
+            || row.backing_source == "kernel_page_residual"
+            || row.decrypted_status.is_some())
+    });
+    let mut groups = HashMap::new();
+    let mut counts = HashMap::new();
+    let mut ranked: Vec<(usize, bool, DriftFileView)> = Vec::new();
+    for mut row in rows {
+        if let Some((fragment, address)) = partial_key_location(&row) {
+            let key = (row.node_name.clone(), fragment.to_owned());
+            let index = *groups.entry(key).or_insert(ranked.len());
+            if let Some((_, _, first)) = ranked.get_mut(index) {
+                first
+                    .fragment_locations
+                    .entry(address)
+                    .or_default()
+                    .push(row.drift_id);
+                continue;
+            }
+            row.fragment_locations
+                .entry(address)
+                .or_default()
+                .push(row.drift_id.clone());
+        }
+        let ordinal = counts.entry(row.drift_kind.clone()).or_insert(0usize);
+        let background = matches!(
+            row.drift_kind.as_str(),
+            "identity_mismatch" | "modified_exec_vma"
+        );
+        ranked.push((*ordinal, background, row));
+        *ordinal += 1;
+    }
+    ranked.sort_by_key(|(ordinal, background, _)| (*ordinal, *background));
+    ranked.into_iter().map(|(_, _, row)| row).collect()
+}
+
+fn partial_key_location(row: &DriftFileView) -> Option<(&str, u64)> {
+    let extra = row.basis.as_ref()?.get("extra")?;
+    if row.backing_source != "kernel_page_residual"
+        || extra["carved_kind"] != "ssh_authorized_key_residual"
+    {
+        return None;
+    }
+    let address = extra["reason"]
+        .as_str()?
+        .strip_prefix("partial_openssh_public_key physical=0x")?;
+    let text = row.preview_text.as_deref()?;
+    // Old databases do not record the original length. A capped preview is ambiguous.
+    if !text.is_ascii()
+        || text.is_empty()
+        || !extra["fragment_length"]
+            .as_u64()
+            .map_or(text.len() < 240, |n| n == text.len() as u64)
+    {
+        return None;
+    }
+    Some((text, u64::from_str_radix(address, 16).ok()?))
+}
+
 fn matches_q(opt: Option<&str>, q_lower: &str) -> bool {
     opt.map(|s| s.to_ascii_lowercase().contains(q_lower))
         .unwrap_or(false)
@@ -1179,6 +1305,10 @@ fn load_object_links_index(conn: &Connection, caps: &DbCapabilities) -> ObjectLi
 
 impl AnalysisReader {
     pub fn open(out_dir: &Path) -> Result<Self> {
+        Self::open_catalog(out_dir, true)
+    }
+
+    fn open_catalog(out_dir: &Path, require_complete: bool) -> Result<Self> {
         let db_path = out_dir.join("analysis.db");
         anyhow::ensure!(
             db_path.exists(),
@@ -1187,6 +1317,23 @@ impl AnalysisReader {
         );
         let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let caps = DbCapabilities::inspect(&conn)?;
+        if require_complete && caps.has_table("pod_dossiers") {
+            let state: Option<String> = conn.query_row(
+                "SELECT (SELECT value FROM storage_state WHERE key='view_state')",
+                [],
+                |r| r.get(0),
+            )?;
+            let ready = match state.as_deref() {
+                Some("complete") => true,
+                Some(_) => false,
+                // Older v9 results predate the atomic completion marker.
+                None => conn.query_row("SELECT (NOT EXISTS(SELECT 1 FROM pod_inventory)
+                    OR (EXISTS(SELECT 1 FROM pod_diff_profiles) AND EXISTS(SELECT 1 FROM pod_dossiers)))
+                    AND (NOT EXISTS(SELECT 1 FROM analysis_runs) OR EXISTS(SELECT 1 FROM timeline_events))",
+                    [], |r| r.get(0))?,
+            };
+            anyhow::ensure!(ready, "Analysis incomplete: stored views are not ready");
+        }
 
         let mut sub_nodes = Vec::new();
         if caps.has_table("capture_nodes") && caps.has_col("capture_nodes", "sub_output_dir") {
@@ -1609,23 +1756,62 @@ impl AnalysisReader {
     }
 
     pub fn pods(&self, filter: &QueryFilter) -> Result<Vec<PodView>> {
+        let selected = self.resolve_target_filter(filter)?;
+        if let Some((slug, raw)) = selected.as_ref().and_then(|t| t.source_target()) {
+            let source = self
+                .sub_nodes
+                .iter()
+                .find(|n| n.node_id == slug)
+                .context("Missing target source")?;
+            return Self::open(&source.dir)?.pods(&QueryFilter {
+                target_id: Some(raw.to_owned()),
+                ..filter.clone()
+            });
+        }
         let mut out = Vec::new();
         if self.caps.has_table("pod_inventory") {
+            let mut skip = filter.offset;
             let mut stmt = self.conn.prepare(
                 "SELECT node_name, pod_uid, pod_name, pod_namespace, pod_ip, state, sandbox_status, pause_pid, netns_inum, mntns_inum, COALESCE(live_proc_count, 0), COALESCE(dead_slab_count, 0), COALESCE(target_dump_count, 0), death_cause, COALESCE(confidence, 'MEDIUM'), basis_json FROM pod_inventory ORDER BY node_name, pod_namespace, pod_name, pod_uid",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
+                let node_name: String = r.get(0)?;
+                let pod_uid: String = r.get(1)?;
+                let pod_name: Option<String> = r.get(2)?;
+                let pod_namespace: Option<String> = r.get(3)?;
+                if filter
+                    .node
+                    .as_ref()
+                    .is_some_and(|n| !matches_q(Some(&node_name), &n.to_ascii_lowercase()))
+                    || filter.pod.as_ref().is_some_and(|p| {
+                        !matches_pod_filter(
+                            p,
+                            Some(&pod_uid),
+                            pod_name.as_deref(),
+                            pod_namespace.as_deref(),
+                        )
+                    })
+                    || selected
+                        .as_ref()
+                        .is_some_and(|t| !t.matches_pod(&node_name, &pod_uid))
+                {
+                    continue;
+                }
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
                 let basis_str: Option<String> = r.get(15)?;
                 let basis = basis_str
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<Value>(s).ok())
                     .unwrap_or_else(|| json!([]));
                 let pv = PodView {
-                    node_name: r.get(0)?,
-                    pod_uid: r.get(1)?,
-                    pod_name: r.get(2)?,
-                    pod_namespace: r.get(3)?,
+                    node_name,
+                    pod_uid,
+                    pod_name,
+                    pod_namespace,
                     pod_ip: r.get(4)?,
                     state: r
                         .get::<_, Option<String>>(5)?
@@ -1642,7 +1828,11 @@ impl AnalysisReader {
                     basis,
                 };
                 out.push(pv);
+                if out.len() == filter.effective_limit() {
+                    break;
+                }
             }
+            return Ok(out);
         } else if self.caps.has_table("processes") {
             // Schema v2 fallback: synthesize pod rows from `processes`
             let def_node = self.default_node_name();
@@ -1705,6 +1895,9 @@ impl AnalysisReader {
                     p.pod_namespace.as_deref(),
                 )
             });
+        }
+        if let Some(target) = selected {
+            out.retain(|p| target.matches_pod(&p.node_name, &p.pod_uid));
         }
         Ok(slice_vec(out, filter))
     }
@@ -3411,21 +3604,64 @@ impl AnalysisReader {
         Ok(hidden)
     }
 
+    fn qualified_pod_ids(&self, filter: &QueryFilter) -> Result<Option<HashSet<(String, String)>>> {
+        let Some(pod) = filter.pod.as_ref().filter(|p| p.contains('/')) else {
+            return Ok(None);
+        };
+        let rows = self.pods(&QueryFilter {
+            pod: Some(pod.clone()),
+            all: true,
+            ..Default::default()
+        })?;
+        Ok(Some(
+            rows.into_iter()
+                .filter_map(|p| Some((p.node_name, normalize_pod_uid(Some(&p.pod_uid))?)))
+                .collect(),
+        ))
+    }
+
     pub fn chains(&self, filter: &QueryFilter) -> Result<Vec<ChainView>> {
         if !self.caps.has_table("cross_layer_chains") {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        let mut stmt = self.conn.prepare(
+        let target = self.resolve_target_filter(filter)?;
+        let exact_id = if let Some(q) = &filter.query {
+            self.conn.query_row("SELECT chain_id FROM cross_layer_chains WHERE chain_id=?1 COLLATE NOCASE ORDER BY (chain_id=?1) DESC LIMIT 1", [q], |r| r.get::<_,String>(0)).optional()?
+        } else {
+            None
+        };
+        let qualified_pods = self.qualified_pod_ids(filter)?;
+        let sql_page = target.is_none()
+            && filter.node.is_none()
+            && filter.pod.is_none()
+            && filter.pid.is_none()
+            && filter.kind.is_none()
+            && (filter.query.is_none() || exact_id.is_some());
+        let mut skip = if sql_page { 0 } else { filter.offset };
+        let id_condition = if exact_id.is_some() {
+            "chain_id=:id"
+        } else {
+            ":id IS NULL"
+        };
+        let sql = format!(
             "SELECT chain_id, scope, chain_kind, src_node, src_pod_uid, src_pod_name, src_pod_state,
                     src_pid, src_comm, src_runtime_actor, src_fd, src_endpoint, service_vip,
                     dst_node, dst_pod_uid, dst_pod_name, dst_pod_state, dst_pid, dst_comm,
                     dst_runtime_actor, dst_fd, dst_endpoint, data_artifacts_json,
                     correlation_ids_json, payload_summary, confidence, basis_json
              FROM cross_layer_chains
-             ORDER BY CASE scope WHEN 'cluster' THEN 0 ELSE 1 END, chain_kind, chain_id",
-        )?;
-        let mut rows = stmt.query([])?;
+             WHERE {id_condition} AND (:scope IS NULL OR scope=:scope COLLATE NOCASE)
+             ORDER BY CASE WHEN chain_kind='workload_file_impact' AND src_comm='pause' AND dst_comm='pause'
+               AND src_pid IS NOT NULL AND src_pid=dst_pid AND src_node IS dst_node AND src_pod_uid IS dst_pod_uid THEN 2
+               WHEN chain_kind='host_service_chain' AND dst_endpoint IS NULL THEN 1 ELSE 0 END,
+               CASE scope WHEN 'cluster' THEN 0 ELSE 1 END, chain_kind, chain_id LIMIT :lim OFFSET :off");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::named_params!{
+            ":id":exact_id, ":scope":filter.scope,
+            ":lim":if sql_page { i64::try_from(filter.effective_limit()).unwrap_or(i64::MAX) } else { -1 },
+            ":off":if sql_page { i64::try_from(filter.offset).unwrap_or(i64::MAX) } else { 0 },
+        })?;
         while let Some(r) = rows.next()? {
             let src_node: Option<String> = r.get(3)?;
             let dst_node: Option<String> = r.get(13)?;
@@ -3442,33 +3678,97 @@ impl AnalysisReader {
                 }
             }
             if let Some(ref pf) = filter.pod {
-                let pl = pf.to_ascii_lowercase();
-                let pnorm = normalize_pod_uid(Some(pf)).unwrap_or_else(|| pl.clone());
-                if !matches_q(src_pod_uid.as_deref(), &pnorm)
-                    && !matches_q(dst_pod_uid.as_deref(), &pnorm)
-                    && !matches_q(src_pod_name.as_deref(), &pl)
-                    && !matches_q(dst_pod_name.as_deref(), &pl)
-                {
-                    continue;
-                }
-            }
-            if let Some(fpid) = filter.pid {
-                if src_pid != Some(fpid) && dst_pid != Some(fpid) {
+                let matches = |node: Option<&str>, uid: Option<&str>, name: Option<&str>| {
+                    if let Some(ids) = &qualified_pods {
+                        node.zip(uid)
+                            .is_some_and(|(n, u)| ids.contains(&(n.to_owned(), u.to_owned())))
+                    } else {
+                        matches_pod_filter(pf, uid, name, None)
+                    }
+                };
+                if !matches(
+                    src_node.as_deref(),
+                    src_pod_uid.as_deref(),
+                    src_pod_name.as_deref(),
+                ) && !matches(
+                    dst_node.as_deref(),
+                    dst_pod_uid.as_deref(),
+                    dst_pod_name.as_deref(),
+                ) {
                     continue;
                 }
             }
             let chain_id: String = r.get(0)?;
             let scope: String = r.get(1)?;
-            let chain_kind: String = r.get(2)?;
-            if let Some(ref want_scope) = filter.scope {
-                if !scope.eq_ignore_ascii_case(want_scope) {
+            if target.as_ref().is_some_and(|t| {
+                !t.matches_kernel_row(
+                    &chain_id,
+                    scope == "cluster",
+                    src_node.as_deref(),
+                    src_pid,
+                    src_pod_uid.as_deref(),
+                ) && !t.matches_kernel_row(
+                    &chain_id,
+                    scope == "cluster",
+                    dst_node.as_deref(),
+                    dst_pid,
+                    dst_pod_uid.as_deref(),
+                )
+            }) {
+                continue;
+            }
+            let basis = r
+                .get::<_, Option<String>>(26)?
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let stored_kind: String = r.get(2)?;
+            if let Some(pid) = filter.pid {
+                let event_pid = if stored_kind == "audited_file_change" {
+                    basis.as_ref().and_then(|b| b["pid_at_event"].as_i64())
+                } else {
+                    None
+                };
+                if src_pid != Some(pid) && dst_pid != Some(pid) && event_pid != Some(pid) {
                     continue;
                 }
             }
+            let parent_snapshot = stored_kind == "parent_child_credential_snapshot"
+                || stored_kind == "privilege_escalation_chain"
+                    && basis.as_ref().is_some_and(|b| {
+                        matches!(
+                            b["transition_kind"].as_str(),
+                            Some(
+                                "parent_nonroot_to_root_child" | "parent_child_credential_snapshot"
+                            )
+                        )
+                    });
+            // Older databases used this label for ownership or a digest match alone.
+            let legacy_build = stored_kind == "host_image_build_chain"
+                && basis
+                    .as_ref()
+                    .and_then(|v| v.get("local_build_event"))
+                    .is_none();
+            let legacy_cron = stored_kind == "host_cron_chain"
+                && !basis.as_ref().is_some_and(|v| {
+                    v.get("source").and_then(Value::as_str) == Some("kernel_parent")
+                        || v.pointer("/source/type").and_then(Value::as_str) == Some("cron_journal")
+                });
+            let chain_kind = if parent_snapshot {
+                "parent_child_credential_snapshot".to_owned()
+            } else if legacy_cron {
+                "legacy_schedule_candidate".to_owned()
+            } else if legacy_build {
+                "legacy_image_artifact_link".to_owned()
+            } else {
+                stored_kind
+            };
+
             if let Some(ref want_kind) = filter.kind {
-                if !chain_kind
-                    .to_ascii_lowercase()
-                    .contains(&want_kind.to_ascii_lowercase())
+                if !(parent_snapshot
+                    && want_kind.eq_ignore_ascii_case("privilege_escalation_chain"))
+                    && !chain_kind
+                        .to_ascii_lowercase()
+                        .contains(&want_kind.to_ascii_lowercase())
                 {
                     continue;
                 }
@@ -3496,12 +3796,41 @@ impl AnalysisReader {
                 .into_iter()
                 .map(|s| safe_text(&s))
                 .collect();
-            let payload_summary = r.get::<_, Option<String>>(24)?.map(|s| safe_text(&s));
-            let confidence: String = r.get(25)?;
-            let basis = r
-                .get::<_, Option<String>>(26)?
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let mut payload_summary = r.get::<_, Option<String>>(24)?.map(|s| safe_text(&s));
+            if legacy_cron {
+                payload_summary =
+                    Some("Legacy schedule candidate based on a shared command token".into());
+            } else if legacy_build {
+                payload_summary =
+                    Some("Legacy artifact association; local build not verified".to_string());
+            }
+            if parent_snapshot {
+                if let Some(b) = &basis {
+                    payload_summary = Some(format!(
+                        "At capture: parent pid={} euid={}, child pid={} euid={}",
+                        b["parent_pid"], b["parent_euid"], b["child_pid"], b["child_euid"]
+                    ));
+                }
+            }
+            let stale_service = chain_kind == "host_service_chain"
+                && dst_endpoint.as_deref().is_some_and(|path| {
+                    let unit = basis
+                        .as_ref()
+                        .and_then(|b| b["cgroup_path"].as_str())
+                        .and_then(crate::cross_layer::host_unit);
+                    unit.is_none() || unit != crate::drift::service_file_name(path)
+                });
+            if stale_service {
+                payload_summary =
+                    Some("Legacy service file candidate; unit ownership was not verified".into());
+            }
+            let confidence: String = if parent_snapshot {
+                "MEDIUM".into()
+            } else if legacy_cron || stale_service {
+                "LOW".into()
+            } else {
+                r.get(25)?
+            };
             if let Some(ref q) = filter.query {
                 let ql = q.to_ascii_lowercase();
                 let hit = chain_id.to_ascii_lowercase().contains(&ql)
@@ -3525,6 +3854,10 @@ impl AnalysisReader {
                 if !hit {
                     continue;
                 }
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
             }
             out.push(ChainView {
                 chain_id,
@@ -3555,8 +3888,11 @@ impl AnalysisReader {
                 confidence,
                 basis,
             });
+            if out.len() == filter.effective_limit() {
+                break;
+            }
         }
-        Ok(slice_vec(out, filter))
+        Ok(out)
     }
 
     pub fn secrets(&self, filter: &QueryFilter) -> Result<Vec<SecretLineageView>> {
@@ -3599,15 +3935,33 @@ impl AnalysisReader {
             .into_iter()
             .flat_map(|v| v.tokens.iter().map(|t| t.id.clone()))
             .collect();
+        let plain = !scoped
+            && filter.kind.is_none()
+            && !filter.mismatch_only
+            && filter.service_account.is_none()
+            && filter.token.is_none()
+            && filter.query.is_none();
+        let limit = if plain {
+            i64::try_from(filter.effective_limit()).unwrap_or(i64::MAX)
+        } else {
+            -1
+        };
+        let offset = if plain {
+            i64::try_from(filter.offset).unwrap_or(i64::MAX)
+        } else {
+            0
+        };
+        let mut skip = if plain { 0 } else { filter.offset };
+        let lineage_page = "FROM secret_lineage ORDER BY cross_node_spread DESC, cross_pod_spread DESC, sighting_count DESC, secret_id LIMIT ?1 OFFSET ?2";
         let mut sightings_by_secret: HashMap<String, Vec<SecretSightingView>> = HashMap::new();
         if self.caps.has_table("secret_sightings") {
-            let mut s = self.conn.prepare(
+            let sql = format!(
                 "SELECT secret_id, node_name, pod_uid, pod_name, pod_namespace, host_pid, comm,
                         location_kind, address_or_path, is_origin_pod, context_preview
                  FROM secret_sightings
-                 ORDER BY secret_id, is_origin_pod DESC, id",
-            )?;
-            let mut rows = s.query([])?;
+                 WHERE secret_id IN (SELECT secret_id {lineage_page}) ORDER BY secret_id, is_origin_pod DESC, id");
+            let mut s = self.conn.prepare(&sql)?;
+            let mut rows = s.query(params![limit, offset])?;
             while let Some(r) = rows.next()? {
                 let sid: String = r.get(0)?;
                 sightings_by_secret
@@ -3629,15 +3983,15 @@ impl AnalysisReader {
         }
 
         let mut out = Vec::new();
-        let mut stmt = self.conn.prepare(
+        let sql = format!(
             "SELECT secret_id, secret_kind, key_or_label, sha256_prefix, raw_value, jwt_issuer,
                     jwt_namespace, jwt_service_account, jwt_pod_name, jwt_pod_uid, jwt_exp,
                     origin_node, origin_pod_uid, origin_pod_name, origin_source,
                     sighting_count, cross_pod_spread, cross_node_spread, basis_json
-             FROM secret_lineage
-             ORDER BY cross_node_spread DESC, cross_pod_spread DESC, sighting_count DESC, secret_id",
-        )?;
-        let mut rows = stmt.query([])?;
+             {lineage_page}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![limit, offset])?;
         while let Some(r) = rows.next()? {
             let secret_id: String = r.get(0)?;
             let secret_kind: String = r.get(1)?;
@@ -3774,6 +4128,10 @@ impl AnalysisReader {
                 }
             }
 
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
             out.push(SecretLineageView {
                 secret_id,
                 secret_kind,
@@ -3797,8 +4155,10 @@ impl AnalysisReader {
                 basis,
                 api_usage: None,
             });
+            if out.len() == filter.effective_limit() {
+                break;
+            }
         }
-        let mut out = slice_vec(out, filter);
         if filter.detail {
             if let Some(view) = api.take() {
                 let mut tokens: HashMap<_, _> =
@@ -3850,17 +4210,24 @@ impl AnalysisReader {
         if !self.caps.has_table("session_buffers") {
             return Ok(Vec::new());
         }
+        let qualified_pods = self.qualified_pod_ids(filter)?;
         let mut out = Vec::new();
-        let mut stmt = self.conn.prepare(
+        let order = if typed_only {
+            "node_name, host_pid, CASE WHEN json_valid(basis_json) THEN json_extract(basis_json,'$.request_state') END IS NOT 'current', address_or_offset, session_id"
+        } else {
+            "node_name, host_pid, session_id"
+        };
+        let mut skip = filter.offset;
+        let sql = format!(
             "SELECT session_id, node_name, pod_uid, pod_name, pod_namespace, process_key, target_id,
                     host_pid, comm, protocol, direction, source_kind, fd, sock_address,
                     local_endpoint, remote_endpoint, peer_node, peer_pod_uid, peer_pod_name,
                     method_or_status, path_or_uri, host_header, correlation_ids_json,
                     byte_length, address_or_offset, preview_utf8, preview_hex, basis_json
              FROM session_buffers
-             ORDER BY node_name, host_pid, session_id",
-        )?;
-        let mut rows = stmt.query([])?;
+             WHERE (source_kind IN ('go_http_request','go_http2_stream','go_grpc_stream','rust_h2_stream'))=?1 ORDER BY {order}");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query([typed_only])?;
         while let Some(r) = rows.next()? {
             let session_id: String = r.get(0)?;
             let node_name: String = r.get(1)?;
@@ -3882,20 +4249,26 @@ impl AnalysisReader {
                 }
             }
             if let Some(ref pf) = filter.pod {
-                let pl = pf.to_ascii_lowercase();
-                let pnorm = normalize_pod_uid(Some(pf)).unwrap_or_else(|| pl.clone());
-                let local_match = matches_q(pod_uid.as_deref(), &pnorm)
-                    || matches_q(pod_name.as_deref(), &pl)
-                    || (target.is_some()
-                        && pod_namespace
-                            .as_deref()
-                            .zip(pod_name.as_deref())
-                            .is_some_and(|(ns, name)| {
-                                format!("{ns}/{name}").eq_ignore_ascii_case(pf)
-                            }));
+                let local_match = matches_pod_filter(
+                    pf,
+                    pod_uid.as_deref(),
+                    pod_name.as_deref(),
+                    pod_namespace.as_deref(),
+                );
                 let peer_match = target.is_none()
-                    && (matches_q(peer_pod_uid.as_deref(), &pnorm)
-                        || matches_q(peer_pod_name.as_deref(), &pl));
+                    && if let Some(ids) = &qualified_pods {
+                        peer_node
+                            .as_ref()
+                            .zip(peer_pod_uid.as_ref())
+                            .is_some_and(|(n, u)| ids.contains(&(n.clone(), u.clone())))
+                    } else {
+                        matches_pod_filter(
+                            pf,
+                            peer_pod_uid.as_deref(),
+                            peer_pod_name.as_deref(),
+                            None,
+                        )
+                    };
                 if !local_match && !peer_match {
                     continue;
                 }
@@ -3915,13 +4288,6 @@ impl AnalysisReader {
             let protocol: String = r.get(9)?;
             let direction: Option<String> = r.get(10)?;
             let source_kind: String = r.get(11)?;
-            let is_typed_req = matches!(
-                source_kind.as_str(),
-                "go_http_request" | "go_http2_stream" | "go_grpc_stream" | "rust_h2_stream"
-            );
-            if is_typed_req != typed_only {
-                continue;
-            }
             if let Some(ref want_proto) = filter.protocol {
                 let proto_ok = if want_proto.eq_ignore_ascii_case("tls") {
                     protocol.eq_ignore_ascii_case("tls") || protocol.eq_ignore_ascii_case("https")
@@ -3984,6 +4350,10 @@ impl AnalysisReader {
                     continue;
                 }
             }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
             out.push(SessionBufferView {
                 session_id,
                 node_name,
@@ -4014,24 +4384,108 @@ impl AnalysisReader {
                 preview_hex,
                 basis,
             });
+            if out.len() == filter.effective_limit() {
+                break;
+            }
         }
-        if typed_only {
-            out.sort_by_key(|r| {
-                (
-                    r.node_name.clone(),
-                    r.host_pid,
-                    r.basis.as_ref().and_then(|b| b["request_state"].as_str()) != Some("current"),
-                    r.address_or_offset.clone(),
-                )
-            });
+        Ok(out)
+    }
+
+    pub fn controllers(&self, filter: &QueryFilter) -> Result<Vec<ControllerView>> {
+        if !self.caps.has_table("carved_artifacts") {
+            return Ok(Vec::new());
         }
-        Ok(slice_vec(out, filter))
+        let mut stmt = self.conn.prepare(
+            "SELECT node_name,id,source,host_pid,text_preview,detail_json
+            FROM carved_artifacts WHERE kind='k8s_controller_json'
+            AND (?1 IS NULL OR node_name=?1 COLLATE NOCASE) AND (?2 IS NULL OR host_pid=?2)
+            ORDER BY node_name,pod_namespace,pod_name,id LIMIT ?3 OFFSET ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                filter.node,
+                filter.pid,
+                i64::try_from(filter.effective_limit()).unwrap_or(i64::MAX),
+                i64::try_from(filter.offset).unwrap_or(i64::MAX)
+            ],
+            |r| {
+                let detail: Option<String> = r.get(5)?;
+                Ok(ControllerView {
+                    node_name: r.get(0)?,
+                    id: r.get(1)?,
+                    source: r.get(2)?,
+                    host_pid: r.get(3)?,
+                    summary: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    definition: detail
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                        .and_then(|v| serde_json::from_str(v["raw_json"].as_str()?).ok()),
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn drift(&self, filter: &QueryFilter) -> Result<Vec<DriftFileView>> {
         if !self.caps.has_table("container_drift_files") {
             return Ok(Vec::new());
         }
+        self.read_drift(filter, false, None)
+    }
+
+    /// Rank narrow rows first. Large previews and decryption evidence are fetched only for the visible page.
+    pub fn drift_summary_page(&self, filter: &QueryFilter) -> Result<(Vec<DriftFileView>, usize)> {
+        let full = QueryFilter {
+            all: true,
+            offset: 0,
+            ..filter.clone()
+        };
+        if filter.all || filter.query.is_some() {
+            let ranked = drift_summary(self.read_drift(&full, false, None)?);
+            let total = ranked.len();
+            return Ok((slice_vec(ranked, filter), total));
+        }
+        let mut ranked = drift_summary(self.read_drift(&full, true, None)?);
+        let total = ranked.len();
+        let page: Vec<_> = ranked
+            .drain(..)
+            .skip(filter.offset)
+            .take(filter.effective_limit())
+            .collect();
+        if page.is_empty() {
+            return Ok((Vec::new(), total));
+        }
+        let ids: Vec<_> = page.iter().map(|r| &r.drift_id).collect();
+        let selected = serde_json::to_string(&ids)?;
+        let mut details: HashMap<_, _> = self
+            .read_drift(
+                &QueryFilter {
+                    all: true,
+                    ..Default::default()
+                },
+                false,
+                Some(&selected),
+            )?
+            .into_iter()
+            .map(|r| (r.drift_id.clone(), r))
+            .collect();
+        let mut out = Vec::with_capacity(page.len());
+        for ranked in page {
+            let mut row = details
+                .remove(&ranked.drift_id)
+                .context("Drift finding disappeared during read")?;
+            row.fragment_locations = ranked.fragment_locations;
+            out.push(row);
+        }
+        Ok((out, total))
+    }
+
+    fn read_drift(
+        &self,
+        filter: &QueryFilter,
+        rank_only: bool,
+        ids: Option<&str>,
+    ) -> Result<Vec<DriftFileView>> {
+        let target = self.resolve_target_filter(filter)?;
         let has_dec = self
             .caps
             .has_col("container_drift_files", "decrypted_status")
@@ -4044,22 +4498,36 @@ impl AnalysisReader {
             && self
                 .caps
                 .has_col("container_drift_files", "decrypted_basis_json");
-        let dec_cols = if has_dec {
+        let compact = rank_only && filter.query.is_none();
+        let dec_cols = if has_dec && compact {
+            "decrypted_status, NULL, NULL, NULL"
+        } else if has_dec {
             "decrypted_status, decrypted_preview_utf8, decrypted_preview_hex, decrypted_basis_json"
         } else {
             "NULL, NULL, NULL, NULL"
         };
         let mut out = Vec::new();
+        let previews = if compact {
+            "CASE WHEN backing_source='kernel_page_residual' THEN preview_text END, CASE WHEN backing_source='kernel_page_residual' THEN basis_json END"
+        } else {
+            "preview_text, basis_json"
+        };
+        let selection = if ids.is_some() {
+            "drift_id IN (SELECT value FROM json_each(?1))"
+        } else {
+            "?1 IS NULL"
+        };
+        let mut skip = filter.offset;
         let sql = format!(
             "SELECT drift_id, node_name, pod_uid, pod_name, pod_namespace, container_id, host_pid,
                     comm, drift_kind, backing_source, path, file_id, inode_address, unlinked,
                     is_executable, elf_classification, size_bytes, recovered_bytes, sha256,
-                    reconstructed_unit_count, preview_text, basis_json, {dec_cols}
-             FROM container_drift_files
+                    reconstructed_unit_count, {previews}, {dec_cols}
+             FROM container_drift_files WHERE {selection}
              ORDER BY is_executable DESC, reconstructed_unit_count DESC, node_name, path, drift_id"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query([ids])?;
         while let Some(r) = rows.next()? {
             let drift_id: String = r.get(0)?;
             let node_name: String = r.get(1)?;
@@ -4067,6 +4535,17 @@ impl AnalysisReader {
             let pod_name: Option<String> = r.get(3)?;
             let pod_namespace: Option<String> = r.get(4)?;
             let host_pid: Option<i64> = r.get(6)?;
+            if target.as_ref().is_some_and(|t| {
+                !t.matches_kernel_row(
+                    &drift_id,
+                    false,
+                    Some(&node_name),
+                    host_pid,
+                    pod_uid.as_deref(),
+                )
+            }) {
+                continue;
+            }
             if let Some(ref nf) = filter.node {
                 if !node_name
                     .to_ascii_lowercase()
@@ -4132,6 +4611,10 @@ impl AnalysisReader {
                     continue;
                 }
             }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
             out.push(DriftFileView {
                 drift_id,
                 node_name,
@@ -4159,61 +4642,79 @@ impl AnalysisReader {
                 decrypted_preview_utf8,
                 decrypted_preview_hex,
                 decrypted_basis,
+                fragment_locations: BTreeMap::new(),
             });
+            if out.len() == filter.effective_limit() {
+                break;
+            }
         }
-        Ok(slice_vec(out, filter))
+        Ok(out)
     }
 
     /// Resolve a drift selector (`drift_id`, `file_id`, or `path`) into `(node_out_dir, raw_file_id)`.
     pub fn resolve_drift_file_target(&self, selector: &str) -> Result<(PathBuf, String)> {
-        let all_drift = self.drift(&QueryFilter {
-            all: true,
-            ..Default::default()
-        })?;
-        let sel_lower = selector.to_ascii_lowercase();
-        let matched = all_drift
-            .iter()
-            .find(|d| {
-                d.drift_id == selector
-                    || d.file_id.as_deref() == Some(selector)
-                    || d.path == selector
-            })
-            .or_else(|| {
-                all_drift.iter().find(|d| {
-                    let bare_did = d
-                        .drift_id
-                        .rsplit_once(':')
-                        .map(|(_, b)| b)
-                        .unwrap_or(&d.drift_id);
-                    let bare_fid = d
-                        .file_id
-                        .as_deref()
-                        .and_then(|f| f.rsplit_once(':').map(|(_, b)| b));
-                    bare_did == selector || bare_fid == Some(selector)
-                })
-            })
-            .or_else(|| {
-                all_drift.iter().find(|d| {
-                    d.file_id.is_some()
-                        && (d.path.to_ascii_lowercase().ends_with(&sel_lower)
-                            || d.path.to_ascii_lowercase().contains(&sel_lower))
-                })
-            });
+        self.resolve_export_target(selector, false)
+    }
 
-        let Some(row) = matched else {
-            anyhow::bail!("No container drift artifact matching '{selector}'");
-        };
-        let Some(ref fid) = row.file_id else {
-            anyhow::bail!(
-                "Drift artifact '{}' ({}) does not have an associated dcache file_id for page-cache export",
-                row.drift_id,
-                row.path
-            );
-        };
+    pub fn resolve_export_target(
+        &self,
+        selector: &str,
+        file_id_only: bool,
+    ) -> Result<(PathBuf, String)> {
+        let mut stmt = self.conn.prepare("SELECT file_id FROM kernel_files_dcache
+            WHERE file_id = ?1 OR substr(file_id, -length(?1)-1) = ':' || ?1 OR (NOT ?2 AND path = ?1)
+            ORDER BY (file_id = ?1) DESC, file_id")?;
+        let mut ids = stmt
+            .query_map(params![selector, file_id_only], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if ids.first().is_some_and(|id| id == selector) {
+            ids.truncate(1);
+        } else if !file_id_only {
+            let rows = self.drift(&QueryFilter {
+                all: true,
+                ..Default::default()
+            })?;
+            if let Some(row) = rows.iter().find(|d| d.drift_id == selector) {
+                ids = vec![row
+                    .file_id
+                    .clone()
+                    .context("Drift finding has no cached file ID")?];
+            } else {
+                ids.extend(
+                    rows.iter()
+                        .filter(|d| d.path == selector)
+                        .filter_map(|d| d.file_id.clone()),
+                );
+                if ids.is_empty() && !rows.iter().any(|d| d.path == selector) {
+                    let query = selector.to_ascii_lowercase();
+                    ids.extend(
+                        rows.iter()
+                            .filter(|d| {
+                                d.path.to_ascii_lowercase().contains(&query)
+                                    || d.drift_id
+                                        .rsplit_once(':')
+                                        .is_some_and(|(_, id)| id == selector)
+                            })
+                            .filter_map(|d| d.file_id.clone()),
+                    );
+                }
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        anyhow::ensure!(!ids.is_empty(), "No cached file matches '{selector}'");
+        anyhow::ensure!(
+            ids.len() == 1,
+            "Multiple files match '{selector}': {}; specify the full file ID",
+            ids.join(", ")
+        );
+        let fid = &ids[0];
         if self.is_cluster() {
-            if let Some(sub) = self.sub_nodes.iter().find(|s| {
-                s.node_name == row.node_name || fid.starts_with(&format!("{}:", s.node_id))
-            }) {
+            if let Some(sub) = self
+                .sub_nodes
+                .iter()
+                .find(|s| fid.starts_with(&format!("{}:", s.node_id)))
+            {
                 let bare_fid = fid
                     .split_once(':')
                     .and_then(|(prefix, rest)| {
@@ -4229,9 +4730,149 @@ impl AnalysisReader {
         }
         Ok((self.out_dir.clone(), fid.clone()))
     }
+}
 
-    pub fn timeline(&self, filter: &QueryFilter) -> Result<Vec<TimelineEntry>> {
-        let mut entries = Vec::new();
+#[derive(Debug, Clone)]
+pub(crate) struct TimelineMaterializedRow {
+    pub entry: TimelineEntry,
+    pub visibility_scope: String,
+    pub pod_uid: Option<String>,
+    pub pod_name: Option<String>,
+    pub host_pid: Option<i64>,
+    pub host_tgid: Option<i64>,
+}
+
+fn compare_timestamps(left: &str, right: &str) -> std::cmp::Ordering {
+    match (left.parse::<u64>(), right.parse::<u64>()) {
+        (Ok(a), Ok(b)) => a.cmp(&b),
+        (Err(_), Err(_)) => left.cmp(right),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+    }
+}
+
+fn filter_sort_timeline_rows(
+    rows: Vec<TimelineMaterializedRow>,
+    filter: &QueryFilter,
+) -> Vec<TimelineEntry> {
+    let mut entries = Vec::new();
+    for r in rows {
+        if let Some(ref nl) = filter.node {
+            if !r
+                .entry
+                .node_name
+                .to_ascii_lowercase()
+                .contains(&nl.to_ascii_lowercase())
+            {
+                continue;
+            }
+        }
+        if r.visibility_scope != "always" {
+            match r.visibility_scope.as_str() {
+                "default" => {}
+                "node_only" => {
+                    if filter.pod.is_some() || filter.pid.is_some() {
+                        continue;
+                    }
+                }
+                "no_pid" => {
+                    if filter.pid.is_some() {
+                        continue;
+                    }
+                }
+                "pod_or_pid_only" => {
+                    if filter.pid.is_none() && filter.pod.is_none() {
+                        continue;
+                    }
+                }
+                "all_or_filtered" => {
+                    if !filter.all && filter.pid.is_none() && filter.pod.is_none() {
+                        continue;
+                    }
+                }
+                "all_or_pid" if !filter.all && filter.pid.is_none() => continue,
+                _ => {}
+            }
+            if let Some(pid) = filter.pid {
+                if r.host_pid != Some(pid) && r.host_tgid != Some(pid) {
+                    continue;
+                }
+            }
+            if let Some(ref pf) = filter.pod {
+                let pf_low = pf.to_ascii_lowercase();
+                let pod_match = matches_q(r.pod_uid.as_deref(), &pf_low)
+                    || matches_q(r.pod_name.as_deref(), &pf_low)
+                    || matches_pod_filter(pf, r.pod_uid.as_deref(), r.pod_name.as_deref(), None);
+                if !pod_match {
+                    continue;
+                }
+            }
+        }
+        entries.push(r.entry);
+    }
+    if let Some(ref kind_f) = filter.kind {
+        let kl = kind_f.to_ascii_lowercase();
+        entries.retain(|e| e.kind.to_ascii_lowercase().contains(&kl));
+    }
+    if let Some(query) = &filter.query {
+        let q = query.to_lowercase();
+        entries.retain(|e| {
+            e.summary.to_lowercase().contains(&q) || e.kind.to_lowercase().contains(&q)
+        });
+    }
+    entries.sort_by(|a, b| {
+        (&a.clock_domain, &a.node_name)
+            .cmp(&(&b.clock_domain, &b.node_name))
+            .then_with(|| compare_timestamps(&a.timestamp_raw, &b.timestamp_raw))
+            .then_with(|| a.kind.cmp(&b.kind))
+    });
+    slice_vec(entries, filter)
+}
+
+impl AnalysisReader {
+    pub fn read_pod_diff_profiles(
+        &self,
+        namespace: Option<&str>,
+        node: Option<&str>,
+    ) -> Result<Vec<crate::diff::PodDiffProfile>> {
+        if !self.caps.has_table("pod_diff_profiles") {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT profile_json FROM pod_diff_profiles ORDER BY node_name, pod_uid")?;
+        let mut out = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let raw: String = r.get(0)?;
+            let prof: crate::diff::PodDiffProfile = serde_json::from_str(&raw)?;
+            if let Some(nf) = node {
+                if !prof
+                    .pod_ref
+                    .node_name
+                    .to_ascii_lowercase()
+                    .contains(&nf.to_ascii_lowercase())
+                {
+                    continue;
+                }
+            }
+            if let Some(ns) = namespace {
+                let match_ns = prof
+                    .pod_ref
+                    .pod_namespace
+                    .as_deref()
+                    .is_some_and(|pns| pns.eq_ignore_ascii_case(ns));
+                if !match_ns {
+                    continue;
+                }
+            }
+            out.push(prof);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn compute_timeline_rows(&self) -> Result<Vec<TimelineMaterializedRow>> {
+        let mut rows = Vec::new();
         for w in self.summary()?.capture_windows {
             let (start_kind, end_kind, basis) = if w.clock_domain == "ANALYSIS_UTC" {
                 (
@@ -4246,44 +4887,50 @@ impl AnalysisReader {
                     "collector capture record; sequential capture",
                 )
             };
-            if filter
-                .node
-                .as_ref()
-                .is_some_and(|n| !w.node_name.to_lowercase().contains(&n.to_lowercase()))
-            {
-                continue;
-            }
             if !w.started.is_empty() {
-                entries.push(TimelineEntry {
-                    clock_domain: w.clock_domain.clone(),
-                    timestamp_raw: w.started_raw,
-                    timestamp_display: w.started,
-                    node_name: w.node_name.clone(),
-                    kind: start_kind.to_string(),
-                    summary: format!("policy={} kernel={}", w.capture_policy, w.kernel_release),
-                    time_basis: basis.into(),
+                rows.push(TimelineMaterializedRow {
+                    entry: TimelineEntry {
+                        clock_domain: w.clock_domain.clone(),
+                        timestamp_raw: w.started_raw,
+                        timestamp_display: w.started,
+                        node_name: w.node_name.clone(),
+                        kind: start_kind.to_string(),
+                        summary: format!("policy={} kernel={}", w.capture_policy, w.kernel_release),
+                        time_basis: basis.into(),
+                    },
+                    visibility_scope: "always".to_string(),
+                    pod_uid: None,
+                    pod_name: None,
+                    host_pid: None,
+                    host_tgid: None,
                 });
             }
             if !w.finished.is_empty() {
-                entries.push(TimelineEntry {
-                    clock_domain: w.clock_domain,
-                    timestamp_raw: w.finished_raw,
-                    timestamp_display: w.finished,
-                    node_name: w.node_name,
-                    kind: end_kind.to_string(),
-                    summary: if end_kind == "analysis_finish" {
-                        "analysis completed"
-                    } else {
-                        "capture completed"
-                    }
-                    .to_string(),
-                    time_basis: basis.into(),
+                rows.push(TimelineMaterializedRow {
+                    entry: TimelineEntry {
+                        clock_domain: w.clock_domain,
+                        timestamp_raw: w.finished_raw,
+                        timestamp_display: w.finished,
+                        node_name: w.node_name,
+                        kind: end_kind.to_string(),
+                        summary: if end_kind == "analysis_finish" {
+                            "analysis completed"
+                        } else {
+                            "capture completed"
+                        }
+                        .to_string(),
+                        time_basis: basis.into(),
+                    },
+                    visibility_scope: "always".to_string(),
+                    pod_uid: None,
+                    pod_name: None,
+                    host_pid: None,
+                    host_tgid: None,
                 });
             }
         }
         let all_node_procs = self.processes(&QueryFilter {
             all: true,
-            node: filter.node.clone(),
             ..Default::default()
         })?;
         let mut sandbox_start_ns: HashMap<(String, String), i64> = HashMap::new();
@@ -4320,23 +4967,10 @@ impl AnalysisReader {
         for dt in self
             .slab(&QueryFilter {
                 all: true,
-                node: filter.node.clone(),
                 ..Default::default()
             })?
             .dead_tasks
         {
-            if filter
-                .pid
-                .is_some_and(|pid| dt.host_pid != Some(pid) && dt.host_tgid != Some(pid))
-            {
-                continue;
-            }
-            if filter.pod.as_ref().is_some_and(|q| {
-                !matches_q(dt.pod_uid.as_deref(), &q.to_lowercase())
-                    && !matches_q(dt.pod_name.as_deref(), &q.to_lowercase())
-            }) {
-                continue;
-            }
             let is_thread = match (dt.host_pid, dt.host_tgid) {
                 (Some(pid), Some(tgid)) => pid != tgid,
                 _ => false,
@@ -4359,60 +4993,71 @@ impl AnalysisReader {
                     let in_active_window = min_core_start_ns
                         .get(&dt.node_name)
                         .is_some_and(|min_ns| ns >= *min_ns);
-                    if !filter.all
-                        && filter.pid.is_none()
-                        && filter.pod.is_none()
-                        && dt.pod_uid.is_none()
-                        && !in_active_window
-                    {
-                        continue;
-                    }
-                    entries.push(TimelineEntry {
-                        clock_domain: "KERN_BOOT_NS".to_string(),
-                        timestamp_raw: ns.to_string(),
-                        timestamp_display: format!("+{:.3}s", ns as f64 / 1e9),
+                    let scope = if dt.pod_uid.is_some() || in_active_window {
+                        "default"
+                    } else {
+                        "all_or_filtered"
+                    };
+                    rows.push(TimelineMaterializedRow {
+                        entry: TimelineEntry {
+                            clock_domain: "KERN_BOOT_NS".to_string(),
+                            timestamp_raw: ns.to_string(),
+                            timestamp_display: format!("+{:.3}s", ns as f64 / 1e9),
+                            node_name: dt.node_name,
+                            kind: "exited_proc_start".to_string(),
+                            summary: format!(
+                                "pid={} comm={} exit={} pod={} (exited before capture)",
+                                dt.host_pid.unwrap_or(-1),
+                                dt.comm.as_deref().unwrap_or("-"),
+                                dt.exit_code.unwrap_or(-1),
+                                dt.pod_name
+                                    .as_deref()
+                                    .or(dt.pod_uid.as_deref())
+                                    .unwrap_or("host"),
+                            ),
+                            time_basis:
+                                "task_struct.start_boottime from SLAB residual; exit time unknown"
+                                    .into(),
+                        },
+                        visibility_scope: scope.to_string(),
+                        pod_uid: dt.pod_uid,
+                        pod_name: dt.pod_name,
+                        host_pid: dt.host_pid,
+                        host_tgid: dt.host_tgid,
+                    });
+                }
+            } else {
+                let scope = if is_thread || dt.pod_uid.is_none() {
+                    "all_or_pid"
+                } else {
+                    "default"
+                };
+                rows.push(TimelineMaterializedRow {
+                    entry: TimelineEntry {
+                        clock_domain: "UNKNOWN_TIME".to_string(),
+                        timestamp_raw: String::new(),
+                        timestamp_display: "exit time unknown".to_string(),
                         node_name: dt.node_name,
-                        kind: "exited_proc_start".to_string(),
+                        kind: "slab_dead_task".to_string(),
                         summary: format!(
-                            "pid={} comm={} exit={} pod={} (exited before capture)",
+                            "pid={} comm={} exit={} pod={} task={}",
                             dt.host_pid.unwrap_or(-1),
                             dt.comm.as_deref().unwrap_or("-"),
                             dt.exit_code.unwrap_or(-1),
                             dt.pod_name
                                 .as_deref()
                                 .or(dt.pod_uid.as_deref())
-                                .unwrap_or("host"),
+                                .unwrap_or("unresolved"),
+                            dt.task_address,
                         ),
-                        time_basis:
-                            "task_struct.start_boottime from SLAB residual; exit time unknown"
-                                .into(),
-                    });
-                }
-            } else {
-                if is_thread && !filter.all && filter.pid.is_none() {
-                    continue;
-                }
-                if !filter.all && filter.pid.is_none() && dt.pod_uid.is_none() {
-                    continue;
-                }
-                entries.push(TimelineEntry {
-                    clock_domain: "UNKNOWN_TIME".to_string(),
-                    timestamp_raw: String::new(),
-                    timestamp_display: "exit time unknown".to_string(),
-                    node_name: dt.node_name,
-                    kind: "slab_dead_task".to_string(),
-                    summary: format!(
-                        "pid={} comm={} exit={} pod={} task={}",
-                        dt.host_pid.unwrap_or(-1),
-                        dt.comm.as_deref().unwrap_or("-"),
-                        dt.exit_code.unwrap_or(-1),
-                        dt.pod_name
-                            .as_deref()
-                            .or(dt.pod_uid.as_deref())
-                            .unwrap_or("unresolved"),
-                        dt.task_address,
-                    ),
-                    time_basis: "SLAB residual observed in capture; not an exit timestamp".into(),
+                        time_basis: "SLAB residual observed in capture; not an exit timestamp"
+                            .into(),
+                    },
+                    visibility_scope: scope.to_string(),
+                    pod_uid: dt.pod_uid,
+                    pod_name: dt.pod_name,
+                    host_pid: dt.host_pid,
+                    host_tgid: dt.host_tgid,
                 });
             }
         }
@@ -4421,66 +5066,73 @@ impl AnalysisReader {
             let leader_comm = live_comm_by_pid.get(&(node_name.clone(), tgid));
             let comm_diverges_or_leader_exited = leader_comm.is_none_or(|lc| lc != &comm);
             let show_by_default = pod_uid.is_some() && comm_diverges_or_leader_exited;
-            if !filter.all && filter.pid.is_none() && !show_by_default {
-                continue;
-            }
+            let scope = if show_by_default {
+                "default"
+            } else {
+                "all_or_pid"
+            };
             let leader_note = match leader_comm {
                 Some(lc) if lc != &comm => format!(" [live leader comm={lc}]"),
                 None => " [leader exited]".to_string(),
                 _ => String::new(),
             };
-            entries.push(TimelineEntry {
-                clock_domain: "KERN_BOOT_NS".to_string(),
-                timestamp_raw: min_ns.to_string(),
-                timestamp_display: format!("+{:.3}s", min_ns as f64 / 1e9),
-                node_name,
-                kind: "exited_threads_start".to_string(),
-                summary: format!(
-                    "pod={} tgid={} comm={} ({} threads, exited before capture){}",
-                    pod_name.as_deref().or(pod_uid.as_deref()).unwrap_or("host"),
-                    tgid,
-                    comm,
-                    count,
-                    leader_note,
-                ),
-                time_basis: "earliest thread start_boottime from SLAB residual; exit time unknown"
-                    .into(),
+            rows.push(TimelineMaterializedRow {
+                entry: TimelineEntry {
+                    clock_domain: "KERN_BOOT_NS".to_string(),
+                    timestamp_raw: min_ns.to_string(),
+                    timestamp_display: format!("+{:.3}s", min_ns as f64 / 1e9),
+                    node_name,
+                    kind: "exited_threads_start".to_string(),
+                    summary: format!(
+                        "pod={} tgid={} comm={} ({} threads, exited before capture){}",
+                        pod_name.as_deref().or(pod_uid.as_deref()).unwrap_or("host"),
+                        tgid,
+                        comm,
+                        count,
+                        leader_note,
+                    ),
+                    time_basis:
+                        "earliest thread start_boottime from SLAB residual; exit time unknown"
+                            .into(),
+                },
+                visibility_scope: scope.to_string(),
+                pod_uid,
+                pod_name,
+                host_pid: Some(tgid),
+                host_tgid: Some(tgid),
             });
         }
 
         for pk in self.printk(&QueryFilter {
             all: true,
-            node: filter.node.clone(),
             ..Default::default()
         })? {
             let low = pk.message.to_ascii_lowercase();
-            if filter.pod.is_some() || filter.pid.is_some() {
-                continue;
-            }
             let is_alert = low.contains("killed")
                 || low.contains("oom")
                 || low.contains("taint")
                 || low.contains("segfault");
             let is_cni_fwd = low.contains("entered forwarding state");
             if is_alert || is_cni_fwd {
-                entries.push(TimelineEntry {
-                    clock_domain: "KERN_BOOT_NS".to_string(),
-                    timestamp_raw: pk.ts_nsec,
-                    timestamp_display: pk.ts_seconds,
-                    node_name: pk.node_name,
-                    kind: if is_cni_fwd { "printk_net" } else { "printk" }.to_string(),
-                    summary: pk.message,
-                    time_basis: "kernel printk timestamp; compare within this node".into(),
+                rows.push(TimelineMaterializedRow {
+                    entry: TimelineEntry {
+                        clock_domain: "KERN_BOOT_NS".to_string(),
+                        timestamp_raw: pk.ts_nsec,
+                        timestamp_display: pk.ts_seconds,
+                        node_name: pk.node_name,
+                        kind: if is_cni_fwd { "printk_net" } else { "printk" }.to_string(),
+                        summary: pk.message,
+                        time_basis: "kernel printk timestamp; compare within this node".into(),
+                    },
+                    visibility_scope: "node_only".to_string(),
+                    pod_uid: None,
+                    pod_name: None,
+                    host_pid: None,
+                    host_tgid: None,
                 });
             }
         }
-        for p in self.processes(&QueryFilter {
-            all: true,
-            node: filter.node.clone(),
-            pod: filter.pod.clone(),
-            pid: filter.pid,
-            ..Default::default()
-        })? {
+        for p in all_node_procs {
             let id_rec = if p.pod_uid.is_some() || p.target_id.is_some() {
                 self.lookup_process_identity(&p)
             } else {
@@ -4508,13 +5160,11 @@ impl AnalysisReader {
 
             let notable_pod_proc =
                 p.pod_uid.is_some() && (is_shim_exec || exe_unlinked || spoofed_comm);
-            if p.target_id.is_none()
-                && !notable_pod_proc
-                && filter.pid.is_none()
-                && filter.pod.is_none()
-            {
-                continue;
-            }
+            let scope = if p.target_id.is_some() || notable_pod_proc {
+                "default"
+            } else {
+                "pod_or_pid_only"
+            };
             if let Some(ticks) = p.starttime_ticks.filter(|t| *t > 0) {
                 if let Some(ns) = ticks.checked_mul(10_000_000) {
                     let is_sandbox = p.pod_uid.is_some() && p.comm.eq_ignore_ascii_case("pause");
@@ -4538,71 +5188,136 @@ impl AnalysisReader {
                         Some(ep) if is_shim_exec || exe_unlinked => format!(" exe={ep}"),
                         _ => String::new(),
                     };
-                    entries.push(TimelineEntry {
-                        clock_domain: "KERN_BOOT_NS".into(),
-                        timestamp_raw: ns.to_string(),
-                        timestamp_display: format!("+{:.3}s", ns as f64 / 1e9),
-                        node_name: p.node_name,
-                        kind: kind.into(),
-                        summary: format!(
-                            "pod={} pid={} {}{}{}",
-                            p.pod_name
-                                .as_deref()
-                                .or(p.pod_uid.as_deref())
-                                .unwrap_or("unresolved"),
-                            p.host_pid,
-                            p.comm,
-                            delta_note,
-                            exe_note,
-                        ),
-                        time_basis:
-                            "start_boottime converted from stored 100 Hz ticks; 10 ms precision"
-                                .into(),
+                    rows.push(TimelineMaterializedRow {
+                        entry: TimelineEntry {
+                            clock_domain: "KERN_BOOT_NS".into(),
+                            timestamp_raw: ns.to_string(),
+                            timestamp_display: format!("+{:.3}s", ns as f64 / 1e9),
+                            node_name: p.node_name,
+                            kind: kind.into(),
+                            summary: format!(
+                                "pod={} pid={} {}{}{}",
+                                p.pod_name
+                                    .as_deref()
+                                    .or(p.pod_uid.as_deref())
+                                    .unwrap_or("unresolved"),
+                                p.host_pid,
+                                p.comm,
+                                delta_note,
+                                exe_note,
+                            ),
+                            time_basis:
+                                "start_boottime converted from stored 100 Hz ticks; 10 ms precision"
+                                    .into(),
+                        },
+                        visibility_scope: scope.to_string(),
+                        pod_uid: p.pod_uid,
+                        pod_name: p.pod_name,
+                        host_pid: Some(p.host_pid),
+                        host_tgid: p.host_tgid,
                     });
                 }
             }
         }
         for pod in self.pods(&QueryFilter {
             all: true,
-            node: filter.node.clone(),
-            pod: filter.pod.clone(),
             ..Default::default()
         })? {
-            if filter.pid.is_none()
-                && pod.live_proc_count == 0
+            if pod.live_proc_count == 0
                 && (pod.dead_slab_count > 0 || pod.state.eq_ignore_ascii_case("dead"))
             {
-                entries.push(TimelineEntry { clock_domain:"UNKNOWN_TIME".into(),timestamp_raw:String::new(),timestamp_display:"end time unknown".into(),
-                    node_name:pod.node_name,kind:"pod_residual".into(),
-                    summary:format!("{} uid={} state={} dead_tasks={} confidence={}",pod.pod_name.as_deref().unwrap_or("unnamed Pod"),pod.pod_uid,pod.state,pod.dead_slab_count,pod.confidence),
-                    time_basis:"Pod identity reconstructed from residual evidence; not an observed deletion event".into() });
+                let pod_label = pod.pod_name.as_deref().unwrap_or("unnamed Pod").to_string();
+                let summary = format!(
+                    "{} uid={} state={} dead_tasks={} confidence={}",
+                    pod_label, pod.pod_uid, pod.state, pod.dead_slab_count, pod.confidence
+                );
+                rows.push(TimelineMaterializedRow {
+                    entry: TimelineEntry {
+                        clock_domain: "UNKNOWN_TIME".into(),
+                        timestamp_raw: String::new(),
+                        timestamp_display: "end time unknown".into(),
+                        node_name: pod.node_name,
+                        kind: "pod_residual".into(),
+                        summary,
+                        time_basis:
+                            "Pod identity reconstructed from residual evidence; not an observed deletion event"
+                                .into(),
+                    },
+                    visibility_scope: "no_pid".to_string(),
+                    pod_uid: Some(pod.pod_uid),
+                    pod_name: pod.pod_name,
+                    host_pid: None,
+                    host_tgid: None,
+                });
             }
         }
-        if let Some(ref kind_f) = filter.kind {
-            let kl = kind_f.to_ascii_lowercase();
-            entries.retain(|e| e.kind.to_ascii_lowercase().contains(&kl));
+        Ok(rows)
+    }
+
+    pub fn timeline(&self, filter: &QueryFilter) -> Result<Vec<TimelineEntry>> {
+        if self.caps.has_table("timeline_events") {
+            if filter.node.is_none()
+                && filter.pod.is_none()
+                && filter.pid.is_none()
+                && filter.kind.is_none()
+                && filter.query.is_none()
+            {
+                self.conn
+                    .create_collation("capture_timestamp", compare_timestamps)?;
+                let mut stmt = self.conn.prepare("SELECT clock_domain,timestamp_raw,timestamp_display,node_name,kind,summary,time_basis
+                    FROM timeline_events WHERE visibility_scope <> 'pod_or_pid_only'
+                    AND (?1 OR visibility_scope NOT IN ('all_or_filtered','all_or_pid'))
+                    ORDER BY clock_domain,node_name,timestamp_raw COLLATE capture_timestamp,kind,id LIMIT ?2 OFFSET ?3")?;
+                let rows = stmt.query_map(
+                    params![
+                        filter.all,
+                        i64::try_from(filter.effective_limit()).unwrap_or(i64::MAX),
+                        i64::try_from(filter.offset).unwrap_or(i64::MAX)
+                    ],
+                    |r| {
+                        Ok(TimelineEntry {
+                            clock_domain: r.get(0)?,
+                            timestamp_raw: r.get(1)?,
+                            timestamp_display: r.get(2)?,
+                            node_name: r.get(3)?,
+                            kind: r.get(4)?,
+                            summary: r.get(5)?,
+                            time_basis: r.get(6)?,
+                        })
+                    },
+                )?;
+                return Ok(rows.collect::<rusqlite::Result<_>>()?);
+            }
+            let mut stmt = self.conn.prepare(
+                "SELECT clock_domain, timestamp_raw, timestamp_display, node_name,
+                        pod_uid, pod_name, host_pid, host_tgid,
+                        kind, visibility_scope, summary, time_basis
+                 FROM timeline_events ORDER BY id",
+            )?;
+            let mut stored = Vec::new();
+            let mut qrows = stmt.query([])?;
+            while let Some(r) = qrows.next()? {
+                stored.push(TimelineMaterializedRow {
+                    entry: TimelineEntry {
+                        clock_domain: r.get(0)?,
+                        timestamp_raw: r.get(1)?,
+                        timestamp_display: r.get(2)?,
+                        node_name: r.get(3)?,
+                        kind: r.get(8)?,
+                        summary: r.get(10)?,
+                        time_basis: r.get(11)?,
+                    },
+                    pod_uid: r.get(4)?,
+                    pod_name: r.get(5)?,
+                    host_pid: r.get(6)?,
+                    host_tgid: r.get(7)?,
+                    visibility_scope: r.get(9)?,
+                });
+            }
+            return Ok(filter_sort_timeline_rows(stored, filter));
         }
-        if let Some(query) = &filter.query {
-            let q = query.to_lowercase();
-            entries.retain(|e| {
-                e.summary.to_lowercase().contains(&q) || e.kind.to_lowercase().contains(&q)
-            });
-        }
-        entries.sort_by(|a, b| {
-            (&a.clock_domain, &a.node_name)
-                .cmp(&(&b.clock_domain, &b.node_name))
-                .then_with(|| {
-                    match (
-                        a.timestamp_raw.parse::<u64>(),
-                        b.timestamp_raw.parse::<u64>(),
-                    ) {
-                        (Ok(a), Ok(b)) => a.cmp(&b),
-                        _ => a.timestamp_raw.cmp(&b.timestamp_raw),
-                    }
-                })
-                .then_with(|| a.kind.cmp(&b.kind))
-        });
-        Ok(slice_vec(entries, filter))
+        let rows = self.compute_timeline_rows()?;
+        Ok(filter_sort_timeline_rows(rows, filter))
     }
 
     pub fn diagnostics(&self, filter: &QueryFilter) -> Result<Vec<DiagnosticView>> {
@@ -4953,41 +5668,109 @@ impl AnalysisReader {
 
     /// Return structured Section 01-08 forensic case dossier for a single pod.
     pub fn pod_case(&self, selector: &str) -> Result<PodCaseView> {
-        let sel = selector.trim().to_ascii_lowercase();
-        let all_pods = self.pods(&QueryFilter {
+        self.pod_case_on_node(selector, None)
+    }
+
+    pub fn pod_case_on_node(&self, selector: &str, node: Option<&str>) -> Result<PodCaseView> {
+        let key = selector.trim().to_ascii_lowercase();
+        anyhow::ensure!(!key.is_empty(), "Empty Pod selector");
+        let pods = self.pods(&QueryFilter {
             all: true,
+            node: node.map(str::to_owned),
             ..Default::default()
         })?;
-        let pod = all_pods
-            .into_iter()
-            .find(|p| {
-                let ns_name = p
-                    .pod_namespace
+        let mut candidates = Vec::new();
+        for pod in pods {
+            if node.is_some_and(|n| !n.eq_ignore_ascii_case(&pod.node_name)) {
+                continue;
+            }
+            let uid = pod.pod_uid.to_ascii_lowercase();
+            let name = pod.pod_name.as_deref().unwrap_or("").to_ascii_lowercase();
+            let qualified = format!(
+                "{}/{}",
+                pod.pod_namespace
                     .as_deref()
-                    .zip(p.pod_name.as_deref())
-                    .map(|(ns, n)| format!("{ns}/{n}").to_ascii_lowercase());
-                p.pod_uid.to_ascii_lowercase() == sel
-                    || p.pod_name
-                        .as_deref()
-                        .map(|n| n.to_ascii_lowercase() == sel)
-                        .unwrap_or(false)
-                    || ns_name.as_deref() == Some(sel.as_str())
-                    || p.pod_uid.to_ascii_lowercase().contains(&sel)
-                    || matches_q(p.pod_name.as_deref(), &sel)
-            })
-            .with_context(|| format!("No pod found matching '{selector}'"))?;
+                    .unwrap_or("")
+                    .to_ascii_lowercase(),
+                name
+            );
+            let rank = if uid == key {
+                0
+            } else if qualified == key || name == key {
+                1
+            } else if uid.contains(&key) || name.contains(&key) {
+                2
+            } else {
+                continue;
+            };
+            candidates.push((rank, pod));
+        }
+        let best = candidates
+            .iter()
+            .map(|(rank, _)| *rank)
+            .min()
+            .with_context(|| format!("No pod found matching '{selector}' in the selected scope"))?;
+        candidates.retain(|(rank, _)| *rank == best);
+        candidates.sort_by_key(|(_, p)| {
+            (
+                p.target_dump_count == 0,
+                p.live_proc_count == 0,
+                p.node_name.clone(),
+                p.pod_uid.clone(),
+            )
+        });
+        candidates.dedup_by(|a, b| a.1.node_name == b.1.node_name && a.1.pod_uid == b.1.pod_uid);
+        anyhow::ensure!(
+            candidates.len() == 1,
+            "Ambiguous Pod '{}' ({} matches). Select a UID and node:\n{}{}",
+            safe_text(selector),
+            candidates.len(),
+            candidates
+                .iter()
+                .take(8)
+                .map(|(_, p)| format!(
+                    "  {}/{} [{}; {} targets]  rrudrok show pod {} --node {}",
+                    safe_text(p.pod_namespace.as_deref().unwrap_or("-")),
+                    safe_text(p.pod_name.as_deref().unwrap_or("-")),
+                    safe_text(&p.state),
+                    p.target_dump_count,
+                    safe_text(&p.pod_uid),
+                    safe_text(&p.node_name)
+                ))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            if candidates.len() > 8 {
+                "\nMore matches: narrow the name or use --node."
+            } else {
+                ""
+            }
+        );
+        let (_, pod) = candidates.pop().unwrap();
+        if self.caps.has_table("pod_dossiers") {
+            return self.stored_pod_case(&pod);
+        }
         self.build_pod_case(pod, None)
     }
 
-    /// Return Section 01-08 forensic case dossiers for all pods matching `filter`.
+    fn stored_pod_case(&self, pod: &PodView) -> Result<PodCaseView> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT dossier_json FROM pod_dossiers WHERE node_name=?1 AND pod_uid=?2",
+        )?;
+        let raw: String = stmt
+            .query_row(params![pod.node_name, pod.pod_uid], |r| r.get(0))
+            .context("Stored Pod dossier unavailable")?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
     pub fn cases(&self, filter: &QueryFilter) -> Result<Vec<PodCaseView>> {
         let pods = self.pods(filter)?;
-        let shared = PodCaseShared::load(self)?;
-        let mut out = Vec::with_capacity(pods.len());
-        for pod in pods {
-            out.push(self.build_pod_case(pod, Some(&shared))?);
+        if self.caps.has_table("pod_dossiers") {
+            return pods.iter().map(|p| self.stored_pod_case(p)).collect();
         }
-        Ok(out)
+        let shared = PodCaseShared::load(self)?;
+        pods.into_iter()
+            .map(|p| self.build_pod_case(p, Some(&shared)))
+            .collect()
     }
 
     fn scope_for_node<'a>(
@@ -5026,7 +5809,104 @@ impl AnalysisReader {
             })
             .unwrap_or(target_id)
     }
+}
 
+/// Precompute and store Schema v9 read-only views (`pod_diff_profiles`, `timeline_events`,
+/// `pod_dossiers`) at the end of `analyze` so `show` never synthesizes or mutates analysis views.
+pub fn materialize_schema_v9_views(out_dir: &Path, conn: &mut Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    let (diff_profiles, timeline_rows, dossiers) = {
+        let reader = AnalysisReader::open_catalog(out_dir, false)?;
+        let diff_profiles = crate::diff::extract_pod_diff_profiles(&reader)?;
+        let timeline_rows = reader.compute_timeline_rows()?;
+        let all_pods = reader.pods(&QueryFilter {
+            all: true,
+            ..Default::default()
+        })?;
+        let shared = PodCaseShared::load(&reader)?;
+        let mut dossiers = Vec::with_capacity(all_pods.len());
+        for pod in all_pods {
+            let case = reader.build_pod_case(pod.clone(), Some(&shared))?;
+            let dossier_json = serde_json::to_string(&case)?;
+            dossiers.push((
+                pod.node_name,
+                pod.pod_uid,
+                pod.pod_name,
+                pod.pod_namespace,
+                dossier_json,
+            ));
+        }
+        (diff_profiles, timeline_rows, dossiers)
+    };
+
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM pod_diff_profiles", [])?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT OR REPLACE INTO pod_diff_profiles(
+                node_name, pod_uid, pod_name, pod_namespace, state, workload_stem, anomaly_score, profile_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        for prof in diff_profiles {
+            let profile_json = serde_json::to_string(&prof)?;
+            stmt.execute(params![
+                prof.pod_ref.node_name,
+                prof.pod_ref.pod_uid,
+                prof.pod_ref.pod_name,
+                prof.pod_ref.pod_namespace,
+                prof.pod_ref.state,
+                prof.workload_stem,
+                prof.anomaly_score as i64,
+                profile_json,
+            ])?;
+        }
+    }
+
+    tx.execute("DELETE FROM timeline_events", [])?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO timeline_events(
+                clock_domain, timestamp_raw, timestamp_display, node_name,
+                pod_uid, pod_name, host_pid, host_tgid,
+                kind, visibility_scope, summary, time_basis
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?;
+        for r in timeline_rows {
+            stmt.execute(params![
+                r.entry.clock_domain,
+                r.entry.timestamp_raw,
+                r.entry.timestamp_display,
+                r.entry.node_name,
+                r.pod_uid,
+                r.pod_name,
+                r.host_pid,
+                r.host_tgid,
+                r.entry.kind,
+                r.visibility_scope,
+                r.entry.summary,
+                r.entry.time_basis,
+            ])?;
+        }
+    }
+
+    tx.execute("DELETE FROM pod_dossiers", [])?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT OR REPLACE INTO pod_dossiers(
+                node_name, pod_uid, pod_name, pod_namespace, dossier_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (node_name, pod_uid, pod_name, pod_ns, dossier_json) in dossiers {
+            stmt.execute(params![node_name, pod_uid, pod_name, pod_ns, dossier_json])?;
+        }
+    }
+
+    tx.execute_batch("INSERT OR REPLACE INTO storage_state(key,value) VALUES ('view_state','complete'),('catalog_complete','1')")?;
+    tx.commit()?;
+    Ok(())
+}
+
+impl AnalysisReader {
     fn build_pod_case(&self, pod: PodView, shared: Option<&PodCaseShared>) -> Result<PodCaseView> {
         let owned_shared;
         let sh = match shared {
@@ -5165,34 +6045,23 @@ impl AnalysisReader {
                 .and_then(|v| v.get("exe_path"))
                 .and_then(|v| v.as_str())
                 .map(safe_text);
-            let cmdline = id_rec
-                .as_ref()
-                .and_then(|v| v.get("argv"))
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(safe_text))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let environ = id_rec
-                .as_ref()
-                .and_then(|v| v.get("environ"))
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(safe_text))
-                        .collect()
-                })
-                .unwrap_or_default();
-
+            let strings = |field: &str| -> Vec<String> {
+                id_rec
+                    .as_ref()
+                    .and_then(|v| v[field].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(safe_text))
+                    .collect()
+            };
             let active_syscalls = activities_by_pk.remove(&bare_pk).unwrap_or_default();
             let code_anomalies = anomalies_by_pid.remove(&pr.host_pid).unwrap_or_default();
             case_processes.push(CaseProcessEntry {
                 process: pr,
                 exe_path,
-                cmdline,
-                environ,
+                cmdline: strings("argv"),
+                stack_argv: strings("stack_argv"),
+                environ: strings("environ"),
                 active_syscalls,
                 code_anomalies,
             });

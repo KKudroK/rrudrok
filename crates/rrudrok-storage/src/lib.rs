@@ -1,9 +1,13 @@
 //! Storage, multi-node cluster orchestration, Schema v4/v2 queries, and file recovery.
 
 pub mod api_usage;
+mod attribution;
+mod captured_file;
 pub mod cluster;
 pub mod control_socket;
 pub mod credentials;
+mod host_journal;
+pub(crate) mod image_identity;
 pub mod isolation;
 pub use isolation::{HostAccessView, IsolationView};
 pub(crate) mod cross_layer;
@@ -24,9 +28,9 @@ pub use cluster::{
     NodeRunSummary, PodRow, SocketRow, TimewaitRow,
 };
 pub use reader::{
-    is_runtime_boilerplate_object, AnalysisReader, BetweenView, ChainView, DriftFileView,
-    PodCaseView, QueryFilter, SecretLineageView, SecretSightingView, SessionBufferView,
-    SummaryView,
+    is_runtime_boilerplate_object, materialize_schema_v9_views, AnalysisReader, BetweenView,
+    ChainView, DriftFileView, PodCaseView, QueryFilter, SecretLineageView, SecretSightingView,
+    SessionBufferView, SummaryView,
 };
 pub use recovery::{save_file, save_file_with_limit, SaveFileResult};
 pub use writer::{

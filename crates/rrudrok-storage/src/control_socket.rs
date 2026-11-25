@@ -5,7 +5,7 @@ use crate::{
 use anyhow::Result;
 use rrudrok_core::control_socket::*;
 use rusqlite::{params, Connection, Transaction};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -14,7 +14,7 @@ use std::{
     path::Path,
 };
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ControlSocketView {
     pub feature_status: String,
     pub reasons: Vec<String>,

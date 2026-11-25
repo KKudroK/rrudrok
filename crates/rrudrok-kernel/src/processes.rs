@@ -442,6 +442,41 @@ pub fn scan_processes(
                 }
                 fds.extend(proc_fds);
                 all_vmas.extend(proc_vmas);
+            } else if is_kvaddr(mm_address) && pod_uid.is_none() {
+                let cmd_path = exe_path
+                    .as_deref()
+                    .or_else(|| argv.first().map(String::as_str));
+                let is_cron = matches!(comm.as_str(), "cron" | "crond");
+                let is_non_distro_bin = crate::is_non_distro_exec_path(cmd_path);
+                let is_non_distro_service = cgroup_path
+                    .as_deref()
+                    .is_some_and(|cg| cg.contains("/system.slice/"))
+                    && !crate::is_standard_distro_service_bin(
+                        cmd_path,
+                        &comm,
+                        cgroup_path.as_deref(),
+                    );
+                let log_writer = is_journal_executable(exe_path.as_deref())
+                    || matches!(
+                        exe_path.as_deref(),
+                        Some("/usr/sbin/auditd" | "/sbin/auditd")
+                    );
+                if log_writer || is_cron || is_non_distro_bin || is_non_distro_service {
+                    if let Some(f_off) = files_off {
+                        if let Ok(files_va) = kernel.layer.read_u64(cur + f_off) {
+                            if is_kvaddr(files_va) {
+                                collect_process_fds_capped(
+                                    kernel,
+                                    &process_key,
+                                    pid,
+                                    files_va,
+                                    if log_writer { 4096 } else { 64 },
+                                    &mut fds,
+                                );
+                            }
+                        }
+                    }
+                }
             }
 
             processes.push(ProcessRecord {
@@ -499,6 +534,13 @@ pub fn scan_processes(
     })
 }
 
+pub fn is_journal_executable(path: Option<&str>) -> bool {
+    matches!(
+        path,
+        Some("/usr/lib/systemd/systemd-journald" | "/lib/systemd/systemd-journald")
+    )
+}
+
 fn is_host_cri_daemon_candidate(pod_uid: Option<&str>, comm: &str, exe_path: Option<&str>) -> bool {
     if pod_uid.is_some() {
         return false;
@@ -519,6 +561,7 @@ fn is_host_cri_daemon_candidate(pod_uid: Option<&str>, comm: &str, exe_path: Opt
                 | "k3s-server"
                 | "k3s-agent"
                 | "kubelet"
+                | "kube-apiserver"
                 | "crio"
                 | "cri-o"
                 | "dockerd"
@@ -700,6 +743,17 @@ pub(crate) fn collect_process_fds(
     files_va: u64,
     out: &mut Vec<KernelFdRecord>,
 ) {
+    collect_process_fds_capped(kernel, process_key, host_pid, files_va, 4096, out);
+}
+
+pub(crate) fn collect_process_fds_capped(
+    kernel: &LinuxKernel,
+    process_key: &str,
+    host_pid: i64,
+    files_va: u64,
+    max_fds_cap: usize,
+    out: &mut Vec<KernelFdRecord>,
+) {
     let fdt_off = match kernel.isf.field_offset("files_struct", "fdt") {
         Some(o) => o,
         None => return,
@@ -710,11 +764,8 @@ pub(crate) fn collect_process_fds(
     };
     let max_fds_off = kernel.isf.field_offset("fdtable", "max_fds").unwrap_or(0);
     let fd_arr_off = kernel.isf.field_offset("fdtable", "fd").unwrap_or(8);
-    let max_fds = kernel
-        .layer
-        .read_u32(fdt_va + max_fds_off)
-        .unwrap_or(0)
-        .min(4096) as usize;
+    let max_fds =
+        (kernel.layer.read_u32(fdt_va + max_fds_off).unwrap_or(0) as usize).min(max_fds_cap.max(1));
     let fd_arr_va = match kernel.layer.read_u64(fdt_va + fd_arr_off) {
         Ok(v) if is_kvaddr(v) => v,
         _ => return,

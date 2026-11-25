@@ -467,6 +467,7 @@ CREATE TABLE secret_sightings (
  is_origin_pod INTEGER NOT NULL DEFAULT 0,
  context_preview TEXT
 );
+CREATE INDEX idx_secret_sightings_secret ON secret_sightings(secret_id, is_origin_pod DESC, id);
 CREATE INDEX idx_secret_sightings_pod ON secret_sightings(pod_uid, secret_id);
 
 CREATE TABLE session_buffers (

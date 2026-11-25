@@ -1059,6 +1059,8 @@ fn v4_precision_regression_active_conntrack_isolated_peer_and_secret_dedup() {
              VALUES (?1, ?2, 'boot-1', '6.8.0', '2026-11-15T00:00:00Z', 'targeted', 0, 1, '.')",
             params![slug, node],
         ).unwrap();
+        c.execute("INSERT INTO cross_layer_chains(chain_id,scope,chain_kind,src_node,confidence,basis_json)
+            VALUES ('event:1','intra_node','recorded_operation',?1,'HIGH','{}')",[node]).unwrap();
         c
     };
 
@@ -1188,6 +1190,13 @@ fn v4_precision_regression_active_conntrack_isolated_peer_and_secret_dedup() {
 
     let reader = AnalysisReader::open(&cluster_dir).unwrap();
     let chains = reader.chains(&QueryFilter::default()).unwrap();
+    for source in ["worker-1", "worker-2", "worker-3"] {
+        assert!(chains
+            .iter()
+            .any(|c| c.chain_id == format!("{source}:event:1")
+                && c.src_node.as_deref() == Some(source)
+                && c.chain_kind == "recorded_operation"));
+    }
     let front_back = chains
         .iter()
         .find(|c| {
@@ -3106,4 +3115,256 @@ fn replica_diff_matches_own_pod_paths_and_flags_cross_pod_exe_paths() {
     assert_eq!(auto.pairs[0].target.pod_uid, uid_b);
     assert_eq!(auto.pairs[0].process_diffs.len(), 1);
     assert_eq!(auto.pairs[0].process_diffs[0].side, "right_only");
+}
+
+#[test]
+fn schema_v9_precomputes_views_and_recovers_without_raw_dump() {
+    use rrudrok_storage::diff::{compute_diff, DiffOptions};
+    use rrudrok_storage::writer::{SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8, SCHEMA_V9};
+    use rrudrok_storage::{materialize_schema_v9_views, save_file_with_limit};
+    use sha2::{Digest, Sha256};
+
+    let td = TestDir::new("schema_v9_views");
+    let db_path = td.path.join("analysis.db");
+    let mut conn = open_initialized_v4_db(&db_path);
+    for schema in [SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8, SCHEMA_V9] {
+        conn.execute_batch(schema).unwrap();
+    }
+
+    let uid_a = "11111111-1111-1111-1111-111111111111";
+    let uid_b = "22222222-2222-2222-2222-222222222222";
+    conn.execute_batch(
+        "INSERT INTO analysis_runs VALUES ('run9','0','1','complete','boot9','node-1','6.8.0','{}',0,'summary.json');
+         INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, capture_status)
+         VALUES ('lime:primary', 'run9', 'kernel_lime', '/nonexistent/missing.lime', '', 0, 'complete');",
+    )
+    .unwrap();
+
+    for (uid, name, pid, comm) in [
+        (uid_a, "worker-6b595c46ff-aaaaa", 100i64, "worker"),
+        (uid_b, "worker-6b595c46ff-bbbbb", 200i64, "worker"),
+    ] {
+        conn.execute(
+            "INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, state, live_proc_count, target_dump_count, confidence, basis_json)
+             VALUES ('node-1', ?1, ?2, 'work', 'target', 1, 1, 'HIGH', '{}')",
+            params![uid, name],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO processes(process_key, target_id, host_pid, host_tgid, comm, starttime_ticks, pod_uid, pod_name, pod_namespace, match_status, node_name, detail_file, json_pointer)
+             VALUES (?1, ?2, ?3, ?3, ?4, 1500, ?5, ?6, 'work', 'matched', 'node-1', 'records/details.jsonl', '/0')",
+            params![format!("{pid}:1500"), format!("target_{pid}"), pid, comm, uid, name],
+        )
+        .unwrap();
+    }
+
+    let payload = b"recovered-page-cache-bytes-from-v9-blob";
+    fs::create_dir_all(td.path.join("blobs")).unwrap();
+    fs::write(td.path.join("blobs/captured.bin"), payload).unwrap();
+    let poff = 0u64;
+    let plen = payload.len() as u64;
+    let psha = hex::encode(Sha256::digest(payload));
+
+    fs::create_dir_all(td.path.join("records")).unwrap();
+    let dcache_line = serde_json::to_vec(&json!({
+        "file_id": "file:1",
+        "path": "/tmp/recovered.bin",
+        "extents": [{ "file_offset": 0, "phys_addr": 4096, "length": payload.len() }]
+    }))
+    .unwrap();
+    let mut dcache_pack = dcache_line.clone();
+    dcache_pack.push(b'\n');
+    fs::write(td.path.join("records/dcache.jsonl"), &dcache_pack).unwrap();
+    conn.execute(
+        "INSERT INTO kernel_files_dcache(file_id, path, size_bytes, detail_file, line_number, byte_offset, byte_length, status)
+         VALUES ('file:1', '/tmp/recovered.bin', ?1, 'records/dcache.jsonl', 1, 0, ?2, 'present')",
+        params![payload.len() as i64, dcache_line.len() as i64],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO container_drift_files(
+            drift_id, node_name, pod_uid, pod_name, pod_namespace, host_pid, comm,
+            drift_kind, backing_source, path, file_id, unlinked, is_executable, size_bytes, recovered_bytes, sha256, basis_json
+         ) VALUES ('drift:1', 'node-1', ?1, 'worker-6b595c46ff-bbbbb', 'work', 200, 'worker',
+                   'writable_container_artifact', 'page_cache', '/tmp/recovered.bin', 'file:1', 0, 0, ?2, ?2, ?3, ?4)",
+        params![
+            uid_b,
+            payload.len() as i64,
+            hex::encode(Sha256::digest(payload)),
+            json!({
+                "page_cache_extent_blobs": [{
+                    "file_offset": 0,
+                    "length": payload.len(),
+                    "pack_offset": poff,
+                    "pack_length": plen,
+                    "sha256": psha,
+                }],
+                "core_vma_supplement_blobs": []
+            })
+            .to_string(),
+        ],
+    )
+    .unwrap();
+
+    assert!(AnalysisReader::open(&td.path).is_err());
+    // Fail after timeline insertion to exercise atomic rollback and a clean retry.
+    conn.execute_batch(
+        "CREATE TRIGGER fail_dossier BEFORE INSERT ON pod_dossiers
+        BEGIN SELECT RAISE(ABORT, 'injected dossier write failure'); END;",
+    )
+    .unwrap();
+    assert!(materialize_schema_v9_views(&td.path, &mut conn).is_err());
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM timeline_events", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert!(AnalysisReader::open(&td.path).is_err());
+    conn.execute_batch("DROP TRIGGER fail_dossier").unwrap();
+    materialize_schema_v9_views(&td.path, &mut conn).unwrap();
+
+    let prof_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pod_diff_profiles", [], |r| r.get(0))
+        .unwrap();
+    let tl_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM timeline_events", [], |r| r.get(0))
+        .unwrap();
+    let dossier_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pod_dossiers", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(prof_cnt, 2);
+    assert!(tl_cnt >= 2);
+    assert_eq!(dossier_cnt, 2);
+    drop(conn);
+
+    let reader = AnalysisReader::open(&td.path).unwrap();
+    assert_eq!(reader.summary().unwrap().schema_version, 9);
+
+    let auto = compute_diff(&reader, &DiffOptions::default()).unwrap();
+    assert_eq!(auto.mode, "auto_replicas");
+    assert_eq!(auto.pairs.len(), 1);
+    assert_eq!(auto.pairs[0].drift_diffs.len(), 1);
+    assert_eq!(auto.pairs[0].drift_diffs[0].path, "/tmp/recovered.bin");
+
+    let explicit = compute_diff(
+        &reader,
+        &DiffOptions {
+            left: Some("worker-6b595c46ff-aaaaa".into()),
+            right: Some("worker-6b595c46ff-bbbbb".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(explicit.mode, "explicit");
+    assert_eq!(explicit.pairs.len(), 1);
+
+    let tl = reader
+        .timeline(&QueryFilter {
+            all: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!tl.is_empty());
+    let case_b = reader.pod_case("worker-6b595c46ff-bbbbb").unwrap();
+    assert_eq!(case_b.pod.pod_uid, uid_b);
+    let cases = reader
+        .cases(&QueryFilter {
+            all: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(cases.len(), 2);
+
+    assert!(reader
+        .pod_case_on_node("worker-6b595c46ff-bbbbb", Some("wrong-node"))
+        .is_err());
+    assert!(reader.pod_case("worker-6b595").is_err());
+    let write_conn = Connection::open(td.path.join("analysis.db")).unwrap();
+    let other = serde_json::to_vec(&json!({"file_id":"other","extents":[]})).unwrap();
+    // A stale byte offset and line index must never select another file's extents.
+    let mut stale_index = dcache_pack;
+    stale_index.extend_from_slice(&other);
+    fs::write(td.path.join("records/other.jsonl"), &stale_index).unwrap();
+    write_conn.execute("INSERT INTO kernel_files_dcache(file_id,path,size_bytes,detail_file,line_number,byte_offset,byte_length,status)
+        VALUES('other','/tmp/recovered.bin',8192,'records/other.jsonl',1,0,?1,'cache_unavailable')",[dcache_line.len()]).unwrap();
+    let no_bytes =
+        save_file_with_limit(&td.path, "other", &td.path.join("other-export"), None, 1024).unwrap();
+    assert_eq!(no_bytes.recovered_bytes, 0);
+    assert!(no_bytes.written_files.is_empty());
+    assert!(reader
+        .resolve_export_target("/tmp/recovered.bin", false)
+        .is_err());
+    let export_dir = td.path.join("exported");
+    let res = save_file_with_limit(&td.path, "file:1", &export_dir, None, 1024).unwrap();
+    assert_eq!(res.status, "complete_content");
+    assert!(res.kernel_dump_dir.starts_with("saved_blobs:"));
+    assert_eq!(fs::read(export_dir.join("recovered.bin")).unwrap(), payload);
+}
+
+#[test]
+fn target_scope_exact_chain_ids_and_historical_pids_use_stored_evidence() {
+    let dir = TestDir::new("scoped_evidence");
+    let db = open_initialized_v4_db(&dir.path.join("analysis.db"));
+    db.execute_batch(r#"INSERT INTO analysis_runs VALUES ('run','0','1','complete','boot','node','6.8','{}',0,'summary.json');
+      INSERT INTO processes(process_key,target_id,host_pid,pod_uid,match_status,detail_file,json_pointer,node_name)
+      VALUES ('p','t',8,'pod-a','matched','detail.json','/0','node');
+      INSERT INTO pod_inventory(node_name,pod_uid,pod_name,pod_namespace,state,confidence,basis_json)
+      VALUES ('node','pod-a','web','apps','live','HIGH','{}'),('node','pod-b','web','other','live','HIGH','{}');
+      INSERT INTO cross_layer_chains(chain_id,scope,chain_kind,src_node,src_pod_uid,src_pod_name,src_pid,confidence,basis_json)
+      VALUES ('chain:1','node','trace','node','pod-a','web',8,'HIGH','{}'),
+             ('chain:10','node','audited_file_change','node',NULL,NULL,NULL,'HIGH','{"pid_at_event":8}'),
+             ('chain:11','node','other','node','pod-b','web',16,'HIGH','{}');
+      INSERT INTO container_drift_files(drift_id,node_name,pod_uid,host_pid,drift_kind,backing_source,path)
+      VALUES ('d1','node','pod-a',8,'drift','file','/a'),('d2','node','pod-b',16,'drift','file','/b');"#).unwrap();
+    drop(db);
+    let reader = AnalysisReader::open(&dir.path).unwrap();
+    let f = QueryFilter {
+        target_id: Some("t".into()),
+        ..Default::default()
+    };
+    assert_eq!(reader.pods(&f).unwrap()[0].pod_uid, "pod-a");
+    assert_eq!(reader.drift(&f).unwrap().len(), 1);
+    let rows = reader.chains(&f).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].chain_id, "chain:1");
+    let missing = QueryFilter {
+        target_id: Some("unknown".into()),
+        ..Default::default()
+    };
+    assert!(
+        reader.pods(&missing).unwrap().is_empty()
+            && reader.drift(&missing).unwrap().is_empty()
+            && reader.chains(&missing).unwrap().is_empty()
+    );
+    assert_eq!(
+        reader
+            .chains(&QueryFilter {
+                query: Some("chain:1".into()),
+                limit: 1,
+                ..Default::default()
+            })
+            .unwrap()[0]
+            .chain_id,
+        "chain:1"
+    );
+    assert_eq!(
+        reader
+            .chains(&QueryFilter {
+                pod: Some("other/web".into()),
+                ..Default::default()
+            })
+            .unwrap()[0]
+            .chain_id,
+        "chain:11"
+    );
+    let historical = reader
+        .chains(&QueryFilter {
+            kind: Some("audited_file_change".into()),
+            pid: Some(8),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(historical.len(), 1);
+    assert!(historical[0].src_pid.is_none());
 }

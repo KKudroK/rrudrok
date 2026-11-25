@@ -24,7 +24,7 @@ use crate::net::{
 use crate::writer::{
     new_run_id, resolve_isf_for_kernel, write_analysis_outputs_with_progress_options,
     SingleNodeWriteSummary, WriteParams, SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
-    SCHEMA_V7, SCHEMA_V8,
+    SCHEMA_V7, SCHEMA_V8, SCHEMA_V9,
 };
 
 /// Explicit analysis input specification for one cluster node.
@@ -1485,6 +1485,7 @@ fn merge_and_correlate_node_dirs(
     conn.execute_batch(SCHEMA_V6)?;
     conn.execute_batch(SCHEMA_V7)?;
     conn.execute_batch(SCHEMA_V8)?;
+    conn.execute_batch(SCHEMA_V9)?;
 
     let finished_at = Utc::now().to_rfc3339();
     let tx = conn.transaction()?;
@@ -2211,7 +2212,7 @@ fn merge_and_correlate_node_dirs(
     )?;
 
     let manifest_bytes = serde_json::to_vec_pretty(&json!({
-        "storage_version": 7,
+        "storage_version": 9,
         "cluster": true,
         "node_count": node_summaries.len(),
         "packs": [],
@@ -2244,7 +2245,9 @@ fn merge_and_correlate_node_dirs(
             params![eng, cluster_run_id, overall_status, started_at, finished_at, ec, wc],
         )?;
     }
+    crate::api_usage::finalize_cluster_api_usage(&tx)?;
     tx.commit()?;
+    crate::reader::materialize_schema_v9_views(out_dir, &mut conn)?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
 
     Ok(ClusterWriteSummary {

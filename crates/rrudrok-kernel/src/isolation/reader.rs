@@ -20,6 +20,9 @@ pub trait IsolationMemory {
     fn field_size(&self, _ty: &str, _field: &str) -> Option<u64> {
         None
     }
+    fn field_type_name(&self, _ty: &str, _field: &str) -> Option<String> {
+        None
+    }
     fn verified_constant(&self, name: &str) -> Option<i64> {
         self.enum_value(name)
     }
@@ -49,6 +52,10 @@ impl IsolationMemory for LinuxKernel {
     }
     fn field_size(&self, ty: &str, field: &str) -> Option<u64> {
         isf_field(&self.isf, ty, field, 0).and_then(|(_, f)| self.isf.field_type_size(f))
+    }
+    fn field_type_name(&self, ty: &str, field: &str) -> Option<String> {
+        isf_field(&self.isf, ty, field, 0)
+            .and_then(|(_, f)| f.type_info.get("name")?.as_str().map(str::to_string))
     }
     fn verified_constant(&self, name: &str) -> Option<i64> {
         self.enum_value(name).or_else(|| {

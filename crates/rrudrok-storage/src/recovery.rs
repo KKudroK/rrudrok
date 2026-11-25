@@ -115,45 +115,39 @@ fn read_jsonl_record(
 ) -> Result<Value> {
     let mut f = File::open(pack_path)
         .with_context(|| format!("Failed to open dcache JSONL pack {}", pack_path.display()))?;
+    let is_target = |record: &Value| match &record["file_id"] {
+        Value::String(id) => id == target_file_id,
+        Value::Number(id) => id.to_string() == target_file_id,
+        _ => false,
+    };
     if let (Some(off), Some(len)) = (byte_offset, byte_length) {
-        if off >= 0 && len > 0 {
+        if off >= 0 && len > 0 && (off as u64).saturating_add(len as u64) <= f.metadata()?.len() {
             f.seek(SeekFrom::Start(off as u64))?;
-            let mut buf = vec![0u8; len as usize];
-            f.read_exact(&mut buf)?;
-            if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+            let record = serde_json::from_reader::<_, Value>((&mut f).take(len as u64));
+            if let Some(v) = record.ok().filter(&is_target) {
                 return Ok(v);
             }
         }
     }
-    if let Some(ln) = line_number {
-        if ln > 0 {
-            f.seek(SeekFrom::Start(0))?;
-            let reader = BufReader::new(&mut f);
-            for (idx, line) in reader.lines().enumerate() {
-                let line = line?;
-                if (idx + 1) as i64 == ln {
-                    return Ok(serde_json::from_str(&line)?);
-                }
-            }
-        }
-    }
     f.seek(SeekFrom::Start(0))?;
-    let reader = BufReader::new(f);
-    let bare_id = target_file_id
-        .rsplit_once(':')
-        .map(|(_, b)| b)
-        .unwrap_or(target_file_id);
-    for line in reader.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(&line) {
-            if let Some(fid) = v.get("file_id").and_then(|x| x.as_str()) {
-                if fid == target_file_id || fid == bare_id {
-                    return Ok(v);
-                }
+    let mut reader = BufReader::new(f);
+    if let Some(index) = line_number
+        .and_then(|n| usize::try_from(n).ok())
+        .and_then(|n| n.checked_sub(1))
+    {
+        if let Some(line) = (&mut reader).lines().nth(index).transpose()? {
+            if let Some(v) = serde_json::from_str::<Value>(&line).ok().filter(&is_target) {
+                return Ok(v);
             }
+        }
+        reader.seek(SeekFrom::Start(0))?;
+    }
+    for line in reader.lines() {
+        if let Some(v) = serde_json::from_str::<Value>(&line?)
+            .ok()
+            .filter(&is_target)
+        {
+            return Ok(v);
         }
     }
     anyhow::bail!(
@@ -260,6 +254,121 @@ pub fn save_file(
     )
 }
 
+fn resolve_blobs_pack_path(conn: &Connection, out_dir: &Path, file_id: &str) -> PathBuf {
+    if let Some((slug, _)) = file_id.split_once(':') {
+        if let Ok(sub_rel) = conn.query_row(
+            "SELECT sub_output_dir FROM capture_nodes WHERE node_id = ?1 LIMIT 1",
+            [slug],
+            |r| r.get::<_, Option<String>>(0),
+        ) {
+            if let Some(rel) = sub_rel.filter(|s| !s.is_empty()) {
+                let cand = out_dir.join(rel).join("blobs").join("captured.bin");
+                if cand.exists() {
+                    return cand;
+                }
+            }
+        }
+        let cand = out_dir
+            .join("nodes")
+            .join(slug)
+            .join("blobs")
+            .join("captured.bin");
+        if cand.exists() {
+            return cand;
+        }
+    }
+    out_dir.join("blobs").join("captured.bin")
+}
+
+fn read_packed_drift_blob(pack_file: &mut File, item: &Value) -> Option<(u64, u64, Vec<u8>)> {
+    let file_off = item.get("file_offset").and_then(parse_u64_json)?;
+    let length = item.get("length").and_then(parse_u64_json)?;
+    let pack_off = item.get("pack_offset").and_then(parse_u64_json)?;
+    let pack_len = item.get("pack_length").and_then(parse_u64_json)?;
+    if length == 0 || pack_len < length || pack_len > 32 * 1024 * 1024 {
+        return None;
+    }
+    pack_file.seek(SeekFrom::Start(pack_off)).ok()?;
+    let mut raw = vec![0u8; pack_len as usize];
+    pack_file.read_exact(&mut raw).ok()?;
+    if let Some(expected_sha) = item.get("sha256").and_then(|v| v.as_str()) {
+        if hex::encode(Sha256::digest(&raw)) != expected_sha {
+            return None;
+        }
+    }
+    Some((file_off, length, raw))
+}
+
+#[allow(clippy::too_many_arguments)] // Page-cache and VMA reads share the same export budget and output ranges.
+fn fill_from_packed_blob_list(
+    pack_file: &mut File,
+    items: &[Value],
+    existing_ranges: &mut Vec<FileByteRange>,
+    merged_chunks: &mut Vec<(u64, Vec<u8>)>,
+    filled_ranges: &mut Vec<FileByteRange>,
+    omitted_all: &mut Vec<MissingGapRange>,
+    exported_total: &mut u64,
+    budget_limit: u64,
+) -> u64 {
+    let mut added_bytes = 0u64;
+    for item in items {
+        let Some((file_off, length, raw)) = read_packed_drift_blob(pack_file, item) else {
+            continue;
+        };
+        let gap_targets = subtract_file_byte_ranges(
+            &[FileByteRange {
+                start: file_off,
+                end: file_off.saturating_add(length),
+            }],
+            existing_ranges,
+        );
+        if gap_targets.is_empty() {
+            continue;
+        }
+        for g in gap_targets {
+            if *exported_total >= budget_limit {
+                omitted_all.push(MissingGapRange {
+                    file_offset: g.start,
+                    length: g.end - g.start,
+                });
+                continue;
+            }
+            let avail_budget = budget_limit - *exported_total;
+            let want_len = g.end - g.start;
+            let take_len = want_len.min(avail_budget);
+            if take_len > 0 {
+                let s_off = (g.start - file_off) as usize;
+                let slice = raw[s_off..s_off + take_len as usize].to_vec();
+                merged_chunks.push((g.start, slice));
+                let filled = FileByteRange {
+                    start: g.start,
+                    end: g.start + take_len,
+                };
+                filled_ranges.push(filled);
+                existing_ranges.push(filled);
+                *existing_ranges = normalize_file_byte_ranges(existing_ranges);
+                *exported_total += take_len;
+                added_bytes += take_len;
+            }
+            if take_len < want_len {
+                omitted_all.push(MissingGapRange {
+                    file_offset: g.start + take_len,
+                    length: want_len - take_len,
+                });
+            }
+        }
+    }
+    added_bytes
+}
+
+fn load_drift_basis_for_file(conn: &Connection, file_id: &str) -> Option<Value> {
+    let mut stmt = conn
+        .prepare("SELECT basis_json FROM container_drift_files WHERE file_id = ?1 ORDER BY drift_id LIMIT 1")
+        .ok()?;
+    let basis_raw: String = stmt.query_row([file_id], |r| r.get(0)).ok()?;
+    serde_json::from_str::<Value>(&basis_raw).ok()
+}
+
 pub fn save_file_with_limit(
     out_dir: &Path,
     file_id_or_path: &str,
@@ -290,8 +399,8 @@ pub fn save_file_with_limit(
         let mut stmt = conn.prepare(
             "SELECT file_id, path, COALESCE(size_bytes, 0), detail_file, line_number, byte_offset, byte_length, COALESCE(status, 'unknown')
              FROM kernel_files_dcache
-             WHERE file_id = ?1 OR path = ?1 OR file_id LIKE '%:' || ?1
-             ORDER BY file_id LIMIT 10",
+             WHERE file_id = ?1 OR path = ?1 OR substr(file_id, -length(?1)-1) = ':' || ?1
+             ORDER BY (file_id = ?1) DESC, file_id LIMIT 10",
         )?;
         let rows = stmt.query_map(params![file_id_or_path], |r| {
             Ok((
@@ -335,7 +444,12 @@ pub fn save_file_with_limit(
         matches.into_iter().next().unwrap();
 
     let pack_path = out_dir.join(detail_file.trim_start_matches('/'));
-    let record = read_jsonl_record(&pack_path, byte_offset, byte_length, line_number, &file_id)?;
+    // Cluster detail files retain the original node-local file ID.
+    let record_id = file_id
+        .split_once(':')
+        .filter(|(node, _)| detail_file.starts_with(&format!("nodes/{node}/")))
+        .map_or(file_id.as_str(), |(_, local)| local);
+    let record = read_jsonl_record(&pack_path, byte_offset, byte_length, line_number, record_id)?;
 
     let mut extents: Vec<ExtentRaw> = Vec::new();
     if let Some(arr) = record.get("extents").and_then(|x| x.as_array()) {
@@ -365,137 +479,142 @@ pub fn save_file_with_limit(
     }
     extents.sort_by_key(|e| e.file_offset);
 
-    let kdump_dir = resolve_kernel_dump_dir(&conn, out_dir, &file_id, kernel_dump_override)?;
-    let case = DumpCase::open(&kdump_dir, false)?;
-
-    let selected = select_file_chunks(
-        &extents,
-        size_bytes.max(0) as u64,
-        max_bytes,
-        |phys, len| {
-            case.read_physical(phys, len).map_err(|e| {
-                let status = case
-                    .find_range(phys)
-                    .map(|r| r.status.as_str())
-                    .unwrap_or("outside_recorded_ram");
-                format!("payload_not_available ({status}): {e}")
-            })
-        },
-    )?;
-    let mut merged_chunks = selected.chunks;
-    let mut existing_ranges = normalize_file_byte_ranges(
-        &merged_chunks
-            .iter()
-            .map(|(off, bytes)| FileByteRange {
-                start: *off,
-                end: off.saturating_add(bytes.len() as u64),
-            })
-            .collect::<Vec<_>>(),
-    );
+    let drift_basis = load_drift_basis_for_file(&conn, &file_id);
+    let blobs_path = resolve_blobs_pack_path(&conn, out_dir, &file_id);
     let budget_limit = max_bytes;
-    let mut exported_total: u64 = merged_chunks.iter().map(|(_, b)| b.len() as u64).sum();
+    let mut merged_chunks: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut existing_ranges: Vec<FileByteRange> = Vec::new();
+    let mut exported_total = 0u64;
     let mut vma_filled_ranges: Vec<FileByteRange> = Vec::new();
-    let mut core_vma_supplement_bytes: u64 = 0;
-    let mut omitted_all = selected.omitted;
+    let mut core_vma_supplement_bytes = 0u64;
+    let mut omitted_all: Vec<MissingGapRange> = Vec::new();
+    let mut read_failures: Vec<RecoveryReadFailure> = Vec::new();
+    let mut orig_missing_ranges: Vec<FileByteRange> = Vec::new();
+    let mut kdump_source_label: Option<String> = None;
 
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT basis_json FROM container_drift_files WHERE file_id = ?1 OR path = ?2 ORDER BY drift_id LIMIT 1",
-    ) {
-        if let Ok(basis_raw) = stmt.query_row(params![&file_id, &vfs_path], |r| r.get::<_, String>(0)) {
-            if let Ok(basis_val) = serde_json::from_str::<Value>(&basis_raw) {
-                let blobs_path = out_dir.join("blobs").join("captured.bin");
-                if let (Some(supps), Ok(mut pack_file)) = (
-                    basis_val
-                        .get("core_vma_supplement_blobs")
-                        .and_then(|v| v.as_array()),
-                    File::open(&blobs_path),
-                ) {
-                    for item in supps {
-                        let Some(file_off) = item.get("file_offset").and_then(parse_u64_json) else {
-                            continue;
-                        };
-                        let Some(length) = item.get("length").and_then(parse_u64_json) else {
-                            continue;
-                        };
-                        let Some(pack_off) = item.get("pack_offset").and_then(parse_u64_json) else {
-                            continue;
-                        };
-                        let Some(pack_len) = item.get("pack_length").and_then(parse_u64_json) else {
-                            continue;
-                        };
-                        if length == 0 || pack_len < length || pack_len > 32 * 1024 * 1024 {
-                            continue;
-                        }
-                        let gap_targets = subtract_file_byte_ranges(
-                            &[FileByteRange {
-                                start: file_off,
-                                end: file_off.saturating_add(length),
-                            }],
-                            &existing_ranges,
-                        );
-                        if gap_targets.is_empty() {
-                            continue;
-                        }
-                        if pack_file.seek(SeekFrom::Start(pack_off)).is_err() {
-                            continue;
-                        }
-                        let mut raw = vec![0u8; pack_len as usize];
-                        if pack_file.read_exact(&mut raw).is_err() {
-                            continue;
-                        }
-                        if let Some(expected_sha) = item.get("sha256").and_then(|v| v.as_str()) {
-                            let actual_sha = hex::encode(Sha256::digest(&raw));
-                            if actual_sha != expected_sha {
-                                continue;
-                            }
-                        }
-                        for g in gap_targets {
-                            if exported_total >= budget_limit {
-                                omitted_all.push(MissingGapRange {
-                                    file_offset: g.start,
-                                    length: g.end - g.start,
-                                });
-                                continue;
-                            }
-                            let avail_budget = budget_limit - exported_total;
-                            let want_len = g.end - g.start;
-                            let take_len = want_len.min(avail_budget);
-                            if take_len > 0 {
-                                let s_off = (g.start - file_off) as usize;
-                                let slice = raw[s_off..s_off + take_len as usize].to_vec();
-                                merged_chunks.push((g.start, slice));
-                                let filled = FileByteRange {
-                                    start: g.start,
-                                    end: g.start + take_len,
-                                };
-                                vma_filled_ranges.push(filled);
-                                existing_ranges.push(filled);
-                                existing_ranges = normalize_file_byte_ranges(&existing_ranges);
-                                exported_total += take_len;
-                                core_vma_supplement_bytes += take_len;
-                            }
-                            if take_len < want_len {
-                                omitted_all.push(MissingGapRange {
-                                    file_offset: g.start + take_len,
-                                    length: want_len - take_len,
-                                });
-                            }
-                        }
+    let mut used_saved_blobs = false;
+    if kernel_dump_override.is_none() {
+        if let Some(pc_blobs) = drift_basis
+            .as_ref()
+            .and_then(|v| v.get("page_cache_extent_blobs"))
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty())
+        {
+            if let Ok(mut pack_file) = File::open(&blobs_path) {
+                let mut pc_filled: Vec<FileByteRange> = Vec::new();
+                fill_from_packed_blob_list(
+                    &mut pack_file,
+                    pc_blobs,
+                    &mut existing_ranges,
+                    &mut merged_chunks,
+                    &mut pc_filled,
+                    &mut omitted_all,
+                    &mut exported_total,
+                    budget_limit,
+                );
+                if !pc_filled.is_empty() {
+                    used_saved_blobs = true;
+                    kdump_source_label = Some(format!("saved_blobs:{}", blobs_path.display()));
+                    let ext_ranges: Vec<FileByteRange> = extents
+                        .iter()
+                        .map(|e| FileByteRange {
+                            start: e.file_offset,
+                            end: e.file_offset.saturating_add(e.length),
+                        })
+                        .collect();
+                    let target_total = size_bytes.max(0) as u64;
+                    let expected_space = if target_total > 0 {
+                        vec![FileByteRange {
+                            start: 0,
+                            end: target_total,
+                        }]
+                    } else {
+                        normalize_file_byte_ranges(&ext_ranges)
+                    };
+                    let mut filled_all = existing_ranges.clone();
+                    for o in &omitted_all {
+                        filled_all.push(FileByteRange {
+                            start: o.file_offset,
+                            end: o.file_offset.saturating_add(o.length),
+                        });
                     }
+                    orig_missing_ranges = subtract_file_byte_ranges(
+                        &expected_space,
+                        &normalize_file_byte_ranges(&filled_all),
+                    );
                 }
             }
         }
     }
 
+    if !used_saved_blobs && extents.is_empty() && size_bytes > 0 {
+        orig_missing_ranges = vec![FileByteRange {
+            start: 0,
+            end: size_bytes as u64,
+        }];
+    } else if !used_saved_blobs && !extents.is_empty() {
+        let kdump_dir = resolve_kernel_dump_dir(&conn, out_dir, &file_id, kernel_dump_override)?;
+        let case = DumpCase::open(&kdump_dir, false)?;
+
+        let selected = select_file_chunks(
+            &extents,
+            size_bytes.max(0) as u64,
+            max_bytes,
+            |phys, len| {
+                case.read_physical(phys, len).map_err(|e| {
+                    let status = case
+                        .find_range(phys)
+                        .map(|r| r.status.as_str())
+                        .unwrap_or("outside_recorded_ram");
+                    format!("payload_not_available ({status}): {e}")
+                })
+            },
+        )?;
+        merged_chunks = selected.chunks;
+        existing_ranges = normalize_file_byte_ranges(
+            &merged_chunks
+                .iter()
+                .map(|(off, bytes)| FileByteRange {
+                    start: *off,
+                    end: off.saturating_add(bytes.len() as u64),
+                })
+                .collect::<Vec<_>>(),
+        );
+        exported_total = merged_chunks.iter().map(|(_, b)| b.len() as u64).sum();
+        omitted_all = selected.omitted;
+        read_failures = selected.failures;
+        orig_missing_ranges = selected
+            .missing
+            .iter()
+            .map(|g| FileByteRange {
+                start: g.file_offset,
+                end: g.file_offset.saturating_add(g.length),
+            })
+            .collect();
+        kdump_source_label = Some(kdump_dir.to_string_lossy().to_string());
+    }
+
+    if let (Some(supps), Ok(mut pack_file)) = (
+        drift_basis
+            .as_ref()
+            .and_then(|v| v.get("core_vma_supplement_blobs"))
+            .and_then(|v| v.as_array()),
+        File::open(&blobs_path),
+    ) {
+        core_vma_supplement_bytes += fill_from_packed_blob_list(
+            &mut pack_file,
+            supps,
+            &mut existing_ranges,
+            &mut merged_chunks,
+            &mut vma_filled_ranges,
+            &mut omitted_all,
+            &mut exported_total,
+            budget_limit,
+        );
+    }
+
+    let kdump_dir_str = kdump_source_label.unwrap_or_default();
     merged_chunks.sort_by_key(|(off, _)| *off);
-    let orig_missing_ranges: Vec<FileByteRange> = selected
-        .missing
-        .iter()
-        .map(|g| FileByteRange {
-            start: g.file_offset,
-            end: g.file_offset.saturating_add(g.length),
-        })
-        .collect();
     let missing_gaps: Vec<MissingGapRange> = subtract_file_byte_ranges(
         &orig_missing_ranges,
         &normalize_file_byte_ranges(&vma_filled_ranges),
@@ -528,7 +647,10 @@ pub fn save_file_with_limit(
     let mut written_files: Vec<String> = Vec::new();
     let mut recovered_bytes = 0u64;
 
-    let single_clean = grouped_runs.len() == 1 && grouped_runs[0].0 == 0 && missing_gaps.is_empty();
+    let single_clean = grouped_runs.len() == 1
+        && grouped_runs[0].0 == 0
+        && missing_gaps.is_empty()
+        && omitted_all.is_empty();
 
     for (run_start, buf) in &grouped_runs {
         let fname = if single_clean {
@@ -585,7 +707,7 @@ pub fn save_file_with_limit(
         "size_bytes": size_bytes.max(0) as u64,
         "recovered_bytes": recovered_bytes,
         "core_vma_supplement_bytes": core_vma_supplement_bytes,
-        "kernel_dump_dir": kdump_dir.to_string_lossy(),
+        "kernel_dump_dir": kdump_dir_str,
         "zero_padded": false,
         "sha256": overall_sha,
         "written_files": written_files,
@@ -594,7 +716,7 @@ pub fn save_file_with_limit(
         "zero_filled_gaps": [],
         "output_limit_reached": output_limit_reached,
         "available_but_not_exported": omitted_all,
-        "read_failures": selected.failures,
+        "read_failures": read_failures,
     });
     fs::write(&report_path, serde_json::to_vec_pretty(&report_val)?)?;
 
@@ -602,7 +724,7 @@ pub fn save_file_with_limit(
         file_id,
         path: vfs_path,
         status,
-        kernel_dump_dir: kdump_dir.to_string_lossy().to_string(),
+        kernel_dump_dir: kdump_dir_str,
         output_dir: save_to.to_string_lossy().to_string(),
         written_files,
         runs: runs_out,
@@ -613,7 +735,7 @@ pub fn save_file_with_limit(
         report_path: report_path.to_string_lossy().to_string(),
         output_limit_reached,
         available_but_not_exported: omitted_all,
-        read_failures: selected.failures,
+        read_failures,
     })
 }
 

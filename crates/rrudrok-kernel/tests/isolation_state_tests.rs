@@ -7,6 +7,8 @@ use std::collections::HashMap;
 struct Fixture {
     bytes: HashMap<u64, u8>,
     fields: HashMap<(String, String), u64>,
+    field_types: HashMap<(String, String), String>,
+    field_sizes: HashMap<(String, String), u64>,
     sizes: HashMap<String, u64>,
     symbols: HashMap<String, u64>,
 }
@@ -49,13 +51,20 @@ impl IsolationMemory for Fixture {
         self.sizes.get(n).map(|n| *n as i64)
     }
     fn field_size(&self, t: &str, f: &str) -> Option<u64> {
-        self.sizes.get(&format!("{t}.{f}")).copied().or_else(|| {
-            if t == "uid_gid_map" && f == "extent" {
-                Some(60)
-            } else {
-                None
-            }
-        })
+        self.field_sizes
+            .get(&(t.into(), f.into()))
+            .copied()
+            .or_else(|| self.sizes.get(&format!("{t}.{f}")).copied())
+            .or_else(|| {
+                if t == "uid_gid_map" && f == "extent" {
+                    Some(60)
+                } else {
+                    None
+                }
+            })
+    }
+    fn field_type_name(&self, t: &str, f: &str) -> Option<String> {
+        self.field_types.get(&(t.into(), f.into())).cloned()
     }
 }
 #[test]
@@ -377,4 +386,52 @@ fn requested_selection_and_discovered_excluded_failed_counts_are_retained() {
     assert_eq!(s.stats["excluded_processes"], 1);
     assert_eq!(s.stats["skipped_selected_processes"], 1);
     assert_eq!(s.stats["requested_pids_not_discovered"], 1);
+}
+
+#[test]
+fn anonymous_cred_id_and_cap_struct_types_are_resolved() {
+    let mut m = Fixture::default();
+    for (t, f, o) in [
+        ("task_struct", "cred", 0),
+        ("task_struct", "real_cred", 8),
+        ("cred", "user_ns", 0),
+        ("cred", "uid", 8),
+        ("cred", "euid", 16),
+        ("cred", "cap_effective", 64),
+        ("unnamed_86", "val", 0),
+        ("unnamed_114", "val", 0),
+        ("user_namespace", "parent", 0),
+        ("uid_gid_map", "nr_extents", 0),
+        ("uid_gid_map", "extent", 8),
+        ("uid_gid_extent", "first", 0),
+        ("uid_gid_extent", "lower_first", 4),
+        ("uid_gid_extent", "count", 8),
+    ] {
+        m.field(t, f, o);
+    }
+    m.field_types
+        .insert(("cred".into(), "uid".into()), "unnamed_86".into());
+    m.field_types
+        .insert(("cred".into(), "euid".into()), "unnamed_86".into());
+    m.field_types.insert(
+        ("cred".into(), "cap_effective".into()),
+        "unnamed_114".into(),
+    );
+    m.field_sizes
+        .insert(("cred".into(), "cap_effective".into()), 8);
+    m.sizes.insert("uid_gid_extent".into(), 12);
+
+    m.u64(100, 1000);
+    m.u64(108, 1000);
+    m.u64(1000, 3000);
+    m.u32(1008, 1000);
+    m.u32(1016, 0);
+    m.u64(1064, 0xa80425fb);
+    m.u64(3000, 0);
+
+    let mut r = BoundedReader::new(&m, 100);
+    let c = credentials::credentials(&mut r, 100, &Default::default());
+    assert_eq!(c.uid.value, Some(1000));
+    assert_eq!(c.euid.value, Some(0));
+    assert_eq!(c.capabilities.effective.value, Some(0xa80425fb));
 }

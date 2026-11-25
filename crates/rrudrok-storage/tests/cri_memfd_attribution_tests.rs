@@ -1647,3 +1647,122 @@ fn scenario_6_partial_memfd_excludes_cow_writable_vma_and_gates_sha_and_code_gap
         "disassembly reconstructed inside uncovered gap! {rows:?}"
     );
 }
+
+#[test]
+fn recovered_image_index_links_a_reported_runtime_image_only_with_complete_file_coverage() {
+    let td = TempDir::new("image_index");
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let index = json!({"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json",
+        "digest":digest,"size":123}]}).to_string();
+    let bytes = index.as_bytes();
+    let (_, isf, kernel) = build_synthetic_kernel(&td.path, bytes);
+    let mut report = empty_report(kernel);
+    let uid = "11111111-1111-1111-1111-111111111111";
+    report.processes.push(ProcessRecord {
+        process_key: "p:200".into(),
+        host_pid: 200,
+        host_tgid: 200,
+        comm: "worker".into(),
+        starttime_ticks: 100,
+        pod_uid: Some(uid.into()),
+        ..Default::default()
+    });
+    let obj = json!({"kind":"Pod","metadata":{"namespace":"team","name":"worker","uid":uid},
+        "status":{"containerStatuses":[{"name":"app","imageID":format!("demo@{digest}")}]}});
+    report
+        .carved_artifacts
+        .push(rrudrok_kernel::carve::CarvedForensicArtifact {
+            artifact_kind: "k8s_pod_json".into(),
+            source: "kernel_page_residual".into(),
+            host_pid: None,
+            comm: None,
+            pod_uid: Some(uid.into()),
+            pod_namespace: Some("team".into()),
+            pod_name: Some("worker".into()),
+            container_id: None,
+            container_name: None,
+            reason: None,
+            observed_utc: None,
+            summary: "Pod team/worker".into(),
+            raw_json: Some(obj.to_string()),
+        });
+    // Both paths contain a parseable index. The second file has an uncaptured trailing range.
+    for (id, size) in [(1, bytes.len()), (2, bytes.len() + 128)] {
+        report.dcache_files.push(DcacheFileRecord {
+            file_id: format!("file:{id}"),
+            path: format!("/tmp/layout-{id}/index.json"),
+            fs_type: "tmpfs".into(),
+            inode_address: format!("0x{id:x}"),
+            inode_number: id.to_string(),
+            size_bytes: size as i64,
+            cached_pages: 1,
+            cached_bytes: bytes.len() as i64,
+            unlinked: 0,
+            status: "observed".into(),
+            issues: vec![],
+            extents: vec![FileExtent {
+                file_offset: 0,
+                phys_addr: 0,
+                length: bytes.len() as u64,
+            }],
+        });
+    }
+    let out = td.path.join("out");
+    write_analysis_outputs(&WriteParams {
+        out_dir: &out,
+        run_id: "image-index",
+        kernel_report: &report,
+        isf_path: &isf,
+        pod_manifests: &[],
+        pod_targets: &[],
+        pod_core_dirs: &[],
+        runtime_results: &[],
+        verify_hashes: false,
+        started_at: "2026-11-25T00:00:00Z",
+        finished_at: "2026-11-25T00:00:01Z",
+    })
+    .unwrap();
+    let reader = AnalysisReader::open(&out).unwrap();
+    let builds = reader
+        .drift(&QueryFilter {
+            kind: Some("oci_image_document".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(builds.len(), 1);
+    assert_eq!(builds[0].path, "/tmp/layout-1/index.json");
+    assert!(builds[0].sha256.is_some() && builds[0].pod_uid.is_none());
+    let chains = reader
+        .chains(&QueryFilter {
+            kind: Some("runtime_image_match".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(chains.len(), 1);
+    assert_eq!(chains[0].dst_pod_uid.as_deref(), Some(uid));
+    assert_eq!(chains[0].basis.as_ref().unwrap()["digest"], digest);
+    // Historically even a bare OCI association was stored as a host build.
+    drop(reader);
+    let db = rusqlite::Connection::open(out.join("analysis.db")).unwrap();
+    db.execute("UPDATE cross_layer_chains SET chain_kind='host_image_build_chain',basis_json='{}' WHERE chain_kind='runtime_image_match'", []).unwrap();
+    drop(db);
+    let reader = AnalysisReader::open(&out).unwrap();
+    let by_kind = |kind: &str| {
+        reader
+            .chains(&QueryFilter {
+                kind: Some(kind.into()),
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    assert!(by_kind("host_image_build_chain").is_empty());
+    assert_eq!(by_kind("legacy_image_artifact_link").len(), 1);
+    rusqlite::Connection::open(out.join("analysis.db")).unwrap().execute(
+        "UPDATE cross_layer_chains SET chain_kind='host_cron_chain', basis_json=?1 WHERE chain_kind='host_image_build_chain'",
+        [r#"{"preview":"* * * * * root /bin/example"}"#],
+    ).unwrap();
+    assert!(by_kind("host_cron_chain").is_empty());
+    let legacy = by_kind("legacy_schedule_candidate");
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].confidence, "LOW");
+}

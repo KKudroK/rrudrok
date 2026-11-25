@@ -159,6 +159,68 @@ fn is_workload_dropped_path(path: &str) -> bool {
     false
 }
 
+pub(super) fn service_file_name(path: &str) -> Option<&str> {
+    let name = [
+        "/etc/systemd/system/",
+        "/run/systemd/system/",
+        "/usr/lib/systemd/system/",
+        "/lib/systemd/system/",
+    ]
+    .iter()
+    .find_map(|prefix| path.strip_prefix(prefix))?;
+    (!name.contains('/') && name.len() > ".service".len() && name.ends_with(".service"))
+        .then_some(name)
+}
+
+fn is_host_persistence_config_path(path: &str) -> bool {
+    let p = path.trim();
+    if p.ends_with("/.ssh/authorized_keys") {
+        return true;
+    }
+    if service_file_name(p).is_some() {
+        return true;
+    }
+    if p == "/etc/crontab" {
+        return true;
+    }
+    if let Some(rest) = p.strip_prefix("/etc/cron.d/") {
+        return !rest.is_empty() && !rest.starts_with('.') && !rest.contains('/');
+    }
+    p.starts_with("/var/spool/cron/crontabs/")
+}
+
+fn image_document_path(path: &str) -> bool {
+    path.ends_with("/index.json") || crate::image_identity::blob_hash(path).is_some()
+}
+
+fn temporary_artifact_kind(path: &str) -> Option<&'static str> {
+    let p = path.trim();
+    let lower = p.to_ascii_lowercase();
+    if !(lower.starts_with("/tmp/") || lower.starts_with("/var/tmp/")) {
+        return None;
+    }
+    if lower.starts_with("/tmp/go-build")
+        || lower.starts_with("/tmp/runc-process")
+        || lower.starts_with("/tmp/kubelet")
+        || lower.starts_with("/tmp/systemd-private-")
+    {
+        return None;
+    }
+    let base = lower.rsplit('/').next().unwrap_or("");
+    if matches!(base, "dockerfile" | "containerfile")
+        || base == "go.mod"
+        || base == "go.sum"
+        || base == "build.sh"
+        || base.ends_with(".go")
+    {
+        Some("host_build_artifact")
+    } else if base.ends_with(".tar") || base.ends_with(".tar.gz") || base.ends_with(".tgz") {
+        Some("temporary_archive")
+    } else {
+        None
+    }
+}
+
 fn classify_drift_candidate(
     path: &str,
     unlinked: i64,
@@ -179,6 +241,12 @@ fn classify_drift_candidate(
     }
     if is_exec_anomaly {
         return Some("modified_exec_vma");
+    }
+    if is_host_persistence_config_path(p) {
+        return Some("host_persistence_config");
+    }
+    if let Some(kind) = temporary_artifact_kind(p) {
+        return Some(kind);
     }
     if is_projected_k8s_secret_or_log(p) {
         return None;
@@ -301,7 +369,6 @@ fn assemble_hybrid_drift_bytes(
     pod_uid: Option<&str>,
     dcache_rec: Option<&DcacheFileRecord>,
     fallback_size: Option<i64>,
-    fallback_bytes: Option<Vec<u8>>,
 ) -> HybridAssembly {
     const MAX_ELF_BYTES: u64 = 32 * 1024 * 1024;
     let dcache_size = dcache_rec
@@ -340,25 +407,6 @@ fn assemble_hybrid_drift_bytes(
                         });
                     }
                 }
-            }
-        }
-    }
-
-    if pc_ranges_raw.is_empty() {
-        if let Some(fb) = fallback_bytes {
-            let fb_len = fb.len() as u64;
-            if expected_bytes == 0 {
-                expected_bytes = fb_len;
-            }
-            buf = fb;
-            if expected_bytes > buf.len() as u64 && expected_bytes <= MAX_ELF_BYTES {
-                buf.resize(expected_bytes as usize, 0);
-            }
-            if fb_len > 0 {
-                pc_ranges_raw.push(FileByteRange {
-                    start: 0,
-                    end: fb_len.min(buf.len() as u64),
-                });
             }
         }
     }
@@ -551,14 +599,14 @@ fn prefer_dcache(existing: &DcacheFileRecord, cand: &DcacheFileRecord) -> bool {
 
 fn upgrade_dcache_rec<'a>(
     rec: Option<&'a DcacheFileRecord>,
-    by_ino_size: &HashMap<(String, i64), &'a DcacheFileRecord>,
+    by_inode_size: &HashMap<(String, i64), &'a DcacheFileRecord>,
 ) -> Option<&'a DcacheFileRecord> {
     let dc = rec?;
     if !dc.extents.is_empty() {
         return Some(dc);
     }
-    if !dc.inode_number.is_empty() && dc.size_bytes > 0 {
-        if let Some(&better) = by_ino_size.get(&(dc.inode_number.clone(), dc.size_bytes)) {
+    if !dc.inode_address.is_empty() && dc.size_bytes > 0 {
+        if let Some(&better) = by_inode_size.get(&(dc.inode_address.clone(), dc.size_bytes)) {
             return Some(better);
         }
     }
@@ -617,7 +665,8 @@ pub(crate) fn populate_container_drift_with_targets(
 
     let mut dcache_by_inode: HashMap<String, &DcacheFileRecord> = HashMap::new();
     let mut dcache_by_path: HashMap<String, &DcacheFileRecord> = HashMap::new();
-    let mut dcache_extents_by_ino_size: HashMap<(String, i64), &DcacheFileRecord> = HashMap::new();
+    let mut dcache_extents_by_inode_size: HashMap<(String, i64), &DcacheFileRecord> =
+        HashMap::new();
     for f in &kernel_report.dcache_files {
         dcache_by_inode
             .entry(f.inode_address.clone())
@@ -635,9 +684,9 @@ pub(crate) fn populate_container_drift_with_targets(
                 }
             })
             .or_insert(f);
-        if !f.extents.is_empty() && !f.inode_number.is_empty() && f.size_bytes > 0 {
-            dcache_extents_by_ino_size
-                .entry((f.inode_number.clone(), f.size_bytes))
+        if !f.extents.is_empty() && !f.inode_address.is_empty() && f.size_bytes > 0 {
+            dcache_extents_by_inode_size
+                .entry((f.inode_address.clone(), f.size_bytes))
                 .and_modify(|cur| {
                     if prefer_dcache(cur, f) {
                         *cur = f;
@@ -648,18 +697,27 @@ pub(crate) fn populate_container_drift_with_targets(
     }
 
     // Track inode/path -> process owner hints from open FDs, VMAs, and process executables
-    // Key paths by `(pod_uid, path)` to avoid cross-pod collisions while keeping unique global lookup.
-    let mut owner_by_scoped_path: HashMap<(Option<String>, String), ProcOwnerInfo> = HashMap::new();
+    // An unscoped path shared by multiple processes cannot identify a single owner.
     let mut owners_by_path: HashMap<String, Vec<ProcOwnerInfo>> = HashMap::new();
-    let mut owner_by_inode: HashMap<String, ProcOwnerInfo> = HashMap::new();
+    let mut owner_by_inode: HashMap<String, Option<ProcOwnerInfo>> = HashMap::new();
+    let mut record_inode_owner = |inode: &str, info: &ProcOwnerInfo| {
+        owner_by_inode
+            .entry(inode.to_owned())
+            .and_modify(|prior| {
+                if prior
+                    .as_ref()
+                    .is_some_and(|p| p.host_pid != info.host_pid || p.pod_uid != info.pod_uid)
+                {
+                    *prior = None;
+                }
+            })
+            .or_insert_with(|| Some(info.clone()));
+    };
     let mut insert_owner_path = |p: &str, info: &ProcOwnerInfo| {
         if p.is_empty() {
             return;
         }
         for cand in std::iter::once(p).chain(p.strip_suffix(" (deleted)")) {
-            owner_by_scoped_path
-                .entry((info.pod_uid.clone(), cand.to_string()))
-                .or_insert_with(|| info.clone());
             let vec = owners_by_path.entry(cand.to_string()).or_default();
             if !vec.iter().any(|existing| {
                 existing.pod_uid == info.pod_uid && existing.host_pid == info.host_pid
@@ -673,14 +731,7 @@ pub(crate) fn populate_container_drift_with_targets(
         p: &str,
     ) -> Option<&'a ProcOwnerInfo> {
         let list = owners_by_path.get(p)?;
-        let pod_uids: HashSet<&str> = list.iter().filter_map(|o| o.pod_uid.as_deref()).collect();
-        if pod_uids.len() <= 1 {
-            list.iter()
-                .find(|o| o.pod_uid.is_some())
-                .or_else(|| list.first())
-        } else {
-            None
-        }
+        (list.len() == 1).then(|| &list[0])
     }
     for fd in &kernel_report.fds {
         if let Some(info) = proc_by_pkey
@@ -689,9 +740,7 @@ pub(crate) fn populate_container_drift_with_targets(
         {
             insert_owner_path(&fd.path, info);
             if let Some(ref ino) = fd.inode_address {
-                owner_by_inode
-                    .entry(ino.clone())
-                    .or_insert_with(|| info.clone());
+                record_inode_owner(ino, info);
             }
         }
     }
@@ -702,9 +751,7 @@ pub(crate) fn populate_container_drift_with_targets(
         {
             insert_owner_path(&vma.file_path, info);
             if let Some(ref ino) = vma.inode_address {
-                owner_by_inode
-                    .entry(ino.clone())
-                    .or_insert_with(|| info.clone());
+                record_inode_owner(ino, info);
             }
         }
     }
@@ -717,9 +764,7 @@ pub(crate) fn populate_container_drift_with_targets(
                 insert_owner_path(exe, info);
             }
             if let Some(ref ino) = kp.exe_inode_addr {
-                owner_by_inode
-                    .entry(ino.clone())
-                    .or_insert_with(|| info.clone());
+                record_inode_owner(ino, info);
             }
         }
     }
@@ -853,6 +898,14 @@ pub(crate) fn populate_container_drift_with_targets(
         }
     }
 
+    let default_blob_input_id: Option<String> = tx
+        .query_row(
+            "SELECT input_id FROM inputs ORDER BY CASE WHEN input_id='lime:primary' THEN 0 WHEN input_kind='kernel_lime' THEN 1 WHEN input_kind LIKE 'kernel%' THEN 2 ELSE 3 END LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
     let mut drift_idx = 0usize;
     let mut recovered_go_mod_by_pid_path: HashMap<(Option<i64>, String), String> = HashMap::new();
@@ -901,11 +954,9 @@ pub(crate) fn populate_container_drift_with_targets(
                              owner: Option<&ProcOwnerInfo>,
                              dcache_rec: Option<&DcacheFileRecord>,
                              fallback_size: Option<i64>,
-                             fallback_bytes: Option<Vec<u8>>,
                              fallback_preview: Option<String>,
-                             extra_basis: Value|
+                             mut extra_basis: Value|
      -> Result<()> {
-        let _ = &owner_by_scoped_path;
         let path_pod = parse_pod_path(path);
         let pod_uid = owner
             .and_then(|o| o.pod_uid.clone())
@@ -925,33 +976,103 @@ pub(crate) fn populate_container_drift_with_targets(
             pod_uid.as_deref(),
             dcache_rec,
             fallback_size,
-            fallback_bytes,
         );
         let page_cache_bytes = sum_file_ranges(&assembled.page_cache_ranges);
         let core_vma_bytes = sum_file_ranges(&assembled.core_vma_ranges);
         let recovered_total = sum_file_ranges(&assembled.covered_ranges);
         let missing_bytes = sum_file_ranges(&assembled.missing_ranges);
 
+        let mut drift_kind = drift_kind;
+        if backing_source == "kernel_dcache"
+            && image_document_path(path)
+            && assembled.expected_bytes > 0
+            && recovered_total == assembled.expected_bytes
+            && page_cache_bytes == recovered_total
+            && missing_bytes == 0
+        {
+            if let Some(bytes) = assembled.bytes.as_deref() {
+                if let Some(document) = crate::image_identity::document(path, bytes) {
+                    extra_basis["image_document"] = document;
+                    drift_kind = "oci_image_document";
+                }
+            }
+        }
+        if drift_kind == "oci_document_candidate" {
+            return Ok(());
+        }
+
         // Suppress unattributed host temp ghosts that yielded no recoverable bytes
         if pod_uid.is_none()
             && drift_kind != "memfd_fileless"
             && drift_kind != "modified_exec_vma"
+            && drift_kind != "host_persistence_config"
+            && drift_kind != "host_build_artifact"
+            && drift_kind != "temporary_archive"
             && assembled.bytes.is_none()
         {
             return Ok(());
         }
 
-        let scope_key = pod_uid
-            .clone()
-            .or_else(|| file_id.map(str::to_string))
-            .or_else(|| inode_address.map(str::to_string))
-            .unwrap_or_else(|| host_pid.map(|p| p.to_string()).unwrap_or_default());
+        let scope_key = if pod_uid.is_none()
+            && matches!(
+                drift_kind,
+                "host_persistence_config" | "host_build_artifact"
+            ) {
+            String::new()
+        } else {
+            pod_uid
+                .clone()
+                .or_else(|| file_id.map(str::to_string))
+                .or_else(|| inode_address.map(str::to_string))
+                .unwrap_or_else(|| host_pid.map(|p| p.to_string()).unwrap_or_default())
+        };
         let key = (drift_kind.to_string(), path.to_string(), scope_key);
         if !seen.insert(key) {
             return Ok(());
         }
         drift_idx += 1;
         let drift_id = format!("drift:{drift_idx}");
+
+        let mut page_cache_extent_blobs: Vec<Value> = Vec::new();
+        if let Some(ref whole_bytes) = assembled.bytes {
+            const MAX_PACKED_PAGE_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+            let pc_total = sum_file_ranges(&assembled.page_cache_ranges);
+            if pc_total > 0 && pc_total <= MAX_PACKED_PAGE_CACHE_BYTES {
+                for r in &assembled.page_cache_ranges {
+                    let s = usize::try_from(r.start).unwrap_or(usize::MAX);
+                    let e = usize::try_from(r.end)
+                        .unwrap_or(usize::MAX)
+                        .min(whole_bytes.len());
+                    if s >= e {
+                        continue;
+                    }
+                    let slice = &whole_bytes[s..e];
+                    let (boff, blen, bsha) = blob_pack.append_bytes(slice)?;
+                    let blob_id = format!("blob:drift:{drift_idx}:pc:{:x}", r.start);
+                    if let Some(ref src_input_id) = default_blob_input_id {
+                        stmt_blob.execute(params![
+                            blob_id,
+                            "storage",
+                            src_input_id,
+                            "file_page_cache",
+                            r.start.to_be_bytes().as_slice(),
+                            r.start as i64,
+                            boff as i64,
+                            blen as i64,
+                            bsha,
+                        ])?;
+                    }
+                    page_cache_extent_blobs.push(json!({
+                        "file_offset": r.start,
+                        "length": slice.len() as u64,
+                        "blob_id": blob_id,
+                        "pack_offset": boff,
+                        "pack_length": blen,
+                        "sha256": bsha,
+                    }));
+                }
+            }
+        }
 
         let mut core_vma_supplement_blobs: Vec<Value> = Vec::new();
         for slice in &assembled.pending_vma_slices {
@@ -1232,6 +1353,7 @@ pub(crate) fn populate_container_drift_with_targets(
             "contiguous_bytes_available": whole_file_complete,
             "zero_padded": false,
             "byte_and_code_coverage": byte_and_code_coverage,
+            "page_cache_extent_blobs": page_cache_extent_blobs,
             "core_vma_supplement_blobs": core_vma_supplement_blobs,
             "extra": extra_basis,
         });
@@ -1273,12 +1395,16 @@ pub(crate) fn populate_container_drift_with_targets(
         } else {
             ca.path.clone()
         };
-        let dcache_rec = dcache_by_path.get(&ca.path).copied();
-        let fallback_bytes = ca
-            .preview_hex
-            .as_deref()
-            .and_then(|h| hex::decode(h).ok())
-            .filter(|b| !b.is_empty());
+        let dcache_rec = kernel_report
+            .vmas
+            .iter()
+            .find(|vma| {
+                vma.process_key == ca.process_key
+                    && vma.vm_start == ca.vm_start
+                    && vma.vm_end == ca.vm_end
+            })
+            .and_then(|vma| vma.inode_address.as_ref())
+            .and_then(|inode| dcache_by_inode.get(inode).copied());
         persist_drift(
             "modified_exec_vma",
             "kernel_code_anomaly",
@@ -1288,8 +1414,7 @@ pub(crate) fn populate_container_drift_with_targets(
             0,
             owner,
             dcache_rec,
-            fallback_bytes.as_ref().map(|b| b.len() as i64),
-            fallback_bytes,
+            None,
             Some(ca.note.clone()),
             json!({
                 "anomaly_kind": ca.anomaly_kind,
@@ -1317,7 +1442,7 @@ pub(crate) fn populate_container_drift_with_targets(
                 .as_deref()
                 .and_then(|ino| dcache_by_inode.get(ino).copied())
                 .or_else(|| dcache_by_path.get(&fd.path).copied()),
-            &dcache_extents_by_ino_size,
+            &dcache_extents_by_inode_size,
         );
         persist_drift(
             kind,
@@ -1328,7 +1453,6 @@ pub(crate) fn populate_container_drift_with_targets(
             unlinked,
             owner,
             dcache_rec,
-            None,
             None,
             None,
             json!({ "fd": fd.fd, "fd_kind": fd.kind }),
@@ -1363,7 +1487,7 @@ pub(crate) fn populate_container_drift_with_targets(
                 .as_deref()
                 .and_then(|ino| dcache_by_inode.get(ino).copied())
                 .or_else(|| dcache_by_path.get(&vma.file_path).copied()),
-            &dcache_extents_by_ino_size,
+            &dcache_extents_by_inode_size,
         );
         persist_drift(
             kind,
@@ -1374,7 +1498,6 @@ pub(crate) fn populate_container_drift_with_targets(
             unlinked,
             owner,
             dcache_rec,
-            None,
             None,
             None,
             json!({ "perms": vma.perms, "vm_start": format!("{:#x}", vma.vm_start) }),
@@ -1393,7 +1516,7 @@ pub(crate) fn populate_container_drift_with_targets(
         ))
     });
     for dc_raw in dcache_sorted {
-        let dc = upgrade_dcache_rec(Some(dc_raw), &dcache_extents_by_ino_size).unwrap_or(dc_raw);
+        let dc = upgrade_dcache_rec(Some(dc_raw), &dcache_extents_by_inode_size).unwrap_or(dc_raw);
         let mut effective_path = dc_raw.path.clone();
         let mut mapped_owner: Option<&ProcOwnerInfo> = None;
         let mut from_overlay_upper = false;
@@ -1445,23 +1568,34 @@ pub(crate) fn populate_container_drift_with_targets(
                 }
             }
         }
-        let owner = owner_by_inode
-            .get(&dc.inode_address)
-            .or_else(|| owner_by_inode.get(&dc_raw.inode_address))
-            .or_else(|| lookup_owner_by_path(&owners_by_path, &effective_path))
-            .or_else(|| lookup_owner_by_path(&owners_by_path, &dc_raw.path))
-            .or(mapped_owner);
+        let inode_owner = owner_by_inode.get(&dc.inode_address);
+        let owner = match inode_owner {
+            Some(observed) => observed.as_ref(),
+            None => mapped_owner.or_else(|| {
+                // A build-related filename can exist independently on the host and in a Pod.
+                if temporary_artifact_kind(&effective_path).is_some()
+                    || image_document_path(&effective_path)
+                {
+                    return None;
+                }
+                lookup_owner_by_path(&owners_by_path, &dc_raw.path)
+            }),
+        };
         let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some()
             || parse_pod_path(&effective_path)
                 .and_then(|p| p.pod_uid)
                 .is_some();
-        let Some(kind) = classify_drift_candidate(
+        let kind = classify_drift_candidate(
             &effective_path,
             dc.unlinked,
             false,
             has_pod,
             from_overlay_upper,
-        ) else {
+        );
+        let possible_document = image_document_path(&effective_path)
+            && (1..=1024 * 1024).contains(&dc.size_bytes)
+            && !dc.extents.is_empty();
+        let Some(kind) = kind.or(possible_document.then_some("oci_document_candidate")) else {
             continue;
         };
         persist_drift(
@@ -1474,7 +1608,6 @@ pub(crate) fn populate_container_drift_with_targets(
             owner,
             Some(dc),
             Some(dc.size_bytes),
-            None,
             None,
             json!({
                 "fs_type": dc.fs_type,
@@ -1490,9 +1623,13 @@ pub(crate) fn populate_container_drift_with_targets(
         if p.is_empty() || is_kubelet_or_cgroup_pseudo_dir(p) {
             continue;
         }
-        let owner = owner_by_inode
-            .get(&vf.inode_address)
-            .or_else(|| lookup_owner_by_path(&owners_by_path, p));
+        let owner = match owner_by_inode.get(&vf.inode_address) {
+            Some(observed) => observed.as_ref(),
+            None if temporary_artifact_kind(p).is_none() => {
+                lookup_owner_by_path(&owners_by_path, p)
+            }
+            None => None,
+        };
         let has_pod = owner.and_then(|o| o.pod_uid.as_ref()).is_some()
             || parse_pod_path(p).and_then(|p| p.pod_uid).is_some();
         let Some(kind) = classify_drift_candidate(p, vf.unlinked, false, has_pod, false) else {
@@ -1503,7 +1640,7 @@ pub(crate) fn populate_container_drift_with_targets(
                 .get(&vf.inode_address)
                 .copied()
                 .or_else(|| dcache_by_path.get(p).copied()),
-            &dcache_extents_by_ino_size,
+            &dcache_extents_by_inode_size,
         );
         persist_drift(
             kind,
@@ -1515,9 +1652,68 @@ pub(crate) fn populate_container_drift_with_targets(
             owner,
             dcache_rec,
             vf.size_bytes,
-            vf.preview_text.as_ref().map(|t| t.as_bytes().to_vec()),
             vf.preview_text.clone(),
             json!({ "fs_kind": vf.fs_kind, "vfs_state": vf.vfs_state }),
+        )?;
+    }
+
+    // 5b. Carved kernel page residuals for host persistence configs & host build artifacts
+    for (ca_idx, ca) in kernel_report.carved_artifacts.iter().enumerate() {
+        let (dkind, synth_path) = match ca.artifact_kind.as_str() {
+            "systemd_unit_residual" => (
+                "host_persistence_config",
+                format!("carved:systemd:{ca_idx}"),
+            ),
+            "cron_job_residual" => {
+                let p = if ca.summary.starts_with("/etc/cron.d/") {
+                    ca.summary
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or(&ca.summary)
+                        .to_string()
+                } else {
+                    format!("carved:cron:{ca_idx}")
+                };
+                ("host_persistence_config", p)
+            }
+            "ssh_authorized_key_residual" => (
+                "host_persistence_config",
+                format!("carved:authorized_keys:{ca_idx}"),
+            ),
+            "host_build_residual" => ("host_build_artifact", format!("carved:host_build:{ca_idx}")),
+            _ => continue,
+        };
+        let already_in_dcache = dcache_by_path.contains_key(&synth_path);
+        if already_in_dcache {
+            if ca.artifact_kind == "cron_job_residual" {
+                tx.execute(
+                    "UPDATE container_drift_files
+                     SET preview_text = ?1
+                     WHERE drift_kind = 'host_persistence_config'
+                       AND path = ?2
+                       AND (preview_text IS NULL OR preview_text = '')",
+                    params![ca.summary, synth_path],
+                )?;
+            }
+            continue;
+        }
+        persist_drift(
+            dkind,
+            "kernel_page_residual",
+            &synth_path,
+            None,
+            None,
+            0,
+            None,
+            None,
+            None,
+            Some(ca.summary.clone()),
+            json!({
+                "carved_kind": ca.artifact_kind,
+                "fragment_length": ca.summary.len(),
+                "reason": ca.reason,
+                "container_name": ca.container_name,
+            }),
         )?;
     }
 

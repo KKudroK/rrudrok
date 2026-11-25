@@ -496,6 +496,59 @@ pub(crate) fn merge_api_usage(tx: &Transaction<'_>, source: &Connection, slug: &
     Ok(())
 }
 
+/// Propagate cluster-wide cross-pod findings onto stored `api_usage_records` token rows during `analyze`.
+pub(crate) fn finalize_cluster_api_usage(tx: &Transaction<'_>) -> Result<()> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='api_usage_records')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(());
+    }
+    let mut rows_by_token_id: BTreeMap<String, Vec<(String, ApiTokenRecord)>> = BTreeMap::new();
+    {
+        let mut s = tx.prepare("SELECT id,payload FROM api_usage_records WHERE kind='token'")?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let payload: String = r.get(1)?;
+            let tok: ApiTokenRecord = serde_json::from_str(&payload)?;
+            rows_by_token_id
+                .entry(tok.id.clone())
+                .or_default()
+                .push((id, tok));
+        }
+    }
+    for (_tok_id, items) in rows_by_token_id {
+        let distinct_pods: BTreeSet<String> = items
+            .iter()
+            .flat_map(|(_, t)| t.locations.iter())
+            .filter_map(|l| l.pod_uid.clone())
+            .collect();
+        if distinct_pods.len() <= 1 {
+            continue;
+        }
+        for (id, mut tok) in items {
+            if !tok
+                .findings
+                .iter()
+                .any(|f| f == "same_token_in_multiple_pods")
+            {
+                tok.findings.push("same_token_in_multiple_pods".into());
+                tok.findings.sort();
+                tok.findings.dedup();
+                let payload = serde_json::to_string(&tok)?;
+                tx.execute(
+                    "UPDATE api_usage_records SET payload=?2 WHERE id=?1",
+                    params![id, payload],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

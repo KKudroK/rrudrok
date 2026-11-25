@@ -9,9 +9,7 @@ rrudrok show requests --all
 rrudrok show requests --pod peer-a --detail
 rrudrok show requests --json
 rrudrok show chains go_http_request_association --detail
-rrudrok show goroutines --all
-rrudrok show objects --all
-rrudrok show net
+rrudrok show between
 ```
 
 `--verify-hashes`를 넣지 않으면 입력 덤프 전체 해시 검사를 추가로 하지 않습니다. 기존 결과는 새 버전으로 다시 분석해야 요청 정보가 생깁니다.
@@ -49,4 +47,4 @@ WSL에서 별도 QEMU/KVM VM을 만들고 Kubernetes의 Go 서비스 3개를 실
 
 Core와 커널 덤프는 차례로 수집합니다. 양쪽 주소와 프로세스 시작 시각이 일치해도 모든 메모리를 한순간에 수집한 것은 아닙니다. 요청이 이미 끝났거나 자료가 빠졌으면 연결 결과가 없을 수 있습니다.
 
-Go 실행 파일에 포함된 전체 함수 이름·주소 목록은 보존합니다. 기본 기계어·의사 코드 상세 분석은 `main`과 복구된 고루틴 스택의 함수에 집중하며, `show code --detail`과 `inspect <UNIT_ID>`에서 Go 호출 규약과 반환 형식에 맞춘 의사 코드(`DIALECT=go`)와 소스 위치(`SOURCE`)를 볼 수 있습니다. 실행 중인 함수 스택뿐 아니라 `.bss`/`.data` 전역 변수 루트와 소형 힙 객체에 남은 상태·자식 `*os.File` 파이프·소켓 핸들도 `show objects`와 `runtime_roots`에 함께 복구합니다. 복잡한 객체는 객체당 512개, 대상당 50,000개의 값 읽기 한도를 두고, 한도에 도달한 부분은 `decode_node_budget`로 표시합니다. 전체 표준 라이브러리와 모든 객체를 완전히 복구했다고 표시하지 않습니다.
+내부 Go 분석기는 실행 중인 함수 스택뿐 아니라 `.bss`/`.data` 전역 변수 루트와 소형 힙 객체에 남은 상태·자식 `*os.File` 파이프·소켓 핸들을 함께 복구해 `show chains`, `show sessions`, `show drift`, `show diff`에 연결합니다. 복잡한 객체는 객체당 512개, 대상당 50,000개의 값 읽기 한도를 두고, 한도에 도달한 부분은 `decode_node_budget`로 표시합니다. 전체 표준 라이브러리와 모든 객체를 완전히 복구했다고 표시하지 않습니다.
