@@ -90,10 +90,34 @@ rrudrok analyze \
 
 추가 분석 옵션:
 - `--skip-aead-core-scan`: Pod Core 전체를 정렬 간격으로 훑는 AEAD 암호문 탐색을 생략합니다. 페이지 캐시의 바이트와 정확한 포인터 및 길이로 찾은 암호문 검사는 유지합니다. 건너뛴 파일 후보는 `decrypted_status=not_attempted_policy`로 기록하고 `details/result.json`에 `aead_core_scan=skipped`를 남깁니다. 기본 동작은 전체 탐색입니다.
+- `--container-core-manifest <경로>`: PodDump에 속하지 않는 독립 컨테이너의 Core 명세를 추가합니다. 여러 파일을 지정할 수 있습니다.
 - `--daemon-core <경로>`: 종료된 파드 메타데이터와 `ExecSync` 서버 고루틴을 찾을 호스트 `containerd`·`shim`·`kubelet` ELF 코어를 지정합니다(반복 가능).
 - `--control-socket-path <경로>`: 추가로 검사할 UNIX 제어 소켓 경로를 지정합니다(반복 가능).
 - `--verify-hashes`: 입력 덤프 파일 전체의 SHA-256 해시를 계산하고 대조합니다.
 - `--timeout <초>`: 분석 시간 예산을 초 단위로 지정합니다.
+
+### Kubernetes Pod 밖의 컨테이너 Core
+
+Docker, containerd, Podman 등으로 직접 만든 컨테이너가 PodDump 대상이 아니어도 별도로 수집한 ELF Core를 분석 입력에 넣을 수 있습니다. 다음 내용을 JSON 명세 파일에 기록하고 --container-core-manifest로 지정합니다.
+
+    {
+      "version": 1,
+      "node": "node-a",
+      "boot_id": "same-boot-id-as-kernel-dump",
+      "runtime": "docker",
+      "container_id": "abcdef0123456789abcdef0123456789",
+      "processes": [
+        {
+          "host_pid": 2754,
+          "starttime_ticks": 12345,
+          "core": "target.core",
+          "sha256": "core-file-sha256",
+          "cgroup": "/docker/abcdef0123456789abcdef0123456789"
+        }
+      ]
+    }
+
+Core 경로는 명세 파일의 폴더를 기준으로 해석합니다. 노드와 부팅 ID가 KernelDump와 다르면 분석을 중단합니다. --verify-hashes를 사용하면 각 Core의 SHA-256 값도 대조합니다. 호스트 PID의 시작 시각을 모르면 starttime_ticks를 생략할 수 있지만, 이때는 PID만으로 커널 프로세스에 연결하지 않고 별도 Core로 표시합니다. 결과는 show containers에서 확인합니다. 같은 컨테이너 ID의 다른 프로세스도 함께 표시하지만, 같은 프로세스라고 단정하지 않습니다. Core가 수집되지 않았거나 명세가 입력되지 않았다면 그 컨테이너의 메모리 내용은 분석 결과에 포함되지 않습니다.
 
 ### 2. 공통 조회 및 출력 제어 옵션
 

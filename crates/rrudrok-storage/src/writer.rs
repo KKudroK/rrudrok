@@ -554,6 +554,30 @@ pub fn write_analysis_outputs_with_progress_options(
         inserted_input_ids.insert(mid);
     }
 
+    let mut external_manifests = HashSet::new();
+    for t in p.pod_targets {
+        if !t.target_id.starts_with("container:")
+            || !external_manifests.insert(t.manifest_path.clone())
+        {
+            continue;
+        }
+        let input_id = format!("container:manifest:{}", external_manifests.len() - 1);
+        let sha = rrudrok_core::capture::sha256_file(&t.manifest_path)?;
+        let size = fs::metadata(&t.manifest_path)?.len();
+        tx.execute(
+            "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, capture_status)
+             VALUES (?1, ?2, 'container_core_manifest', ?3, ?4, ?5, 'provided')",
+            params![
+                input_id,
+                p.run_id,
+                t.manifest_path.to_string_lossy().as_ref(),
+                sha,
+                size as i64,
+            ],
+        )?;
+        inserted_input_ids.insert(input_id);
+    }
+
     let mut target_input_ids: HashMap<String, String> = HashMap::new();
     for t in p.pod_targets {
         let input_id = format!("core:{}", t.target_id);
@@ -569,7 +593,7 @@ pub fn write_analysis_outputs_with_progress_options(
             params![
                 input_id,
                 p.run_id,
-                "poddump_core",
+                if t.target_id.starts_with("container:") { "container_core" } else { "poddump_core" },
                 t.core_path.to_string_lossy().as_ref(),
                 c_sha,
                 c_sz as i64,
@@ -656,7 +680,10 @@ pub fn write_analysis_outputs_with_progress_options(
             cap_finished_utc,
             capture_policy,
             if is_atomic { 1 } else { 0 },
-            p.pod_targets.len() as i64,
+            p.pod_targets
+                .iter()
+                .filter(|t| !t.target_id.starts_with("container:"))
+                .count() as i64,
             Option::<String>::None,
             policy_summary_json,
         ],
@@ -699,8 +726,21 @@ pub fn write_analysis_outputs_with_progress_options(
                 .map(|vec| {
                     vec.iter()
                         .filter(|t| {
+                            if t.target_id.starts_with("container:") && t.starttime_ticks == 0 {
+                                // Historical external Cores remain core_only; PID alone is unsafe.
+                                return false;
+                            }
                             if !ticks_match(Some(kp.starttime_ticks), t.starttime_ticks) {
                                 return false;
+                            }
+                            if t.target_id.starts_with("container:") {
+                                if let (Some(kcg), Some(tcg)) =
+                                    (kp.cgroup_path.as_deref(), t.cgroup.as_deref())
+                                {
+                                    if kcg != tcg {
+                                        return false;
+                                    }
+                                }
                             }
                             if let (Some(ku), Some(tu)) = (
                                 k_pod.as_deref(),

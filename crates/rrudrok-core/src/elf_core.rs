@@ -1841,6 +1841,154 @@ pub struct PodManifestLoaded {
     pub warnings: Vec<String>,
 }
 
+/// A separately captured container process. It need not belong to a Kubernetes Pod.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerCoreProcess {
+    pub host_pid: i64,
+    #[serde(default)]
+    pub starttime_ticks: i64,
+    pub core: PathBuf,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub cgroup: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerCoreManifest {
+    pub version: u32,
+    pub node: String,
+    pub boot_id: String,
+    pub runtime: String,
+    pub container_id: String,
+    pub processes: Vec<ContainerCoreProcess>,
+}
+
+/// Load an explicit external-container Core bundle without assigning it a Pod UID.
+/// A missing start time is allowed for a historical Core, but it cannot be
+/// matched to a live kernel task by PID alone.
+pub fn load_container_core_manifest(
+    manifest_path: &Path,
+    verify_hashes: bool,
+) -> Result<(ContainerCoreManifest, Vec<PodTarget>)> {
+    let abs = manifest_path.canonicalize().with_context(|| {
+        format!(
+            "Failed to locate container Core manifest {}",
+            manifest_path.display()
+        )
+    })?;
+    let manifest: ContainerCoreManifest = serde_json::from_slice(&std::fs::read(&abs)?)?;
+    anyhow::ensure!(
+        manifest.version == 1,
+        "Unsupported container Core manifest version"
+    );
+    anyhow::ensure!(
+        !manifest.node.trim().is_empty() && !manifest.boot_id.trim().is_empty(),
+        "Container Core manifest requires node and boot_id"
+    );
+    anyhow::ensure!(
+        !manifest.runtime.trim().is_empty() && !manifest.container_id.trim().is_empty(),
+        "Container Core manifest requires runtime and container_id"
+    );
+    anyhow::ensure!(
+        !manifest.processes.is_empty(),
+        "Container Core manifest has no processes"
+    );
+    let cid = manifest.container_id.trim().to_ascii_lowercase();
+    let runtime = manifest.runtime.trim().to_ascii_lowercase();
+    anyhow::ensure!(
+        cid.len() >= 12
+            && cid.len() <= 128
+            && cid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "Container Core container_id must be a full runtime identifier"
+    );
+    anyhow::ensure!(
+        runtime
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "Container Core runtime has invalid characters"
+    );
+    let base = abs
+        .parent()
+        .context("Invalid container Core manifest path")?;
+    let mut seen = std::collections::HashSet::new();
+    let mut targets = Vec::with_capacity(manifest.processes.len());
+    for process in &manifest.processes {
+        anyhow::ensure!(
+            process.host_pid > 0,
+            "Container Core host_pid must be positive"
+        );
+        anyhow::ensure!(
+            process.starttime_ticks >= 0,
+            "Container Core starttime_ticks must not be negative"
+        );
+        anyhow::ensure!(
+            seen.insert((process.host_pid, process.starttime_ticks)),
+            "Duplicate container Core process identity"
+        );
+        let core_path = if process.core.is_absolute() {
+            process.core.clone()
+        } else {
+            base.join(&process.core)
+        };
+        let core_path = core_path
+            .canonicalize()
+            .with_context(|| format!("Missing container Core {}", core_path.display()))?;
+        anyhow::ensure!(
+            core_path.is_file(),
+            "Container Core is not a file: {}",
+            core_path.display()
+        );
+        let core = ElfCore::open(&core_path)?;
+        anyhow::ensure!(
+            core.map[16..18] == [4, 0],
+            "Not an ELF Core file: {}",
+            core_path.display()
+        );
+        if verify_hashes {
+            let expected = process
+                .sha256
+                .as_deref()
+                .context("Container Core sha256 is required with --verify-hashes")?;
+            let actual = crate::capture::sha256_file(&core_path)?;
+            anyhow::ensure!(
+                actual.eq_ignore_ascii_case(expected),
+                "Container Core SHA256 mismatch for {}: expected {expected}, got {actual}",
+                core_path.display()
+            );
+        }
+        let target_id = format!(
+            "container:{runtime}:{cid}:{}:{}",
+            process.host_pid, process.starttime_ticks
+        );
+        targets.push(PodTarget {
+            target_id,
+            host_pid: process.host_pid,
+            starttime_ticks: process.starttime_ticks,
+            pod_uid: None,
+            pod_name: None,
+            pod_namespace: None,
+            container_id: Some(cid.clone()),
+            container_name: None,
+            cgroup: process.cgroup.clone(),
+            executable: None,
+            args: Vec::new(),
+            capture_status: "captured".to_string(),
+            core_sha256: process.sha256.clone(),
+            begin_ns: None,
+            end_ns: None,
+            core_path,
+            manifest_path: abs.clone(),
+            manifest_mappings: Vec::new(),
+        });
+    }
+    Ok((manifest, targets))
+}
+
 pub fn load_pod_manifest(manifest_path: &Path) -> Result<Vec<PodTarget>> {
     load_pod_manifest_with_verify(manifest_path, false)
 }

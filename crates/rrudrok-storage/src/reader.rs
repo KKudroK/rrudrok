@@ -2160,6 +2160,45 @@ impl AnalysisReader {
         Ok(slice_vec(out, filter))
     }
 
+    /// Core-backed external containers and other processes with the same exact
+    /// node and container ID. This is container membership, not process identity.
+    pub fn external_containers(&self, filter: &QueryFilter) -> Result<Vec<ProcessView>> {
+        let identity_scope = QueryFilter {
+            all: true,
+            offset: 0,
+            pid: None,
+            target_id: None,
+            pod: None,
+            ..filter.clone()
+        };
+        let external_ids: HashSet<(String, String)> = self
+            .processes(&identity_scope)?
+            .iter()
+            .filter(|p| {
+                p.target_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("container:"))
+            })
+            .filter_map(|p| {
+                p.container_id
+                    .as_deref()
+                    .map(|cid| (p.node_name.to_ascii_lowercase(), cid.to_ascii_lowercase()))
+            })
+            .collect();
+        let unpaged = QueryFilter {
+            all: true,
+            offset: 0,
+            ..filter.clone()
+        };
+        let mut rows = self.processes(&unpaged)?;
+        rows.retain(|p| {
+            p.container_id.as_deref().is_some_and(|cid| {
+                external_ids.contains(&(p.node_name.to_ascii_lowercase(), cid.to_ascii_lowercase()))
+            })
+        });
+        Ok(slice_vec(rows, filter))
+    }
+
     fn lookup_process_identity(&self, process: &ProcessView) -> Option<Value> {
         let find_identity = |conn: &Connection,
                              caps: &DbCapabilities,
