@@ -46,6 +46,268 @@ pub fn steps(r: &AttackMapping) -> Vec<Step> {
         return Vec::new();
     };
     let mut out = Vec::new();
+    if let Some(action) = b["observed_behavior"].as_str() {
+        if let Some(core) = b["core"].as_str() {
+            out.push(step(
+                "커널 · 실행 주체",
+                format!(
+                    "파드 UID {}에서 PID {}가 시작 틱 {}로 식별됐습니다.",
+                    text(b, "pod_uid"),
+                    number(b, "pid"),
+                    number(b, "start_ticks")
+                ),
+                format!("{core} · {}", text(b, "process_key")),
+            ));
+        }
+        if let Some(source) = b["source_pod"].as_str() {
+            out.push(step("원본 파드 · 응답", format!("파드 {source}의 응답이 클라이언트 메모리에 남은 응답과 일치합니다. 요청은 {}입니다.",field_value(b,&["source_request","request"]).unwrap_or("미확인")),r.evidence_ids.iter().take(5).cloned().collect::<Vec<_>>().join(" · ")));
+            if let Some(target) = b["target_pod"].as_str() {
+                out.push(step(
+                    "다른 파드 · 후속 요청",
+                    format!(
+                        "파드 {target}에서 {} 요청을 다시 찾았습니다. {action}",
+                        text(b, "target_request")
+                    ),
+                    r.evidence_ids
+                        .iter()
+                        .skip(5)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                ));
+            }
+        } else if let Some(digest) = b["indicator_source"]
+            .as_str()
+            .and_then(|_| b["digest"].as_str())
+        {
+            out.push(step(
+                "메모리 · 실행 또는 업로드",
+                action.to_owned(),
+                file(&b["source"]),
+            ));
+            let proof = if b["terminal_source"].is_object() {
+                &b["terminal_source"]
+            } else {
+                &b["blob"]
+            };
+            out.push(step(
+                "교차 확인 · 원본 위치",
+                "같은 이미지에 연결된 두 번째 원본을 확인했습니다.".into(),
+                file(proof),
+            ));
+            out.push(step(
+                "분석자가 입력한 정보",
+                "이 이미지 해시의 악성 분류는 분석자가 제공했습니다.".into(),
+                digest.to_owned(),
+            ));
+        } else if b["account_record"].is_object() {
+            let v = &b["account_record"];
+            out.push(step("부모 프로세스 · 계정 파일 내용",format!("계정 전환 프로그램의 메모리에서 {} 계정의 사용자 번호 {}와 그룹 번호 {}를 읽었습니다.",text(v,"account"),number(v,"uid"),number(v,"gid")),format!("{} · {}",text(v,"core"),address(v,"core_address"))));
+            out.push(step(
+                "커널 · 자식 프로세스",
+                format!(
+                    "부모 PID {}에서 시작된 자식의 실제·유효 사용자 번호가 {}로 일치합니다.",
+                    number(b, "parent_pid"),
+                    number(b, "account_uid")
+                ),
+                r.evidence_ids.join(" · "),
+            ));
+        } else if b["pattern"] == "open_credential_file" {
+            out.push(step(
+                "커널 · 열려 있는 파일",
+                format!(
+                    "파일 번호 {}에서 커널이 복원한 파일시스템 안의 경로는 {}입니다.",
+                    number(b, "fd"),
+                    text(b, "path")
+                ),
+                format!("inode {} · {}", text(b, "inode"), file(&b["source"])),
+            ));
+            out.push(step(
+                if b["go_type"].is_string() {
+                    "Go 객체 · 같은 값"
+                } else {
+                    "프로세스 메모리 · 같은 값"
+                },
+                format!(
+                    "{}의 값 {}바이트가 파일과 일치합니다.",
+                    text(b, "key"),
+                    number(b, "length")
+                ),
+                format!(
+                    "{} · {} · 주소 {}",
+                    text(b, "core"),
+                    b["go_type"].as_str().unwrap_or("메모리 바이트"),
+                    text(b, "core_address")
+                ),
+            ));
+        } else if b["pattern"] == "credential_in_error" {
+            out.push(step(
+                "환경변수 → Go 오류 객체",
+                format!(
+                    "{} 환경변수의 이름과 값 전체가 오류 메시지에 남았습니다.",
+                    text(b, "environment_key")
+                ),
+                format!("{} · 객체 {}", text(b, "core"), text(b, "object_address")),
+            ));
+        } else if b["pattern"] == "accepted_mining_share" {
+            out.push(step(
+                "커널 소켓 · 작업 수신",
+                format!(
+                    "연결 {}에서 작업 {}를 받았습니다.",
+                    text(b, "sock_address"),
+                    text(b, "job")
+                ),
+                text(b, "job_skb").to_owned(),
+            ));
+            out.push(step(
+                "같은 연결 · 제출과 수락",
+                format!(
+                    "요청 {}로 제출한 결과를 상대측이 수락했습니다.",
+                    number(b, "request_id")
+                ),
+                format!("{} · {}", text(b, "submit_skb"), text(b, "reply_skb")),
+            ));
+        } else if b["pattern"] == "public_file_disclosure" {
+            out.push(step(
+                "웹 서버 · 요청과 응답",
+                format!(
+                    "{}에서 온 요청에 서버가 HTTP {}으로 응답했습니다.",
+                    text(b, "client_ip"),
+                    number(b, "status")
+                ),
+                file(&b["source"]),
+            ));
+            out.push(step(
+                "응답 본문 ↔ 열린 파일",
+                format!(
+                    "{}의 {}바이트가 응답 본문과 일치합니다.",
+                    text(b, "path"),
+                    number(b, "response_length")
+                ),
+                format!(
+                    "FD {} · inode {} · 소켓 {}",
+                    number(b, "fd"),
+                    text(b, "inode"),
+                    text(b, "sock_address")
+                ),
+            ));
+        } else if b["pattern"] == "bound_token_cross_pod" {
+            out.push(step(
+                "Go · 토큰을 사용한 파드",
+                format!(
+                    "파드 {}의 요청과 성공 응답이 메모리에서 연결됩니다.",
+                    text(b, "pod_uid")
+                ),
+                format!(
+                    "요청 {} · 응답 {}",
+                    address(b, "request_address"),
+                    address(b, "response_address")
+                ),
+            ));
+            out.push(step(
+                "API 서버 · 발급 대상 확인",
+                format!(
+                    "노드 {}의 서버는 요청 {}를 인증했습니다. 토큰을 발급받은 파드 UID는 {}입니다.",
+                    text(b, "audit_node"),
+                    text(b, "response_audit_id"),
+                    text(b, "bound_pod")
+                ),
+                format!(
+                    "{} · 서버 부팅 {}",
+                    file(&b["source"]),
+                    text(b, "audit_boot")
+                ),
+            ));
+        } else if let Some(url) = b["url"].as_str() {
+            out.push(step(
+                "Go · 요청과 응답",
+                format!("{action} 요청 주소는 {url}입니다."),
+                format!(
+                    "요청 {} · 응답 {} · 요청 번호 {}",
+                    address(b, "request_address"),
+                    address(b, "response_address"),
+                    text(b, "response_audit_id")
+                ),
+            ));
+        } else if b["source"].is_object() {
+            let who = field_value(
+                b,
+                &[
+                    "authenticated_user",
+                    "account",
+                    "executable",
+                    "remote_address",
+                ],
+            )
+            .unwrap_or_default();
+            let what = field_value(b, &["request_path", "path", "object_name", "event"])
+                .unwrap_or_default();
+            out.push(step(
+                "커널 파일 캐시 · 감사 기록",
+                format!(
+                    "{action} {who} {what}{}",
+                    b["account_uid"]
+                        .as_u64()
+                        .map(|uid| format!(" · 대상 사용자 번호 {uid}"))
+                        .unwrap_or_default()
+                ),
+                format!(
+                    "{} · {}",
+                    file(&b["source"]),
+                    field_value(b, &["audit_id", "event"]).unwrap_or_default()
+                ),
+            ));
+        } else {
+            let detail = [
+                "source_pod",
+                "target_pod",
+                "endpoint",
+                "socket",
+                "session",
+                "received_bytes",
+                "sent_bytes",
+                "input_bytes",
+                "discarded",
+                "job",
+                "request_id",
+                "expected_euid",
+                "observed_euid",
+                "account",
+                "source_ip",
+                "service",
+                "path",
+                "fd",
+                "inode",
+                "failed_events",
+                "distinct_passwords",
+            ]
+            .iter()
+            .filter_map(|k| {
+                b.get(*k).map(|v| {
+                    format!(
+                        "{k} {}",
+                        v.as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| v.to_string())
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+            out.push(step(
+                if b["go_type"].is_string() {
+                    "Go · 복원한 인증 기록"
+                } else {
+                    "메모리 · 행동 근거"
+                },
+                format!("{action} {detail}"),
+                field_value(b, &["object_address", "file_address"])
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| r.evidence_ids.join(", ")),
+            ));
+        }
+        return out;
+    }
     match r.technique.id {
         "T1613" => {
             let audit = &b["audit"];
@@ -159,7 +421,17 @@ pub fn steps(r: &AttackMapping) -> Vec<Step> {
     }
     out
 }
+fn field_value<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| v[*k].as_str())
+}
 pub fn describe(r: &AttackMapping) -> String {
+    if let Some(s) = r
+        .basis
+        .as_ref()
+        .and_then(|b| b["observed_behavior"].as_str())
+    {
+        return s.into();
+    }
     let p = r
         .pod_name
         .as_deref()
@@ -182,6 +454,23 @@ pub fn describe(r: &AttackMapping) -> String {
     }
 }
 pub fn limitation(r: &AttackMapping) -> &'static str {
+    if let Some(b) = &r.basis {
+        match b["pattern"].as_str(){
+            Some("go_client_response")=>return "클라이언트가 받은 응답까지 확인했습니다. 이 결과에 연결된 API 서버의 별도 기록은 없습니다.",
+            Some("unlinked_log_fd")=>return "열려 있는 로그에서 이름 연결이 사라진 상태입니다. 삭제한 계정이나 이유는 확인되지 않았습니다.",
+            Some("cross_service_token_use")=>return "같은 토큰이 두 서비스에서 이어집니다. 위임받은 사용인지 판단하려면 운영 기록이 필요합니다.",
+            _=>{}
+        }
+        if b["deletion_complete"] == true && r.technique.id == "T1490" {
+            return "복구에 쓰던 Kubernetes 객체의 삭제를 확인했습니다. 저장 장치에 남은 사본까지 지워졌는지는 확인되지 않았습니다.";
+        }
+    }
+    if r.basis
+        .as_ref()
+        .is_some_and(|b| b["observed_behavior"].is_string())
+    {
+        return "기록에 남은 행동을 표시합니다. 요청 목적과 운영자의 승인 여부는 별도로 확인해야 합니다.";
+    }
     match r.technique.id{
         "T1613"=>"조회 목적과 응답 데이터를 이후에 어떻게 썼는지는 알 수 없습니다.",
         "T1610"=>"파드를 생성한 계정과 실행 중인 프로세스를 확인했습니다. 배포 목적과 승인 여부는 운영 기록이 필요합니다.",

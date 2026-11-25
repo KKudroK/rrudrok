@@ -115,7 +115,7 @@ fn scheduling_uses_owner_identity_and_distinguishes_a_dispatch_from_a_candidate(
 }
 
 #[test]
-fn matrix_keeps_unsupported_cells_and_links_evidence_safely() {
+fn matrix_shows_all_cells_and_links_evidence_safely() {
     let dir = tempfile::tempdir().unwrap();
     let db = database(dir.path());
     let command = "<script>example</script>";
@@ -145,8 +145,18 @@ fn matrix_keeps_unsupported_cells_and_links_evidence_safely() {
     );
     let html = std::fs::read_to_string(&path).unwrap();
     assert!(
-        html.contains("4 / 48")
-            && html.contains("메모리 패턴은 아직 없습니다")
+        html.contains(&format!(
+            "{} / 48",
+            serde_json::from_str::<Value>(include_str!("../src/containers_v20.json")).unwrap()
+                ["tactics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|t| t["techniques"].as_object().unwrap().keys())
+                .filter(|id| rrudrok_storage::attack::native_rule(id))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        )) && html.contains("48 / 48")
             && html.contains("일치 기록 없음")
     );
     assert!(html.contains("&lt;script&gt;example") && html.contains("id=\"row-0\""));
@@ -256,4 +266,92 @@ fn deployment_requires_the_created_uid_and_a_matched_non_sandbox_core() {
     db.execute("UPDATE pod_inventory SET pod_namespace='elsewhere'", [])
         .unwrap();
     assert!(read().is_empty());
+}
+
+#[test]
+fn image_digest_requires_independent_operation_and_exact_source_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path());
+    let d = format!("sha256:{}", "ab".repeat(32));
+    let put = json!({"boot_id":"boot-a","source":{"type":"registry_access","file_id":"access","offset":10},"blob":{"type":"registry_blob","file_id":"blob"},"repository_link":{"type":"registry_revision","file_id":"link"},"registry_pod":"12345678-1234-4321-8000-123456789012","request_id":"12345678-1234-4321-8000-123456789013","digest":d,"status":201});
+    insert(&db, "put", "node-a", "registry_manifest_put", put.clone());
+    insert(&db, "misbound", "node-b", "registry_manifest_put", put);
+    let start = json!({"boot_id":"boot-a","digest":d,"image":format!("r.example/t@{d}"),"container_id":"c".repeat(64),"source":{"type":"podman_journal","file_id":"journal","offset":4},"terminal_source":{"type":"linux_audit","file_id":"audit","offset":0},"login_uid":1001,"session":3});
+    insert(
+        &db,
+        "start",
+        "node-a",
+        "terminal_image_start",
+        start.clone(),
+    );
+    let mut missing = start;
+    missing["terminal_source"] = Value::Null;
+    insert(&db, "missing", "node-a", "terminal_image_start", missing);
+    assert!(query(dir.path(), &["--all"]).is_empty());
+    let rows = query(dir.path(), &["--all", "--malicious-image", &d, "--detail"]);
+    let ids: std::collections::BTreeSet<_> = rows
+        .iter()
+        .map(|r| r["technique"]["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        std::collections::BTreeSet::from(["T1204", "T1204.003", "T1525"])
+    );
+    assert_eq!(rows.len(), 3);
+}
+
+#[test]
+fn image_classification_and_completion_must_both_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path());
+    let digest = format!("sha256:{}", "1".repeat(64));
+    let source = |s: &str| json!({"type":s, "offset":7,"file_id":"record"});
+    let terminal = json!({"source":source("podman_journal"),"terminal_source":source("linux_audit"),"boot_id":"boot-a",
+        "image":format!("test.invalid/image@{digest}"),"digest":digest,"session":10,"login_uid":1000,"container_id":"a".repeat(64)});
+    let put = json!({"source":source("registry_access"),"boot_id":"boot-a","digest":digest,
+        "registry_pod":"c0dbde93-d678-417d-a5b8-f5df55bc6e23","request_id":"e0392475-038d-45ad-b48c-8a412c54b080",
+        "blob":source("registry_blob"),"repository_link":source("registry_revision"),"status":201});
+    insert(
+        &db,
+        "terminal",
+        "node-a",
+        "terminal_image_start",
+        terminal.clone(),
+    );
+    insert(&db, "put", "node-a", "registry_manifest_put", put.clone());
+    assert!(query(dir.path(), &["--all"]).is_empty());
+    let kinds = |rs: Vec<Value>| {
+        rs.into_iter()
+            .map(|r| r["technique"]["id"].as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(
+        kinds(query(dir.path(), &["--all", "--malicious-image", &digest])),
+        ["T1204", "T1204.003", "T1525"].map(str::to_owned).into()
+    );
+    db.execute("UPDATE cross_layer_chains SET basis_json=json_set(basis_json,'$.terminal_source.offset',null,'$.status',403)",[]).unwrap();
+    assert!(query(dir.path(), &["--all", "--malicious-image", &digest]).is_empty());
+}
+#[test]
+fn sampled_traffic_needs_measured_discards_at_the_same_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path());
+    let b = json!({"source":"local_sflow_agent","boot_id":"boot-a","sources":20,"first_packet":"sample-a","last_packet":"sample-b","discarded":18});
+    insert(
+        &db,
+        "measurement",
+        "node-a",
+        "sampled_link_pressure",
+        b.clone(),
+    );
+    insert(&db, "old-measurement", "node-b", "sampled_link_pressure", b);
+    let rs = query(dir.path(), &["--technique", "T1498", "--all"]);
+    assert_eq!(rs.len(), 1);
+    assert_eq!(rs[0]["node"], "node-a");
+    db.execute(
+        "UPDATE cross_layer_chains SET basis_json=json_set(basis_json,'$.discarded',0)",
+        [],
+    )
+    .unwrap();
+    assert!(query(dir.path(), &["--technique", "T1498", "--all"]).is_empty());
 }

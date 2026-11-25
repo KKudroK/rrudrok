@@ -1,4 +1,4 @@
-//! The five concrete patterns rrudrok can check. A missing check never implies a benign capture.
+//! Required observations for each supported behavior. A missing check never implies a benign capture.
 use super::{field, image_key, manifest_digest, same_boot, ChainView, Value};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -88,7 +88,7 @@ pub fn requirements(id: &str) -> &'static [Requirement] {
         "T1613" => &LIST,
         "T1610" => &DEPLOY,
         "T1053.003" => &CRON,
-        _ => &[],
+        id => super::operations::requirements(id),
     }
 }
 fn checks<const N: usize>(names: &[Requirement; N], values: [bool; N]) -> Vec<Check> {

@@ -6114,6 +6114,7 @@ pub(crate) fn populate_cross_layer_chains_with_runtime(
 pub(crate) fn populate_common_forensic_chains(
     tx: &Transaction,
     node_name: &str,
+    pod_targets: &[PodTarget],
     kernel_report: &KernelAnalysisReport,
 ) -> Result<()> {
     let mut pod_by_uid: HashMap<String, PodInfo> = HashMap::new();
@@ -6355,12 +6356,13 @@ pub(crate) fn populate_common_forensic_chains(
         &mut stmt_chain,
         &mut seq,
     )?;
-    let events = crate::host_journal::local_events(kernel_report);
+    let mut events = crate::host_journal::local_events(kernel_report);
+    crate::attribution::local_accounts::collect(pod_targets, kernel_report, &mut events.actions)?;
     crate::attribution::emit(
         tx,
         kernel_report,
         node_name,
-        events.cron,
+        events.actions,
         &mut stmt_chain,
         &mut seq,
     )?;

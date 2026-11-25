@@ -44,12 +44,13 @@ fn pointer(bytes: &[u8], compact: bool) -> Option<u64> {
 enum Event {
     Build(String),
     Cron(String, String),
+    Start(String, String, u32, u32),
 }
 
 #[derive(Default)]
 pub(super) struct HostEvents {
     pub builds: Vec<BuildEvent>,
-    pub cron: Vec<crate::attribution::Finding>,
+    pub actions: Vec<crate::attribution::Finding>,
 }
 
 fn service_event(data: &CapturedFile, entry: &[u8], compact: bool, boot: &[u8]) -> Option<Event> {
@@ -77,6 +78,10 @@ fn service_event(data: &CapturedFile, entry: &[u8], compact: bool, boot: &[u8]) 
                 | b"PODMAN_EVENT"
                 | b"PODMAN_ID"
                 | b"PODMAN_NAME"
+                | b"PODMAN_IMAGE"
+                | b"_AUDIT_SESSION"
+                | b"_AUDIT_LOGINUID"
+                | b"_CMDLINE"
         ) && fields
             .insert(key, std::str::from_utf8(&field[eq + 1..]).ok()?)
             .is_some()
@@ -100,6 +105,26 @@ fn service_event(data: &CapturedFile, entry: &[u8], compact: bool, boot: &[u8]) 
             return Some(Event::Cron(user.to_owned(), command.to_owned()));
         }
         return None;
+    }
+    if field(b"_TRANSPORT") == Some("journal")
+        && field(b"PODMAN_TYPE") == Some("container")
+        && field(b"PODMAN_EVENT") == Some("start")
+        && matches!(field(b"_EXE"), Some("/usr/bin/podman" | "/bin/podman"))
+    {
+        let image = field(b"PODMAN_IMAGE")?;
+        if crate::attribution::image_operations::terminal_reference(field(b"_CMDLINE")?)? != image {
+            return None;
+        }
+        let container = field(b"PODMAN_ID")?;
+        if container.len() != 64 || !container.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let uid = field(b"_AUDIT_LOGINUID")?.parse::<u32>().ok()?;
+        let session = field(b"_AUDIT_SESSION")?.parse::<u32>().ok()?;
+        if uid == u32::MAX || session == u32::MAX {
+            return None;
+        }
+        return Some(Event::Start(image.into(), container.into(), uid, session));
     }
     if field(b"_TRANSPORT") != Some("journal")
         || field(b"PODMAN_TYPE") != Some("image")
@@ -221,6 +246,10 @@ pub(crate) fn local_events(report: &KernelAnalysisReport) -> HostEvents {
                     Event::Cron(user, command) => {
                         jobs.entry((user, command)).or_default().push((pos, time))
                     }
+                    Event::Start(image,container,uid,session) => events.actions.push(crate::attribution::Finding{
+                        kind:"journal_image_start",actor:uid.to_string(),subject:image.clone(),summary:"Podman recorded an image start in a login session.".into(),
+                        basis:serde_json::json!({"source":{"type":"podman_journal","file_id":file.file_id,"path":file.path,"offset":pos},"boot_id":report.boot_id,"image":image,"digest":image.rsplit_once('@').map(|v|v.1),"container_id":container,"login_uid":uid,"session":session,"time_us":time})
+                    }),
                     Event::Build(config_digest) => events.builds.push(BuildEvent {
                         config_digest,
                         journal_path: file.path.clone(),
@@ -233,7 +262,7 @@ pub(crate) fn local_events(report: &KernelAnalysisReport) -> HostEvents {
             }
         });
         events
-            .cron
+            .actions
             .extend(jobs.into_iter().map(|((user, command), entries)| {
                 crate::attribution::cron_execution(user, command, file, entries, &report.boot_id)
             }));

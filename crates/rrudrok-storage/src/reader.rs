@@ -1187,7 +1187,7 @@ fn matches_q(opt: Option<&str>, q_lower: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn matches_pod_filter(
+pub(crate) fn matches_pod_filter(
     pf: &str,
     pod_uid: Option<&str>,
     pod_name: Option<&str>,

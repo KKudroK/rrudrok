@@ -36,7 +36,12 @@ fn state(status: &MappingStatus) -> (&'static str, &'static str) {
     }
 }
 
-pub fn write(path: &Path, rows: &[AttackMapping], selected_pod: Option<&str>) -> Result<()> {
+pub fn write(
+    path: &Path,
+    rows: &[AttackMapping],
+    selected_pod: Option<&str>,
+    diagnostics: &[rrudrok_storage::reader::DiagnosticView],
+) -> Result<()> {
     let catalog: Catalog = serde_json::from_str(include_str!("containers_v20.json"))?;
     let ids: BTreeSet<_> = catalog
         .tactics
@@ -189,12 +194,58 @@ pub fn write(path: &Path, rows: &[AttackMapping], selected_pod: Option<&str>) ->
             "<section class=\"index\" id=\"tech-{id}\"><h3>{id} · {}</h3>",
             esc(name)
         )?;
-        page.push_str(if tech.is_some(){"<p>이 수집본에서 아래 조건이 모두 확인되어야 행동을 표시합니다.</p>"}else{"<p>이 기법은 공식 Containers Matrix에 포함됩니다. rrudrok가 이 기법을 판정하는 메모리 패턴은 아직 없습니다.</p>"});
+        page.push_str(if attack::native_rule(id){"<p>이 수집본에서 해당 행동에 필요한 근거를 확인합니다. 서로 다른 관측 경로는 결과의 근거에서 구분합니다.</p>"}else{"<p>이 기법은 공식 Containers Matrix에 포함됩니다. rrudrok가 이 기법을 판정하는 메모리 패턴은 아직 없습니다.</p>"});
         page.push_str("<ol class=\"criteria\">");
         for (_, ko) in attack::requirements(id) {
             write!(page, "<li>{}</li>", esc(ko))?;
         }
         page.push_str("</ol>");
+        if let Some(alternative)=match id{
+            "T1613"=>Some("클라이언트 경로에서는 같은 파드 Core에서 Kubernetes API의 목록 요청, 이 요청을 가리키는 HTTP 200 응답, 요청 번호를 확인합니다. 서버의 독립 기록 유무는 결과에 표시합니다."),
+            "T1053.007"=>Some("생성 경로에서는 API 서버가 실제 CronJob의 일정과 컨테이너 정의를 반환했는지 확인합니다. 예약 등록과 예약에 따른 파드 실행을 구분합니다."),
+            "T1204"|"T1204.003"|"T1525"=>Some("이 판정에는 분석자가 따로 확인한 악성 이미지의 SHA-256 해시가 필요합니다."),
+            _=>None}{write!(page,"<p class=\"rule-alternative\">{}</p>",esc(alternative))?;}
+        if !by_tech.contains_key(id) {
+            let sources: &[&str] = match id {
+                "T1053.007" | "T1069" | "T1098.006" | "T1609" | "T1059.013" | "T1552.007"
+                | "T1610" | "T1490" | "T1543.005" => &["K8S_AUDIT_COVERAGE"],
+                "T1046" | "T1133" | "T1136.001" | "T1485" | "T1685" | "T1036.010" | "T1204"
+                | "T1204.003" => &["LINUX_AUDIT_COVERAGE"],
+                "T1098" | "T1136" | "T1543" => &["K8S_AUDIT_COVERAGE", "LINUX_AUDIT_COVERAGE"],
+                _ => &[],
+            };
+            for d in diagnostics
+                .iter()
+                .filter(|d| sources.contains(&d.code.as_str()))
+            {
+                let label = if d.code == "K8S_AUDIT_COVERAGE" {
+                    "API 서버 감사 기록"
+                } else {
+                    "Linux 감사 기록"
+                };
+                let reason = if d
+                    .message
+                    .contains("verified host service writer unavailable")
+                {
+                    "작성한 호스트 서비스를 식별하지 못했습니다."
+                } else if d.message.contains("writable files unavailable") {
+                    "서비스가 연 감사 파일의 위치를 복원하지 못했습니다."
+                } else if d.message.contains("no complete supported records") {
+                    "감사 파일에서 해석 가능한 완전한 이벤트를 복원하지 못했습니다."
+                } else if d.message.contains("complete records recovered") {
+                    "완전한 이벤트가 복원됐습니다. 이 기법에 필요한 조건 전체를 충족한 결과는 없습니다."
+                } else {
+                    continue;
+                };
+                write!(
+                    page,
+                    "<p class=\"capture-note\">{} · {} · {}</p>",
+                    esc(&d.node_name),
+                    label,
+                    reason
+                )?;
+            }
+        }
         if let Some(found) = by_tech.get(id) {
             page.push_str("<ul>");
             for (i, r) in found {

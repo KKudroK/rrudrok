@@ -285,6 +285,9 @@ enum ShowView {
             help = "Select a Containers Matrix technique ID or host cron (T1053.003)"
         )]
         technique: Option<String>,
+        /// Confirmed malicious OCI manifest digest from an independent investigation (repeatable)
+        #[arg(long, value_name = "SHA256_DIGEST")]
+        malicious_image: Vec<String>,
         /// Write a standalone Containers Matrix HTML report with all evidence in the selected scope
         #[arg(long,value_name="NEW_HTML_FILE",conflicts_with_all=["technique","json","limit","offset"])]
         matrix: Option<PathBuf>,
@@ -767,7 +770,11 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 render_between(&data, col);
             }
         }
-        ShowView::Attack { technique, matrix } => {
+        ShowView::Attack {
+            technique,
+            matrix,
+            malicious_image,
+        } => {
             if let Some(path) = matrix {
                 let f = QueryFilter {
                     all: true,
@@ -775,13 +782,14 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                     detail: true,
                     ..base_filter.clone()
                 };
-                let data = reader.attack_mappings(&f, None)?;
-                attack_report::write(path, &data, f.pod.as_deref())?;
+                let data = reader.attack_mappings_with_images(&f, None, malicious_image)?;
+                let diagnostics = reader.diagnostics(&f)?;
+                attack_report::write(path, &data, f.pod.as_deref(), &diagnostics)?;
                 println!("Wrote Containers Matrix report to {}", path.display());
                 return Ok(());
             }
             let data = read_list_page(&base_filter, json_out, |f| {
-                reader.attack_mappings(f, technique.as_deref())
+                reader.attack_mappings_with_images(f, technique.as_deref(), malicious_image)
             })?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);

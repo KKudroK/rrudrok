@@ -16,7 +16,7 @@ fn configured_resource(group: &str, resource: &str) -> bool {
     )
 }
 
-fn uuid(s: &str) -> bool {
+pub(crate) fn uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| {
             if [8, 13, 18, 23].contains(&i) {
@@ -187,34 +187,39 @@ pub(super) fn kubernetes(
         {
             records += 1;
         }
-        let Some(mut event) = api_change(&raw).or_else(|| pod_list(&raw)) else {
-            continue;
-        };
-        let key = event.basis["audit_id"].as_str().unwrap().to_owned();
-        event.basis["source"] = super::source("apiserver_audit", file, Some(off as u64));
-        events
-            .entry(key)
-            .and_modify(|v: &mut Option<Finding>| {
-                if v.as_ref().is_some_and(|old| {
-                    old.summary != event.summary
-                        || old.basis["object"] != event.basis["object"]
-                        || old.basis["bound_pod_uid"] != event.basis["bound_pod_uid"]
-                        || old.basis["request_uri"] != event.basis["request_uri"]
-                        || old.basis["object_uid"] != event.basis["object_uid"]
-                        || old.basis["object_name"] != event.basis["object_name"]
-                }) {
-                    *v = None;
-                }
-            })
-            .or_insert(Some(event));
+        for mut event in [
+            api_change(&raw).or_else(|| pod_list(&raw)),
+            super::operations::operation(&raw),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let key = (
+                event.kind,
+                event.basis["audit_id"]
+                    .as_str()
+                    .expect("validated audit ID")
+                    .to_owned(),
+            );
+            let identity = event.basis.clone();
+            event.basis["source"] = super::source("apiserver_audit", file, Some(off as u64));
+            events
+                .entry(key)
+                .and_modify(|prior: &mut Option<(Value, Finding)>| {
+                    if prior.as_ref().is_some_and(|(first, _)| first != &identity) {
+                        *prior = None;
+                    }
+                })
+                .or_insert(Some((identity, event)));
+        }
     }
-    out.extend(events.into_values().flatten());
+    out.extend(events.into_values().flatten().map(|(_, event)| event));
     records
 }
 
 // Linux audit RAW/ENRICHED records. Quoted values are a single field, even if
 // their contents resemble another key. Discard the optional human-readable suffix.
-fn fields(line: &str) -> Option<BTreeMap<&str, &str>> {
+pub(super) fn fields(line: &str) -> Option<BTreeMap<&str, &str>> {
     let mut s = line.split('\x1d').next()?.trim();
     let mut fields = BTreeMap::new();
     while !s.is_empty() {
@@ -243,7 +248,7 @@ fn fields(line: &str) -> Option<BTreeMap<&str, &str>> {
     Some(fields)
 }
 
-fn audit_string(s: &str) -> Option<String> {
+pub(super) fn audit_string(s: &str) -> Option<String> {
     if let Some(quoted) = s.strip_prefix('"') {
         return Some(quoted.strip_suffix('"')?.into());
     }
@@ -309,7 +314,14 @@ fn linux_finding(id: &str, e: LinuxEvent, file: &DcacheFileRecord) -> Option<Fin
         if mode & 0o170000 != 0o100000
             || !path.starts_with('/')
             || path.split('/').any(|p| matches!(p, "." | ".."))
-            || !relevant(&path)
+            || !(relevant(&path)
+                || (sys
+                    .get("exe")
+                    .and_then(|s| audit_string(s))
+                    .is_some_and(|s| s == "/usr/bin/shred" || s == "/bin/shred")
+                    && sys.get("syscall") == Some(&"18")
+                    && sys.get("a3").and_then(|s| u64::from_str_radix(s, 16).ok()) == Some(0)
+                    && action == "wrote"))
             || inode == 0
         {
             return None;
@@ -330,7 +342,90 @@ fn linux_finding(id: &str, e: LinuxEvent, file: &DcacheFileRecord) -> Option<Fin
         summary: format!("{exe} (pid {pid}, euid {euid}) {action} {path}"),
         basis: json!({"source":super::source("linux_audit",file,Some(offset as u64)),"event":id,
             "operation":action,"path":path,"device":device,"inode":inode,"pid_at_event":pid,"executable":exe,
-            "euid":euid,"uid":sys.get("uid"),"login_uid":sys.get("auid"),"fsuid":sys.get("fsuid")}),
+            "syscall":sys.get("syscall"),"write_offset":sys.get("a3"),"return_value":sys.get("exit"),"euid":euid,"uid":sys.get("uid"),"login_uid":sys.get("auid"),"fsuid":sys.get("fsuid")}),
+    })
+}
+
+fn account_fields<'a>(kind: &str, payload: &'a str) -> Option<BTreeMap<&'a str, &'a str>> {
+    let rest = if kind == "ADD_USER" && payload.starts_with("op=") {
+        payload
+            .match_indices(' ')
+            .map(|(i, _)| payload[i + 1..].trim_start())
+            .find(|rest| {
+                rest.split_ascii_whitespace()
+                    .next()
+                    .is_some_and(|word| word.contains('='))
+            })?
+    } else {
+        payload
+    };
+    fields(rest)
+}
+fn account_record(line: &str, node: &str, file: &DcacheFileRecord, off: u64) -> Option<Finding> {
+    let (outer, body) = line.split_once(" msg='")?;
+    let prefix = fields(outer)?;
+    if prefix.get("node").is_some_and(|n| *n != node) {
+        return None;
+    }
+    let kind = *prefix.get("type")?;
+    if !matches!(
+        kind,
+        "ADD_USER" | "USER_MGMT" | "GRP_MGMT" | "USER_CHAUTHTOK" | "USER_AUTH" | "USER_LOGIN"
+    ) {
+        return None;
+    }
+    let event = prefix
+        .get("msg")?
+        .strip_prefix("audit(")?
+        .strip_suffix("):")?;
+    let (time, serial) = event.split_once(':')?;
+    let secs = time.split('.').next()?.parse::<u64>().ok()?;
+    serial.parse::<u64>().ok()?;
+    let payload = body.split('\x1d').next()?.trim().strip_suffix('\'')?;
+    // shadow-utils can emit a free-text operation followed by the numeric UID alone.
+    let f = account_fields(kind, payload)?;
+    let account = f
+        .get("acct")
+        .and_then(|s| audit_string(s))
+        .filter(|s| !s.is_empty() && s != "?");
+    let account_uid = f
+        .get("id")
+        .and_then(|id| id.parse::<u32>().ok())
+        .filter(|n| *n != u32::MAX);
+    let target = account.clone().or_else(|| {
+        if kind == "ADD_USER" {
+            account_uid.map(|n| format!("UID {n}"))
+        } else {
+            None
+        }
+    })?;
+    let exe = audit_string(f.get("exe")?)?;
+    if !exe.starts_with('/') {
+        return None;
+    }
+    let ip = f
+        .get("addr")
+        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+        .filter(|a| !a.is_unspecified());
+    let success = match *f.get("res")? {
+        "success" => true,
+        "failed" => false,
+        _ => return None,
+    };
+    let password = f.get("op") == Some(&"password")
+        || (f.get("op") == Some(&"PAM:authentication")
+            && f.get("grantors")
+                .is_some_and(|m| m.split(',').any(|v| v == "pam_unix")));
+    if !success && !(kind == "USER_AUTH" && password && ip.is_some()) {
+        return None;
+    }
+    Some(Finding {
+        kind: "linux_account_event",
+        actor: exe.clone(),
+        subject: target.clone(),
+        summary: format!("Linux {kind} for {target}"),
+        basis: json!({"event_type":kind,"account":account,"account_uid":account_uid,"executable":exe,"success":success,"password_method":password,"local_unix_auth":f.get("op")==Some(&"PAM:authentication") && f.get("grantors").is_some_and(|s|s.split(',').any(|v|v=="pam_unix")),
+        "remote_address":ip.map(|a|a.to_string()),"time_seconds":secs,"event":event,"source":super::source("linux_audit",file,Some(off))}),
     })
 }
 
@@ -342,7 +437,34 @@ pub(super) fn linux(
 ) -> usize {
     let mut records = 0;
     let mut events: BTreeMap<&str, LinuxEvent> = BTreeMap::new();
+    let mut account_events = BTreeMap::<String, Option<Finding>>::new();
     for (off, line) in data.lines() {
+        if let Some(event) = std::str::from_utf8(line)
+            .ok()
+            .and_then(|s| account_record(s, node, file, off as u64))
+        {
+            records += 1;
+            let key = format!("{}:{}", event.basis["event"], event.basis["event_type"]);
+            account_events
+                .entry(key)
+                .and_modify(|old| {
+                    if old.as_ref().is_some_and(|o| {
+                        [
+                            "account",
+                            "account_uid",
+                            "executable",
+                            "success",
+                            "remote_address",
+                        ]
+                        .iter()
+                        .any(|k| o.basis[k] != event.basis[k])
+                    }) {
+                        *old = None
+                    }
+                })
+                .or_insert(Some(event));
+            continue;
+        }
         let Some(f) = std::str::from_utf8(line).ok().and_then(fields) else {
             continue;
         };
@@ -377,6 +499,76 @@ pub(super) fn linux(
             event.invalid |= event.paths.insert(i, f).is_some();
         }
     }
+    let mut failures = BTreeMap::<(&str, &str), Vec<&Finding>>::new();
+    let account_events: Vec<_> = account_events.into_values().flatten().collect();
+    let mut previous = std::collections::BTreeMap::<String, Vec<&Finding>>::new();
+    let folded = |s: &str| {
+        s.chars()
+            .map(|c| match c.to_ascii_lowercase() {
+                '0' => 'o',
+                '1' | 'i' => 'l',
+                other => other,
+            })
+            .collect::<String>()
+    };
+    for e in &account_events {
+        if e.basis["success"] == true && e.basis["event_type"] == "USER_LOGIN" {
+            previous.entry(folded(&e.subject)).or_default().push(e);
+        }
+    }
+    for e in account_events.iter().filter(|e| {
+        e.basis["event_type"] == "ADD_USER"
+            && e.basis["success"] == true
+            && e.basis["account"].is_string()
+    }) {
+        if let Some(reference) = previous.get(&folded(&e.subject)).and_then(|es| {
+            es.iter().find(|r| {
+                r.subject != e.subject
+                    && r.basis["time_seconds"].as_u64() < e.basis["time_seconds"].as_u64()
+            })
+        }) {
+            out.push(Finding{kind:"similar_account_creation",actor:e.actor.clone(),subject:e.subject.clone(),
+                summary:"A newly created account has a name similar to an earlier login.".into(),
+                basis:json!({"source":e.basis["source"],"account":e.subject,"event":e.basis["event"],"reference_account":reference.subject,
+                    "reference_event":reference.basis["event"],"reference_offset":reference.basis["source"]["offset"]})});
+        }
+    }
+    for event in &account_events {
+        let b = &event.basis;
+        if b["success"] == false {
+            failures
+                .entry((b["remote_address"].as_str().unwrap_or(""), &event.actor))
+                .or_default()
+                .push(event);
+        }
+    }
+    for ((ip, exe), mut batch) in failures {
+        batch.sort_by_key(|f| f.basis["time_seconds"].as_u64());
+        let mut rest = batch.as_slice();
+        while !rest.is_empty() {
+            let start = rest[0].basis["time_seconds"].as_u64().unwrap_or(0);
+            let len = rest.partition_point(|r| {
+                r.basis["time_seconds"]
+                    .as_u64()
+                    .is_some_and(|s| s <= start.saturating_add(300))
+            });
+            let (window, tail) = rest.split_at(len);
+            rest = tail;
+            if window.len() < 3 {
+                continue;
+            }
+            let accounts: std::collections::BTreeSet<_> =
+                window.iter().map(|r| r.subject.as_str()).collect();
+            out.push(Finding{kind:"linux_password_pattern",actor:exe.into(),subject:ip.into(),summary:"Repeated failed password authentication".into(),
+                basis:json!({"source":window[0].basis["source"],"remote_address":ip,"account_count":accounts.len(),"event_count":window.len(),"first_second":start,
+                    "events":window.iter().map(|f|json!({"id":f.basis["event"],"account":f.subject,"offset":f.basis["source"]["offset"]})).collect::<Vec<_>>()})});
+        }
+    }
+    out.extend(
+        account_events
+            .into_iter()
+            .filter(|e| e.basis["success"] == true),
+    );
     out.extend(
         events
             .into_iter()
@@ -388,6 +580,14 @@ pub(super) fn linux(
 #[cfg(test)]
 mod pod_list_tests {
     use super::*;
+    #[test]
+    fn numeric_account_ids_survive_unquoted_shadow_utils_operation_text() {
+        let sample = r#"op=adding user id=1832 exe="/usr/sbin/useradd" terminal=? res=success"#;
+        let f = super::account_fields("ADD_USER", sample).unwrap();
+        assert_eq!(f.get("id"), Some(&"1832"));
+        assert!(!f.contains_key("acct"));
+        assert!(super::account_fields("ADD_USER", &format!("{sample} id=9")).is_none());
+    }
     #[test]
     fn pod_creation_requires_a_completed_non_dry_run_with_one_object_identity() {
         let uid = "947b47d5-0394-4baf-86c1-702b37f12a6d";

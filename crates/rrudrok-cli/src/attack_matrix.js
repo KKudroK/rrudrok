@@ -49,6 +49,7 @@
     if (!drawer.open) drawer.showModal();
     if (!row) {
       box(index.querySelector(".criteria")?.children.length?"어떤 근거가 필요한가":"판정 범위", index.querySelector("p")?.textContent || "출처가 확인된 행동 기록이 필요합니다.");
+      for(const note of index.querySelectorAll(".rule-alternative,.capture-note"))body.append(note.cloneNode(true));
       const criteria=index.querySelector(".criteria");
       if(criteria?.children.length){body.append(criteria.cloneNode(true));box("이번 분석","선택한 범위에서 이 조건을 모두 충족하는 연결을 찾지 못했습니다.");}
       drawer.scrollTop=0;return;

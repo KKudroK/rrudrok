@@ -4,6 +4,12 @@ use crate::{AnalysisReader, ChainView, QueryFilter};
 use anyhow::{ensure, Context, Result};
 use rusqlite::params;
 use serde::Serialize;
+#[path = "attack_catalog.rs"]
+mod catalog;
+#[path = "attack_local.rs"]
+mod local;
+#[path = "attack_operations.rs"]
+mod operations;
 #[path = "attack_patterns.rs"]
 mod patterns;
 pub use patterns::{requirements, Check};
@@ -77,12 +83,12 @@ pub struct AttackMapping {
     pub basis: Option<Value>,
 }
 
-pub const SUPPORTED: &[Technique] = &[IMAGE, CRON, CRON_JOB, DISCOVERY, DEPLOY];
+pub const SUPPORTED: &[Technique] = catalog::ALL;
 pub fn technique(id: &str) -> Option<Technique> {
     SUPPORTED.iter().find(|t| t.id == id).copied()
 }
 pub fn native_rule(id: &str) -> bool {
-    technique(id).is_some()
+    !requirements(id).is_empty()
 }
 
 use MappingStatus::{InsufficientEvidence, Observed};
@@ -91,6 +97,19 @@ fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value[key].as_str().filter(|s| !s.is_empty())
 }
 
+fn list_identity(
+    node: &str,
+    pod: Option<&str>,
+    b: &Value,
+) -> Option<(String, String, String, u64, u64)> {
+    Some((
+        node.into(),
+        pod?.into(),
+        field(b, "response_audit_id")?.into(),
+        b["request_address"].as_u64()?,
+        b["response_address"].as_u64()?,
+    ))
+}
 fn same_boot(value: &Value, boot: Option<&str>) -> bool {
     field(value, "boot_id").is_some_and(|id| Some(id) == boot)
 }
@@ -172,28 +191,44 @@ impl AnalysisReader {
         filter: &QueryFilter,
         technique: Option<&str>,
     ) -> Result<Vec<AttackMapping>> {
+        self.attack_mappings_with_images(filter, technique, &[])
+    }
+    /// Match confirmed malicious manifest digests supplied by the analyst at query time only.
+    pub fn attack_mappings_with_images(
+        &self,
+        filter: &QueryFilter,
+        technique: Option<&str>,
+        malicious_images: &[String],
+    ) -> Result<Vec<AttackMapping>> {
+        ensure!(
+            malicious_images
+                .iter()
+                .all(|s| manifest_digest(s).is_some()),
+            "Expected a canonical sha256 manifest digest."
+        );
         let selected = technique.map(str::to_ascii_uppercase);
-        let kinds: &[&str] = match selected.as_deref() {
-            None => &[
-                "k8s_pod_created",
-                "host_image_build_chain",
-                "runtime_image_match",
-                "host_cron_chain",
-                "k8s_controller_chain",
-                "go_k8s_pod_list",
-                "k8s_pod_list_audit",
-            ],
-            Some("T1610") => &["k8s_pod_created"],
-            Some("T1613") => &["go_k8s_pod_list", "k8s_pod_list_audit"],
-            Some("T1612") => &["host_image_build_chain", "runtime_image_match"],
-            Some("T1053.003") => &["host_cron_chain"],
-            Some("T1053.007") => &["k8s_controller_chain"],
-            Some(_) => {
-                anyhow::bail!(
-                    "Unsupported technique. Supported: T1612, T1053.003, T1053.007, T1610, T1613."
-                )
-            }
-        };
+        if let Some(id) = selected.as_deref() {
+            ensure!(self::technique(id).is_some(), "Unknown technique {id}.");
+        }
+        let kinds = [
+            "k8s_pod_created",
+            "host_image_build_chain",
+            "runtime_image_match",
+            "host_cron_chain",
+            "k8s_controller_chain",
+            "go_k8s_pod_list",
+            "k8s_pod_list_audit",
+            "k8s_resource_operation",
+            "linux_account_event",
+            "linux_password_pattern",
+            "audited_file_change",
+            "similar_account_creation",
+            "audited_service_probe",
+            "sampled_link_pressure",
+            "terminal_image_start",
+            "registry_manifest_put",
+            "audit_policy_reduced",
+        ];
         ensure!(self.caps.has_table("cross_layer_chains"), "This analysis database has no cross-layer evidence table; ATT&CK mapping is unavailable.");
         let run_id: String = self
             .conn
@@ -223,7 +258,7 @@ impl AnalysisReader {
                 detail: true,
                 ..filter.clone()
             },
-            kinds,
+            &kinds,
         )?;
         let mut image_matches = BTreeMap::<ImageKey<'_>, Vec<String>>::new();
         for row in chains
@@ -252,6 +287,7 @@ impl AnalysisReader {
             })
             .collect();
         let mut results = Vec::new();
+        let mut confirmed_lists = std::collections::BTreeSet::new();
         for chain in &chains {
             let b = chain.basis.as_ref().unwrap_or(&Value::Null);
             let Some(node) = chain.src_node.as_deref() else {
@@ -272,6 +308,27 @@ impl AnalysisReader {
             let mut evidence_ids = vec![chain.chain_id.clone()];
             let mut used = None;
             let mut details = b.clone();
+            if let Some(boot_id) = boot {
+                operations::known_image(
+                    chain,
+                    b,
+                    boot_id,
+                    &run_id,
+                    selected.as_deref(),
+                    filter,
+                    malicious_images,
+                    &mut results,
+                );
+                operations::map(
+                    chain,
+                    b,
+                    boot_id,
+                    &run_id,
+                    selected.as_deref(),
+                    filter,
+                    &mut results,
+                );
+            }
             let (tech, conditions, behavior, limit) = match chain.chain_kind.as_str() {
                 "host_image_build_chain" if b["local_build_event"].is_object() => {
                     let checks = patterns::build(b, boot);
@@ -328,6 +385,9 @@ impl AnalysisReader {
                 }
                 _ => continue,
             };
+            if selected.as_deref().is_some_and(|id| id != tech.id) {
+                continue;
+            }
             let status = if conditions.iter().all(|c| c.met) {
                 Observed
             } else {
@@ -345,6 +405,11 @@ impl AnalysisReader {
             if filter.pod.is_some() && pod.is_none() {
                 continue;
             }
+            if tech.id == DISCOVERY.id && status == Observed {
+                if let Some(key) = list_identity(node, pod.as_deref(), &details) {
+                    confirmed_lists.insert(key);
+                }
+            }
             results.push(AttackMapping {
                 technique: tech,
                 status,
@@ -360,6 +425,33 @@ impl AnalysisReader {
                 conditions,
                 basis: filter.detail.then_some(details),
             });
+        }
+        let mut local_rows = Vec::new();
+        local::collect(
+            self,
+            &QueryFilter {
+                detail: true,
+                ..filter.clone()
+            },
+            selected.as_deref(),
+            &run_id,
+            &boots,
+            &mut local_rows,
+        )?;
+        for mut row in local_rows {
+            if row.technique.id == DISCOVERY.id
+                && row
+                    .basis
+                    .as_ref()
+                    .and_then(|b| list_identity(&row.node, row.pod_uid.as_deref(), b))
+                    .is_some_and(|k| confirmed_lists.contains(&k))
+            {
+                continue;
+            }
+            if !filter.detail {
+                row.basis = None
+            }
+            results.push(row)
         }
         results.sort_by(|a, b| {
             (&a.status, a.technique.id, &a.node, &a.evidence_ids[0]).cmp(&(

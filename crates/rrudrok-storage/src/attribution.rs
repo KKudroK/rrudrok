@@ -1,6 +1,17 @@
 //! Attribute a recorded action to its actor without inferring an actor from a file owner.
 mod audit;
 mod config;
+mod credential_files;
+pub(crate) mod image_operations;
+mod link_pressure;
+pub(crate) mod local_accounts;
+mod network_audit;
+mod operations;
+mod pool;
+mod web_response;
+pub(crate) use audit::uuid as audit_uuid;
+pub(crate) use operations::path_matches as operation_path;
+pub(crate) use web_response::public_ipv4;
 
 use crate::captured_file::CapturedFile;
 use anyhow::Result;
@@ -11,11 +22,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
 pub(super) struct Finding {
-    kind: &'static str,
-    actor: String,
-    subject: String,
-    summary: String,
-    basis: Value,
+    pub(super) kind: &'static str,
+    pub(super) actor: String,
+    pub(super) subject: String,
+    pub(super) summary: String,
+    pub(super) basis: Value,
 }
 
 fn source(kind: &str, file: &DcacheFileRecord, offset: Option<u64>) -> Value {
@@ -132,6 +143,11 @@ pub(super) fn emit(
     insert: &mut Statement<'_>,
     seq: &mut usize,
 ) -> Result<()> {
+    credential_files::collect(tx, report, node, &mut findings)?;
+    pool::collect(report, &mut findings);
+    link_pressure::collect(report, &mut findings);
+    web_response::collect(report, &mut findings);
+    image_operations::registry(report, &mut findings);
     let (observed, writers) = audit_writers(report);
     let mut records = BTreeMap::<Producer, usize>::new();
     let mut configs = config::Schedules::default();
@@ -150,6 +166,8 @@ pub(super) fn emit(
                     if producers.contains(&Producer::Linux) {
                         *records.entry(Producer::Linux).or_default() +=
                             audit::linux(&data, file, node, &mut findings);
+                        image_operations::terminal(&data, file, node, &mut findings);
+                        network_audit::collect(&data, file, node, &mut findings);
                     } else {
                         *records.entry(Producer::Kubernetes).or_default() +=
                             audit::kubernetes(&data, file, &mut findings);
@@ -185,6 +203,7 @@ pub(super) fn emit(
         tx.execute("INSERT INTO diagnostics(engine_name,severity,code,message,detail_json) VALUES ('audit','info',?1,?2,?3)",
             params![code,message,json!({"node":node,"verified_host_writer":observed.contains(&producer),"writable_files":files,"complete_records":count,"source_scope":"host_service"}).to_string()])?;
     }
+    image_operations::link_terminal(&mut findings);
     configs.attach(&mut findings);
     // A currently executing cron child is still observable when the journal was not captured.
     let parents: BTreeMap<_, _> = report
@@ -223,7 +242,14 @@ pub(super) fn emit(
                 "process_key":p.process_key,"argv":p.argv}),
         });
     }
-    for finding in findings {
+    for mut finding in findings {
+        if matches!(
+            finding.kind,
+            "accepted_mining_share" | "web_file_disclosure" | "open_credential_file"
+        ) {
+            finding.basis["boot_id"] = json!(report.boot_id);
+        }
+
         let mut paths: Vec<&str> = finding
             .basis
             .pointer("/source/path")
