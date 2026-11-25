@@ -1,5 +1,6 @@
 //! Storage, multi-node cluster orchestration, Schema v4/v2 queries, and file recovery.
 
+pub mod account_chain;
 pub mod api_usage;
 mod attribution;
 mod captured_file;

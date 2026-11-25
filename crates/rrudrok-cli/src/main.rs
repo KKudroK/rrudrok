@@ -146,7 +146,7 @@ struct AnalyzeCmd {
 
 #[derive(Args)]
 #[command(
-    after_help = "Investigation Stages:\n  1. Cluster & Pod Overview : summary, nodes, pods, containers, diff [BASE] [TARGET], pod <POD|--all> [--section]\n  2. K8s Control & Isolation: secrets [--kind|--mismatch-only|--service-account|--token],\n                              control-sockets, share-host [--kind]\n  3. Cross-Layer Evidence   : between, chains [--kind|--scope], requests [--protocol],\n                              sessions [--protocol|--source], drift [--kind|--save-to], timeline [--kind]"
+    after_help = "Investigation Stages:\n  1. Cluster & Pod Overview : summary, nodes, pods, containers, diff [BASE] [TARGET], pod <POD|--all> [--section]\n  2. K8s Control & Isolation: secrets [--kind|--mismatch-only|--service-account|--token],\n                              account-chains [--service-account], control-sockets, share-host [--kind]\n  3. Cross-Layer Evidence   : between, chains [--kind|--scope], requests [--protocol],\n                              sessions [--protocol|--source], drift [--kind|--save-to], timeline [--kind]"
 )]
 struct ShowCmd {
     #[arg(
@@ -224,6 +224,11 @@ enum ShowView {
     Nodes,
     /// Processes analyzed from separately captured non-Pod container Cores
     Containers,
+    /// Cross-account Kubernetes request and memory-reference candidates with explicit gaps
+    AccountChains {
+        #[arg(long, help = "Filter by new ServiceAccount claim namespace/name")]
+        service_account: Option<String>,
+    },
     /// Reconstructed Kubernetes pod inventory
     Pods {
         /// Show controller definitions recovered from memory, including ones with no Pod link
@@ -753,6 +758,18 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
                 render::render_external_containers(&data, col);
+            }
+        }
+        ShowView::AccountChains { service_account } => {
+            let f = QueryFilter {
+                service_account: service_account.clone(),
+                ..base_filter
+            };
+            let data = reader.account_chains(&f)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                api_render::render_account_chains(&data, col);
             }
         }
         ShowView::Pods { controllers: true } => {

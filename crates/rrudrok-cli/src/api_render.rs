@@ -1,8 +1,92 @@
 //! Result-focused API token views. Raw tokens never reach this renderer.
 use crate::render::{print_table, Colorizer};
 use rrudrok_core::elf_image::safe_text;
+use rrudrok_storage::account_chain::AccountChainView;
 use rrudrok_storage::api_usage::{ApiLocation, ApiRequestRecord, ApiTokenRecord, ApiUsageView};
 macro_rules! println { ($($arg:tt)*) => {crate::terminal::line(format_args!($($arg)*))}; }
+
+pub fn render_account_chains(flows: &[AccountChainView], col: &Colorizer) {
+    println!("{}", col.cyan("RRUDROK  Cross-account Kubernetes evidence"));
+    println!("Showing {} account flow candidate(s)", flows.len());
+    if flows.is_empty() {
+        println!("No cross-account candidate with an exact token-bound request and account-name evidence was found.");
+        return;
+    }
+    for (i, flow) in flows.iter().enumerate() {
+        println!("");
+        println!(
+            "{}",
+            col.bold(&format!(
+                "Candidate {}: {}/{} -> {}",
+                i + 1,
+                text(&flow.namespace),
+                text(&flow.source_account),
+                text(&flow.new_account_candidate)
+            ))
+        );
+        println!(
+            "  Source Pod       {}  pid={}",
+            text(flow.source_request.pod_name.as_deref().unwrap_or("unknown")),
+            flow.source_request.host_pid
+        );
+        println!(
+            "  Source request   {} {}  status={}",
+            text(&flow.source_request.method),
+            text(&flow.source_request.url),
+            flow.source_request
+                .http_status
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "not_observed".into())
+        );
+        println!(
+            "  Source request ID {}  address={}",
+            text(&flow.source_request.request_id),
+            flow.source_request
+                .request_address
+                .map(|v| format!("{v:#x}"))
+                .unwrap_or_else(|| "unknown".into())
+        );
+        if let Some(reference) = &flow.workload_account_reference {
+            println!(
+                "  Account mention  {}  address={}",
+                text(&reference.session_id),
+                text(reference.address_or_offset.as_deref().unwrap_or("unknown"))
+            );
+        }
+        println!("  SA creation      {}", text(&flow.serviceaccount_creation));
+        println!(
+            "  New account Pod  {}  pid={}",
+            text(
+                flow.new_account_request
+                    .pod_name
+                    .as_deref()
+                    .unwrap_or("unknown")
+            ),
+            flow.new_account_request.host_pid
+        );
+        println!(
+            "  Follow-up        {} {}  status={}",
+            text(&flow.new_account_request.method),
+            text(&flow.new_account_request.url),
+            flow.new_account_request
+                .http_status
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "not_observed".into())
+        );
+        println!(
+            "  Follow-up ID     {}  address={}",
+            text(&flow.new_account_request.request_id),
+            flow.new_account_request
+                .request_address
+                .map(|v| format!("{v:#x}"))
+                .unwrap_or_else(|| "unknown".into())
+        );
+        println!("  Relation         {}", text(&flow.relation));
+        for limit in &flow.limits {
+            println!("  Missing/limit    {}", text(limit));
+        }
+    }
+}
 fn text(s: &str) -> String {
     safe_text(s)
 }
