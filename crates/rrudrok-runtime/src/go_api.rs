@@ -455,8 +455,10 @@ pub(super) fn recover_all(
                 }
             }
             KIND_INTERFACE => {
-                if let (Some(tab), Some(data)) = (core.read_u64(c.addr), core.read_u64(c.addr + 8))
-                {
+                if let (Some(tab), Some(data)) = (
+                    core.read_u64(c.addr),
+                    c.addr.checked_add(8).and_then(|a| core.read_u64(a)),
+                ) {
                     let concrete = cat
                         .itabs
                         .get(&tab)
@@ -481,8 +483,8 @@ pub(super) fn recover_all(
             KIND_SLICE => {
                 if let (Some(data), Some(len), Some(cap), Some(elem)) = (
                     core.read_u64(c.addr),
-                    core.read_u64(c.addr + 8),
-                    core.read_u64(c.addr + 16),
+                    c.addr.checked_add(8).and_then(|a| core.read_u64(a)),
+                    c.addr.checked_add(16).and_then(|a| core.read_u64(a)),
                     cat.types.get(&t.elem),
                 ) {
                     if len <= cap && len <= 1024 && elem.size > 0 {
@@ -527,9 +529,10 @@ pub(super) fn recover_all(
                                 } else if let Some(dir_b) = core.read_virt(dir, (n as usize) * 8) {
                                     for cnk in dir_b.chunks_exact(8) {
                                         let tva = u64::from_le_bytes(cnk.try_into().unwrap());
-                                        if let (Some(gdata), Some(mask)) =
-                                            (core.read_u64(tva + 16), core.read_u64(tva + 24))
-                                        {
+                                        if let (Some(gdata), Some(mask)) = (
+                                            tva.checked_add(16).and_then(|a| core.read_u64(a)),
+                                            tva.checked_add(24).and_then(|a| core.read_u64(a)),
+                                        ) {
                                             if gdata != 0 && mask < 256 {
                                                 for idx in 0..=mask {
                                                     if let Some(a) = idx

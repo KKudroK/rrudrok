@@ -66,22 +66,26 @@ rrudrok show timeline
 
 ### ATT&CK 행동 조회
 
-`rrudrok show -o result attack`은 기존 분석 결과를 읽습니다. 호스트에서 컨테이너 이미지를 직접 만든 행동(`T1612`), 호스트 cron이 명령을 시작한 행동(`T1053.003`), 쿠버네티스 예약 작업이 Job을 통해 파드를 관리한 관계(`T1053.007`), Go 프로그램이 쿠버네티스에서 파드 목록을 조회한 행동(`T1613`)을 검사합니다.
+`rrudrok show -o result attack`은 수집본에 이미 저장된 사실을 읽어 어떤 행동을 확인할 수 있는지 보여 줍니다. 기본 목록과 Matrix는 아래 조건을 모두 충족한 행동만 표시합니다. 정상적인 배포와 관리 작업도 같은 행동을 남깁니다. 승인 여부와 공격 의도는 운영 기록으로 판단합니다.
+
+| Containers 기법 | rrudrok가 실제로 확인하는 행동 |
+|---|---|
+| T1613 · 파드 목록 조회 | 같은 수집본의 Go 프로세스와 Core가 일치합니다. 요청·응답 객체, 성공 상태, 파드 UID, 요청 경로, 서버 감사 기록의 요청 번호가 이어집니다. 같은 TLS 상태가 고유한 커널 소켓으로 연결되면 파일 번호와 양 끝 주소도 보여 줍니다. |
+| T1612 · 노드에서 이미지 빌드 | 현재 부팅의 Podman 저널에서 빌드 완료 항목과 이미지 식별값을 찾습니다. 해당 이미지를 사용한 파드까지 독립적으로 연결될 때 그 파드에도 표시합니다. |
+| T1053.007 · 예약 작업 | 같은 네임스페이스에서 수집된 파드의 UID를 출발점으로 Job과 CronJob의 소유 관계를 확인합니다. 세 객체는 고유 번호로 구별합니다. |
+| T1610 · 파드 배포 | API 서버가 생성 완료로 응답한 파드의 UID·이름·네임스페이스가 같은 노드의 파드와 일치합니다. 그 파드에서 샌드박스를 제외한 컨테이너의 Core와 커널 프로세스 실행 식별값까지 확인합니다. |
+
+호스트 cron(`T1053.003`)은 Containers Matrix 밖에서 조회합니다. 같은 부팅의 저널에 명령 전달 기록이 있거나, 커널에서 cron과 직접 자식 프로세스가 함께 확인돼야 합니다.
 
 ```bash
-rrudrok show -o result attack --technique T1612 --pod origin-service
-rrudrok show -o result attack --technique T1053.007 --detail --json
-rrudrok show -o result attack --technique T1613 --detail --json
 rrudrok show -o result attack --matrix case_matrix.html
+rrudrok show -o result attack --pod <POD_UID> --matrix pod_matrix.html
+rrudrok show -o result attack --technique T1613 --detail
 ```
 
-`OBSERVED`는 해당 행동의 근거를 찾았다는 뜻입니다. 같은 이미지가 실행된 흔적만 있고 그 노드에서 만든 기록이 없으면 `INSUFFICIENT EVIDENCE`로 표시합니다. 대상이 정상적인 관리 작업인지 공격에 쓰였는지는 추가 문맥이 필요합니다. 해당 규칙에 쓸 기록이 전혀 없으면 빈 목록을 반환합니다. 상세 결과에는 수집본을 식별하는 실행 번호, 노드, 부팅 번호, 근거가 들어 있습니다. 같은 결과 폴더에서 `show chains <증거 번호> --detail`로 원래 기록을 열 수 있습니다.
+HTML은 인터넷 없이 열 수 있습니다. 기법을 선택하면 어떤 계층에서 무엇을 읽었고, 어떤 값이 같아서 두 기록을 연결했는지 보여 줍니다. **원본 근거 위치**에서 Core의 주소와 길이, 커널에서 복원한 파일 안의 바이트 위치를 볼 수 있습니다. 같은 파드에 표시된 서로 다른 기법 사이에 실행 순서를 매기지 않습니다.
 
-보고서는 인터넷 없이 열 수 있습니다. Containers Matrix v20의 10개 전술에서 상위·하위 기법을 합쳐 고유 번호 48개를 표시합니다. 각 칸에는 행동 확인, 증거 부족, 일치 기록 없음, 규칙 미지원 중 하나가 표시됩니다. 기법을 누르면 어떤 파드에서 무엇을 했는지, 어떤 기록으로 확인했는지 볼 수 있습니다. 호스트 cron은 별도 기법으로 조회할 수 있습니다.
-
-파드 목록 조회는 같은 수집본에서 Go 프로그램의 응답과 API 서버의 감사 기록이 같은 요청 번호(Audit-ID), 파드 UID, 요청 경로를 가리켜야 확인됩니다. 두 기록에서 HTTP 200도 확인합니다. 응답에 쓰인 연결과 커널 소켓까지 연결되면 상세 근거에 파일 번호(FD)와 통신 주소가 나옵니다. 이 기능을 추가하기 전에 만든 DB로 조회 근거를 얻으려면 덤프를 다시 분석해야 합니다. [목표 아키텍처 그림](docs/attack_evidence_architecture.svg) · [Containers Matrix](https://attack.mitre.org/versions/v20/matrices/enterprise/containers/)
-
-규칙은 기법 정의 버전을 함께 제공합니다. [CISA 매핑 지침](https://www.cisa.gov/sites/default/files/2023-01/Best%20Practices%20for%20MITRE%20ATTCK%20Mapping.pdf) · [MITRE 이미지 빌드](https://attack.mitre.org/techniques/T1612/) · [호스트 예약 작업](https://attack.mitre.org/techniques/T1053/003/) · [쿠버네티스 예약 작업](https://attack.mitre.org/techniques/T1053/007/)
+특정 기법과 `--detail`을 함께 지정하면 관련 행동 기록이 있지만 판정이 멈춘 경우에만 `INSUFFICIENT EVIDENCE`와 빠진 조건을 보여 줍니다. 프로그램 이름, 토큰 보유, 일반 이미지 사용, 서버에 남은 목록 조회 한 줄로는 후보를 만들지 않습니다. 매핑 조회와 HTML 생성은 기존 DB를 읽기만 합니다. 이전 분석기가 파드 생성 응답의 UID를 저장하지 않은 수집본은 T1610의 연결을 복원할 수 없습니다. 그 근거가 필요할 때만 보관한 원본을 새 분석기로 다시 읽으면 됩니다.
 
 ### 1. 단일 노드 또는 다중 노드 덤프 분석
 

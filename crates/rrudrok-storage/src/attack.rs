@@ -2,9 +2,13 @@
 use crate::image_identity::manifest_digest;
 use crate::{AnalysisReader, ChainView, QueryFilter};
 use anyhow::{ensure, Context, Result};
+use rusqlite::params;
 use serde::Serialize;
+#[path = "attack_patterns.rs"]
+mod patterns;
+pub use patterns::{requirements, Check};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Technique {
@@ -39,6 +43,13 @@ const CRON_JOB: Technique = Technique {
     url: "https://attack.mitre.org/versions/v20/techniques/T1053/007/",
 };
 
+const DEPLOY: Technique = Technique {
+    id: "T1610",
+    name: "Deploy Container",
+    definition_version: "2.0",
+    url: "https://attack.mitre.org/versions/v20/techniques/T1610/",
+};
+
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MappingStatus {
@@ -61,13 +72,19 @@ pub struct AttackMapping {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub built_image_used_by_pod: Option<bool>,
     pub evidence_ids: Vec<String>,
+    pub conditions: Vec<Check>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub basis: Option<Value>,
 }
 
-pub const SUPPORTED: &[Technique] = &[IMAGE, CRON, CRON_JOB, DISCOVERY];
+pub const SUPPORTED: &[Technique] = &[IMAGE, CRON, CRON_JOB, DISCOVERY, DEPLOY];
+pub fn technique(id: &str) -> Option<Technique> {
+    SUPPORTED.iter().find(|t| t.id == id).copied()
+}
+pub fn native_rule(id: &str) -> bool {
+    technique(id).is_some()
+}
 
-struct Decision(Technique, MappingStatus, String, &'static str);
 use MappingStatus::{InsufficientEvidence, Observed};
 
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -76,108 +93,6 @@ fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 fn same_boot(value: &Value, boot: Option<&str>) -> bool {
     field(value, "boot_id").is_some_and(|id| Some(id) == boot)
-}
-
-fn image_build(basis: &Value, boot: Option<&str>) -> Decision {
-    let event = &basis["local_build_event"];
-    if basis["source"] == "podman_journal"
-        && same_boot(event, boot)
-        && field(event, "file_id").is_some()
-        && event["entry_offset"].is_u64()
-        && event["realtime_usec"].is_u64()
-    {
-        if let Some(digest) = field(event, "config_digest").and_then(manifest_digest) {
-            return Decision(
-                IMAGE,
-                Observed,
-                format!("Podman completed a local build of {digest}."),
-                "The build record does not identify the requesting person or their intent.",
-            );
-        }
-    }
-    Decision(IMAGE, InsufficientEvidence, "Image-related artifacts were linked.".into(),
-        "A same-boot Podman build completion with an image identity and journal location is missing.")
-}
-
-fn cron(chain: &ChainView, basis: &Value, boot: Option<&str>) -> Decision {
-    if basis["source"]["type"] == "cron_journal" && same_boot(basis, boot) {
-        let source = &basis["source"];
-        let recorded = basis["offset_and_realtime_usec"]
-            .as_array()
-            .is_some_and(|entries| {
-                entries.iter().any(|entry| {
-                    entry[0].is_u64() && entry[0] == source["offset"] && entry[1].is_u64()
-                })
-            });
-        if let (true, Some(user), Some(command)) = (
-            recorded && field(source, "file_id").is_some(),
-            field(basis, "user"),
-            field(basis, "command"),
-        ) {
-            return Decision(CRON, Observed, format!("Cron dispatched {command} as {user}."),
-                "Dispatch does not establish the command outcome or which schedule entry triggered it.");
-        }
-    }
-    if basis["source"] == "kernel_parent" {
-        if let (Some(parent), Some(child)) = (
-            field(basis, "parent_process_key"),
-            field(basis, "process_key"),
-        ) {
-            if parent != child {
-                return Decision(
-                    CRON,
-                    Observed,
-                    format!(
-                        "The host cron process had a live child at capture: {}.",
-                        chain.dst_runtime_actor.as_deref().unwrap_or(child)
-                    ),
-                    "This snapshot does not identify the schedule entry or the command outcome.",
-                );
-            }
-        }
-    }
-    Decision(
-        CRON,
-        InsufficientEvidence,
-        "A possible cron association was recorded.".into(),
-        "A same-boot dispatch record or a verified live cron child is missing.",
-    )
-}
-
-fn cron_job(chain: &ChainView, basis: &Value) -> Option<Decision> {
-    let path = basis["pod_to_controller"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    if basis["controller_kind"] != "CronJob" && !path.iter().any(|v| v["kind"] == "CronJob") {
-        return None;
-    }
-    if let [pod, job, schedule, ..] = path {
-        let objects = [pod, job, schedule];
-        let uids: BTreeSet<_> = objects.iter().filter_map(|v| field(v, "uid")).collect();
-        if basis["source"] == "metadata.ownerReferences"
-            && pod["kind"] == "Pod"
-            && job["kind"] == "Job"
-            && schedule["kind"] == "CronJob"
-            && uids.len() == 3
-            && field(pod, "uid") == chain.dst_pod_uid.as_deref()
-            && pod["uid"] == basis["pod_uid"]
-            && field(pod, "namespace").is_some()
-            && objects
-                .iter()
-                .all(|v| v["namespace"] == pod["namespace"] && field(v, "name").is_some())
-        {
-            return Some(Decision(CRON_JOB, Observed,
-                format!("CronJob {} owns Job {} controlling Pod {} in {}.", schedule["name"], job["name"], pod["name"], pod["namespace"]),
-                "Ownership does not establish who scheduled the job or whether its command finished."));
-        }
-    }
-    Some(Decision(
-        CRON_JOB,
-        InsufficientEvidence,
-        "A CronJob reference was recovered.".into(),
-        "The Pod, Job and CronJob do not form a verified ownership path for this Pod UID.",
-    ))
 }
 
 // A runtime digest can describe a manifest or an image configuration. Keep its role
@@ -200,6 +115,58 @@ fn image_key<'a>(chain: &'a ChainView, image: &'a Value) -> Option<ImageKey<'a>>
 }
 
 impl AnalysisReader {
+    fn matched_go_task(&self, node: &str, chain: &ChainView, b: &Value) -> Result<bool> {
+        let (conn, caps) = if self.sub_nodes.is_empty() {
+            (&self.conn, &self.caps)
+        } else {
+            let mut handles = self.sub_nodes.iter().filter(|h| h.node_name == node);
+            let Some(handle) = handles.next() else {
+                return Ok(false);
+            };
+            if handles.next().is_some() {
+                return Ok(false);
+            }
+            (&handle.conn, &handle.caps)
+        };
+        if !caps.has_col("processes", "node_name") {
+            return Ok(false);
+        }
+        let found=conn.query_row("SELECT EXISTS(SELECT 1 FROM processes WHERE node_name=?1 AND process_key=?2 AND target_id=?3
+            AND pod_uid=?4 AND host_pid=?5 AND starttime_ticks>0 AND match_status='matched' AND core_input_id='core:'||target_id)",
+            params![node,field(b,"process_key"),field(b,"target_id"),chain.dst_pod_uid,chain.dst_pid],|r|r.get(0))?;
+        Ok(found)
+    }
+
+    fn deployed_task(&self, node: &str, uid: &str) -> Result<Option<Value>> {
+        if !self.caps.has_table("pod_inventory") || !self.caps.has_col("processes", "node_name") {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT p.process_key,p.host_pid,p.starttime_ticks,p.container_id,p.core_input_id,p.comm,
+                    i.pod_name,i.pod_namespace,p.cgroup_path
+             FROM processes p JOIN pod_inventory i ON i.node_name=p.node_name AND i.pod_uid=p.pod_uid
+             WHERE p.node_name=?1 AND p.pod_uid=?2 AND i.pause_pid IS NOT NULL AND p.host_pid<>i.pause_pid
+               AND p.host_pid>0 AND p.starttime_ticks>0 AND p.match_status='matched'
+               AND p.core_input_id<>'' AND p.container_id<>'' AND p.cgroup_path<>'' ORDER BY p.process_key"
+        )?;
+        let mut rows = stmt.query(params![node, uid])?;
+        while let Some(row) = rows.next()? {
+            let cgroup: String = row.get(8)?;
+            if rrudrok_core::elf_core::extract_pod_uid_from_cgroup(&cgroup).as_deref() != Some(uid)
+            {
+                continue;
+            }
+            return Ok(Some(serde_json::json!({
+                "process_key": row.get::<_,String>(0)?, "pid":row.get::<_,i64>(1)?,
+                "start_ticks":row.get::<_,i64>(2)?, "container_id":row.get::<_,String>(3)?,
+                "core":row.get::<_,String>(4)?, "comm":row.get::<_,Option<String>>(5)?,
+                "pod_name":row.get::<_,Option<String>>(6)?, "namespace":row.get::<_,Option<String>>(7)?,
+                "cgroup":cgroup,"pod_uid":uid
+            })));
+        }
+        Ok(None)
+    }
+
     pub fn attack_mappings(
         &self,
         filter: &QueryFilter,
@@ -208,6 +175,7 @@ impl AnalysisReader {
         let selected = technique.map(str::to_ascii_uppercase);
         let kinds: &[&str] = match selected.as_deref() {
             None => &[
+                "k8s_pod_created",
                 "host_image_build_chain",
                 "runtime_image_match",
                 "host_cron_chain",
@@ -215,13 +183,14 @@ impl AnalysisReader {
                 "go_k8s_pod_list",
                 "k8s_pod_list_audit",
             ],
+            Some("T1610") => &["k8s_pod_created"],
             Some("T1613") => &["go_k8s_pod_list", "k8s_pod_list_audit"],
             Some("T1612") => &["host_image_build_chain", "runtime_image_match"],
             Some("T1053.003") => &["host_cron_chain"],
             Some("T1053.007") => &["k8s_controller_chain"],
             Some(_) => {
                 anyhow::bail!(
-                    "Unsupported technique. Supported: T1612, T1053.003, T1053.007, T1613."
+                    "Unsupported technique. Supported: T1612, T1053.003, T1053.007, T1610, T1613."
                 )
             }
         };
@@ -237,10 +206,21 @@ impl AnalysisReader {
         let boots = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        let mut captures = BTreeMap::new();
+        for sub in &self.sub_nodes {
+            let run: String =
+                sub.conn
+                    .query_row("SELECT run_id FROM analysis_runs LIMIT 1", [], |r| r.get(0))?;
+            captures
+                .entry(sub.node_name.as_str())
+                .or_insert_with(Vec::new)
+                .push(run);
+        }
         let chains = self.chains_by_stored_kind(
             &QueryFilter {
                 all: true,
                 offset: 0,
+                detail: true,
                 ..filter.clone()
             },
             kinds,
@@ -271,103 +251,116 @@ impl AnalysisReader {
                 ))
             })
             .collect();
-        let mut corroborated = BTreeSet::new();
         let mut results = Vec::new();
         for chain in &chains {
-            let basis = chain.basis.as_ref().unwrap_or(&Value::Null);
-            let node = chain
-                .src_node
-                .as_deref()
-                .context("Missing source node for ATT&CK evidence")?;
+            let b = chain.basis.as_ref().unwrap_or(&Value::Null);
+            let Some(node) = chain.src_node.as_deref() else {
+                continue;
+            };
+            if chain.dst_node.as_deref().is_some_and(|n| n != node) {
+                continue;
+            }
             let boot = boots.get(node).map(String::as_str);
+            let capture = if self.sub_nodes.is_empty() {
+                Some(run_id.as_str())
+            } else {
+                captures.get(node).and_then(|xs| match xs.as_slice() {
+                    [one] => Some(one.as_str()),
+                    _ => None,
+                })
+            };
             let mut evidence_ids = vec![chain.chain_id.clone()];
-            let mut built_image_used_by_pod = None;
-            let decision = match chain.chain_kind.as_str() {
-                "host_image_build_chain" | "legacy_image_artifact_link" => {
-                    let Decision(technique, status, mut behavior, limit) = image_build(basis, boot);
-                    if status == Observed {
-                        if let Some(key) = image_key(chain, &basis["runtime_image"]) {
-                            let linked = match key.3 {
-                                "manifest" => field(&basis["runtime_image"], "drift_id").is_some(),
-                                _ => basis["local_build_event"]["config_digest"] == key.2,
-                            };
-                            if linked {
-                                built_image_used_by_pod = Some(true);
-                                behavior.push_str(&format!(
-                                    " Pod {} used the image.",
-                                    chain.dst_pod_name.as_deref().unwrap_or(key.1)
-                                ));
-                                if let Some(ids) = image_matches.get(&key) {
-                                    evidence_ids.extend_from_slice(ids);
-                                    corroborated.extend(ids.iter().cloned());
-                                }
+            let mut used = None;
+            let mut details = b.clone();
+            let (tech, conditions, behavior, limit) = match chain.chain_kind.as_str() {
+                "host_image_build_chain" if b["local_build_event"].is_object() => {
+                    let checks = patterns::build(b, boot);
+                    if checks.iter().all(|check| check.met) {
+                        if let Some(key) = patterns::pod_uses_build(chain, b) {
+                            used = Some(true);
+                            if let Some(ids) = image_matches.get(&key) {
+                                evidence_ids.extend_from_slice(ids);
                             }
                         }
                     }
-                    Decision(technique, status, behavior, limit)
+                    (IMAGE, checks,
+                     "Recovered a host journal record for an image build.",
+                     "The build record does not identify the requesting person or intent.")
                 }
-                "go_k8s_pod_list"
-                    if same_boot(basis, boot)
-                        && basis["source"] == "go_response_and_apiserver_audit"
-                        && field(basis, "response_audit_id").is_some()
-                        && basis["response_audit_id"] == basis["audit"]["audit_id"]
-                        && field(basis, "pod_uid")
-                            .is_some_and(|uid| Some(uid) == chain.dst_pod_uid.as_deref())
-                        && basis["pod_uid"] == basis["audit"]["bound_pod_uid"] =>
-                {
-                    if let Some(id) =
-                        field(basis, "response_audit_id").and_then(|id| audit_ids.get(&(node, id)))
-                    {
-                        corroborated.insert(id.to_string());
-                        evidence_ids.push(id.to_string());
+                "k8s_controller_chain" if b["pod_to_controller"].as_array()
+                    .is_some_and(|path| path.iter().any(|owner| owner["kind"] == "CronJob")) => (
+                    CRON_JOB, patterns::owners(chain, b),
+                    "Recovered Kubernetes owner references for a CronJob.",
+                    "Ownership does not identify the scheduler or the command outcome."
+                ),
+                "host_cron_chain" if b["source"]["type"] == "cron_journal" || b["source"] == "kernel_parent" => (
+                    CRON, patterns::cron(b, boot),
+                    "Recovered a cron journal record or a live parent and child.",
+                    "Dispatch does not identify the schedule entry or prove the command outcome."
+                ),
+                "go_k8s_pod_list" if b["source"] == "go_response_and_apiserver_audit" => {
+                    let task_matches = self.matched_go_task(node, chain, b)?;
+                    let checks = patterns::list(chain, b, boot, capture, task_matches);
+                    if checks.iter().all(|check| check.met) {
+                        if let Some(id) = field(b, "response_audit_id").and_then(|id| audit_ids.get(&(node, id))) {
+                            evidence_ids.push((*id).clone());
+                        }
                     }
-                    Decision(DISCOVERY,Observed,
-                        format!("Go process {} listed Pods in namespace {} (HTTP 200).",chain.dst_pid.unwrap_or_default(),basis["audit"]["object"]["namespace"]),
-                        "The request identifies a successful listing. Its purpose and the use of the returned data are unknown.")
+                    (DISCOVERY, checks,
+                     "Compared the Go client's Pod-list request and response with the API server event.",
+                     "A successful list does not identify intent or later use of the response.")
                 }
-                "k8s_pod_list_audit" => Decision(
-                    DISCOVERY,
-                    InsufficientEvidence,
-                    "The API server completed a Pod list using a Pod-bound credential.".into(),
-                    "A matching typed response from the originating Go process is missing.",
-                ),
-                "runtime_image_match" => Decision(
-                    IMAGE,
-                    InsufficientEvidence,
-                    format!(
-                        "A runtime image reference matched an OCI document ({}).",
-                        basis["digest"]
-                    ),
-                    "This match does not establish a build on this node.",
-                ),
-                "host_cron_chain" | "legacy_schedule_candidate" => cron(chain, basis, boot),
-                "k8s_controller_chain" => match cron_job(chain, basis) {
-                    Some(d) => d,
-                    None => continue,
-                },
+                "k8s_pod_created" => {
+                    let task = match field(b, "object_uid") {
+                        Some(uid) => self.deployed_task(node, uid)?,
+                        None => None,
+                    };
+                    let checks = patterns::deployment(chain, b, task.as_ref(), boot);
+                    if let Some(task) = task {
+                        if let Some(key) = field(&task, "process_key") {
+                            evidence_ids.push(key.to_owned());
+                        }
+                        details["workload_task"] = task;
+                    }
+                    (DEPLOY, checks,
+                     "Compared the Pod creation event with a captured container process.",
+                     "The audit identifies the submitting account. Deployment intent is unknown.")
+                }
                 _ => continue,
             };
-            let Decision(technique, status, behavior, limitation) = decision;
+            let status = if conditions.iter().all(|c| c.met) {
+                Observed
+            } else {
+                InsufficientEvidence
+            };
+            if status == InsufficientEvidence && !(selected.is_some() && filter.detail) {
+                continue;
+            }
+            // A build is node-scoped until this exact image is linked to its consuming Pod.
+            let pod = if tech.id == IMAGE.id && used != Some(true) {
+                None
+            } else {
+                chain.dst_pod_uid.clone()
+            };
+            if filter.pod.is_some() && pod.is_none() {
+                continue;
+            }
             results.push(AttackMapping {
-                technique,
+                technique: tech,
                 status,
-                behavior,
-                limitation,
+                behavior: behavior.into(),
+                limitation: limit,
                 run_id: run_id.clone(),
                 node: node.into(),
                 boot_id: boot.map(str::to_owned),
-                pod_uid: chain.dst_pod_uid.clone(),
-                pod_name: chain.dst_pod_name.clone(),
-                built_image_used_by_pod,
+                pod_name: pod.as_ref().and(chain.dst_pod_name.clone()),
+                pod_uid: pod,
+                built_image_used_by_pod: used,
                 evidence_ids,
-                basis: if filter.detail {
-                    chain.basis.clone()
-                } else {
-                    None
-                },
+                conditions,
+                basis: filter.detail.then_some(details),
             });
         }
-        results.retain(|r| !corroborated.contains(&r.evidence_ids[0]));
         results.sort_by(|a, b| {
             (&a.status, a.technique.id, &a.node, &a.evidence_ids[0]).cmp(&(
                 &b.status,

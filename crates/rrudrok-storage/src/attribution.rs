@@ -250,8 +250,12 @@ pub(super) fn emit(
             None::<String>,
             None::<String>,
             node,
-            None::<String>,
-            None::<String>,
+            (finding.kind == "k8s_pod_created")
+                .then(|| finding.basis["object_uid"].as_str())
+                .flatten(),
+            (finding.kind == "k8s_pod_created")
+                .then(|| finding.basis["object_name"].as_str())
+                .flatten(),
             None::<String>,
             None::<i64>,
             None::<String>,

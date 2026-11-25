@@ -97,6 +97,38 @@ fn api_change(v: &Value) -> Option<Finding> {
     {
         return None;
     }
+    // Retain only the fields needed to join a completed Pod creation to a captured workload.
+    if text("/objectRef/resource") == Some("pods")
+        && text("/objectRef/apiGroup").unwrap_or("").is_empty()
+    {
+        let ns = text("/objectRef/namespace")?;
+        let uid = text("/responseObject/metadata/uid")?;
+        let id = text("/auditID")?;
+        if verb != "create"
+            || code != 201
+            || text("/objectRef/apiVersion") != Some("v1")
+            || text("/responseObject/kind") != Some("Pod")
+            || text("/responseObject/metadata/namespace") != Some(ns)
+            || !uuid(uid)
+            || !uuid(id)
+            || text("/objectRef/uid").is_some_and(|other| other != uid)
+            || uri.split('?').next()? != format!("/api/v1/namespaces/{ns}/pods")
+        {
+            return None;
+        }
+        let name = text("/responseObject/metadata/name")?;
+        if text("/objectRef/name").is_some_and(|v| v != name) {
+            return None;
+        }
+        let user = text("/user/username")?;
+        return Some(Finding {
+            kind: "k8s_pod_created",
+            actor: user.into(),
+            subject: name.into(),
+            summary: format!("API server created Pod {ns}/{name} (HTTP 201)."),
+            basis: json!({"audit_id":id,"verb":verb,"response_code":code,"authenticated_user":user,"object_uid":uid,"object_name":name,"namespace":ns,"request_uri":uri,"time":text("/stageTimestamp")?}),
+        });
+    }
     let group = text("/objectRef/apiGroup")?;
     let resource = text("/objectRef/resource")?;
     if !configured_resource(group, resource) {
@@ -168,6 +200,8 @@ pub(super) fn kubernetes(
                         || old.basis["object"] != event.basis["object"]
                         || old.basis["bound_pod_uid"] != event.basis["bound_pod_uid"]
                         || old.basis["request_uri"] != event.basis["request_uri"]
+                        || old.basis["object_uid"] != event.basis["object_uid"]
+                        || old.basis["object_name"] != event.basis["object_name"]
                 }) {
                     *v = None;
                 }
@@ -354,6 +388,39 @@ pub(super) fn linux(
 #[cfg(test)]
 mod pod_list_tests {
     use super::*;
+    #[test]
+    fn pod_creation_requires_a_completed_non_dry_run_with_one_object_identity() {
+        let uid = "947b47d5-0394-4baf-86c1-702b37f12a6d";
+        let event = json!({"apiVersion":"audit.k8s.io/v1","kind":"Event","stage":"ResponseComplete","auditID":"63c1cf40-25d2-490b-9b27-dc27ac9287e8",
+            "stageTimestamp":"2026-01-01T00:00:00Z","verb":"create","requestURI":"/api/v1/namespaces/field/pods",
+            "objectRef":{"resource":"pods","apiVersion":"v1","namespace":"field","name":"grain","uid":uid},
+            "responseObject":{"kind":"Pod","metadata":{"name":"grain","namespace":"field","uid":uid}},
+            "responseStatus":{"code":201},"user":{"username":"operator"}});
+        assert_eq!(api_change(&event).unwrap().basis["object_uid"], uid);
+        for (path, value) in [
+            (
+                "/requestURI",
+                json!("/api/v1/namespaces/field/pods?dryRun=All"),
+            ),
+            (
+                "/requestURI",
+                json!("/api/v1/namespaces/field/pods?%64ryRun=All"),
+            ),
+            ("/responseStatus/code", json!(202)),
+            ("/responseStatus/code", json!(403)),
+            ("/stage", json!("RequestReceived")),
+            ("/responseObject/metadata/uid", Value::Null),
+            ("/objectRef/uid", json!("different")),
+            ("/responseObject/metadata/namespace", json!("other")),
+            ("/responseObject/metadata/name", json!("other")),
+            ("/verb", json!("get")),
+        ] {
+            let mut alt = event.clone();
+            *alt.pointer_mut(path).unwrap() = value;
+            assert!(api_change(&alt).is_none(), "{path}");
+        }
+    }
+
     #[test]
     fn require_successful_bound_pod_list() {
         let id = "a433d5f6-d187-4544-a64e-569f54c8f553";

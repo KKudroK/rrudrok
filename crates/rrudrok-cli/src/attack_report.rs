@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use rrudrok_storage::attack::{AttackMapping, MappingStatus, SUPPORTED};
+use rrudrok_storage::attack::{self, AttackMapping, MappingStatus};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,6 +16,7 @@ struct Catalog {
 }
 #[derive(Deserialize)]
 struct Tactic {
+    id: String,
     name: String,
     techniques: BTreeMap<String, String>,
 }
@@ -28,198 +29,203 @@ fn esc(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-// Each arrow follows a recorded relationship within one behavior, not a timeline.
-fn evidence_path(row: &AttackMapping) -> Vec<String> {
-    if row.status != MappingStatus::Observed {
-        return Vec::new();
-    }
-    let Some(b) = row.basis.as_ref() else {
-        return Vec::new();
-    };
-    match row.technique.id {
-        "T1053.007" => b["pod_to_controller"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-            .iter()
-            .take(3)
-            .rev()
-            .filter_map(|v| Some(format!("{} {}", v["kind"].as_str()?, v["name"].as_str()?)))
-            .collect(),
-        "T1612" => {
-            let mut path = vec!["Podman build record".into()];
-            if let Some(digest) = b["local_build_event"]["config_digest"].as_str() {
-                path.push(digest.into());
-            }
-            if let Some(pod) = row
-                .pod_name
-                .as_deref()
-                .filter(|_| row.built_image_used_by_pod == Some(true))
-            {
-                path.push(format!("Pod {pod}"));
-            }
-            path
-        }
-        "T1613" => {
-            let mut path = vec![
-                format!("Go process {}", b["process_key"].as_str().unwrap_or("?")),
-                "GET Pod list".into(),
-                format!(
-                    "HTTP {} · Audit-ID {}",
-                    b["response_status"],
-                    b["response_audit_id"].as_str().unwrap_or("?")
-                ),
-                "API server audit record".into(),
-            ];
-            if let Some(fd) = b["kernel_socket"]["fd"].as_i64() {
-                path[0].push_str(&format!(" · socket FD {fd}"));
-            }
-            path
-        }
-        _ => Vec::new(),
+fn state(status: &MappingStatus) -> (&'static str, &'static str) {
+    match status {
+        MappingStatus::Observed => ("seen", "행동 확인"),
+        MappingStatus::InsufficientEvidence => ("pending", "추가 확인 필요"),
     }
 }
 
-pub fn write(path: &Path, rows: &[AttackMapping]) -> Result<()> {
+pub fn write(path: &Path, rows: &[AttackMapping], selected_pod: Option<&str>) -> Result<()> {
     let catalog: Catalog = serde_json::from_str(include_str!("containers_v20.json"))?;
     let ids: BTreeSet<_> = catalog
         .tactics
         .iter()
-        .flat_map(|c| c.techniques.keys())
+        .flat_map(|t| t.techniques.keys().map(String::as_str))
         .collect();
-    let observed: BTreeSet<_> = rows
-        .iter()
-        .filter(|r| r.status == MappingStatus::Observed)
-        .map(|r| r.technique.id)
-        .collect();
+    let mut by_tech = BTreeMap::<&str, Vec<(usize, &AttackMapping)>>::new();
+    let mut groups = BTreeMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        by_tech.entry(row.technique.id).or_default().push((i, row));
+        groups
+            .entry((&row.node, &row.boot_id, &row.pod_uid))
+            .or_insert_with(Vec::new)
+            .push((i, row));
+    }
     let mut page = String::from(
-        r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>rrudrok · Containers Matrix</title>
-<style>*{box-sizing:border-box}body{margin:0 auto;max-width:1500px;padding:3vw;color:#152b38;font:16px/1.5 system-ui,sans-serif;background:#fafbf9}h1,h2,h3{line-height:1.2}a{color:#175865}code,pre{overflow-wrap:anywhere}pre{white-space:pre-wrap;font-size:.84rem}header,.scope{padding:1.2rem 1.5rem;background:white;border:1px solid #c5d0ce;border-radius:.55rem;margin-bottom:1rem}.matrix{display:grid;grid-template-columns:repeat(auto-fit,minmax(225px,1fr));gap:.65rem}.tactic{padding:.65rem;background:#edf1ef;border-radius:.4rem}.tactic h3{margin:.3rem 0 .8rem}.cell{display:block;border-left:4px solid #a9b4b7;padding:.4rem .55rem;background:white;margin:.35rem 0}.cell small{display:block}.seen{border-color:#147055;background:#e0f4e9}.pending{border-color:#b0751a;background:#fff2d6}.empty{border-color:#447c99}.evidence{border-left:2px solid #9bb6b1;padding:.25rem 1rem 1rem;margin:.7rem 0 .5rem 1rem}.scope{scroll-margin-top:1rem}.scope:target,.evidence:target{outline:3px solid #498cb0}summary{cursor:pointer}small{color:#40535c}.path{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;margin:.55rem 0}.step{font-size:.86rem;background:#eef5f4;border:1px solid #a1c2b8;border-radius:.35rem;padding:.25rem .6rem;overflow-wrap:anywhere;max-width:100%}</style>
-<header><h1>Containers Matrix</h1>"#,
+        r#"<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>rrudrok · Containers Matrix</title><style>"#,
     );
-    let supported = ids
+    page.push_str(include_str!("attack_matrix.css"));
+    page.push_str("</style></head><body><header><h1>MITRE ATT&amp;CK® · Containers Matrix</h1>");
+    let observed = ids
         .iter()
-        .filter(|id| SUPPORTED.iter().any(|t| t.id == id.as_str()))
+        .filter(|id| {
+            by_tech
+                .get(**id)
+                .is_some_and(|rs| rs.iter().any(|(_, r)| r.status == MappingStatus::Observed))
+        })
         .count();
-    let seen = ids
+    let names: BTreeMap<_, _> = catalog
+        .tactics
         .iter()
-        .filter(|id| observed.contains(id.as_str()))
-        .count();
-    write!(page,"<p><strong>{seen}</strong> observed in this selection · <strong>{supported} / {}</strong> technique IDs have mapping rules · {} tactics</p><p>Observed means the behavior was reconstructed. Intent requires separate assessment. An empty result can reflect the capture policy, a missing source, or an action outside the capture window.</p><a href=\"#evidence\">Explore evidence by Pod and node</a> · <a href=\"{}\">MITRE ATT&amp;CK v20 catalog</a></header><main><div class=\"matrix\">",ids.len(),catalog.tactics.len(),esc(&catalog.source))?;
+        .flat_map(|t| {
+            t.techniques
+                .iter()
+                .map(|(id, name)| (id.as_str(), name.split(" (").next().unwrap_or(name)))
+        })
+        .collect();
+    let native = ids.iter().filter(|id| attack::native_rule(id)).count();
+    if let Some(row) = rows.first() {
+        let nodes: BTreeSet<_> = rows.iter().map(|r| r.node.as_str()).collect();
+        let node = if nodes.len() == 1 {
+            esc(&row.node)
+        } else {
+            format!("{}개", nodes.len())
+        };
+        write!(page, "<p>분석 {} · 노드 {node}</p>", esc(&row.run_id))?;
+    } else {
+        page.push_str("<p>선택한 범위에서 일치하는 근거가 없습니다.</p>");
+    }
+    if let Some(pod) = selected_pod {
+        write!(page, "<p>선택한 파드 <code>{}</code></p>", esc(pod))?;
+    }
+    write!(page,"</header><main><div class=\"tools\"><div class=\"stats\"><span>행동 확인 <strong>{observed}</strong>개</span><span>확인할 수 있는 기법 <strong>{native} / {}</strong></span></div><span><a href=\"#evidence\">파드별 근거</a> · <a href=\"{}\">공식 Matrix</a></span></div>",ids.len(),esc(&catalog.source))?;
+    page.push_str("<div class=\"board\"><div class=\"viewport\" tabindex=\"0\" aria-label=\"컨테이너 전술과 기법\"><div class=\"matrix\">");
     for tactic in &catalog.tactics {
         write!(
             page,
-            "<section class=\"tactic\"><h3>{}</h3>",
-            esc(&tactic.name)
+            "<section class=\"tactic\" data-name=\"{}\"><h3>{}<small>{} · 기법 {}개</small></h3>",
+            esc(&tactic.name),
+            esc(&tactic.name),
+            esc(&tactic.id),
+            tactic.techniques.len()
         )?;
         for (id, name) in &tactic.techniques {
-            let has = rows.iter().any(|r| r.technique.id == id);
-            let (class, status) = if observed.contains(id.as_str()) {
-                ("seen", "Observed")
-            } else if has {
-                ("pending", "Insufficient evidence")
-            } else if SUPPORTED.iter().any(|t| t.id == id) {
-                ("empty", "No matching evidence")
-            } else {
-                ("", "Rule unavailable")
-            };
-            let label = format!("<b>{}</b> {}<small>{status}</small>", esc(id), esc(name));
-            if has {
-                write!(
-                    page,
-                    "<a class=\"cell {class}\" href=\"#tech-{id}\">{label}</a>"
-                )?;
-            } else {
-                write!(page, "<div class=\"cell {class}\">{label}</div>")?;
-            }
+            let (class, label) = by_tech
+                .get(id.as_str())
+                .and_then(|rs| rs.iter().map(|(_, r)| &r.status).min())
+                .map(state)
+                .unwrap_or(if attack::native_rule(id) {
+                    ("empty", "일치 기록 없음")
+                } else {
+                    ("empty", "판정 범위 밖")
+                });
+            let child = if id.contains('.') { " child" } else { "" };
+            let name = names.get(id.as_str()).copied().unwrap_or(name);
+            write!(page,"<a class=\"cell {class}{child}\" href=\"#tech-{id}\"><b>{id}</b>{}<small>{label}</small></a>",esc(name))?;
         }
         page.push_str("</section>");
     }
-    page.push_str("</div><h2 id=\"evidence\">Evidence by Pod and node</h2>");
-    let mut groups = BTreeMap::new();
-    for (i, r) in rows.iter().enumerate() {
-        groups
-            .entry((&r.node, &r.boot_id, &r.pod_uid))
-            .or_insert_with(Vec::new)
-            .push((i, r));
-    }
+    page.push_str("</div></div><div class=\"legend\"><span class=\"empty\">일치 기록 없음</span><span class=\"seen\">행동 확인</span></div></div><h2 id=\"evidence\">파드와 노드별 근거</h2>");
     if groups.is_empty() {
-        page.push_str("<p>No behavior records matched the selection.</p>");
+        page.push_str("<p>선택한 범위에서 규칙과 일치한 기록이 없습니다. 수집하지 못한 동작도 있을 수 있습니다.</p>");
     }
     for ((node, boot, uid), items) in groups {
-        let pod = items
-            .iter()
-            .find_map(|(_, r)| r.pod_name.as_deref())
-            .or(uid.as_deref())
-            .unwrap_or("Node evidence");
-        write!(page,"<section class=\"scope\"><h3>{}</h3><small>Node {} · boot {} · Pod UID {} · run {}</small>",esc(pod),esc(node),esc(boot.as_deref().unwrap_or("unavailable")),esc(uid.as_deref().unwrap_or("unattributed")),esc(&items[0].1.run_id))?;
-        for (i, r) in &items {
-            let nodes = evidence_path(r);
-            if nodes.is_empty() {
-                continue;
-            }
-            write!(
-                page,
-                "<div class=\"path\"><a href=\"#row-{i}\"><strong>{}</strong></a>",
-                r.technique.id
-            )?;
-            for (j, node) in nodes.iter().enumerate() {
-                if j > 0 {
-                    page.push_str("<span aria-hidden=\"true\">→</span>");
-                }
-                write!(page, "<span class=\"step\">{}</span>", esc(node))?;
-            }
-            page.push_str("</div>");
-        }
+        let title = uid
+            .as_deref()
+            .map(|uid| {
+                items
+                    .iter()
+                    .find_map(|(_, r)| r.pod_name.as_deref())
+                    .unwrap_or(uid)
+            })
+            .unwrap_or("노드 기록");
+        write!(page,"<section class=\"scope\" data-pod=\"{}\"><h3>{}</h3><small>노드 {} · 부팅 {} · 파드 UID {} · 분석 {}</small>",esc(uid.as_deref().unwrap_or("")),esc(title),esc(node),esc(boot.as_deref().unwrap_or("미확인")),esc(uid.as_deref().unwrap_or("귀속 미확인")),esc(&items[0].1.run_id))?;
         for (i, r) in items {
-            let state = if r.status == MappingStatus::Observed {
-                "Observed"
-            } else {
-                "Insufficient evidence"
-            };
-            write!(page,"<article class=\"evidence\" id=\"row-{i}\"><h4>{} · {} · {state}</h4><p>{}</p><p><small>{}</small></p><details><summary>Trace evidence ({})</summary>",r.technique.id,esc(r.technique.name),esc(&r.behavior),esc(r.limitation),r.evidence_ids.len())?;
-            for id in &r.evidence_ids {
-                write!(page, "<p><code>{}</code></p>", esc(id))?;
-            }
-            if let Some(b) = &r.basis {
+            let (class, label) = state(&r.status);
+            write!(page,"<article class=\"evidence\" id=\"row-{i}\"><h4><a href=\"#tech-{}\">{}</a> · {} <span class=\"badge {class}\">{label}</span></h4><p class=\"behavior\">{}</p>",r.technique.id,r.technique.id,esc(r.technique.name),esc(&crate::attack_evidence::describe(r)))?;
+            page.push_str("<ol class=\"steps\">");
+            for step in crate::attack_evidence::steps(r) {
                 write!(
                     page,
-                    "<pre>{}</pre>",
-                    esc(&serde_json::to_string_pretty(b)?)
+                    "<li><h5>{}</h5><p>{}</p><code>{}</code></li>",
+                    esc(step.layer),
+                    esc(&step.text),
+                    esc(&step.source)
                 )?;
             }
-            page.push_str("</details></article>");
+            page.push_str("</ol><ul class=\"checks\">");
+            for check in &r.conditions {
+                write!(
+                    page,
+                    "<li>{} · {}</li>",
+                    if check.met {
+                        "확인"
+                    } else {
+                        "근거 미복원"
+                    },
+                    esc(check.label)
+                )?;
+            }
+            page.push_str("</ul>");
+            write!(page,"<p class=\"assessment muted\">{}</p><details class=\"locations\"><summary>원본 근거 위치</summary><dl>",esc(crate::attack_evidence::limitation(r)))?;
+            for line in crate::attack_evidence::explain(r) {
+                write!(page, "<dt>{}</dt><dd>{}</dd>", line.ko, esc(&line.value))?;
+            }
+            for id in &r.evidence_ids {
+                write!(
+                    page,
+                    "<dt>분석 기록 번호</dt><dd><code>{}</code></dd>",
+                    esc(id)
+                )?;
+            }
+            page.push_str("</dl></details></article>");
         }
         page.push_str("</section>");
     }
-    page.push_str("<h2>Technique index</h2>");
-    for technique in SUPPORTED {
-        let matching: Vec<_> = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.technique.id == technique.id)
-            .collect();
-        if matching.is_empty() {
-            continue;
+    page.push_str("<h2>기법별 확인 기준</h2>");
+    for id in ids
+        .iter()
+        .copied()
+        .chain(by_tech.keys().copied().filter(|id| !ids.contains(id)))
+    {
+        let tech = attack::technique(id);
+        let name = tech
+            .map(|t| t.name)
+            .or_else(|| names.get(id).copied())
+            .unwrap_or(id);
+        write!(
+            page,
+            "<section class=\"index\" id=\"tech-{id}\"><h3>{id} · {}</h3>",
+            esc(name)
+        )?;
+        page.push_str(if tech.is_some(){"<p>이 수집본에서 아래 조건이 모두 확인되어야 행동을 표시합니다.</p>"}else{"<p>이 기법은 공식 Containers Matrix에 포함됩니다. rrudrok가 이 기법을 판정하는 메모리 패턴은 아직 없습니다.</p>"});
+        page.push_str("<ol class=\"criteria\">");
+        for (_, ko) in attack::requirements(id) {
+            write!(page, "<li>{}</li>", esc(ko))?;
+        }
+        page.push_str("</ol>");
+        if let Some(found) = by_tech.get(id) {
+            page.push_str("<ul>");
+            for (i, r) in found {
+                write!(
+                    page,
+                    "<li><a href=\"#row-{i}\">{} · {} · {}</a></li>",
+                    esc(r
+                        .pod_name
+                        .as_deref()
+                        .or(r.pod_uid.as_deref())
+                        .unwrap_or(&r.node)),
+                    state(&r.status).1,
+                    esc(&crate::attack_evidence::describe(r))
+                )?;
+            }
+            page.push_str("</ul>");
+        } else {
+            page.push_str("<p>이번 선택 범위에서 일치한 기록이 없습니다.</p>");
         }
         write!(
             page,
-            "<section id=\"tech-{}\"><h3>{} · {}</h3><ul>",
-            technique.id,
-            technique.id,
-            esc(technique.name)
+            "<a href=\"{}\">공식 기법 정의</a></section>",
+            esc(&format!(
+                "https://attack.mitre.org/versions/v20/techniques/{}/",
+                id.replace('.', "/")
+            ))
         )?;
-        for (i, r) in matching {
-            write!(
-                page,
-                "<li><a href=\"#row-{i}\">{} · {}</a></li>",
-                esc(&r.node),
-                esc(&r.behavior)
-            )?;
-        }
-        page.push_str("</ul></section>");
     }
-    page.push_str("</main></html>");
+    page.push_str("</main><dialog aria-labelledby=\"drawer-heading\"><button class=\"close\" autofocus aria-label=\"닫기\">×</button><div class=\"contents\"></div></dialog><script>");
+    page.push_str(include_str!("attack_matrix.js"));
+    page.push_str("</script></body></html>");
     OpenOptions::new()
         .write(true)
         .create_new(true)

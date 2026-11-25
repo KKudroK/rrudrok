@@ -1814,7 +1814,7 @@ pub fn render_attack(rows: &[rrudrok_storage::attack::AttackMapping], col: &Colo
     use rrudrok_storage::attack::MappingStatus;
     println!("{}", col.bold("ATT&CK behavior mappings"));
     if rows.is_empty() {
-        println!("No matching evidence in this selection. Supported: T1612, T1053.003, T1053.007.");
+        println!("No matching evidence in this selection. Use --matrix to see available rules and evidence requirements.");
         return;
     }
     for row in rows {
@@ -1843,12 +1843,21 @@ pub fn render_attack(rows: &[rrudrok_storage::attack::AttackMapping], col: &Colo
                 "  ATT&CK definition v{}  {}",
                 row.technique.definition_version, row.technique.url
             );
-            if let Some(basis) = &row.basis {
-                println!("  Evidence basis {}", safe_text(&basis.to_string()));
+            for check in &row.conditions {
+                println!(
+                    "  [{}] {}",
+                    if check.met { "CONFIRMED" } else { "MISSING" },
+                    check.condition
+                );
+            }
+            for line in crate::attack_evidence::explain(row) {
+                println!("  {}  {}", line.label, safe_text(&line.value));
             }
         }
     }
-    println!("OBSERVED describes behavior. Use show chains <evidence ID> --detail to inspect its source.");
+    println!(
+        "OBSERVED describes the recorded behavior. Use --detail for source fields and record IDs."
+    );
 }
 
 pub fn render_chains(chains: &[ChainView], col: &Colorizer) {
