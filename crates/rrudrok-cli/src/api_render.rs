@@ -3,7 +3,77 @@ use crate::render::{print_table, Colorizer};
 use rrudrok_core::elf_image::safe_text;
 use rrudrok_storage::account_chain::AccountChainView;
 use rrudrok_storage::api_usage::{ApiLocation, ApiRequestRecord, ApiTokenRecord, ApiUsageView};
+use rrudrok_storage::image_flow::ImageFlowView;
 macro_rules! println { ($($arg:tt)*) => {crate::terminal::line(format_args!($($arg)*))}; }
+
+pub fn render_image_flows(flows: &[ImageFlowView], col: &Colorizer) {
+    println!("{}", col.cyan("RRUDROK  Image to HTTP evidence"));
+    println!("Showing {} image flow candidate(s)", flows.len());
+    for (i, flow) in flows.iter().enumerate() {
+        println!("");
+        println!(
+            "Candidate {}: {}  event={}",
+            i + 1,
+            text(flow.workload.pod_name.as_deref().unwrap_or("unknown")),
+            text(&flow.event_marker)
+        );
+        if let Some(image) = &flow.image_identity {
+            println!(
+                "  Runtime image   {}  source={}",
+                text(&image.digest),
+                text(&image.artifact_id)
+            );
+        } else {
+            println!("  Runtime image   not_recovered");
+        }
+        println!(
+            "  Workload trace  {}  pid={}  address={}",
+            text(&flow.workload.session_id),
+            flow.workload
+                .host_pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "unknown".into()),
+            text(
+                flow.workload
+                    .address_or_offset
+                    .as_deref()
+                    .unwrap_or("unknown")
+            )
+        );
+        if let Some(sender) = &flow.workload_post {
+            println!(
+                "  Workload POST   {}  pid={}  path={}",
+                text(&sender.session_id),
+                sender
+                    .host_pid
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "unknown".into()),
+                text(sender.path.as_deref().unwrap_or("unknown"))
+            );
+        } else {
+            println!("  Workload POST   not_recovered");
+        }
+        println!(
+            "  Observed POST   {}  pod={}  path={}",
+            text(&flow.receiver_post.session_id),
+            text(flow.receiver_post.pod_name.as_deref().unwrap_or("unknown")),
+            text(flow.receiver_post.path.as_deref().unwrap_or("unknown"))
+        );
+        if !flow.registry_manifest_candidates.is_empty() {
+            println!(
+                "  Registry digests {} unbound candidate(s)",
+                flow.registry_manifest_candidates.len()
+            );
+            for image in &flow.registry_manifest_candidates {
+                println!("    {}  {}", text(&image.digest), text(&image.artifact_id));
+            }
+        }
+        println!("  Relation        {}", text(&flow.relation));
+        for limit in &flow.limits {
+            println!("  Missing/limit   {}", text(limit));
+        }
+    }
+}
 
 pub fn render_account_chains(flows: &[AccountChainView], col: &Colorizer) {
     println!("{}", col.cyan("RRUDROK  Cross-account Kubernetes evidence"));

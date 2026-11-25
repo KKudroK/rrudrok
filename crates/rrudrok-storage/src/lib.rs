@@ -8,6 +8,7 @@ pub mod cluster;
 pub mod control_socket;
 pub mod credentials;
 mod host_journal;
+pub mod image_flow;
 pub(crate) mod image_identity;
 pub mod isolation;
 pub use isolation::{HostAccessView, IsolationView};

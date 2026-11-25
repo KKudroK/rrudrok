@@ -75,3 +75,30 @@ fn external_container_core_rejects_missing_or_non_core_input() {
         .to_string()
         .contains("ELF"));
 }
+
+#[test]
+fn external_container_core_accepts_other_runtimes_without_pod_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("target.core"), sample_core()).unwrap();
+
+    for runtime in ["containerd", "podman"] {
+        let manifest_path = dir.path().join(format!("{runtime}.json"));
+        let manifest = json!({
+            "version": 1,
+            "node": "node-a",
+            "boot_id": "boot-a",
+            "runtime": runtime,
+            "container_id": "abcdef0123456789abcdef0123456789",
+            "processes": [{"host_pid": 42, "core": "target.core"}]
+        });
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let (_, targets) = load_container_core_manifest(&manifest_path, false).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].pod_uid.is_none());
+        assert_eq!(targets[0].starttime_ticks, 0);
+        assert!(targets[0]
+            .target_id
+            .starts_with(&format!("container:{runtime}:")));
+    }
+}

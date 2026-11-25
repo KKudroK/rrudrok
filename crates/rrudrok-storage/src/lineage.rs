@@ -384,7 +384,22 @@ fn decode_exact_hex_key_str(raw: &str) -> Option<(String, Vec<u8>)> {
         return None;
     }
     let bytes = hex::decode(hex_body).ok()?;
+    if bytes.iter().all(|&byte| byte == 0) {
+        return None;
+    }
     Some((format!("0x{}", hex_body.to_ascii_lowercase()), bytes))
+}
+
+fn is_non_key_material_field_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "iv"
+        || lower.starts_with("iv_")
+        || lower.ends_with("_iv")
+        || lower.contains("nonce")
+        || lower.contains("salt")
+        || lower.contains("associated_data")
+        || lower == "aad"
+        || lower.contains("auth_tag")
 }
 
 fn is_symmetric_key_field_name(name: &str) -> bool {
@@ -473,7 +488,7 @@ fn collect_symmetric_hex_keys(
                     .iter()
                     .map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
                     .collect();
-                if let Some(b) = bytes {
+                if let Some(b) = bytes.filter(|b| b.iter().any(|&byte| byte != 0)) {
                     out.push((label_hint.to_string(), format!("0x{}", hex::encode(b))));
                     return;
                 }
@@ -513,7 +528,7 @@ fn collect_symmetric_hex_keys(
                                 .iter()
                                 .map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
                                 .collect();
-                            if let Some(b) = raw {
+                            if let Some(b) = raw.filter(|b| b.iter().any(|&byte| byte != 0)) {
                                 out.push((
                                     format!("{label_hint}.chacha[{ci}]"),
                                     format!("0x{}", hex::encode(b)),
@@ -559,9 +574,10 @@ fn collect_symmetric_hex_keys(
                         }
                     }
                 }
-                let next_ctx = key_context
-                    || is_symmetric_key_field_name(k)
-                    || is_symmetric_key_field_name(nested_type);
+                let next_ctx = !is_non_key_material_field_name(k)
+                    && (key_context
+                        || is_symmetric_key_field_name(k)
+                        || is_symmetric_key_field_name(nested_type));
                 collect_symmetric_hex_keys(v, nested_type, &child_label, next_ctx, out);
             }
         }
@@ -2040,11 +2056,41 @@ pub(crate) fn merge_cluster_secret_lineage(
 
 #[cfg(test)]
 mod tests {
-    use super::{populate_secret_lineage_with_inputs, scan_secret_kvs_in_text};
+    use super::{
+        collect_symmetric_hex_keys, populate_secret_lineage_with_inputs, scan_secret_kvs_in_text,
+    };
     use crate::writer::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V4};
     use rrudrok_runtime::{EvidenceRecordItem, TargetAnalysisResult};
     use rusqlite::Connection;
     use serde_json::{json, Value};
+
+    #[test]
+    fn symmetric_key_candidates_reject_zero_ticket_keys_and_iv_material() {
+        let material = json!({
+            "SessionTicketKey": vec![0u8; 32],
+            "legacy_key": "00000000000000000000000000000000",
+            "aes_schedules": [{
+                "key_hex": "00112233445566778899aabbccddeeff",
+                "iv_candidates_hex": ["11223344556677889900aabbccddeeff"]
+            }],
+            "chacha_candidates": [{"key": vec![0u8; 32]}],
+            "real_key": "00112233445566778899aabbccddeeff"
+        });
+        let mut found = Vec::new();
+        collect_symmetric_hex_keys(&material, "tls.Config", "tls.Config", false, &mut found);
+        assert!(found.iter().any(|(label, _)| label.ends_with("real_key")));
+        assert!(found
+            .iter()
+            .any(|(label, _)| label.contains("aes_schedule")));
+        assert!(!found
+            .iter()
+            .any(|(label, _)| label.contains("SessionTicketKey")));
+        assert!(!found.iter().any(|(label, _)| label.contains("legacy_key")));
+        assert!(!found.iter().any(|(label, _)| label.contains("chacha")));
+        assert!(!found
+            .iter()
+            .any(|(label, _)| label.contains("iv_candidates_hex")));
+    }
 
     fn b64url(input: &[u8]) -> String {
         const TABLE: &[u8; 64] =
