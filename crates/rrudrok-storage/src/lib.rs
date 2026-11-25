@@ -4,6 +4,7 @@ pub mod api_usage;
 pub mod cluster;
 pub mod control_socket;
 pub mod credentials;
+pub(crate) mod image_identity;
 pub mod isolation;
 pub use isolation::{HostAccessView, IsolationView};
 pub(crate) mod cross_layer;

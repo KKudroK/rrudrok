@@ -217,7 +217,11 @@ enum ShowView {
     /// Per-node capture metadata, pod counts, and cross-node link status
     Nodes,
     /// Reconstructed Kubernetes pod inventory
-    Pods,
+    Pods {
+        /// Show controller definitions recovered from memory, including ones with no Pod link
+        #[arg(long)]
+        controllers: bool,
+    },
     /// Compare Pod replicas against cleanest peer baseline or compare two explicit Pods
     Diff {
         /// Optional baseline Pod selector (UID, name, or namespace/name)
@@ -333,7 +337,7 @@ enum ShowView {
         kernel_dump: Option<PathBuf>,
         #[arg(
             long,
-            help = "Filter by drift kind (memfd_fileless, modified_exec_vma, host_socket_mount, identity_mismatch, unlinked_artifact, writable_container_artifact, host_persistence_config, host_build_artifact)"
+            help = "Filter by drift kind (memfd_fileless, modified_exec_vma, host_socket_mount, identity_mismatch, unlinked_artifact, writable_container_artifact, host_persistence_config, host_build_artifact, temporary_archive)"
         )]
         kind: Option<String>,
     },
@@ -712,7 +716,19 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 render_nodes(&data, col);
             }
         }
-        ShowView::Pods => {
+        ShowView::Pods { controllers: true } => {
+            anyhow::ensure!(
+                cmd.pod.is_none() && cmd.target_id.is_none(),
+                "Controller definitions are node-scoped. Use --node or --pid to select the source."
+            );
+            let data = read_list_page(&base_filter, json_out, |q| reader.controllers(q))?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render::render_controllers(&data, col);
+            }
+        }
+        ShowView::Pods { controllers: false } => {
             let data = read_list_page(&base_filter, json_out, |query| reader.pods(query))?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
@@ -836,7 +852,14 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 kind: kind.clone(),
                 ..base_filter
             };
-            let data = read_list_page(&f, json_out, |query| reader.drift(query))?;
+            let data = read_list_page(&f, json_out, |query| {
+                let rows = reader.drift(query)?;
+                Ok(if json_out {
+                    rows
+                } else {
+                    render::drift_summary(rows)
+                })
+            })?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {

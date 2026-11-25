@@ -21,6 +21,7 @@ rrudrok use result
 rrudrok show summary
 rrudrok show nodes
 rrudrok show pods
+rrudrok show pods --controllers
 rrudrok show diff
 rrudrok show pod default/web-app-0
 

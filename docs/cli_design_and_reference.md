@@ -57,6 +57,7 @@
 | `show [summary]` | 노드·파드·레플리카 관계·체인·시크릿·세션·드리프트 건수와 `partial` 상태 요약(`--detail` 시 수집 시간창·경계 메모 포함) | - |
 | `show nodes` | 노드별 파드 수, `PodDump` 수, 노드 간 연결 상태 | - |
 | `show pods` | 복원된 활성·종료 쿠버네티스 파드 목록, 네임스페이스, IP, 상태(`SANDBOX_ALIVE`, `OOM_KILL_CANDIDATE`, `SANDBOX_DEAD_RESIDUAL`, `POLICY_BOUNDARY_ONLY`) | - |
+| `show pods --controllers` | 메모리에서 찾은 CronJob·Job 등 관리 설정을 보여 줍니다. 연결된 파드가 없어도 이름과 예약 시간을 확인할 수 있습니다. | `--node`, `--pid`, `--detail`, `--json` |
 | `show diff [BASE] [TARGET]` | 같은 워크로드 레플리카 중 이상 징후가 가장 적은 파드를 기준으로 자동 비교하거나, 지정한 두 파드를 직접 비교 (EXE 경로 파드 UID 충돌 포함) | `--namespace <NS>` |
 | `show pod <POD>` / `show pod --all` | 단일 파드 또는 전체 파드의 요약. 항목을 선택하면 해당 근거를 표시 | `--section <01..10 또는 별칭>` |
 
@@ -78,6 +79,8 @@
 | `show sessions [QUERY]` | 평문 HTTP, 128비트 인증 태그 검증 TLS 복호화 세션(Go `crypto/tls`·OpenSSL 3·`rustls`·`kTLS`), 대칭 AEAD 태그 검증 세션(`aead`), CRI gRPC/HTTP2 세션 조각 | `--protocol <http\|tls\|aead\|cri_grpc\|http2>`, `--source <SOURCE>` |
 | `show drift [SELECTOR]` | 파일리스 실행(`memfd_fileless`), `shim` 정체성 불일치(`identity_mismatch`), 호스트 런타임 소켓 마운트(`host_socket_mount`), 실행 메모리 이상(`modified_exec_vma`), 하이브리드 ELF 복원·무패딩 파일 추출(`--save-to`) 및 메모리 회수 키 기반 암호화 파일 복호화 | `--kind <KIND>`, `--file-id <ID>`, `--save-to <DIR>`, `--max-bytes <N>`, `--kernel-dump <DIR>` |
 | `show timeline [QUERY]` | 노드 부팅 기준 시각(`KERN_BOOT_NS`), 수집 시각(`CAPTURE_UTC`), 시각 미상 잔존물(`UNKNOWN_TIME`)을 분리한 시간순 이벤트 표 | `--kind <sandbox\|process\|shim_exec\|exited\|printk\|capture\|residual>` |
+
+관계 조회는 기록 번호와 양쪽 대상을 먼저 보여 줍니다. `show chains <ID> --detail`에서 연결 근거를 확인합니다. 파일 조회는 종류별 예시를 먼저 보여 줍니다. 같은 노드에서 같은 SSH 공개키 조각을 여러 번 찾으면 한 줄로 묶습니다. `--detail`로 발견 주소와 기록 번호를 볼 수 있고, `--json`으로 개별 기록을 읽을 수 있습니다. 임시 압축 파일만 볼 때는 `show drift --kind temporary_archive`를 사용합니다.
 
 ---
 

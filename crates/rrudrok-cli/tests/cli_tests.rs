@@ -523,7 +523,10 @@ fn show_help_lists_v070_diff_and_grouped_views() {
             &["--kind", "--mismatch-only"],
         ),
         (&["show", "sessions", "--help"], &["--protocol", "--source"]),
-        (&["show", "drift", "--help"], &["--kind", "--save-to"]),
+        (
+            &["show", "drift", "--help"],
+            &["--kind", "--save-to", "temporary_archive"],
+        ),
         (&["show", "requests", "--help"], &["--protocol"]),
         (&["show", "timeline", "--help"], &["--kind"]),
     ];
@@ -702,6 +705,10 @@ fn show_diff_and_orthogonal_filters_work_end_to_end() {
 
     let chains_text = run(&["show", "-o", out_s, "chains", "--kind", "cri_exec"]);
     assert!(chains_text.contains("cri_exec_chain"), "{chains_text}");
+    assert!(chains_text.contains("show chains <ID> --detail") && !chains_text.contains("FROM  "));
+    assert!(
+        run(&["show", "-o", out_s, "chains", "--kind", "cri_exec", "--detail"]).contains("FROM  ")
+    );
 
     let sec_text = run(&["show", "-o", out_s, "secrets", "--mismatch-only"]);
     assert!(sec_text.contains("TOKEN_POD_UID_MISMATCH"), "{sec_text}");
@@ -1440,4 +1447,43 @@ fn v100_k8s_views_render_aead_drift_sessions_and_pod_dossier() {
     assert!(boundary.get("capture_boundary").is_some());
     assert!(boundary.get("secrets").is_none());
     assert!(!pod_filtered.contains("[06]"), "{pod_filtered}");
+}
+
+#[test]
+fn terminal_groups_partial_keys_before_paging_and_json_keeps_each_record() {
+    use rrudrok_storage::writer::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V4};
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("analysis.db")).unwrap();
+    for schema in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4] {
+        db.execute_batch(schema).unwrap();
+    }
+    for (id, node, fragment, address) in [
+        ("a", "node-a", "ssh-ed25519 AAAA", "1"),
+        ("b", "node-a", "ssh-ed25519 AAAA", "2"),
+        ("c", "node-b", "ssh-ed25519 AAAA", "1"),
+        ("d", "node-a", "ssh-ed25519 AAAB", "3"),
+    ] {
+        let basis = serde_json::json!({"extra":{"carved_kind":"ssh_authorized_key_residual",
+            "reason":format!("partial_openssh_public_key physical=0x{address}")}});
+        db.execute("INSERT INTO container_drift_files(drift_id,node_name,drift_kind,backing_source,path,preview_text,basis_json) VALUES(?1,?2,'host_persistence_config','kernel_page_residual',?1,?3,?4)",
+            rusqlite::params![id,node,fragment,basis.to_string()]).unwrap();
+    }
+    db.execute("INSERT INTO container_drift_files(drift_id,node_name,drift_kind,backing_source,path) VALUES('empty','node-a','host_persistence_config','kernel_dcache','/empty')",[]).unwrap();
+    let run = |args: &[&str]| {
+        let o = Command::new(bin())
+            .args(["show", "drift", "-o"])
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let first = run(&["--limit", "1", "--detail"]);
+    assert!(
+        first.contains("1 of 4 matches") && first.contains("0x1  a") && first.contains("0x2  b")
+    );
+    assert!(run(&["--offset", "1", "--limit", "1", "--detail"]).contains("ssh-ed25519 AAAB"));
+    let json: Vec<serde_json::Value> = serde_json::from_str(&run(&["--json", "--all"])).unwrap();
+    assert_eq!(json.len(), 5);
 }

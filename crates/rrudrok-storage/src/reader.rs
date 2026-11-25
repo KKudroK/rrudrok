@@ -707,6 +707,16 @@ pub struct CaseRuntimeObjectEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControllerView {
+    pub node_name: String,
+    pub id: i64,
+    pub source: String,
+    pub host_pid: Option<i64>,
+    pub summary: String,
+    pub definition: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CarvedArtifactView {
     pub node_name: String,
     pub kind: String,
@@ -793,6 +803,18 @@ pub struct ChainView {
     pub payload_summary: Option<String>,
     pub confidence: String,
     pub basis: Option<Value>,
+}
+
+impl ChainView {
+    pub fn is_sandbox_self_reference(&self) -> bool {
+        self.chain_kind == "workload_file_impact"
+            && self.src_comm.as_deref() == Some("pause")
+            && self.dst_comm.as_deref() == Some("pause")
+            && self.src_pid.is_some()
+            && self.src_pid == self.dst_pid
+            && self.src_node == self.dst_node
+            && self.src_pod_uid == self.dst_pod_uid
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -899,6 +921,9 @@ pub struct DriftFileView {
     pub decrypted_preview_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decrypted_basis: Option<Value>,
+    // Populated only for grouped terminal output. Stored dossiers retain their original records.
+    #[serde(skip)]
+    pub fragment_locations: BTreeMap<u64, Vec<String>>,
 }
 
 /// Return true for runtime standard-library boilerplate types hidden by default in object views.
@@ -3577,6 +3602,7 @@ impl AnalysisReader {
                 basis,
             });
         }
+        out.sort_by_key(|c| c.is_sandbox_self_reference());
         Ok(slice_vec(out, filter))
     }
 
@@ -4049,6 +4075,40 @@ impl AnalysisReader {
         Ok(slice_vec(out, filter))
     }
 
+    pub fn controllers(&self, filter: &QueryFilter) -> Result<Vec<ControllerView>> {
+        if !self.caps.has_table("carved_artifacts") {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT node_name,id,source,host_pid,text_preview,detail_json
+            FROM carved_artifacts WHERE kind='k8s_controller_json'
+            AND (?1 IS NULL OR node_name=?1 COLLATE NOCASE) AND (?2 IS NULL OR host_pid=?2)
+            ORDER BY node_name,pod_namespace,pod_name,id LIMIT ?3 OFFSET ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                filter.node,
+                filter.pid,
+                i64::try_from(filter.effective_limit()).unwrap_or(i64::MAX),
+                i64::try_from(filter.offset).unwrap_or(i64::MAX)
+            ],
+            |r| {
+                let detail: Option<String> = r.get(5)?;
+                Ok(ControllerView {
+                    node_name: r.get(0)?,
+                    id: r.get(1)?,
+                    source: r.get(2)?,
+                    host_pid: r.get(3)?,
+                    summary: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    definition: detail
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                        .and_then(|v| serde_json::from_str(v["raw_json"].as_str()?).ok()),
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn drift(&self, filter: &QueryFilter) -> Result<Vec<DriftFileView>> {
         if !self.caps.has_table("container_drift_files") {
             return Ok(Vec::new());
@@ -4180,6 +4240,7 @@ impl AnalysisReader {
                 decrypted_preview_utf8,
                 decrypted_preview_hex,
                 decrypted_basis,
+                fragment_locations: BTreeMap::new(),
             });
         }
         Ok(slice_vec(out, filter))
@@ -5212,17 +5273,39 @@ impl AnalysisReader {
             .min()
             .with_context(|| format!("No pod found matching '{selector}' in the selected scope"))?;
         candidates.retain(|(rank, _)| *rank == best);
-        candidates
-            .sort_by(|a, b| (&a.1.node_name, &a.1.pod_uid).cmp(&(&b.1.node_name, &b.1.pod_uid)));
+        candidates.sort_by_key(|(_, p)| {
+            (
+                p.target_dump_count == 0,
+                p.live_proc_count == 0,
+                p.node_name.clone(),
+                p.pod_uid.clone(),
+            )
+        });
         candidates.dedup_by(|a, b| a.1.node_name == b.1.node_name && a.1.pod_uid == b.1.pod_uid);
         anyhow::ensure!(
             candidates.len() == 1,
-            "Ambiguous Pod '{selector}': {}. Specify a UID and --node.",
+            "Ambiguous Pod '{}' ({} matches). Select a UID and node:\n{}{}",
+            safe_text(selector),
+            candidates.len(),
             candidates
                 .iter()
-                .map(|(_, p)| format!("{}/{}", p.node_name, p.pod_uid))
+                .take(8)
+                .map(|(_, p)| format!(
+                    "  {}/{} [{}; {} targets]  rrudrok show pod {} --node {}",
+                    safe_text(p.pod_namespace.as_deref().unwrap_or("-")),
+                    safe_text(p.pod_name.as_deref().unwrap_or("-")),
+                    safe_text(&p.state),
+                    p.target_dump_count,
+                    safe_text(&p.pod_uid),
+                    safe_text(&p.node_name)
+                ))
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join("\n"),
+            if candidates.len() > 8 {
+                "\nMore matches: narrow the name or use --node."
+            } else {
+                ""
+            }
         );
         let (_, pod) = candidates.pop().unwrap();
         if self.caps.has_table("pod_dossiers") {

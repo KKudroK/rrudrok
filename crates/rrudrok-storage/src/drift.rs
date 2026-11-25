@@ -212,6 +212,10 @@ fn is_host_persistence_config_path(path: &str) -> bool {
     lower.starts_with("/var/spool/cron/crontabs/")
 }
 
+fn is_temporary_image_index(path: &str) -> bool {
+    (path.starts_with("/tmp/") || path.starts_with("/var/tmp/")) && path.ends_with("/index.json")
+}
+
 fn temporary_artifact_kind(path: &str) -> Option<&'static str> {
     let p = path.trim();
     let lower = p.to_ascii_lowercase();
@@ -974,7 +978,7 @@ pub(crate) fn populate_container_drift_with_targets(
                              dcache_rec: Option<&DcacheFileRecord>,
                              fallback_size: Option<i64>,
                              fallback_preview: Option<String>,
-                             extra_basis: Value|
+                             mut extra_basis: Value|
      -> Result<()> {
         let path_pod = parse_pod_path(path);
         let pod_uid = owner
@@ -1000,6 +1004,26 @@ pub(crate) fn populate_container_drift_with_targets(
         let core_vma_bytes = sum_file_ranges(&assembled.core_vma_ranges);
         let recovered_total = sum_file_ranges(&assembled.covered_ranges);
         let missing_bytes = sum_file_ranges(&assembled.missing_ranges);
+
+        let mut drift_kind = drift_kind;
+        if backing_source == "kernel_dcache"
+            && is_temporary_image_index(path)
+            && assembled.expected_bytes > 0
+            && recovered_total == assembled.expected_bytes
+            && page_cache_bytes == recovered_total
+            && missing_bytes == 0
+        {
+            if let Some(bytes) = assembled.bytes.as_deref() {
+                let digests = crate::image_identity::index_manifests(bytes);
+                if !digests.is_empty() {
+                    extra_basis["oci_manifest_digests"] = json!(digests);
+                    drift_kind = "host_build_artifact";
+                }
+            }
+        }
+        if drift_kind == "oci_index_candidate" {
+            return Ok(());
+        }
 
         // Suppress unattributed host temp ghosts that yielded no recoverable bytes
         if pod_uid.is_none()
@@ -1573,7 +1597,9 @@ pub(crate) fn populate_container_drift_with_targets(
             Some(observed) => observed.as_ref(),
             None => mapped_owner.or_else(|| {
                 // A build-related filename can exist independently on the host and in a Pod.
-                if temporary_artifact_kind(&effective_path).is_some() {
+                if temporary_artifact_kind(&effective_path).is_some()
+                    || is_temporary_image_index(&effective_path)
+                {
                     return None;
                 }
                 lookup_owner_by_path(&owners_by_path, &dc_raw.path)
@@ -1583,13 +1609,15 @@ pub(crate) fn populate_container_drift_with_targets(
             || parse_pod_path(&effective_path)
                 .and_then(|p| p.pod_uid)
                 .is_some();
-        let Some(kind) = classify_drift_candidate(
+        let kind = classify_drift_candidate(
             &effective_path,
             dc.unlinked,
             false,
             has_pod,
             from_overlay_upper,
-        ) else {
+        );
+        let possible_index = is_temporary_image_index(&effective_path) && !dc.extents.is_empty();
+        let Some(kind) = kind.or(possible_index.then_some("oci_index_candidate")) else {
             continue;
         };
         persist_drift(
@@ -1704,6 +1732,7 @@ pub(crate) fn populate_container_drift_with_targets(
             Some(ca.summary.clone()),
             json!({
                 "carved_kind": ca.artifact_kind,
+                "fragment_length": ca.summary.len(),
                 "reason": ca.reason,
                 "container_name": ca.container_name,
             }),

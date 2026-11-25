@@ -772,10 +772,8 @@ fn classify_k8s_json(
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
             let key = format!(
-                "pod:{}:{}:{}",
-                uid.as_deref().unwrap_or(""),
-                name.as_deref().unwrap_or(""),
-                owner.as_deref().unwrap_or("")
+                "{kind}:{source}:{host_pid:?}:{:x}",
+                Sha256::digest(raw.as_bytes())
             );
             if seen_keys.insert(key) {
                 let mut extra = Vec::new();
@@ -854,9 +852,8 @@ fn classify_k8s_json(
                 .or_else(|| val.pointer("/spec/jobTemplate/spec/template/spec/containers/0/image"))
                 .and_then(|v| v.as_str());
             let key = format!(
-                "ctrl:{kind}:{}:{name}:{}",
-                ns.as_deref().unwrap_or(""),
-                uid.as_deref().unwrap_or("")
+                "{kind}:{source}:{host_pid:?}:{:x}",
+                Sha256::digest(raw.as_bytes())
             );
             if seen_keys.insert(key) {
                 let mut parts = vec![format!("{kind} {}/{}", ns.as_deref().unwrap_or("-"), name)];

@@ -1528,6 +1528,21 @@ fn format_chain_side(c: &ChainView, is_dst: bool, detail: bool) -> String {
 }
 
 fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
+    if !col.detail {
+        for c in chains.iter().take(limit) {
+            println!(
+                "  {}  {}  {}",
+                brief(&c.chain_id, 32),
+                brief(&c.chain_kind, 44),
+                col.badge(&c.confidence)
+            );
+            let source = format_chain_side(c, false, false);
+            let target = format_chain_side(c, true, false);
+            println!("    {}  |  {}", brief(&source, 51), brief(&target, 51));
+        }
+        println!("Use --detail or show chains <ID> --detail for the evidence.");
+        return;
+    }
     for c in chains.iter().take(limit) {
         let src = format_chain_side(c, false, col.detail);
         let dst = format_chain_side(c, true, col.detail);
@@ -2269,6 +2284,99 @@ pub fn render_requests(requests: &[SessionBufferView], col: &Colorizer) {
     }
 }
 
+pub fn render_controllers(items: &[rrudrok_storage::reader::ControllerView], col: &Colorizer) {
+    println!(
+        "Recovered controller definitions ({} observations)",
+        items.len()
+    );
+    for item in items {
+        println!(
+            "  #{}  {}  {}",
+            item.id,
+            safe_text(&item.node_name),
+            brief(&safe_text(&item.summary), 90)
+        );
+        if col.detail {
+            println!(
+                "    Source  {}  PID {}",
+                safe_text(&item.source),
+                item.host_pid
+                    .map(|pid| pid.to_string())
+                    .unwrap_or_else(|| "-".into())
+            );
+            if let Some(obj) = &item.definition {
+                println!("    Definition  {}", safe_text(&obj.to_string()));
+            } else {
+                println!("    Definition unavailable");
+            }
+        }
+    }
+}
+
+// Present identical recovered fragments once per node, with every physical location traceable.
+pub(super) fn drift_summary(mut rows: Vec<DriftFileView>) -> Vec<DriftFileView> {
+    use std::collections::HashMap;
+    // Within each kind, put an observation with recovered content ahead of a path alone.
+    rows.sort_by_key(|row| {
+        !(row.recovered_bytes.unwrap_or(0) > 0
+            || row.backing_source == "kernel_page_residual"
+            || row.decrypted_status.is_some())
+    });
+    let mut groups = HashMap::new();
+    let mut counts = HashMap::new();
+    let mut ranked: Vec<(usize, bool, DriftFileView)> = Vec::new();
+    for mut row in rows {
+        if let Some((fragment, address)) = partial_key_location(&row) {
+            let key = (row.node_name.clone(), fragment.to_owned());
+            let index = *groups.entry(key).or_insert(ranked.len());
+            if let Some((_, _, first)) = ranked.get_mut(index) {
+                first
+                    .fragment_locations
+                    .entry(address)
+                    .or_default()
+                    .push(row.drift_id);
+                continue;
+            }
+            row.fragment_locations
+                .entry(address)
+                .or_default()
+                .push(row.drift_id.clone());
+        }
+        let ordinal = counts.entry(row.drift_kind.clone()).or_insert(0usize);
+        let background = matches!(
+            row.drift_kind.as_str(),
+            "identity_mismatch" | "modified_exec_vma"
+        );
+        ranked.push((*ordinal, background, row));
+        *ordinal += 1;
+    }
+    ranked.sort_by_key(|(ordinal, background, _)| (*ordinal, *background));
+    ranked.into_iter().map(|(_, _, row)| row).collect()
+}
+
+fn partial_key_location(row: &DriftFileView) -> Option<(&str, u64)> {
+    let extra = row.basis.as_ref()?.get("extra")?;
+    if row.backing_source != "kernel_page_residual"
+        || extra["carved_kind"] != "ssh_authorized_key_residual"
+    {
+        return None;
+    }
+    let address = extra["reason"]
+        .as_str()?
+        .strip_prefix("partial_openssh_public_key physical=0x")?;
+    let text = row.preview_text.as_deref()?;
+    // Old databases do not record the original length. A capped preview is ambiguous.
+    if !text.is_ascii()
+        || text.is_empty()
+        || !extra["fragment_length"]
+            .as_u64()
+            .map_or(text.len() < 240, |n| n == text.len() as u64)
+    {
+        return None;
+    }
+    Some((text, u64::from_str_radix(address, 16).ok()?))
+}
+
 fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
     if !col.detail {
         for d in items.iter().take(limit) {
@@ -2278,7 +2386,11 @@ fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
                 brief(&d.drift_kind, 25),
                 brief(&d.path, 36),
                 if d.backing_source == "kernel_page_residual" {
-                    "memory fragment".into()
+                    if d.fragment_locations.is_empty() {
+                        "memory fragment".into()
+                    } else {
+                        format!("partial SSH key locations: {}", d.fragment_locations.len())
+                    }
                 } else {
                     d.recovered_bytes
                         .map(|n| format!("{n} B"))
@@ -2343,6 +2455,9 @@ fn render_drift_lines(items: &[DriftFileView], limit: usize, col: &Colorizer) {
                 .and_then(Value::as_str)
             {
                 println!("    Evidence  {}", safe_text(reason));
+            }
+            for (address, ids) in &d.fragment_locations {
+                println!("    0x{address:x}  {}", ids.join(", "));
             }
             if let Some(preview) = &d.preview_text {
                 recovered_text("Recovered text", preview, col);
