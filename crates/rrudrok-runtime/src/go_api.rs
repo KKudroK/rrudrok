@@ -351,10 +351,14 @@ fn response(r: &mut Reader<'_>, cat: &TypeCatalog, c: Cursor) -> Option<(Cursor,
     }
     // Status and the Request pointer are usable independently of a missing
     // Header map. Empty headers here never create a token association.
+    let tls = field(cat, c, "TLS")
+        .and_then(|f| pointee(r, cat, f))
+        .filter(|t| named(cat, *t, "tls.ConnectionState"))
+        .map(|t| t.addr);
     let h = headers(r, cat, c).unwrap_or_default();
     Some((
         req,
-        json!({"address":c.addr,"status":status,"headers":h,"kind":null,"reason":null,"body_complete":false,"evidence":r.evidence}),
+        json!({"address":c.addr,"status":status,"tls_state_address":tls,"headers":h,"kind":null,"reason":null,"body_complete":false,"evidence":r.evidence}),
     ))
 }
 

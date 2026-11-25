@@ -1000,8 +1000,17 @@ fn recover_http_clients(
                     (None, None, None, None, None, persist_goid, "retained")
                 };
 
+            let tls_state = field(core, cat, pcur, "tlsState")
+                .and_then(|c| resolve(core, cat, c))
+                .filter(|c| {
+                    cat.types
+                        .get(&c.typ)
+                        .is_some_and(|t| t.kind == KIND_STRUCT && t.name == "tls.ConnectionState")
+                })
+                .map(|c| c.addr);
             let mut rec = json!({
                 "record_kind": "http_persist_conn",
+                "tls_state_address": tls_state,
                 "connection_address": format!("{:#x}", obj.address),
                 "request_address": req_addr,
                 "request_state": state,

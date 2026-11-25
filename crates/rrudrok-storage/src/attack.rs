@@ -14,6 +14,12 @@ pub struct Technique {
     pub url: &'static str,
 }
 
+const DISCOVERY: Technique = Technique {
+    id: "T1613",
+    name: "Container and Resource Discovery",
+    definition_version: "1.1",
+    url: "https://attack.mitre.org/versions/v20/techniques/T1613/",
+};
 const IMAGE: Technique = Technique {
     id: "T1612",
     name: "Build Image on Host",
@@ -50,10 +56,16 @@ pub struct AttackMapping {
     pub node: String,
     pub boot_id: Option<String>,
     pub pod_uid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pod_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub built_image_used_by_pod: Option<bool>,
     pub evidence_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub basis: Option<Value>,
 }
+
+pub const SUPPORTED: &[Technique] = &[IMAGE, CRON, CRON_JOB, DISCOVERY];
 
 struct Decision(Technique, MappingStatus, String, &'static str);
 use MappingStatus::{InsufficientEvidence, Observed};
@@ -200,12 +212,17 @@ impl AnalysisReader {
                 "runtime_image_match",
                 "host_cron_chain",
                 "k8s_controller_chain",
+                "go_k8s_pod_list",
+                "k8s_pod_list_audit",
             ],
+            Some("T1613") => &["go_k8s_pod_list", "k8s_pod_list_audit"],
             Some("T1612") => &["host_image_build_chain", "runtime_image_match"],
             Some("T1053.003") => &["host_cron_chain"],
             Some("T1053.007") => &["k8s_controller_chain"],
             Some(_) => {
-                anyhow::bail!("Unsupported technique. Supported: T1612, T1053.003, T1053.007.")
+                anyhow::bail!(
+                    "Unsupported technique. Supported: T1612, T1053.003, T1053.007, T1613."
+                )
             }
         };
         ensure!(self.caps.has_table("cross_layer_chains"), "This analysis database has no cross-layer evidence table; ATT&CK mapping is unavailable.");
@@ -240,7 +257,21 @@ impl AnalysisReader {
                     .push(row.chain_id.clone());
             }
         }
-        let mut supported_images = BTreeSet::new();
+        // A merged result prefixes chain IDs. Resolve the original audit event in this node.
+        let audit_ids: BTreeMap<_, _> = chains
+            .iter()
+            .filter(|r| r.chain_kind == "k8s_pod_list_audit")
+            .filter_map(|r| {
+                Some((
+                    (
+                        r.src_node.as_deref()?,
+                        field(r.basis.as_ref()?, "audit_id")?,
+                    ),
+                    &r.chain_id,
+                ))
+            })
+            .collect();
+        let mut corroborated = BTreeSet::new();
         let mut results = Vec::new();
         for chain in &chains {
             let basis = chain.basis.as_ref().unwrap_or(&Value::Null);
@@ -250,6 +281,7 @@ impl AnalysisReader {
                 .context("Missing source node for ATT&CK evidence")?;
             let boot = boots.get(node).map(String::as_str);
             let mut evidence_ids = vec![chain.chain_id.clone()];
+            let mut built_image_used_by_pod = None;
             let decision = match chain.chain_kind.as_str() {
                 "host_image_build_chain" | "legacy_image_artifact_link" => {
                     let Decision(technique, status, mut behavior, limit) = image_build(basis, boot);
@@ -260,19 +292,45 @@ impl AnalysisReader {
                                 _ => basis["local_build_event"]["config_digest"] == key.2,
                             };
                             if linked {
+                                built_image_used_by_pod = Some(true);
                                 behavior.push_str(&format!(
                                     " Pod {} used the image.",
                                     chain.dst_pod_name.as_deref().unwrap_or(key.1)
                                 ));
                                 if let Some(ids) = image_matches.get(&key) {
                                     evidence_ids.extend_from_slice(ids);
-                                    supported_images.extend(ids.iter().cloned());
+                                    corroborated.extend(ids.iter().cloned());
                                 }
                             }
                         }
                     }
                     Decision(technique, status, behavior, limit)
                 }
+                "go_k8s_pod_list"
+                    if same_boot(basis, boot)
+                        && basis["source"] == "go_response_and_apiserver_audit"
+                        && field(basis, "response_audit_id").is_some()
+                        && basis["response_audit_id"] == basis["audit"]["audit_id"]
+                        && field(basis, "pod_uid")
+                            .is_some_and(|uid| Some(uid) == chain.dst_pod_uid.as_deref())
+                        && basis["pod_uid"] == basis["audit"]["bound_pod_uid"] =>
+                {
+                    if let Some(id) =
+                        field(basis, "response_audit_id").and_then(|id| audit_ids.get(&(node, id)))
+                    {
+                        corroborated.insert(id.to_string());
+                        evidence_ids.push(id.to_string());
+                    }
+                    Decision(DISCOVERY,Observed,
+                        format!("Go process {} listed Pods in namespace {} (HTTP 200).",chain.dst_pid.unwrap_or_default(),basis["audit"]["object"]["namespace"]),
+                        "The request identifies a successful listing. Its purpose and the use of the returned data are unknown.")
+                }
+                "k8s_pod_list_audit" => Decision(
+                    DISCOVERY,
+                    InsufficientEvidence,
+                    "The API server completed a Pod list using a Pod-bound credential.".into(),
+                    "A matching typed response from the originating Go process is missing.",
+                ),
                 "runtime_image_match" => Decision(
                     IMAGE,
                     InsufficientEvidence,
@@ -299,6 +357,8 @@ impl AnalysisReader {
                 node: node.into(),
                 boot_id: boot.map(str::to_owned),
                 pod_uid: chain.dst_pod_uid.clone(),
+                pod_name: chain.dst_pod_name.clone(),
+                built_image_used_by_pod,
                 evidence_ids,
                 basis: if filter.detail {
                     chain.basis.clone()
@@ -307,7 +367,7 @@ impl AnalysisReader {
                 },
             });
         }
-        results.retain(|r| !supported_images.contains(&r.evidence_ids[0]));
+        results.retain(|r| !corroborated.contains(&r.evidence_ids[0]));
         results.sort_by(|a, b| {
             (&a.status, a.technique.id, &a.node, &a.evidence_ids[0]).cmp(&(
                 &b.status,

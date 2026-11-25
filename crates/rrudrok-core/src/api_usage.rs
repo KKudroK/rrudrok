@@ -40,6 +40,8 @@ pub struct RequestArtifact {
 pub struct ResponseArtifact {
     pub address: Option<u64>,
     pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_state_address: Option<u64>,
     pub headers: BTreeMap<String, Vec<String>>,
     pub kind: Option<String>,
     pub reason: Option<String>,

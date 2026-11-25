@@ -16,6 +16,62 @@ fn configured_resource(group: &str, resource: &str) -> bool {
     )
 }
 
+fn uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+// Only the API server's completed response can establish a successful list.
+// The authenticated bound UID is a credential identity until matched to client memory.
+fn pod_list(v: &Value) -> Option<Finding> {
+    let text = |p: &str| v.pointer(p)?.as_str().filter(|s| !s.is_empty());
+    if text("/apiVersion")? != "audit.k8s.io/v1"
+        || text("/kind")? != "Event"
+        || text("/stage")? != "ResponseComplete"
+        || text("/verb")? != "list"
+        || text("/objectRef/resource")? != "pods"
+        || text("/objectRef/apiGroup").is_some()
+        || text("/objectRef/subresource").is_some()
+        || text("/objectRef/name").is_some()
+        || v.pointer("/responseStatus/code")?.as_u64()? != 200
+        || !v["impersonatedUser"].is_null()
+    {
+        return None;
+    }
+    let ns = text("/objectRef/namespace")?;
+    let uri = text("/requestURI")?;
+    if uri.split('?').next()? != format!("/api/v1/namespaces/{ns}/pods") {
+        return None;
+    }
+    let uid = v
+        .pointer("/user/extra/authentication.kubernetes.io~1pod-uid")?
+        .as_array()?;
+    let [uid] = uid.as_slice() else { return None };
+    let uid = uid.as_str()?;
+    let id = text("/auditID")?;
+    let user = text("/user/username")?;
+    let (sa_ns, sa) = user
+        .strip_prefix("system:serviceaccount:")?
+        .split_once(':')?;
+    if !uuid(uid) || !uuid(id) || sa_ns.is_empty() || sa.is_empty() || sa.contains(':') {
+        return None;
+    }
+    Some(Finding {
+        kind: "k8s_pod_list_audit",
+        actor: user.into(),
+        subject: format!("pods/{ns}"),
+        summary: format!("{user} listed Pods in {ns} (HTTP 200)"),
+        basis: json!({"audit_id":id,"verb":"list","authenticated_user":user,"bound_pod_uid":uid,
+            "object": v["objectRef"],"response_code":200,"request_uri":uri,"time":text("/stageTimestamp")?}),
+    })
+}
+
 fn api_change(v: &Value) -> Option<Finding> {
     let text = |key: &str| v.pointer(key)?.as_str().filter(|s| !s.is_empty());
     if text("/apiVersion")? != "audit.k8s.io/v1"
@@ -99,7 +155,7 @@ pub(super) fn kubernetes(
         {
             records += 1;
         }
-        let Some(mut event) = api_change(&raw) else {
+        let Some(mut event) = api_change(&raw).or_else(|| pod_list(&raw)) else {
             continue;
         };
         let key = event.basis["audit_id"].as_str().unwrap().to_owned();
@@ -108,7 +164,10 @@ pub(super) fn kubernetes(
             .entry(key)
             .and_modify(|v: &mut Option<Finding>| {
                 if v.as_ref().is_some_and(|old| {
-                    old.summary != event.summary || old.basis["object"] != event.basis["object"]
+                    old.summary != event.summary
+                        || old.basis["object"] != event.basis["object"]
+                        || old.basis["bound_pod_uid"] != event.basis["bound_pod_uid"]
+                        || old.basis["request_uri"] != event.basis["request_uri"]
                 }) {
                     *v = None;
                 }
@@ -290,4 +349,37 @@ pub(super) fn linux(
             .filter_map(|(id, e)| linux_finding(id, e, file)),
     );
     records
+}
+
+#[cfg(test)]
+mod pod_list_tests {
+    use super::*;
+    #[test]
+    fn require_successful_bound_pod_list() {
+        let id = "a433d5f6-d187-4544-a64e-569f54c8f553";
+        let event = json!({"apiVersion":"audit.k8s.io/v1","kind":"Event","stage":"ResponseComplete","auditID":id,
+          "stageTimestamp":"2026-01-01T00:00:00Z","verb":"list","requestURI":"/api/v1/namespaces/app/pods?limit=5",
+          "objectRef":{"resource":"pods","namespace":"app"},"responseStatus":{"code":200},
+          "user":{"username":"system:serviceaccount:infra:reader","extra":{"authentication.kubernetes.io/pod-uid":[id]}}});
+        assert!(pod_list(&event).is_some());
+        for (field, value) in [
+            ("/responseStatus/code", json!(403)),
+            ("/verb", json!("watch")),
+            ("/stage", json!("RequestReceived")),
+            ("/user/username", json!("admin")),
+            (
+                "/user/extra/authentication.kubernetes.io~1pod-uid",
+                json!([id, id]),
+            ),
+            ("/objectRef/resource", json!("secrets")),
+            ("/requestURI", json!("/api/v1/namespaces/other/pods")),
+        ] {
+            let mut bad = event.clone();
+            *bad.pointer_mut(field).unwrap() = value;
+            assert!(pod_list(&bad).is_none(), "{field}");
+        }
+        let mut impersonated = event;
+        impersonated["impersonatedUser"] = json!({"username":"other"});
+        assert!(pod_list(&impersonated).is_none());
+    }
 }

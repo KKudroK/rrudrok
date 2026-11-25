@@ -1,0 +1,131 @@
+{
+  "source": "https://attack.mitre.org/versions/v20/matrices/enterprise/containers/",
+  "tactics": [
+    {
+      "id": "TA0001",
+      "name": "Initial Access",
+      "techniques": {
+        "T1190": "Exploit Public-Facing Application",
+        "T1133": "External Remote Services",
+        "T1078": "Valid Accounts (2)",
+        "T1078.001": "Default Accounts",
+        "T1078.003": "Local Accounts"
+      }
+    },
+    {
+      "id": "TA0002",
+      "name": "Execution",
+      "techniques": {
+        "T1059": "Command and Scripting Interpreter (1)",
+        "T1059.013": "Container CLI/API",
+        "T1609": "Container Administration Command",
+        "T1610": "Deploy Container",
+        "T1053": "Scheduled Task/Job (1)",
+        "T1053.007": "Container Orchestration Job",
+        "T1204": "User Execution (1)",
+        "T1204.003": "Malicious Image"
+      }
+    },
+    {
+      "id": "TA0003",
+      "name": "Persistence",
+      "techniques": {
+        "T1098": "Account Manipulation (1)",
+        "T1098.006": "Additional Container Cluster Roles",
+        "T1136": "Create Account (1)",
+        "T1136.001": "Local Account",
+        "T1543": "Create or Modify System Process (1)",
+        "T1543.005": "Container Service",
+        "T1133": "External Remote Services",
+        "T1525": "Implant Internal Image",
+        "T1053": "Scheduled Task/Job (1)",
+        "T1053.007": "Container Orchestration Job",
+        "T1078": "Valid Accounts (2)",
+        "T1078.001": "Default Accounts",
+        "T1078.003": "Local Accounts"
+      }
+    },
+    {
+      "id": "TA0004",
+      "name": "Privilege Escalation",
+      "techniques": {
+        "T1098": "Account Manipulation (1)",
+        "T1098.006": "Additional Container Cluster Roles",
+        "T1543": "Create or Modify System Process (1)",
+        "T1543.005": "Container Service",
+        "T1611": "Escape to Host",
+        "T1068": "Exploitation for Privilege Escalation",
+        "T1053": "Scheduled Task/Job (1)",
+        "T1053.007": "Container Orchestration Job",
+        "T1078": "Valid Accounts (2)",
+        "T1078.001": "Default Accounts",
+        "T1078.003": "Local Accounts"
+      }
+    },
+    {
+      "id": "TA0005",
+      "name": "Stealth",
+      "techniques": {
+        "T1612": "Build Image on Host",
+        "T1070": "Indicator Removal",
+        "T1036": "Masquerading (2)",
+        "T1036.005": "Match Legitimate Resource Name or Location",
+        "T1036.010": "Masquerade Account Name",
+        "T1078": "Valid Accounts (2)",
+        "T1078.001": "Default Accounts",
+        "T1078.003": "Local Accounts"
+      }
+    },
+    {
+      "id": "TA0112",
+      "name": "Defense Impairment",
+      "techniques": {
+        "T1685": "Disable or Modify Tools"
+      }
+    },
+    {
+      "id": "TA0006",
+      "name": "Credential Access",
+      "techniques": {
+        "T1110": "Brute Force (3)",
+        "T1110.001": "Password Guessing",
+        "T1110.003": "Password Spraying",
+        "T1110.004": "Credential Stuffing",
+        "T1528": "Steal Application Access Token",
+        "T1552": "Unsecured Credentials (2)",
+        "T1552.001": "Credentials In Files",
+        "T1552.007": "Container API"
+      }
+    },
+    {
+      "id": "TA0007",
+      "name": "Discovery",
+      "techniques": {
+        "T1613": "Container and Resource Discovery",
+        "T1046": "Network Service Discovery",
+        "T1069": "Permission Groups Discovery"
+      }
+    },
+    {
+      "id": "TA0008",
+      "name": "Lateral Movement",
+      "techniques": {
+        "T1550": "Use Alternate Authentication Material (1)",
+        "T1550.001": "Application Access Token"
+      }
+    },
+    {
+      "id": "TA0040",
+      "name": "Impact",
+      "techniques": {
+        "T1485": "Data Destruction",
+        "T1499": "Endpoint Denial of Service",
+        "T1490": "Inhibit System Recovery",
+        "T1498": "Network Denial of Service",
+        "T1496": "Resource Hijacking (2)",
+        "T1496.001": "Compute Hijacking",
+        "T1496.002": "Bandwidth Hijacking"
+      }
+    }
+  ]
+}

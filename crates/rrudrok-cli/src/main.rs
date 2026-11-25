@@ -2,6 +2,7 @@
 
 mod analysis_progress;
 mod api_render;
+mod attack_report;
 mod pod_show;
 mod progress_view;
 mod render;
@@ -278,8 +279,14 @@ enum ShowView {
     Between,
     /// Map recorded behavior to MITRE ATT&CK and show its evidence
     Attack {
-        #[arg(long, help = "Select one technique: T1612, T1053.003 or T1053.007")]
+        #[arg(
+            long,
+            help = "Select one technique: T1612, T1053.003, T1053.007 or T1613"
+        )]
         technique: Option<String>,
+        /// Write a standalone Containers Matrix HTML report with all evidence in the selected scope
+        #[arg(long,value_name="NEW_HTML_FILE",conflicts_with_all=["technique","json","limit","offset"])]
+        matrix: Option<PathBuf>,
     },
     /// Cross-layer semantic evidence chains (runtime -> FD -> socket/conntrack -> peer / dead-pod RAM)
     #[command(visible_alias = "chain")]
@@ -759,7 +766,19 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 render_between(&data, col);
             }
         }
-        ShowView::Attack { technique } => {
+        ShowView::Attack { technique, matrix } => {
+            if let Some(path) = matrix {
+                let f = QueryFilter {
+                    all: true,
+                    offset: 0,
+                    detail: true,
+                    ..base_filter.clone()
+                };
+                let data = reader.attack_mappings(&f, None)?;
+                attack_report::write(path, &data)?;
+                println!("Wrote Containers Matrix report to {}", path.display());
+                return Ok(());
+            }
             let data = read_list_page(&base_filter, json_out, |f| {
                 reader.attack_mappings(f, technique.as_deref())
             })?;

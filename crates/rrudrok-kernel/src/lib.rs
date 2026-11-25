@@ -224,7 +224,7 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
     } else {
         "unavailable"
     });
-    let dcache_res = match dcache_scan {
+    let mut dcache_res = match dcache_scan {
         Ok(res) => res,
         Err(err) => {
             scan_warnings.push(format!("dcache scan failed: {err}"));
@@ -234,6 +234,9 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
             }
         }
     };
+    if let Err(err) = dcache::add_open_tmpfs(&kernel, &proc_res.fds, &mut dcache_res.files) {
+        scan_warnings.push(format!("open tmpfs page cache unavailable: {err}"));
+    }
     let stage = progress.start("kernel", "printk logs");
     let printk_scan = printk::scan_printk(&kernel);
     stage.finish(if printk_scan.is_ok() {

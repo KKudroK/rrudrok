@@ -2458,6 +2458,7 @@ pub fn write_analysis_outputs_with_progress(
         p.runtime_results,
     )?;
     crate::cross_layer::populate_common_forensic_chains(&tx, &node_name, p.kernel_report)?;
+    crate::pod_discovery::link(&tx, &node_name, &p.kernel_report.boot_id, p.run_id)?;
     stage.finish("complete");
     let stage = progress.start("storage", "flush records / commit database");
 

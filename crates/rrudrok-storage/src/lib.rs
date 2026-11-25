@@ -10,6 +10,7 @@ pub mod credentials;
 mod host_journal;
 pub(crate) mod image_identity;
 pub mod isolation;
+mod pod_discovery;
 pub use isolation::{HostAccessView, IsolationView};
 pub(crate) mod cross_layer;
 pub mod diff;

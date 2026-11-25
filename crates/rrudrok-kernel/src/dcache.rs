@@ -27,6 +27,93 @@ pub struct DcacheScanResult {
     pub residuals: Vec<VfsResidualRecord>,
 }
 
+// A sparse capture can interrupt the superblock inode list while a live FD still
+// points directly to a retained regular tmpfs file. Use the same page-cache walker.
+pub(crate) fn add_open_tmpfs(
+    kernel: &LinuxKernel,
+    fds: &[crate::processes::KernelFdRecord],
+    files: &mut Vec<DcacheFileRecord>,
+) -> Result<()> {
+    let helper = XArrayHelper::new(kernel)?;
+    let offset = |name| {
+        kernel
+            .isf
+            .field_offset("inode", name)
+            .with_context(|| format!("Missing inode.{name}"))
+    };
+    let (mode, size, mapping) = (offset("i_mode")?, offset("i_size")?, offset("i_mapping")?);
+    let mut seen: HashSet<String> = files.iter().map(|f| f.inode_address.clone()).collect();
+    for fd in fds {
+        if fd.kind != "file"
+            || fd.filesystem_magic != Some(0x01021994)
+            || fd.unlinked != Some(0)
+            || !fd.path.starts_with('/')
+            || fd.path == "/"
+        {
+            continue;
+        }
+        let (Some(address), Some(number), Some(map)) =
+            (&fd.inode_address, &fd.inode_number, &fd.mapping_address)
+        else {
+            continue;
+        };
+        if !seen.insert(address.clone()) {
+            continue;
+        }
+        let parse = |s: &str| {
+            u64::from_str_radix(s.trim_start_matches("0x"), 16)
+                .ok()
+                .filter(|n| is_kvaddr(*n))
+        };
+        let (Some(inode), Some(map)) = (parse(address), parse(map)) else {
+            continue;
+        };
+        if kernel
+            .layer
+            .read_u16(inode + mode)
+            .ok()
+            .map(|m| m & 0o170000)
+            != Some(0o100000)
+            || kernel.layer.read_u64(inode + mapping).ok() != Some(map)
+        {
+            continue;
+        }
+        let Some(len) = kernel
+            .layer
+            .read_u64(inode + size)
+            .ok()
+            .and_then(|n| i64::try_from(n).ok())
+            .filter(|n| *n > 0)
+        else {
+            continue;
+        };
+        let walk = helper.walk_mapping(kernel, map, len);
+        if walk.extents.is_empty() {
+            continue;
+        }
+        files.push(DcacheFileRecord {
+            file_id: (files.len() + 1).to_string(),
+            path: fd.path.clone(),
+            fs_type: "tmpfs".into(),
+            inode_address: address.clone(),
+            inode_number: number.clone(),
+            size_bytes: len,
+            cached_pages: walk.cached_pages,
+            cached_bytes: walk.cached_bytes,
+            unlinked: 0,
+            status: if walk.issues.is_empty() {
+                "cached"
+            } else {
+                "partial_cache"
+            }
+            .into(),
+            extents: walk.extents,
+            issues: walk.issues,
+        });
+    }
+    Ok(())
+}
+
 pub fn scan_dcache_files(kernel: &LinuxKernel) -> Result<DcacheScanResult> {
     let sb_head_va = match kernel.symbol_va("super_blocks") {
         Some(va) => va,

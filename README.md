@@ -66,14 +66,20 @@ rrudrok show timeline
 
 ### ATT&CK 행동 조회
 
-`rrudrok show -o result attack`은 기존 분석 결과를 읽습니다. 호스트에서 컨테이너 이미지를 직접 만든 행동(`T1612`), 호스트 cron이 명령을 시작한 행동(`T1053.003`), 쿠버네티스 예약 작업이 Job을 통해 파드를 관리한 관계(`T1053.007`)를 검사합니다.
+`rrudrok show -o result attack`은 기존 분석 결과를 읽습니다. 호스트에서 컨테이너 이미지를 직접 만든 행동(`T1612`), 호스트 cron이 명령을 시작한 행동(`T1053.003`), 쿠버네티스 예약 작업이 Job을 통해 파드를 관리한 관계(`T1053.007`), Go 프로그램이 쿠버네티스에서 파드 목록을 조회한 행동(`T1613`)을 검사합니다.
 
 ```bash
 rrudrok show -o result attack --technique T1612 --pod origin-service
 rrudrok show -o result attack --technique T1053.007 --detail --json
+rrudrok show -o result attack --technique T1613 --detail --json
+rrudrok show -o result attack --matrix case_matrix.html
 ```
 
 `OBSERVED`는 해당 행동의 근거를 찾았다는 뜻입니다. 같은 이미지가 실행된 흔적만 있고 그 노드에서 만든 기록이 없으면 `INSUFFICIENT EVIDENCE`로 표시합니다. 대상이 정상적인 관리 작업인지 공격에 쓰였는지는 추가 문맥이 필요합니다. 해당 규칙에 쓸 기록이 전혀 없으면 빈 목록을 반환합니다. 상세 결과에는 수집본을 식별하는 실행 번호, 노드, 부팅 번호, 근거가 들어 있습니다. 같은 결과 폴더에서 `show chains <증거 번호> --detail`로 원래 기록을 열 수 있습니다.
+
+보고서는 인터넷 없이 열 수 있습니다. Containers Matrix v20의 10개 전술에서 상위·하위 기법을 합쳐 고유 번호 48개를 표시합니다. 각 칸에는 행동 확인, 증거 부족, 일치 기록 없음, 규칙 미지원 중 하나가 표시됩니다. 기법을 누르면 어떤 파드에서 무엇을 했는지, 어떤 기록으로 확인했는지 볼 수 있습니다. 호스트 cron은 별도 기법으로 조회할 수 있습니다.
+
+파드 목록 조회는 같은 수집본에서 Go 프로그램의 응답과 API 서버의 감사 기록이 같은 요청 번호(Audit-ID), 파드 UID, 요청 경로를 가리켜야 확인됩니다. 두 기록에서 HTTP 200도 확인합니다. 응답에 쓰인 연결과 커널 소켓까지 연결되면 상세 근거에 파일 번호(FD)와 통신 주소가 나옵니다. 이 기능을 추가하기 전에 만든 DB로 조회 근거를 얻으려면 덤프를 다시 분석해야 합니다. [목표 아키텍처 그림](docs/attack_evidence_architecture.svg) · [Containers Matrix](https://attack.mitre.org/versions/v20/matrices/enterprise/containers/)
 
 규칙은 기법 정의 버전을 함께 제공합니다. [CISA 매핑 지침](https://www.cisa.gov/sites/default/files/2023-01/Best%20Practices%20for%20MITRE%20ATTCK%20Mapping.pdf) · [MITRE 이미지 빌드](https://attack.mitre.org/techniques/T1612/) · [호스트 예약 작업](https://attack.mitre.org/techniques/T1053/003/) · [쿠버네티스 예약 작업](https://attack.mitre.org/techniques/T1053/007/)
 

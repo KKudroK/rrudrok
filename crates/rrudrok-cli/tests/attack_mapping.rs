@@ -111,3 +111,42 @@ fn scheduling_uses_owner_identity_and_distinguishes_a_dispatch_from_a_candidate(
     assert_eq!(rows[0]["status"], "observed");
     assert_eq!(rows[1]["status"], "insufficient_evidence");
 }
+
+#[test]
+fn matrix_keeps_unsupported_cells_and_links_evidence_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path());
+    let command = "<script>example</script>";
+    insert(
+        &db,
+        "dispatch",
+        "node-a",
+        "host_cron_chain",
+        json!({"source":{"type":"cron_journal","file_id":"f","offset":8},"boot_id":"boot-a",
+        "offset_and_realtime_usec":[[8,100]],"user":"daemon","command":command}),
+    );
+    let path = dir.path().join("matrix.html");
+    let report = || {
+        Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+            .args(["show", "-o"])
+            .arg(dir.path())
+            .args(["attack", "--matrix"])
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    let first = report();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let html = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        html.contains("3 / 48")
+            && html.contains("Rule unavailable")
+            && html.contains("No matching evidence")
+    );
+    assert!(html.contains("&lt;script&gt;example") && html.contains("id=\"row-0\""));
+    assert!(!report().status.success());
+}
