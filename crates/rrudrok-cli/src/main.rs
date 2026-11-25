@@ -138,6 +138,12 @@ struct AnalyzeCmd {
     )]
     verify_hashes: bool,
 
+    #[arg(
+        long = "skip-aead-core-scan",
+        help = "Skip broad Pod Core ciphertext search while retaining targeted AEAD checks"
+    )]
+    skip_aead_core_scan: bool,
+
     #[arg(long = "timeout", help = "Soft analysis timeout budget in seconds")]
     timeout: Option<u64>,
 
@@ -616,6 +622,7 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer
         (None, distribute_manifests_to_nodes(cmd)?)
     };
     for spec in &mut specs {
+        spec.skip_aead_core_scan = cmd.skip_aead_core_scan;
         spec.control_socket_options
             .endpoint_rules
             .extend(cmd.control_socket_paths.iter().cloned());

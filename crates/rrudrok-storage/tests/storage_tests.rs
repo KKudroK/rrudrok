@@ -2852,6 +2852,44 @@ fn pod_core_verified_ciphertext_recovers_locked_file_when_dcache_extents_empty()
         scan_warnings: vec![],
     };
 
+    let skip_out_dir = td.path.join("out-skip-core-scan");
+    rrudrok_storage::writer::write_analysis_outputs_with_progress_options(
+        &WriteParams {
+            out_dir: &skip_out_dir,
+            run_id: "run-t2-core-cipher-skip",
+            kernel_report: &kernel_report,
+            isf_path: &isf_path,
+            pod_manifests: std::slice::from_ref(&manifest),
+            pod_targets: std::slice::from_ref(&pod_target),
+            pod_core_dirs: &[],
+            runtime_results: std::slice::from_ref(&rt),
+            verify_hashes: false,
+            started_at: "2026-11-19T00:00:00Z",
+            finished_at: "2026-11-19T00:00:05Z",
+        },
+        &rrudrok_core::progress::Reporter::default(),
+        true,
+    )
+    .unwrap();
+    let skip_reader = AnalysisReader::open(&skip_out_dir).unwrap();
+    let skip_drift = skip_reader
+        .drift(&QueryFilter::default())
+        .unwrap()
+        .into_iter()
+        .find(|d| d.path.ends_with("report.txt.locked"))
+        .expect("locked drift entry in skipped scan");
+    assert_eq!(
+        skip_drift.decrypted_status.as_deref(),
+        Some("not_attempted_policy")
+    );
+    assert!(!skip_drift
+        .backing_source
+        .contains("pod_core_verified_buffer"));
+    let skip_result: serde_json::Value =
+        serde_json::from_slice(&fs::read(skip_out_dir.join("details/result.json")).unwrap())
+            .unwrap();
+    assert_eq!(skip_result["aead_core_scan"], json!("skipped"));
+
     write_analysis_outputs(&WriteParams {
         out_dir: &out_dir,
         run_id: "run-t2-core-cipher",
@@ -2877,6 +2915,9 @@ fn pod_core_verified_ciphertext_recovers_locked_file_when_dcache_extents_empty()
     assert_eq!(locked.sha256.as_deref(), Some(expected_sha.as_str()));
     assert_eq!(locked.backing_source, "open_fd+pod_core_verified_buffer");
     assert_eq!(locked.decrypted_status.as_deref(), Some("tag_verified"));
+    let full_result: serde_json::Value =
+        serde_json::from_slice(&fs::read(out_dir.join("details/result.json")).unwrap()).unwrap();
+    assert_eq!(full_result["aead_core_scan"], json!("enabled"));
     assert!(locked
         .decrypted_preview_utf8
         .as_deref()
