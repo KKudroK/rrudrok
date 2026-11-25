@@ -79,10 +79,10 @@ fn read_node(
     dir: &Path,
     f: &QueryFilter,
     want: Option<&str>,
-    ctx: (&str, &str, &str, &AuditEvents),
+    ctx: (&str, &str, &str, &AuditEvents, Option<&exchange::Exchanges>),
     out: &mut Vec<AttackMapping>,
 ) -> Result<()> {
-    let (node, boot, run, events) = ctx;
+    let (node, boot, run, events, cluster_exchanges) = ctx;
     if f.node
         .as_ref()
         .is_some_and(|n| !node.to_lowercase().contains(&n.to_lowercase()))
@@ -95,11 +95,15 @@ fn read_node(
     } else {
         None
     };
-    let exchanges = if selected(want, exchange::IDS) && caps.has_table("runtime_artifacts") {
+    let local_exchanges = if cluster_exchanges.is_none()
+        && selected(want, exchange::IDS)
+        && caps.has_table("runtime_artifacts")
+    {
         Some(exchange::Exchanges::load(conn, caps, dir, node)?)
     } else {
         None
     };
+    let exchanges = cluster_exchanges.or(local_exchanges.as_ref());
     let mut q=conn.prepare("SELECT process_key,target_id,pod_uid,pod_name,pod_namespace,host_pid,starttime_ticks,core_input_id,cgroup_path
         FROM processes WHERE node_name=?1 AND match_status='matched' AND pod_uid<>'' AND host_pid>0 AND starttime_ticks>0
         AND container_id<>'' AND core_input_id='core:'||target_id ORDER BY process_key")?;
@@ -162,11 +166,11 @@ fn read_node(
         {
             api(conn, &t, events, &mut found)?;
         }
-        if caps.has_table("vfs_residual_files")
-            && caps.has_col("kernel_fds", "unlinked")
+        if (caps.has_table("vfs_residual_files") && caps.has_col("kernel_fds", "unlinked")
+            || caps.has_table("kernel_code_anomalies"))
             && selected(want, &["T1070"])
         {
-            unlinked(conn, &t, &mut found)?;
+            unlinked(conn, caps, &t, &mut found)?;
         }
         if ["cross_layer_chains", "secret_sightings", "runtime_objects"]
             .iter()
@@ -229,7 +233,7 @@ pub(super) fn collect(
     {
         return Ok(());
     }
-    let events = if selected(want, &["T1528", "T1550", "T1550.001"]) {
+    let events = if selected(want, &["T1528", "T1550", "T1550.001", "T1613", "T1069"]) {
         api_events(reader, boots)?
     } else {
         AuditEvents::new()
@@ -242,11 +246,42 @@ pub(super) fn collect(
                 &reader.out_dir,
                 f,
                 want,
-                (node, boot, run, &events),
+                (node, boot, run, &events, None),
                 out,
             )?;
         }
     } else {
+        let cluster_exchanges = if selected(want, exchange::IDS) {
+            let sources: Vec<_> = reader
+                .sub_nodes
+                .iter()
+                .filter(|sub| {
+                    boots.contains_key(&sub.node_name)
+                        && reader
+                            .sub_nodes
+                            .iter()
+                            .filter(|n| n.node_name == sub.node_name)
+                            .count()
+                            == 1
+                        && sub.caps.has_table("runtime_artifacts")
+                })
+                .map(|sub| {
+                    (
+                        &sub.conn,
+                        &sub.caps,
+                        sub.dir.as_path(),
+                        sub.node_name.as_str(),
+                    )
+                })
+                .collect();
+            if sources.is_empty() {
+                None
+            } else {
+                Some(exchange::Exchanges::load_multi(&sources)?)
+            }
+        } else {
+            None
+        };
         for sub in &reader.sub_nodes {
             let Some(boot) = boots.get(&sub.node_name) else {
                 continue;
@@ -273,7 +308,13 @@ pub(super) fn collect(
                     &sub.dir,
                     f,
                     want,
-                    (&sub.node_name, boot, &sub_run, &events),
+                    (
+                        &sub.node_name,
+                        boot,
+                        &sub_run,
+                        &events,
+                        cluster_exchanges.as_ref(),
+                    ),
                     out,
                 )?;
                 for row in &mut out[first..] {
@@ -352,20 +393,59 @@ fn read_objects(
     Ok(())
 }
 
-fn unlinked(conn: &Connection, t: &Task, out: &mut Vec<Observation>) -> Result<()> {
-    let mut s=conn.prepare("SELECT f.fd,f.path,f.inode_address,f.inode_number,f.file_address,v.vfs_state
+fn unlinked(
+    conn: &Connection,
+    caps: &DbCapabilities,
+    t: &Task,
+    out: &mut Vec<Observation>,
+) -> Result<()> {
+    if caps.has_table("vfs_residual_files") && caps.has_col("kernel_fds", "unlinked") {
+        let mut s = conn.prepare(
+            "SELECT f.fd,f.path,f.inode_address,f.inode_number,f.file_address,v.vfs_state
         FROM kernel_fds f JOIN vfs_residual_files v ON v.node_name=?1 AND f.inode_address=v.inode_address
         AND (v.inode_number IS NULL OR f.inode_number=v.inode_number) AND f.path=v.path
         WHERE f.process_key=?2 AND f.host_pid=?3 AND f.unlinked=1 AND v.unlinked=1 AND (v.nlink=0 OR v.nlink IS NULL)
-          AND f.inode_number<>'0' AND f.fd>=0 AND f.path LIKE '%.log'")?;
-    let mut rs = s.query(params![t.node, t.key, t.pid])?;
-    while let Some(r) = rs.next()? {
-        let path: String = r.get(1)?;
-        let inode: String = r.get(2)?;
-        let fd: i64 = r.get(0)?;
-        out.push(Observation{id:"T1070",english:"A captured process retained an unlinked log file.",korean:"파드 프로세스가 이름 연결이 삭제된 로그 파일을 여전히 열고 있습니다. 삭제한 주체는 확인되지 않았습니다.",kind:"unlinked_log_fd",
-            basis:json!({"path":path,"fd":fd,"inode":inode,"inode_number":r.get::<_,String>(3)?,"file_address":r.get::<_,String>(4)?}),
-            refs:vec![format!("{} fd {fd} inode {inode}",t.key)]});
+          AND f.inode_number<>'0' AND f.fd>=0
+          AND (f.path LIKE '%.log' OR f.path LIKE '%.log.%' OR f.path LIKE '%.audit' OR f.path LIKE '/var/log/%' OR lower(f.path) LIKE '%history%')",
+        )?;
+        let mut rs = s.query(params![t.node, t.key, t.pid])?;
+        while let Some(r) = rs.next()? {
+            let path: String = r.get(1)?;
+            let inode: String = r.get(2)?;
+            let fd: i64 = r.get(0)?;
+            out.push(Observation {
+                id: "T1070",
+                english: "A captured process retained an unlinked log or audit file.",
+                korean: "파드 프로세스가 이름 연결이 삭제된 로그 또는 감사 파일을 여전히 열고 있습니다. 삭제한 주체는 확인되지 않았습니다.",
+                kind: "unlinked_log_fd",
+                basis: json!({"path":path,"fd":fd,"inode":inode,"inode_number":r.get::<_,String>(3)?,"file_address":r.get::<_,String>(4)?}),
+                refs: vec![format!("{} fd {fd} inode {inode}", t.key)],
+            });
+        }
+    }
+    if caps.has_table("kernel_code_anomalies") {
+        let mut s = conn.prepare(
+            "SELECT DISTINCT a.rowid, COALESCE(NULLIF(a.backing_path,''), '')
+             FROM kernel_code_anomalies a
+             WHERE a.node_name=?1 AND a.process_key=?2 AND a.host_pid=?3
+               AND a.pod_uid=?4 AND a.kind='UNLINKED_EXEC_ACTIVE'",
+        )?;
+        let mut rs = s.query(params![t.node, t.key, t.pid, t.uid])?;
+        while let Some(r) = rs.next()? {
+            let aid: i64 = r.get(0)?;
+            let path: String = r.get(1)?;
+            if path.is_empty() {
+                continue;
+            }
+            out.push(Observation {
+                id: "T1070",
+                english: "A captured process is executing from an unlinked or memfd executable image.",
+                korean: "파드 프로세스가 디스크 연결이 끊어진 실행 파일 또는 memfd 이미지로 실행 중입니다.",
+                kind: "unlinked_active_executable",
+                basis: json!({"path":path,"anomaly_rowid":aid}),
+                refs: vec![format!("kernel_code_anomalies:{aid}"), t.key.clone()],
+            });
+        }
     }
     Ok(())
 }
@@ -423,7 +503,7 @@ fn api(
         if ids.next().is_some() {
             continue;
         }
-        // Limit this client-side pattern to the standard TLS service endpoint and exact API path.
+        // Accept kubernetes.default.svc* directly or any API endpoint corroborated by a matching server Audit-ID.
         let Some((host, path)) = a
             .url
             .strip_prefix("https://")
@@ -432,7 +512,7 @@ fn api(
             continue;
         };
         let host = host.strip_suffix(":443").unwrap_or(host);
-        if !(host == "kubernetes.default.svc"
+        let standard_svc = host == "kubernetes.default.svc"
             || host
                 .strip_prefix("kubernetes.default.svc.")
                 .is_some_and(|suffix| {
@@ -441,8 +521,9 @@ fn api(
                             !p.is_empty()
                                 && p.bytes().all(|v| v.is_ascii_alphanumeric() || v == b'-')
                         })
-                }))
-        {
+                });
+        let matched_audit = events.get(audit_id).and_then(Option::as_ref);
+        if !standard_svc && matched_audit.is_none() {
             continue;
         }
         let Some(target) = rrudrok_core::api_usage::classify_target("GET", &a.url) else {
@@ -463,7 +544,18 @@ fn api(
         {
             continue;
         }
-        if let Some(Some((server, server_boot, record, event))) = events.get(audit_id) {
+        let req_path = format!("/{}", path.split('?').next().unwrap_or(path));
+        let audit_corroborated_for_task = matched_audit.filter(|(_, _, _, event)| {
+            event["bound_pod_uid"].as_str() == Some(t.uid.as_str())
+                && event["response_code"] == 200
+                && event["verb"] == target.operation
+                && event["resource"] == resource
+                && event["request_path"] == req_path
+        });
+        if !standard_svc && audit_corroborated_for_task.is_none() {
+            continue;
+        }
+        if let Some((server, server_boot, record, event)) = matched_audit {
             use rusqlite::OptionalExtension;
             let stored_id =
                 crate::credentials::hash_id("api:stored-token", (&q.scope, &q.token_id));
@@ -483,8 +575,7 @@ fn api(
                         && event["response_code"] == 200
                         && event["verb"] == target.operation
                         && event["resource"] == resource
-                        && event["request_path"]
-                            == format!("/{}", path.split('?').next().unwrap_or(path))
+                        && event["request_path"] == req_path
                         && token.id == q.token_id
                         && token.id.strip_prefix("api:token:") == Some(token.fingerprint.as_str())
                         && token.fingerprint.len() == 64
@@ -504,13 +595,58 @@ fn api(
                 }
             }
         }
-        let (id,english,korean)=match (group,resource,target.operation.as_str()){
-            ("","pods","list")=>("T1613","The captured Go client received HTTP 200 for a Kubernetes Pod list.","Go 클라이언트가 Kubernetes 서비스 주소로 파드 목록을 요청하고 HTTP 200과 요청 번호를 받았습니다."),
-            ("rbac.authorization.k8s.io","roles"|"rolebindings"|"clusterroles"|"clusterrolebindings","list"|"get")=>("T1069","The captured Go client received HTTP 200 for a role or binding query.","Go 클라이언트가 역할 또는 권한 연결을 조회하고 HTTP 200과 요청 번호를 받았습니다."),
-            _=>continue
+        let is_discovery = matches!(
+            (group, resource, target.operation.as_str()),
+            ("", "pods", "list")
+        ) || (audit_corroborated_for_task.is_some()
+            && matches!(
+                (group, resource, target.operation.as_str()),
+                ("", "nodes" | "namespaces" | "services", "list")
+                    | (
+                        "apps",
+                        "deployments" | "daemonsets" | "statefulsets",
+                        "list"
+                    )
+            ));
+        let (id, english, korean) = if is_discovery {
+            (
+                "T1613",
+                "The captured Go client received HTTP 200 for a Kubernetes resource discovery list.",
+                "Go 클라이언트가 Kubernetes API로 리소스 목록을 요청하고 HTTP 200과 요청 번호를 받았습니다.",
+            )
+        } else if matches!(
+            (group, resource, target.operation.as_str()),
+            (
+                "rbac.authorization.k8s.io",
+                "roles" | "rolebindings" | "clusterroles" | "clusterrolebindings",
+                "list" | "get"
+            )
+        ) {
+            (
+                "T1069",
+                "The captured Go client received HTTP 200 for a role or binding query.",
+                "Go 클라이언트가 역할 또는 권한 연결을 조회하고 HTTP 200과 요청 번호를 받았습니다.",
+            )
+        } else {
+            continue;
         };
-        out.push(Observation{id,english,korean,kind:"go_client_response",basis:json!({"url":a.url,"request_address":req,"response_address":res,"response_audit_id":audit_id,"response_status":r.status,
-            "request_evidence":a.evidence,"response_evidence":r.evidence}),refs:vec![row.get(0)?]});
+        let mut refs = vec![row.get(0)?];
+        let mut basis = json!({"url":a.url,"request_address":req,"response_address":res,"response_audit_id":audit_id,"response_status":r.status,
+            "request_evidence":a.evidence,"response_evidence":r.evidence});
+        if let Some((server, server_boot, record, event)) = audit_corroborated_for_task {
+            refs.push(record.clone());
+            basis["audit_node"] = json!(server);
+            basis["audit_boot"] = json!(server_boot);
+            basis["audit"] = event.clone();
+        }
+        out.push(Observation {
+            id,
+            english,
+            korean,
+            kind: "go_client_response",
+            basis,
+            refs,
+        });
     }
     Ok(())
 }

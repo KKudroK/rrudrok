@@ -1860,6 +1860,98 @@ pub fn render_attack(rows: &[rrudrok_storage::attack::AttackMapping], col: &Colo
     );
 }
 
+pub fn render_attack_chain_summary(
+    chains: &[rrudrok_storage::attack::AttackBehaviorChain],
+    col: &Colorizer,
+) {
+    println!(
+        "\n{} ({} connected chains; run `rrudrok show attack --chains` for full pivots):",
+        col.bold("Multi-stage behavior chains"),
+        chains.len()
+    );
+    for c in chains.iter().take(5) {
+        let seq = c
+            .stages
+            .iter()
+            .map(|s| s.technique_id.as_str())
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        println!(
+            "  {}  [{}]  nodes={}  pods={}  {}",
+            safe_text(&c.chain_id),
+            c.order_status,
+            safe_text(&c.nodes.join(",")),
+            c.pod_uids.len(),
+            safe_text(&seq)
+        );
+    }
+}
+
+pub fn render_attack_chains(
+    chains: &[rrudrok_storage::attack::AttackBehaviorChain],
+    col: &Colorizer,
+) {
+    println!("{}", col.bold("ATT&CK multi-stage behavior chains"));
+    if chains.is_empty() {
+        println!("No connected multi-stage chains matched this selection.");
+        return;
+    }
+    for c in chains {
+        println!(
+            "\n{}  order={}  nodes={}  pods={}",
+            col.cyan(&safe_text(&c.chain_id)),
+            c.order_status,
+            safe_text(&c.nodes.join(",")),
+            if c.pod_uids.is_empty() {
+                "host".to_string()
+            } else {
+                c.pod_uids.join(",")
+            }
+        );
+        println!("  Tactics     {}", safe_text(&c.tactics.join(" -> ")));
+        for s in &c.stages {
+            println!(
+                "  Stage {:>2}    {} ({})  [{}]  node={}  pod={}  pid={}",
+                s.step_index,
+                s.technique_id,
+                safe_text(&s.technique_name),
+                s.tactic,
+                safe_text(&s.node),
+                safe_text(
+                    s.pod_name
+                        .as_deref()
+                        .or(s.pod_uid.as_deref())
+                        .unwrap_or("host")
+                ),
+                s.host_pid
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "-".into())
+            );
+            if col.detail {
+                println!("              {}", safe_text(&s.behavior));
+                println!(
+                    "              Evidence: {}",
+                    safe_text(&s.evidence_ids.join(", "))
+                );
+            }
+        }
+        if !c.pivots.is_empty() {
+            println!("  Pivots:");
+            for p in &c.pivots {
+                println!(
+                    "    [stage {} -> {}] {}  {}  (anchor={})",
+                    p.from_stage,
+                    p.to_stage,
+                    p.kind,
+                    safe_text(&p.summary),
+                    safe_text(&p.anchor_id)
+                );
+            }
+        }
+        println!("  Limitation  {}", c.limitation);
+    }
+}
+
 pub fn render_chains(chains: &[ChainView], col: &Colorizer) {
     if chains.is_empty() {
         println!("0 chains");

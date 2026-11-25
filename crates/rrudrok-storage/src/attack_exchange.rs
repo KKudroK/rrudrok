@@ -38,6 +38,7 @@ struct Client {
     status: u16,
 }
 struct Peer {
+    node: String,
     uid: String,
     key: String,
     ip: IpAddr,
@@ -118,139 +119,147 @@ impl Exchanges {
         dir: &Path,
         node: &str,
     ) -> Result<Self> {
+        Self::load_multi(&[(conn, caps, dir, node)])
+    }
+    pub(super) fn load_multi(
+        sources: &[(&Connection, &DbCapabilities, &Path, &str)],
+    ) -> Result<Self> {
         let mut peers = Vec::new();
-        if !caps.has_table("record_refs") || !caps.has_table("pod_inventory") {
-            return Ok(Self { peers });
-        }
-        let mut stmt=conn.prepare("SELECT p.process_key,p.target_id,p.core_input_id,p.pod_uid,p.cgroup_path,i.pod_ip
-            FROM processes p JOIN pod_inventory i ON i.node_name=p.node_name AND i.pod_uid=p.pod_uid WHERE p.node_name=?1 AND p.match_status='matched'
-            AND p.core_input_id='core:'||p.target_id AND p.starttime_ticks>0 AND p.host_pid>0 AND p.container_id<>'' AND i.pod_ip<>''")?;
-        let mut rs = stmt.query([node])?;
-        let mut packs = super::Packs::new(dir)?;
-        let mut refs=conn.prepare("SELECT record_id,kind,path,byte_offset,byte_length FROM record_refs WHERE target_id=?1 AND input_id=?2
-            AND (kind='go_api_request' OR (kind='runtime_artifact' AND record_id IN (SELECT record_id FROM runtime_artifacts WHERE target_id=?1 AND artifact_kind='session_http')))
-            ORDER BY path,byte_offset")?;
-        while let Some(r) = rs.next()? {
-            let uid: String = r.get(3)?;
-            let cg: Option<String> = r.get(4)?;
-            let ip: String = r.get(5)?;
-            let Some(ip) = address(&ip) else { continue };
-            if cg
-                .as_deref()
-                .and_then(rrudrok_core::elf_core::extract_pod_uid_from_cgroup)
-                .as_deref()
-                != Some(&uid)
-            {
+        for &(conn, caps, dir, node) in sources {
+            if !caps.has_table("record_refs") || !caps.has_table("pod_inventory") {
                 continue;
             }
-            let mut p = Peer {
-                uid,
-                key: r.get(0)?,
-                ip,
-                messages: Vec::new(),
-                application_tokens: BTreeMap::new(),
-                clients: Vec::new(),
-            };
-            let target: String = r.get(1)?;
-            let core: String = r.get(2)?;
-            let mut rows = refs.query(params![target, core])?;
-            while let Some(row) = rows.next()? {
-                let id: String = row.get(0)?;
-                let v = packs.record(row.get_ref(2)?.as_str()?, row.get(3)?, row.get(4)?)?;
-                if row.get_ref(1)?.as_str()? == "runtime_artifact" {
-                    if let Some(w) = parse_wire(id, &v) {
-                        p.messages.push(w)
-                    }
-                    continue;
-                }
-                let a: RequestArtifact = serde_json::from_value(v)?;
-                let Some(resp) = a.response else { continue };
-                if a.source != "go_typed_request"
-                    || a.request_address.is_none_or(|n| n == 0)
-                    || resp.address.is_none_or(|n| n == 0)
-                    || ![&a.evidence, &resp.evidence].iter().all(|rs| {
-                        !rs.is_empty()
-                            && rs
-                                .iter()
-                                .all(|e| e.input_id == core && e.length > 0 && e.address > 0)
-                    })
-                    || !resp.evidence.iter().any(|e| e.kind == "go_http_status")
+            let mut stmt = conn.prepare("SELECT p.process_key,p.target_id,p.core_input_id,p.pod_uid,p.cgroup_path,i.pod_ip
+                FROM processes p JOIN pod_inventory i ON i.node_name=p.node_name AND i.pod_uid=p.pod_uid WHERE p.node_name=?1 AND p.match_status='matched'
+                AND p.core_input_id='core:'||p.target_id AND p.starttime_ticks>0 AND p.host_pid>0 AND p.container_id<>'' AND i.pod_ip<>''")?;
+            let mut rs = stmt.query([node])?;
+            let mut packs = super::Packs::new(dir)?;
+            let mut refs = conn.prepare("SELECT record_id,kind,path,byte_offset,byte_length FROM record_refs WHERE target_id=?1 AND input_id=?2
+                AND (kind='go_api_request' OR (kind='runtime_artifact' AND record_id IN (SELECT record_id FROM runtime_artifacts WHERE target_id=?1 AND artifact_kind='session_http')))
+                ORDER BY path,byte_offset")?;
+            while let Some(r) = rs.next()? {
+                let uid: String = r.get(3)?;
+                let cg: Option<String> = r.get(4)?;
+                let ip: String = r.get(5)?;
+                let Some(ip) = address(&ip) else { continue };
+                if cg
+                    .as_deref()
+                    .and_then(rrudrok_core::elf_core::extract_pod_uid_from_cgroup)
+                    .as_deref()
+                    != Some(&uid)
                 {
                     continue;
                 }
-                let Some((host, path)) = a
-                    .url
-                    .strip_prefix("https://")
-                    .or_else(|| a.url.strip_prefix("http://"))
-                    .and_then(|s| s.split_once('/'))
-                else {
-                    continue;
+                let mut p = Peer {
+                    node: node.to_owned(),
+                    uid,
+                    key: r.get(0)?,
+                    ip,
+                    messages: Vec::new(),
+                    application_tokens: BTreeMap::new(),
+                    clients: Vec::new(),
                 };
-                let Some(addr) = address(host) else { continue };
-                let audit = resp
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("audit-id"))
-                    .and_then(|(_, vals)| {
-                        if let [id] = vals.as_slice() {
-                            Some(id.clone())
-                        } else {
-                            None
+                let target: String = r.get(1)?;
+                let core: String = r.get(2)?;
+                let mut rows = refs.query(params![target, core])?;
+                while let Some(row) = rows.next()? {
+                    let id: String = row.get(0)?;
+                    let v = packs.record(row.get_ref(2)?.as_str()?, row.get(3)?, row.get(4)?)?;
+                    if row.get_ref(1)?.as_str()? == "runtime_artifact" {
+                        if let Some(w) = parse_wire(id, &v) {
+                            p.messages.push(w)
                         }
+                        continue;
+                    }
+                    let a: RequestArtifact = serde_json::from_value(v)?;
+                    let Some(resp) = a.response else { continue };
+                    if a.source != "go_typed_request"
+                        || a.request_address.is_none_or(|n| n == 0)
+                        || resp.address.is_none_or(|n| n == 0)
+                        || ![&a.evidence, &resp.evidence].iter().all(|rs| {
+                            !rs.is_empty()
+                                && rs
+                                    .iter()
+                                    .all(|e| e.input_id == core && e.length > 0 && e.address > 0)
+                        })
+                        || !resp.evidence.iter().any(|e| e.kind == "go_http_status")
+                    {
+                        continue;
+                    }
+                    let Some((host, path)) = a
+                        .url
+                        .strip_prefix("https://")
+                        .or_else(|| a.url.strip_prefix("http://"))
+                        .and_then(|s| s.split_once('/'))
+                    else {
+                        continue;
+                    };
+                    let Some(addr) = address(host) else { continue };
+                    let audit = resp
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("audit-id"))
+                        .and_then(|(_, vals)| {
+                            if let [id] = vals.as_slice() {
+                                Some(id.clone())
+                            } else {
+                                None
+                            }
+                        });
+                    p.clients.push(Client {
+                        id,
+                        uri: format!("{} /{}", a.method, path),
+                        addr,
+                        authority: host.into(),
+                        headers: resp.headers,
+                        audit,
+                        status: resp.status,
                     });
-                p.clients.push(Client {
-                    id,
-                    uri: format!("{} /{}", a.method, path),
-                    addr,
-                    authority: host.into(),
-                    headers: resp.headers,
-                    audit,
-                    status: resp.status,
-                });
-            }
-            if ["secret_lineage", "secret_sightings", "runtime_objects"]
-                .iter()
-                .all(|table| caps.has_table(table))
-            {
-                let values: BTreeSet<String> = p
-                    .messages
+                }
+                if ["secret_lineage", "secret_sightings", "runtime_objects"]
                     .iter()
-                    .flat_map(|w| {
-                        tokens(&w.body)
-                            .into_iter()
-                            .chain(w.auth.as_deref())
-                            .map(str::to_owned)
-                    })
-                    .collect();
-                if !values.is_empty() {
-                    let mut s=conn.prepare("SELECT r.record_id,r.path,r.byte_offset,r.byte_length FROM secret_lineage l JOIN secret_sightings s USING(secret_id)
-                        JOIN runtime_objects o ON o.target_id=?1 AND o.input_id=?2 AND o.status='observed' AND lower(substr(s.address_or_path,3))=lower(ltrim(hex(o.address),'0'))
-                        JOIN record_refs r ON r.record_id=o.record_id AND r.kind='go_object' AND r.target_id=o.target_id AND r.input_id=o.input_id
-                        WHERE s.node_name=?3 AND s.pod_uid=?4 AND s.location_kind='go_runtime_object' AND l.raw_value=?5 ORDER BY r.record_id")?;
-                    for token in values {
-                        let mut rows = s.query(params![
-                            r.get_ref(1)?.as_str()?,
-                            r.get_ref(2)?.as_str()?,
-                            node,
-                            p.uid,
-                            token
-                        ])?;
-                        while let Some(row) = rows.next()? {
-                            let obj = packs.record(
-                                row.get_ref(1)?.as_str()?,
-                                row.get(2)?,
-                                row.get(3)?,
-                            )?;
-                            if stores_token(&obj["fields"], &token) {
-                                p.application_tokens.insert(token, row.get(0)?);
-                                break;
+                    .all(|table| caps.has_table(table))
+                {
+                    let values: BTreeSet<String> = p
+                        .messages
+                        .iter()
+                        .flat_map(|w| {
+                            tokens(&w.body)
+                                .into_iter()
+                                .chain(w.auth.as_deref())
+                                .map(str::to_owned)
+                        })
+                        .collect();
+                    if !values.is_empty() {
+                        let mut s=conn.prepare("SELECT r.record_id,r.path,r.byte_offset,r.byte_length FROM secret_lineage l JOIN secret_sightings s USING(secret_id)
+                            JOIN runtime_objects o ON o.target_id=?1 AND o.input_id=?2 AND o.status='observed' AND lower(substr(s.address_or_path,3))=lower(ltrim(hex(o.address),'0'))
+                            JOIN record_refs r ON r.record_id=o.record_id AND r.kind='go_object' AND r.target_id=o.target_id AND r.input_id=o.input_id
+                            WHERE s.node_name=?3 AND s.pod_uid=?4 AND s.location_kind='go_runtime_object' AND l.raw_value=?5 ORDER BY r.record_id")?;
+                        for token in values {
+                            let mut rows = s.query(params![
+                                r.get_ref(1)?.as_str()?,
+                                r.get_ref(2)?.as_str()?,
+                                node,
+                                p.uid,
+                                token
+                            ])?;
+                            while let Some(row) = rows.next()? {
+                                let obj = packs.record(
+                                    row.get_ref(1)?.as_str()?,
+                                    row.get(2)?,
+                                    row.get(3)?,
+                                )?;
+                                if stores_token(&obj["fields"], &token) {
+                                    p.application_tokens.insert(token, row.get(0)?);
+                                    break;
+                                }
                             }
                         }
                     }
                 }
-            }
-            if !p.clients.is_empty() || !p.messages.is_empty() {
-                peers.push(p);
+                if !p.clients.is_empty() || !p.messages.is_empty() {
+                    peers.push(p);
+                }
             }
         }
         Ok(Self { peers })
@@ -264,7 +273,11 @@ impl Exchanges {
         found.next().is_none().then_some(one)
     }
     pub(super) fn observe(&self, t: &Task, out: &mut Vec<Observation>) {
-        let Some(actor) = self.peers.iter().find(|p| p.key == t.key && p.uid == t.uid) else {
+        let Some(actor) = self
+            .peers
+            .iter()
+            .find(|p| p.node == t.node && p.key == t.key && p.uid == t.uid)
+        else {
             return;
         };
         for get in actor
@@ -302,7 +315,7 @@ impl Exchanges {
                     for id in kinds {
                         out.push(Observation{id,english:"A client and peer retained the same credential-bearing response to an unauthenticated read.",
                         korean:"요청에 인증 헤더가 없었고 클라이언트와 상대 파드에서 자격 값이 든 같은 응답을 복원했습니다.",kind:"credential_response",
-                        basis:json!({"source_pod":issuer.uid,"source_ip":issuer.ip.to_string(),"request":get.uri}),refs:evidence.iter().map(|s|(*s).clone()).collect()});
+                        basis:json!({"source_node":issuer.node,"source_pod":issuer.uid,"source_ip":issuer.ip.to_string(),"request":get.uri}),refs:evidence.iter().map(|s|(*s).clone()).collect()});
                     }
                 }
                 if credentials.len() < 2 && tokens.is_empty() {
@@ -338,7 +351,7 @@ impl Exchanges {
                                     english: "Two services and the client retained evidence that multiple distinct exported credentials were submitted and one account authenticated.",
                                     korean: "한 서비스에서 받은 계정·암호 목록 중 서로 다른 두 쌍 이상이 다른 서비스로 제출됐고, 그중 한 계정의 로그인 성공 응답도 확인했습니다.",
                                     kind: "cross_service_credential_reuse",
-                                    basis: json!({"source_pod":issuer.uid,"target_pod":target.uid,"source_request":get.uri,"target_request":use_.uri,"exported_pairs":credentials.len(),"matching_pairs":count}),
+                                    basis: json!({"source_node":issuer.node,"source_pod":issuer.uid,"target_node":target.node,"target_pod":target.uid,"source_request":get.uri,"target_request":use_.uri,"exported_pairs":credentials.len(),"matching_pairs":count}),
                                     refs: ids,
                                 });
                             }
@@ -364,7 +377,7 @@ impl Exchanges {
                         for id in ["T1528", "T1550", "T1550.001"] {
                             out.push(Observation{id,english:"An application token obtained from one Pod was presented to a different service in a successful request.",
                                 korean:"한 파드의 응답에 있던 애플리케이션 토큰이 다른 서비스로 보낸 인증 헤더와 일치했고 클라이언트가 성공 응답을 받았습니다.",kind:"cross_service_token_use",
-                                basis:json!({"source_pod":issuer.uid,"target_pod":target.uid,"source_request":get.uri,"target_request":use_.uri,"response_status":use_.status}),refs:refs.clone()});
+                                basis:json!({"source_node":issuer.node,"source_pod":issuer.uid,"target_node":target.node,"target_pod":target.uid,"source_request":get.uri,"target_request":use_.uri,"response_status":use_.status}),refs:refs.clone()});
                         }
                     }
                 }

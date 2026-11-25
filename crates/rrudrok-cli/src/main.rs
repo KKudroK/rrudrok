@@ -288,8 +288,11 @@ enum ShowView {
         /// Confirmed malicious OCI manifest digest from an independent investigation (repeatable)
         #[arg(long, value_name = "SHA256_DIGEST")]
         malicious_image: Vec<String>,
+        /// Show connected multi-stage behavior chains derived from observed mappings
+        #[arg(long, conflicts_with_all = ["technique", "matrix"])]
+        chains: bool,
         /// Write a standalone Containers Matrix HTML report with all evidence in the selected scope
-        #[arg(long,value_name="NEW_HTML_FILE",conflicts_with_all=["technique","json","limit","offset"])]
+        #[arg(long,value_name="NEW_HTML_FILE",conflicts_with_all=["technique","chains","json","limit","offset"])]
         matrix: Option<PathBuf>,
     },
     /// Cross-layer semantic evidence chains (runtime -> FD -> socket/conntrack -> peer / dead-pod RAM)
@@ -772,9 +775,21 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
         }
         ShowView::Attack {
             technique,
+            chains,
             matrix,
             malicious_image,
         } => {
+            if *chains {
+                let chain_rows = read_list_page(&base_filter, json_out, |f| {
+                    reader.attack_chains(f, malicious_image)
+                })?;
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&chain_rows)?);
+                } else {
+                    render::render_attack_chains(&chain_rows, col);
+                }
+                return Ok(());
+            }
             if let Some(path) = matrix {
                 let f = QueryFilter {
                     all: true,
@@ -783,8 +798,11 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                     ..base_filter.clone()
                 };
                 let data = reader.attack_mappings_with_images(&f, None, malicious_image)?;
+                let chain_rows = reader
+                    .attack_chains(&f, malicious_image)
+                    .unwrap_or_default();
                 let diagnostics = reader.diagnostics(&f)?;
-                attack_report::write(path, &data, f.pod.as_deref(), &diagnostics)?;
+                attack_report::write(path, &data, &chain_rows, f.pod.as_deref(), &diagnostics)?;
                 println!("Wrote Containers Matrix report to {}", path.display());
                 return Ok(());
             }
@@ -795,6 +813,13 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
                 render::render_attack(&data, col);
+                if technique.is_none() {
+                    if let Ok(chain_rows) = reader.attack_chains(&base_filter, malicious_image) {
+                        if !chain_rows.is_empty() {
+                            render::render_attack_chain_summary(&chain_rows, col);
+                        }
+                    }
+                }
             }
         }
         ShowView::Chains { query, kind, scope } => {

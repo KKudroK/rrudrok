@@ -16,6 +16,14 @@ pub(super) const IDS: &[&str] = &[
     "T1078",
     "T1078.003",
 ];
+pub(super) struct KernelEscapeChild {
+    process_key: String,
+    pid: i64,
+    start_ticks: i64,
+    exe: String,
+    comm: String,
+    isolation_id: String,
+}
 pub(super) struct Processes {
     identities: BTreeMap<i64, (String, Value)>,
     isolation: BTreeMap<String, (String, Value)>,
@@ -24,6 +32,7 @@ pub(super) struct Processes {
     accounts: BTreeMap<String, Vec<(String, Value)>>,
     drops: Vec<(String, i64, u64, String, String)>,
     credential_alerts: Vec<(i64, i64, u64, i64, String)>,
+    kernel_children_by_ppid: BTreeMap<i64, Vec<KernelEscapeChild>>,
 }
 pub(super) fn load(
     conn: &Connection,
@@ -41,6 +50,7 @@ pub(super) fn load(
         accounts: BTreeMap::new(),
         drops: Vec::new(),
         credential_alerts: Vec::new(),
+        kernel_children_by_ppid: BTreeMap::new(),
     };
     if caps.has_table("cross_layer_chains") {
         let mut stmt=conn.prepare("SELECT chain_id,basis_json FROM cross_layer_chains WHERE src_node=?1 AND chain_kind='local_account_record'")?;
@@ -152,7 +162,8 @@ pub(super) fn load(
                 p.host = Some(v["host"].clone());
             }
         }
-        let mut stmt=conn.prepare("SELECT id,process_key,detail_file,byte_offset,byte_length FROM isolation_tasks WHERE node_name=?1 AND boot_id=?2 AND capture_id=?3 AND host_tgid=host_tid AND pod_uid<>''")?;
+        let mut iso_all: BTreeMap<String, (String, Value)> = BTreeMap::new();
+        let mut stmt=conn.prepare("SELECT id,process_key,detail_file,byte_offset,byte_length FROM isolation_tasks WHERE node_name=?1 AND boot_id=?2 AND capture_id=?3 AND host_tgid=host_tid")?;
         let mut rows = stmt.query(params![node, boot, run])?;
         while let Some(r) = rows.next()? {
             let v = packs.record(r.get_ref(2)?.as_str()?, r.get(3)?, r.get(4)?)?;
@@ -161,11 +172,75 @@ pub(super) fn load(
                 && v["scope"]["boot_id"] == boot
                 && v["scope"]["capture_id"] == run
             {
-                p.isolation.insert(key, (r.get(0)?, v));
+                let id: String = r.get(0)?;
+                if v["pod_uid"].as_str().is_some_and(|s| !s.is_empty()) {
+                    p.isolation.insert(key.clone(), (id.clone(), v.clone()));
+                }
+                iso_all.insert(key, (id, v));
+            }
+        }
+        if let Some(h) = &p.host {
+            if let (Some(hr), Some(h_ns)) = (observed(h, "root"), ns_mnt(h)) {
+                if hr["mnt"].as_u64().is_some_and(|n| n > 0)
+                    && hr["dentry"].as_u64().is_some_and(|n| n > 0)
+                {
+                    let mut ks = conn.prepare(
+                        "SELECT host_pid, ppid, starttime_ticks, process_key, comm FROM processes WHERE node_name=?1 AND host_pid>0 AND starttime_ticks>0 AND ppid>0",
+                    )?;
+                    let mut krows = ks.query([node])?;
+                    while let Some(r) = krows.next()? {
+                        let pid: i64 = r.get(0)?;
+                        let ppid: i64 = r.get(1)?;
+                        let start: i64 = r.get(2)?;
+                        let key: String = r.get(3)?;
+                        let comm: String = r.get(4)?;
+                        if let Some((cid, ci)) = iso_all.get(&key) {
+                            if observed(ci, "root") == Some(hr) && ns_mnt(ci) == Some(h_ns) {
+                                p.kernel_children_by_ppid.entry(ppid).or_default().push(
+                                    KernelEscapeChild {
+                                        process_key: key,
+                                        pid,
+                                        start_ticks: start,
+                                        exe: ci["exe_path"].as_str().unwrap_or("").to_string(),
+                                        comm,
+                                        isolation_id: cid.clone(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
     Ok(p)
+}
+fn ns_mnt(v: &Value) -> Option<u64> {
+    ["mnt", "mnt_ns", "mount"]
+        .iter()
+        .find_map(|key| observed(&v["namespaces"], key).and_then(|v| v["address"].as_u64()))
+        .filter(|n| *n > 0)
+}
+fn is_legit_wrapper(name: &str) -> bool {
+    matches!(
+        name,
+        "busybox"
+            | "toybox"
+            | "coreutils"
+            | "kmod"
+            | "bash"
+            | "sh"
+            | "dash"
+            | "zsh"
+            | "ash"
+            | "node"
+            | "java"
+            | "ruby"
+            | "perl"
+            | "php"
+            | "lua"
+            | "env"
+    ) || name.starts_with("python")
 }
 fn observed<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
     let f = &v[k];
@@ -179,20 +254,110 @@ impl Processes {
         let Some((child_id, c)) = self.identities.get(&t.pid) else {
             return;
         };
+        let argv0 = [&c["stack_argv"], &c["argv"]]
+            .iter()
+            .filter_map(|v| v.as_array())
+            .find_map(|a| a.first().and_then(Value::as_str));
+        let mut emitted_init_masq = false;
         if let Some((id, path)) = &self.init {
-            let argv = [&c["stack_argv"], &c["argv"]]
-                .iter()
-                .filter_map(|v| v.as_array())
-                .find_map(|a| a.first().and_then(Value::as_str));
-            if argv == Some(path)
+            if argv0 == Some(path.as_str())
                 && c["comm"] == "systemd"
                 && c["spoofed_comm"] == true
                 && c["exe_path"]
                     .as_str()
                     .is_some_and(|s| s.starts_with('/') && !s.ends_with("/systemd"))
             {
+                emitted_init_masq = true;
                 for tid in ["T1036", "T1036.005"] {
                     out.push(Observation{id:tid,english:"The process advertised the host init executable path while running a different executable.",korean:"실제 호스트 초기화 프로그램과 같은 이름과 절대 경로를 표시하지만 커널이 확인한 실행 파일은 다릅니다.",kind:"init_identity_mismatch",basis:json!({"advertised":path,"actual":c["exe_path"]}),refs:vec![id.clone(),child_id.clone()]});
+                }
+            }
+        }
+        if !emitted_init_masq && c["spoofed_comm"] == true {
+            if let Some(exe) = c["exe_path"].as_str() {
+                let exe_clean = exe.trim_end_matches(" (deleted)");
+                let exe_base = exe_clean.rsplit('/').next().unwrap_or("");
+                let comm = c["comm"].as_str().unwrap_or("");
+                let adv = argv0.unwrap_or("");
+                let adv_base = adv.rsplit('/').next().unwrap_or(adv);
+                let claims_system_or_kthread = (comm.starts_with('[') && comm.ends_with(']'))
+                    || ((adv.starts_with("/usr/lib/systemd/")
+                        || adv.starts_with("/lib/systemd/")
+                        || adv.starts_with("/usr/sbin/")
+                        || adv.starts_with("/sbin/")
+                        || adv.starts_with("/usr/bin/")
+                        || adv.starts_with("/bin/")
+                        || matches!(
+                            adv_base,
+                            "systemd"
+                                | "kube-proxy"
+                                | "kubelet"
+                                | "coredns"
+                                | "pause"
+                                | "sshd"
+                                | "crond"
+                                | "cron"
+                                | "rsyslogd"
+                                | "containerd"
+                                | "containerd-shim"
+                        ))
+                        && !adv_base.is_empty());
+                let exe_prefix: String = exe_base.chars().take(15).collect();
+                let comm_differs_from_exe = !exe_base.is_empty()
+                    && !comm.is_empty()
+                    && comm != exe_prefix
+                    && !exe_base.starts_with(comm);
+                let advertised_identity_matches_comm = (comm.starts_with('[')
+                    && comm.ends_with(']'))
+                    || (!adv_base.is_empty()
+                        && (adv_base.starts_with(comm)
+                            || comm == adv_base.chars().take(15).collect::<String>()));
+                if claims_system_or_kthread
+                    && comm_differs_from_exe
+                    && advertised_identity_matches_comm
+                    && !is_legit_wrapper(exe_base)
+                    && !is_legit_wrapper(adv_base)
+                {
+                    let adv_label = if adv.is_empty() { comm } else { adv };
+                    for tid in ["T1036", "T1036.005"] {
+                        out.push(Observation {
+                            id: tid,
+                            english: "The process advertised a system binary or kernel thread identity that differs from its kernel executable file.",
+                            korean: "프로세스의 이름·인자 경로가 정상 시스템 프로그램이나 커널 스레드 형식을 띄지만 커널이 확인한 실제 실행 파일과 다릅니다.",
+                            kind: "process_identity_mismatch",
+                            basis: json!({"advertised":adv_label,"comm":comm,"actual":exe}),
+                            refs: vec![child_id.clone()],
+                        });
+                    }
+                }
+            }
+        }
+        if let (Some(h), Some((ca, ci))) = (&self.host, self.isolation.get(&t.key)) {
+            if let (Some(hr), Some(cr), Some(h_ns), Some(c_ns)) = (
+                observed(h, "root"),
+                observed(ci, "root"),
+                ns_mnt(h),
+                ns_mnt(ci),
+            ) {
+                if hr["mnt"].as_u64().is_some_and(|n| n > 0)
+                    && hr["dentry"].as_u64().is_some_and(|n| n > 0)
+                    && cr != hr
+                    && c_ns != h_ns
+                {
+                    if let Some(children) = self.kernel_children_by_ppid.get(&t.pid) {
+                        for kc in children {
+                            if kc.start_ticks >= t.start && !self.identities.contains_key(&kc.pid) {
+                                out.push(Observation {
+                                    id: "T1611",
+                                    english: "A container parent spawned a live kernel child running in the host mount namespace and host root.",
+                                    korean: "컨테이너 내부 프로세스의 자식 프로세스가 호스트 마운트 이름공간과 호스트 루트에서 실행 중인 것을 커널에서 확인했습니다.",
+                                    kind: "host_root_transition_kernel_child",
+                                    basis: json!({"parent_process_key":t.key,"child_process_key":kc.process_key,"child_pid":kc.pid,"child_comm":kc.comm,"child_exe":kc.exe,"host_mount_namespace":h_ns,"parent_mount_namespace":c_ns,"host_root":hr}),
+                                    refs: vec![child_id.clone(), ca.clone(), kc.isolation_id.clone(), kc.process_key.clone()],
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -330,12 +495,7 @@ impl Processes {
         ) else {
             return;
         };
-        let ns = |v: &Value| {
-            ["mnt", "mnt_ns", "mount"]
-                .iter()
-                .find_map(|key| observed(&v["namespaces"], key).and_then(|v| v["address"].as_u64()))
-                .filter(|n| *n > 0)
-        };
+        let ns = ns_mnt;
         if hr["mnt"].as_u64().is_some_and(|n| n > 0)
             && hr["dentry"].as_u64().is_some_and(|n| n > 0)
             && hr == cr
@@ -411,6 +571,7 @@ mod tests {
             accounts: BTreeMap::new(),
             drops: vec![("42:8".into(), 7, 81, "127.0.0.1:443".into(), "sk".into())],
             credential_alerts: vec![(8, 42, 81, 1000, "systemd".into())],
+            kernel_children_by_ppid: BTreeMap::new(),
         };
         let ids = |p: &Processes| {
             let mut out = vec![];
@@ -446,5 +607,71 @@ mod tests {
         let msg="LKRG: ALERT: DETECT: Task: euid corruption (expected 1000 vs. actual 0) for pid 124, name worker";
         assert_eq!(credential_alert(msg), Some((124, 1000, "worker")));
         assert!(credential_alert(&msg.replace("actual 0", "actual 1000")).is_none());
+    }
+    #[test]
+    fn general_masquerading_and_kernel_escape_child_reject_legit_wrappers() {
+        let task = Task {
+            key: "42:8".into(),
+            target: "42:8".into(),
+            node: "node",
+            boot: "boot",
+            run: "run",
+            uid: "pod".into(),
+            name: None,
+            pid: 42,
+            start: 8,
+            core: "core:42:8".into(),
+        };
+        let fact =
+            |value: Value| json!({"state":"observed","value":value,"evidence":["fixture:kernel"]});
+        let isolation = |mount, root| {
+            json!({"pod_uid":"pod","starttime":fact(json!(80)),
+            "namespaces":{"mnt":fact(json!({"address":mount}))},
+            "root":fact(json!({"mnt":mount,"dentry":root}))})
+        };
+        let host = isolation(100, 10);
+        let child = json!({"process_key":"42:8","ppid":1,"container_id":"c","pod_uid":"pod",
+            "comm":"kube-proxy","spoofed_comm":true,"stack_argv":["/usr/local/bin/kube-proxy"],"exe_path":"/tmp/implant"});
+        let ps = Processes {
+            identities: BTreeMap::from([(42, ("c".into(), child))]),
+            isolation: BTreeMap::from([("42:8".into(), ("ci".into(), isolation(200, 20)))]),
+            host: Some(host),
+            init: None,
+            accounts: BTreeMap::new(),
+            drops: vec![],
+            credential_alerts: vec![],
+            kernel_children_by_ppid: BTreeMap::from([(
+                42,
+                vec![KernelEscapeChild {
+                    process_key: "43:9".into(),
+                    pid: 43,
+                    start_ticks: 9,
+                    exe: "/bin/sh".into(),
+                    comm: "sh".into(),
+                    isolation_id: "ki".into(),
+                }],
+            )]),
+        };
+        let mut out = vec![];
+        ps.observe(&task, &mut out);
+        let ids: std::collections::BTreeSet<_> = out.iter().map(|o| o.id).collect();
+        assert!(ids.contains("T1036.005"));
+        assert!(ids.contains("T1611"));
+
+        let busybox = json!({"process_key":"42:8","ppid":1,"container_id":"c","pod_uid":"pod",
+            "comm":"nslookup","spoofed_comm":true,"stack_argv":["/usr/bin/nslookup"],"exe_path":"/bin/busybox"});
+        let ps_benign = Processes {
+            identities: BTreeMap::from([(42, ("c".into(), busybox))]),
+            isolation: BTreeMap::new(),
+            host: None,
+            init: None,
+            accounts: BTreeMap::new(),
+            drops: vec![],
+            credential_alerts: vec![],
+            kernel_children_by_ppid: BTreeMap::new(),
+        };
+        let mut out_b = vec![];
+        ps_benign.observe(&task, &mut out_b);
+        assert!(out_b.is_empty());
     }
 }

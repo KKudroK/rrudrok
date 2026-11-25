@@ -6,12 +6,15 @@ use rusqlite::params;
 use serde::Serialize;
 #[path = "attack_catalog.rs"]
 mod catalog;
+#[path = "attack_chains.rs"]
+mod chains;
 #[path = "attack_local.rs"]
 mod local;
 #[path = "attack_operations.rs"]
 mod operations;
 #[path = "attack_patterns.rs"]
 mod patterns;
+pub use chains::{AttackBehaviorChain, ChainPivot, ChainStage};
 pub use patterns::{requirements, Check};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -157,10 +160,22 @@ impl AnalysisReader {
     }
 
     fn deployed_task(&self, node: &str, uid: &str) -> Result<Option<Value>> {
-        if !self.caps.has_table("pod_inventory") || !self.caps.has_col("processes", "node_name") {
+        let (conn, caps, merged) = if self.sub_nodes.is_empty() {
+            (&self.conn, &self.caps, false)
+        } else {
+            let mut handles = self.sub_nodes.iter().filter(|h| h.node_name == node);
+            let Some(handle) = handles.next() else {
+                return Ok(None);
+            };
+            if handles.next().is_some() {
+                return Ok(None);
+            }
+            (&handle.conn, &handle.caps, true)
+        };
+        if !caps.has_table("pod_inventory") || !caps.has_col("processes", "node_name") {
             return Ok(None);
         }
-        let mut stmt = self.conn.prepare(
+        let mut stmt = conn.prepare(
             "SELECT p.process_key,p.host_pid,p.starttime_ticks,p.container_id,p.core_input_id,p.comm,
                     i.pod_name,i.pod_namespace,p.cgroup_path
              FROM processes p JOIN pod_inventory i ON i.node_name=p.node_name AND i.pod_uid=p.pod_uid
@@ -175,6 +190,7 @@ impl AnalysisReader {
             {
                 continue;
             }
+            let _ = merged;
             return Ok(Some(serde_json::json!({
                 "process_key": row.get::<_,String>(0)?, "pid":row.get::<_,i64>(1)?,
                 "start_ticks":row.get::<_,i64>(2)?, "container_id":row.get::<_,String>(3)?,
@@ -184,6 +200,14 @@ impl AnalysisReader {
             })));
         }
         Ok(None)
+    }
+
+    pub fn attack_chains(
+        &self,
+        filter: &QueryFilter,
+        malicious_images: &[String],
+    ) -> Result<Vec<AttackBehaviorChain>> {
+        chains::build(self, filter, malicious_images)
     }
 
     pub fn attack_mappings(

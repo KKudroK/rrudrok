@@ -93,4 +93,36 @@
   });
   close.addEventListener("click",()=>drawer.close());
   drawer.addEventListener("click",ev=>{if(ev.target===drawer && ev.clientX<drawer.getBoundingClientRect().left)drawer.close();});
+  let focusedChain = null;
+  for (const btn of document.querySelectorAll(".chain-focus")) {
+    const card = btn.closest(".chain-card");
+    btn.addEventListener("click", () => {
+      if (focusedChain === card) {
+        focusedChain = null;
+        for (const c of cards) c.classList.remove("chain-dim", "chain-hit");
+        btn.textContent = "Matrix 강조";
+        return;
+      }
+      focusedChain = card;
+      for (const b of document.querySelectorAll(".chain-focus")) b.textContent = "Matrix 강조";
+      btn.textContent = "강조 해제";
+      const wanted = new Set((card.dataset.techniques || "").split(",").filter(Boolean));
+      for (const c of cards) {
+        const id = c.hash.slice(6);
+        const hit = wanted.has(id);
+        c.classList.toggle("chain-hit", hit);
+        c.classList.toggle("chain-dim", !hit);
+        if (hit && c.hidden) {
+          const prevToggle = c.closest(".tactic")?.querySelectorAll(".group-toggle");
+          if (prevToggle) {
+            for (const gt of prevToggle) {
+              if (c.hash.startsWith(gt.previousElementSibling?.hash + ".") && gt.getAttribute("aria-expanded") !== "true") {
+                gt.click();
+              }
+            }
+          }
+        }
+      }
+    });
+  }
 })();

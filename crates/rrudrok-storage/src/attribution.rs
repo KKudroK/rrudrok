@@ -72,10 +72,18 @@ fn audit_writers(
         let service = p
             .cgroup_path
             .as_deref()
-            .and_then(|path| path.strip_prefix("/system.slice/"));
+            .and_then(|path| path.rsplit('/').next())
+            .filter(|s| !s.is_empty());
         let producer = match (service, exe.rsplit('/').next()) {
             (Some("auditd.service"), Some("auditd"))
                 if matches!(exe, "/usr/sbin/auditd" | "/sbin/auditd") =>
+            {
+                Producer::Linux
+            }
+            (_, Some("auditd"))
+                if matches!(exe, "/usr/sbin/auditd" | "/sbin/auditd")
+                    && p.ppid == 1
+                    && p.comm == "auditd" =>
             {
                 Producer::Linux
             }

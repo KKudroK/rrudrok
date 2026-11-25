@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use rrudrok_storage::attack::{self, AttackMapping, MappingStatus};
+use rrudrok_storage::attack::{self, AttackBehaviorChain, AttackMapping, MappingStatus};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -39,6 +39,7 @@ fn state(status: &MappingStatus) -> (&'static str, &'static str) {
 pub fn write(
     path: &Path,
     rows: &[AttackMapping],
+    chains: &[AttackBehaviorChain],
     selected_pod: Option<&str>,
     diagnostics: &[rrudrok_storage::reader::DiagnosticView],
 ) -> Result<()> {
@@ -121,7 +122,69 @@ pub fn write(
         }
         page.push_str("</section>");
     }
-    page.push_str("</div></div><div class=\"legend\"><span class=\"empty\">일치 기록 없음</span><span class=\"seen\">행동 확인</span></div></div><h2 id=\"evidence\">파드와 노드별 근거</h2>");
+    page.push_str("</div></div><div class=\"legend\"><span class=\"empty\">일치 기록 없음</span><span class=\"seen\">행동 확인</span></div></div>");
+    if !chains.is_empty() {
+        write!(
+            page,
+            "<section class=\"chains-panel\"><h2>연결된 다단계 행동 체인 ({}개)</h2><p class=\"muted\">동일 프로세스 계보·파드 샌드박스·컨트롤러 소유·토큰/HTTP 대조 근거로 이어진 기법 흐름입니다.</p>",
+            chains.len()
+        )?;
+        for c in chains {
+            let tech_list: Vec<_> = c.technique_ids.iter().map(String::as_str).collect();
+            let chain_seq = c
+                .stages
+                .iter()
+                .map(|s| s.technique_id.as_str())
+                .collect::<Vec<_>>()
+                .join(" → ");
+            write!(
+                page,
+                "<article class=\"chain-card\" data-techniques=\"{}\"><div class=\"chain-head\"><strong>{}</strong><span class=\"badge seen\">{}</span><small>노드 {} · 파드 {}개 · {}</small><button type=\"button\" class=\"chain-focus\">Matrix 강조</button></div><p class=\"chain-seq\">{}</p><ol class=\"chain-stages\">",
+                esc(&tech_list.join(",")),
+                esc(&c.chain_id),
+                esc(c.order_status),
+                esc(&c.nodes.join(", ")),
+                c.pod_uids.len(),
+                esc(&c.tactics.join(" → ")),
+                esc(&chain_seq)
+            )?;
+            for s in &c.stages {
+                write!(
+                    page,
+                    "<li><a href=\"#tech-{}\"><b>{}</b> {}</a> <small>[{}] · {} · {}</small></li>",
+                    esc(&s.technique_id),
+                    esc(&s.technique_id),
+                    esc(&s.technique_name),
+                    esc(s.tactic),
+                    esc(&s.node),
+                    esc(s
+                        .pod_name
+                        .as_deref()
+                        .or(s.pod_uid.as_deref())
+                        .unwrap_or("host"))
+                )?;
+            }
+            page.push_str("</ol>");
+            if !c.pivots.is_empty() {
+                page.push_str("<ul class=\"chain-pivots\">");
+                for p in &c.pivots {
+                    write!(
+                        page,
+                        "<li><code>{}</code> 단계 {} → {} · {} <code>{}</code></li>",
+                        esc(p.kind),
+                        p.from_stage,
+                        p.to_stage,
+                        esc(&p.summary),
+                        esc(&p.anchor_id)
+                    )?;
+                }
+                page.push_str("</ul>");
+            }
+            page.push_str("</article>");
+        }
+        page.push_str("</section>");
+    }
+    page.push_str("<h2 id=\"evidence\">파드와 노드별 근거</h2>");
     if groups.is_empty() {
         page.push_str("<p>선택한 범위에서 규칙과 일치한 기록이 없습니다. 수집하지 못한 동작도 있을 수 있습니다.</p>");
     }

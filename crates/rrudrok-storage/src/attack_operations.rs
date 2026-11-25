@@ -212,6 +212,13 @@ fn operation(b: &Value) -> Vec<Behavior> {
     }
     let uid = field(b, "object_uid").is_some_and(super::super::attribution::audit_uuid);
     let named = field(b, "object_name").is_some();
+    let is_internal_rbac_reconciler = matches!(
+        user,
+        "system:apiserver"
+            | "system:k3s-supervisor"
+            | "system:kube-controller-manager"
+            | "system:kube-scheduler"
+    );
     match (group, resource, sub, verb, code) {
         (
             "rbac.authorization.k8s.io",
@@ -219,7 +226,7 @@ fn operation(b: &Value) -> Vec<Behavior> {
             "",
             "get" | "list",
             200,
-        ) => out.push(behavior(
+        ) if !is_internal_rbac_reconciler => out.push(behavior(
             "T1069",
             "The API server completed a role or binding query.",
             "API 서버가 역할 또는 권한 연결 조회에 성공 응답을 보냈습니다.",
@@ -252,11 +259,18 @@ fn operation(b: &Value) -> Vec<Behavior> {
                 ));
             }
         }
-        ("", "serviceaccounts", "", "create", 201) if uid && named => out.push(behavior(
-            "T1136",
-            "The API server created a service account.",
-            "API 서버가 서비스 계정을 만들고 새 계정의 고유 번호를 반환했습니다.",
-        )),
+        ("", "serviceaccounts", "", "create", 201)
+            if uid
+                && named
+                && !(user == "system:serviceaccount:kube-system:service-account-controller"
+                    && b["object_name"] == "default") =>
+        {
+            out.push(behavior(
+                "T1136",
+                "The API server created a service account.",
+                "API 서버가 서비스 계정을 만들고 새 계정의 고유 번호를 반환했습니다.",
+            ))
+        }
         ("", "pods", "exec", "get" | "create", 101) if named && b["command_present"] == true => {
             for id in ["T1059.013", "T1609", "T1059"] {
                 out.push(behavior(
@@ -552,5 +566,64 @@ mod tests {
         for id in set {
             assert!(super::super::native_rule(id), "{id}");
         }
+    }
+
+    #[test]
+    fn internal_reconcilers_and_default_sa_controller_do_not_trigger_discovery_or_account_creation()
+    {
+        let base_role_query = json!({
+            "source": {"type": "apiserver_audit", "file_id": "audit", "offset": 100},
+            "audit_id": "11111111-1111-4111-8111-111111111111",
+            "time": "2026-11-26T00:00:00Z",
+            "verb": "list",
+            "group": "rbac.authorization.k8s.io",
+            "resource": "clusterroles",
+            "subresource": "",
+            "response_code": 200,
+            "request_path": "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+            "object": {"apiGroup": "rbac.authorization.k8s.io", "apiVersion": "v1", "resource": "clusterroles"}
+        });
+        for user in [
+            "system:apiserver",
+            "system:k3s-supervisor",
+            "system:kube-controller-manager",
+            "system:kube-scheduler",
+        ] {
+            let mut ev = base_role_query.clone();
+            ev["authenticated_user"] = user.into();
+            assert!(operation(&ev).is_empty(), "expected exclusion for {user}");
+        }
+        for user in ["operator", "system:serviceaccount:work:app"] {
+            let mut ev = base_role_query.clone();
+            ev["authenticated_user"] = user.into();
+            let hits: Vec<_> = operation(&ev).into_iter().map(|b| b.id).collect();
+            assert_eq!(hits, vec!["T1069"], "expected T1069 for {user}");
+        }
+
+        let base_sa_create = json!({
+            "source": {"type": "apiserver_audit", "file_id": "audit", "offset": 200},
+            "audit_id": "22222222-2222-4222-8222-222222222222",
+            "time": "2026-11-26T00:00:00Z",
+            "verb": "create",
+            "group": "",
+            "resource": "serviceaccounts",
+            "subresource": "",
+            "namespace": "work",
+            "object_uid": "33333333-3333-4333-8333-333333333333",
+            "response_code": 201,
+            "request_path": "/api/v1/namespaces/work/serviceaccounts",
+            "object": {"apiVersion": "v1", "namespace": "work", "resource": "serviceaccounts"}
+        });
+        let mut default_sa = base_sa_create.clone();
+        default_sa["authenticated_user"] =
+            "system:serviceaccount:kube-system:service-account-controller".into();
+        default_sa["object_name"] = "default".into();
+        assert!(operation(&default_sa).is_empty());
+
+        let mut custom_sa = base_sa_create;
+        custom_sa["authenticated_user"] = "system:serviceaccount:work:app".into();
+        custom_sa["object_name"] = "evil-sa".into();
+        let sa_hits: Vec<_> = operation(&custom_sa).into_iter().map(|b| b.id).collect();
+        assert_eq!(sa_hits, vec!["T1136"]);
     }
 }
