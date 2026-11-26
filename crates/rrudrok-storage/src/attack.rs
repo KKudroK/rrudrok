@@ -477,6 +477,105 @@ impl AnalysisReader {
             }
             results.push(row)
         }
+        if selected.as_deref().is_none_or(|id| id == "T1136")
+            && filter.target_id.is_none()
+            && self.caps.has_table("api_usage_records")
+            && self.caps.has_table("session_buffers")
+        {
+            let mut pod_nodes = BTreeMap::<String, String>::new();
+            if self.caps.has_table("pod_inventory") {
+                let mut inv = self
+                    .conn
+                    .prepare("SELECT pod_uid, node_name FROM pod_inventory WHERE pod_uid<>'' AND node_name<>''")?;
+                let mut irows = inv.query([])?;
+                while let Some(ir) = irows.next()? {
+                    pod_nodes.entry(ir.get(0)?).or_insert(ir.get(1)?);
+                }
+            }
+            if let Ok(chains) = self.account_chains(&QueryFilter {
+                all: true,
+                node: filter.node.clone(),
+                ..Default::default()
+            }) {
+                let t1136 = self::technique("T1136").expect("registered technique");
+                for ch in chains.into_iter().filter(|c| {
+                    c.serviceaccount_creation == "named_request_with_201_response"
+                        && c.relation == "named_create_and_token_use_memory_correlation"
+                }) {
+                    let Some(src_pod) = ch.source_request.pod_uid.as_deref() else {
+                        continue;
+                    };
+                    let Some(dst_pod) = ch.new_account_request.pod_uid.as_deref() else {
+                        continue;
+                    };
+                    if let Some(pq) = filter.pod.as_deref() {
+                        if !crate::reader::matches_pod_filter(
+                            pq,
+                            Some(src_pod),
+                            ch.source_request.pod_name.as_deref(),
+                            Some(&ch.namespace),
+                        ) {
+                            continue;
+                        }
+                    }
+                    if filter.pid.is_some_and(|p| p != ch.source_request.host_pid) {
+                        continue;
+                    }
+                    let node = pod_nodes
+                        .get(src_pod)
+                        .cloned()
+                        .or_else(|| {
+                            (boots.len() == 1).then(|| boots.keys().next().unwrap().clone())
+                        })
+                        .unwrap_or_default();
+                    if node.is_empty() {
+                        continue;
+                    }
+                    let boot = boots.get(&node).cloned();
+                    let basis_val = serde_json::json!({
+                        "pattern": "k8s_serviceaccount_memory_chain",
+                        "observed_behavior": "소스 파드 메모리에서 새 ServiceAccount 생성 요청과 HTTP 201 응답을 복원했고 후속 파드가 생성된 계정 토큰을 사용했습니다.",
+                        "namespace": ch.namespace,
+                        "service_account": format!("{}/{}", ch.namespace, ch.new_account_candidate),
+                        "source_account": ch.source_account,
+                        "source_pod_uid": src_pod,
+                        "downstream_pod_uid": dst_pod,
+                        "source_request_id": ch.source_request.request_id,
+                        "new_account_request_id": ch.new_account_request.request_id,
+                        "token_id": ch.new_account_request.token_id,
+                        "request_address": ch.source_request.request_address,
+                        "response_address": ch.source_request.response_address,
+                        "pid": ch.source_request.host_pid,
+                    });
+                    results.push(AttackMapping {
+                        technique: t1136,
+                        status: Observed,
+                        behavior: "Recovered ServiceAccount creation (HTTP 201) from source Pod memory correlated with subsequent token use by another Pod.".into(),
+                        limitation: "Token cryptographic signature and exact creation-to-use ordering are not proven from memory alone.",
+                        run_id: run_id.clone(),
+                        node,
+                        boot_id: boot,
+                        pod_uid: Some(src_pod.to_owned()),
+                        pod_name: ch.source_request.pod_name.clone(),
+                        built_image_used_by_pod: None,
+                        evidence_ids: vec![
+                            ch.source_request.request_id,
+                            ch.new_account_request.token_id,
+                            ch.new_account_request.request_id,
+                        ],
+                        conditions: operations::requirements("T1136")
+                            .iter()
+                            .map(|&(condition, label)| Check {
+                                condition,
+                                label,
+                                met: true,
+                            })
+                            .collect(),
+                        basis: filter.detail.then_some(basis_val),
+                    });
+                }
+            }
+        }
         results.sort_by(|a, b| {
             (&a.status, a.technique.id, &a.node, &a.evidence_ids[0]).cmp(&(
                 &b.status,

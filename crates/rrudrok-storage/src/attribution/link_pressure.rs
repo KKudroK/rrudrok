@@ -181,14 +181,38 @@ pub(super) fn collect(report: &KernelAnalysisReport, out: &mut Vec<Finding>) {
             let Some(sk) = fd.sk_address.as_deref() else {
                 continue;
             };
-            let mut packets = Vec::new();
-            for pkt in report
+            let agent_sock = report
                 .network
-                .socket_payloads
+                .sockets
                 .iter()
-                .filter(|pkt| pkt.sock_address == sk && pkt.direction == "write")
-            {
-                if pkt.raw_bytes.len() as i64 != pkt.bytes_len {
+                .find(|s| s.sock_address == sk && s.protocol.eq_ignore_ascii_case("UDP"));
+            let collector_sock = agent_sock.and_then(|ag| {
+                let dst_ip = ag.dst_ip.as_deref().filter(|s| !s.is_empty())?;
+                let dst_port = ag.dst_port.filter(|&p| p > 0)?;
+                let mut peers = report.network.sockets.iter().filter(|s| {
+                    s.sock_address != sk
+                        && s.netns_inum == ag.netns_inum
+                        && s.protocol.eq_ignore_ascii_case("UDP")
+                        && s.src_ip.as_deref() == Some(dst_ip)
+                        && s.src_port == Some(dst_port)
+                        && s.dst_port.is_none_or(|p| {
+                            p == 0 || (Some(p) == ag.src_port && s.dst_ip == ag.src_ip)
+                        })
+                });
+                let one = peers.next()?;
+                peers.next().is_none().then_some(one)
+            });
+            let mut seen_skbs = BTreeSet::new();
+            let mut packets = Vec::new();
+            for pkt in &report.network.socket_payloads {
+                let matched = (pkt.sock_address == sk && pkt.direction == "write")
+                    || collector_sock.is_some_and(|cs| {
+                        pkt.sock_address == cs.sock_address && pkt.direction == "receive"
+                    });
+                if !matched || pkt.raw_bytes.len() as i64 != pkt.bytes_len {
+                    continue;
+                }
+                if !seen_skbs.insert((&pkt.sock_address, &pkt.skb_address)) {
                     continue;
                 }
                 if let Some(d) = decode(&pkt.raw_bytes) {
@@ -201,7 +225,11 @@ pub(super) fn collect(report: &KernelAnalysisReport, out: &mut Vec<Finding>) {
                     continue;
                 };
                 for (iface, dst, sources, bytes, drops) in pressure(a, b) {
-                    out.push(Finding{kind:"sampled_link_pressure",actor:p.process_key.clone(),subject:dst.to_string(),summary:"Sampled DNS-source UDP traffic coincided with saturated ingress and interface discards.".into(),basis:json!({"source":"local_sflow_agent","boot_id":report.boot_id,"fd":fd.fd,"process_key":p.process_key,"socket":sk,"agent":a.agent,"interface":iface,"destination":dst,"sources":sources,"interval_ms":b.time-a.time,"input_bytes":bytes,"discarded":drops,"first_packet":first,"last_packet":last})});
+                    let mut basis = json!({"source":"local_sflow_agent","boot_id":report.boot_id,"fd":fd.fd,"process_key":p.process_key,"socket":sk,"agent":a.agent,"interface":iface,"destination":dst,"sources":sources,"interval_ms":b.time-a.time,"input_bytes":bytes,"discarded":drops,"first_packet":first,"last_packet":last});
+                    if let Some(cs) = collector_sock {
+                        basis["collector_socket"] = json!(cs.sock_address);
+                    }
+                    out.push(Finding{kind:"sampled_link_pressure",actor:p.process_key.clone(),subject:dst.to_string(),summary:"Sampled DNS-source UDP traffic coincided with saturated ingress and interface discards.".into(),basis});
                 }
             }
         }

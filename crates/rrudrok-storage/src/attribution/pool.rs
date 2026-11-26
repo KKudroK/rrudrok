@@ -40,7 +40,7 @@ pub(super) fn collect(report: &KernelAnalysisReport, out: &mut Vec<Finding>) {
         let Some(p) = report
             .processes
             .iter()
-            .find(|p| p.host_pid == *pid && p.pod_uid.is_some())
+            .find(|p| p.host_pid == *pid && (p.pod_uid.is_some() || p.container_id.is_some()))
         else {
             continue;
         };
@@ -97,7 +97,7 @@ pub(super) fn collect(report: &KernelAnalysisReport, out: &mut Vec<Finding>) {
             if replies.next().is_some() || v["result"] != true || !v["error"].is_null() {
                 continue;
             }
-            out.push(Finding{kind:"accepted_mining_share",actor:p.process_key.clone(),subject:sk.into(),summary:"A pool accepted a share for a matching mining job.".into(),basis:json!({"source":"kernel_socket_queues","pod_uid":p.pod_uid,"pid":pid,"process_key":p.process_key,"fd":fd.fd,"sock_address":sk,"endpoint":socket.dst_ip,"port":socket.dst_port,"request_id":id,"job":job,
+            out.push(Finding{kind:"accepted_mining_share",actor:p.process_key.clone(),subject:sk.into(),summary:"A pool accepted a share for a matching mining job.".into(),basis:json!({"source":"kernel_socket_queues","pod_uid":p.pod_uid,"container_id":p.container_id,"pid":pid,"process_key":p.process_key,"fd":fd.fd,"sock_address":sk,"endpoint":socket.dst_ip,"port":socket.dst_port,"request_id":id,"job":job,
                 "job_skb":announcement,"job_offset":job_off,"submit_skb":submit,"submit_offset":off,"reply_skb":reply,"reply_offset":reply_off})});
         }
     }

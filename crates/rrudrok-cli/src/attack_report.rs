@@ -189,6 +189,13 @@ pub fn write(
         page.push_str("<p>선택한 범위에서 규칙과 일치한 기록이 없습니다. 수집하지 못한 동작도 있을 수 있습니다.</p>");
     }
     for ((node, boot, uid), items) in groups {
+        let cid = items.iter().find_map(|(_, r)| {
+            r.basis
+                .as_ref()
+                .and_then(|b| b["container_id"].as_str())
+                .filter(|s| !s.is_empty())
+        });
+        let fallback_container = cid.map(|c| format!("container:{}", &c[..c.len().min(12)]));
         let title = uid
             .as_deref()
             .map(|uid| {
@@ -197,6 +204,7 @@ pub fn write(
                     .find_map(|(_, r)| r.pod_name.as_deref())
                     .unwrap_or(uid)
             })
+            .or(fallback_container.as_deref())
             .unwrap_or("노드 기록");
         write!(page,"<section class=\"scope\" data-pod=\"{}\"><h3>{}</h3><small>노드 {} · 부팅 {} · 파드 UID {} · 분석 {}</small>",esc(uid.as_deref().unwrap_or("")),esc(title),esc(node),esc(boot.as_deref().unwrap_or("미확인")),esc(uid.as_deref().unwrap_or("귀속 미확인")),esc(&items[0].1.run_id))?;
         for (i, r) in items {

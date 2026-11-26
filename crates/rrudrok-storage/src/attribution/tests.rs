@@ -114,3 +114,79 @@ fn a_gap_does_not_join_partial_log_lines() {
         vec![(0, &b"first"[..]), (33, &b"next"[..])]
     );
 }
+
+#[test]
+fn shred_openat_plus_write_without_path_records_offset_zero_overwrite() {
+    let target_hex = hex::encode("/tmp/victim.dat");
+    let lines = [
+        r#"type=SYSCALL msg=audit(1764000000.100:9): arch=c000003e syscall=257 success=yes exit=4 a0=ffffff9c a1=7ff0 a2=2 a3=0 items=1 pid=321 uid=0 auid=1000 ses=5 euid=0 fsuid=0 exe="/usr/bin/shred" comm="shred""#.to_string(),
+        format!(r#"type=PATH msg=audit(1764000000.100:9): item=0 name={target_hex} inode=555 dev=fc:01 mode=0100644 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL"#),
+        r#"type=SYSCALL msg=audit(1764000000.101:10): arch=c000003e syscall=1 success=yes exit=4096 a0=4 a1=7ff1 a2=1000 a3=0 items=0 pid=321 uid=0 auid=1000 ses=5 euid=0 fsuid=0 exe="/usr/bin/shred" comm="shred""#.to_string(),
+        r#"type=SYSCALL msg=audit(1764000000.102:11): arch=c000003e syscall=3 success=yes exit=0 a0=4 a1=0 a2=0 a3=0 items=0 pid=321 uid=0 auid=1000 ses=5 euid=0 fsuid=0 exe="/usr/bin/shred" comm="shred""#.to_string(),
+    ];
+    let text = format!("{}\n", lines.join("\n"));
+    let mut out = Vec::new();
+    audit::linux(&captured(&text), &file(), "node", &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].kind, "audited_file_change");
+    assert_eq!(out[0].subject, "/tmp/victim.dat");
+    assert_eq!(out[0].basis["syscall"], "1");
+    assert_eq!(out[0].basis["write_offset"], "0");
+    assert_eq!(out[0].basis["login_uid"], "1000");
+    assert_eq!(out[0].basis["session"], "5");
+
+    // Non-shred binary and O_RDONLY open must not produce overwrite findings.
+    let mut non_shred = Vec::new();
+    audit::linux(
+        &captured(&text.replace("/usr/bin/shred", "/bin/cat")),
+        &file(),
+        "node",
+        &mut non_shred,
+    );
+    assert!(non_shred.is_empty());
+
+    let mut read_only = Vec::new();
+    audit::linux(
+        &captured(&text.replace("a2=2", "a2=0")),
+        &file(),
+        "node",
+        &mut read_only,
+    );
+    assert!(read_only.is_empty());
+}
+
+#[test]
+fn enriched_sshd_login_and_useradd_id_resolve_accounts_and_lookalike() {
+    let lines = [
+        r#"type=USER_LOGIN msg=audit(1795659776.151:1005): pid=2789 uid=0 auid=1001 ses=5 subj=unconfined msg='op=login id=1001 exe="/usr/sbin/sshd" hostname=11.0.0.2 addr=11.0.0.2 terminal=/dev/pts/1 res=success' UID="root" AUID="opf867" ID="opf867""#.replace(" UID=", "\x1dUID="),
+        r#"type=ADD_USER msg=audit(1795659776.636:1022): pid=2883 uid=0 auid=1001 ses=5 subj=unconfined msg='op=adding user id=1002 exe="/usr/sbin/useradd" hostname=k3s-falco addr=? terminal=pts/2 res=success' UID="root" AUID="opf867" ID="unknown(1002)""#.replace(" UID=", "\x1dUID="),
+        r#"type=ADD_USER msg=audit(1795659776.743:1025): pid=2883 uid=0 auid=1001 ses=5 subj=unconfined msg='op=adding home directory id=1002 exe="/usr/sbin/useradd" hostname=k3s-falco addr=? terminal=pts/2 res=success' UID="root" AUID="opf867" ID="0pf867""#.replace(" UID=", "\x1dUID="),
+        r#"type=USER_LOGIN msg=audit(1795659776.900:1099): pid=2900 uid=0 auid=1001 ses=5 msg='op=login exe="/usr/sbin/sshd" addr=11.0.0.2 res=success' UID="root" ID="spoof""#.replace(" UID=", "\x1dUID="),
+    ];
+    let text = format!("{}\n", lines.join("\n"));
+    let mut out = Vec::new();
+    audit::linux(&captured(&text), &file(), "node", &mut out);
+    let logins: Vec<_> = out
+        .iter()
+        .filter(|f| f.kind == "linux_account_event" && f.basis["event_type"] == "USER_LOGIN")
+        .collect();
+    assert_eq!(logins.len(), 1);
+    assert_eq!(logins[0].basis["account"], "opf867");
+    assert_eq!(logins[0].basis["remote_address"], "11.0.0.2");
+
+    let adds: Vec<_> = out
+        .iter()
+        .filter(|f| f.kind == "linux_account_event" && f.basis["event_type"] == "ADD_USER")
+        .collect();
+    assert_eq!(adds.len(), 2);
+    assert_eq!(adds[0].basis["account"], Value::Null);
+    assert_eq!(adds[1].basis["account"], "0pf867");
+
+    let sim: Vec<_> = out
+        .iter()
+        .filter(|f| f.kind == "similar_account_creation")
+        .collect();
+    assert_eq!(sim.len(), 1);
+    assert_eq!(sim[0].basis["account"], "0pf867");
+    assert_eq!(sim[0].basis["reference_account"], "opf867");
+}

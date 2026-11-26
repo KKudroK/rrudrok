@@ -114,7 +114,66 @@ fn actor_pod_uid(m: &AttackMapping) -> Option<String> {
         return Some(u.clone());
     }
     let b = m.basis.as_ref()?;
-    str_field(b, &["bound_pod_uid", "object_uid", "registry_pod"]).map(str::to_string)
+    str_field(
+        b,
+        &[
+            "bound_pod_uid",
+            "object_uid",
+            "registry_pod",
+            "source_pod_uid",
+        ],
+    )
+    .map(str::to_string)
+}
+
+fn container_hex_id(m: &AttackMapping) -> Option<String> {
+    let b = m.basis.as_ref()?;
+    let raw = str_field(b, &["container_id"])
+        .or_else(|| {
+            b.pointer("/workload_task/container_id")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            b.pointer("/account_record/container")
+                .and_then(Value::as_str)
+        })?;
+    (raw.len() == 64 && raw.bytes().all(|c| c.is_ascii_hexdigit()))
+        .then(|| raw.to_ascii_lowercase())
+}
+
+fn json_u64(v: &Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+}
+
+fn audit_session(b: &Value) -> Option<(u64, u64)> {
+    let uid = json_u64(&b["login_uid"])?;
+    let ses = json_u64(&b["session"])?;
+    (uid != u32::MAX as u64 && ses != 0 && ses != u32::MAX as u64).then_some((uid, ses))
+}
+
+fn image_digests_of(m: &AttackMapping) -> Vec<String> {
+    let Some(b) = m.basis.as_ref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for cand in [
+        str_field(b, &["digest"]),
+        b.get("image")
+            .and_then(Value::as_str)
+            .and_then(|s| s.rsplit_once('@').map(|(_, d)| d)),
+        b.pointer("/runtime_image/digest").and_then(Value::as_str),
+        b.pointer("/local_build_event/config_digest")
+            .and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if cand.starts_with("sha256:") && cand.len() == 71 && !out.iter().any(|x| x == cand) {
+            out.push(cand.to_ascii_lowercase());
+        }
+    }
+    out
 }
 
 fn timestamp_key(m: &AttackMapping) -> Option<i64> {
@@ -129,8 +188,18 @@ fn timestamp_key(m: &AttackMapping) -> Option<i64> {
     if let Some(ns) = b.get("timestamp_ns").and_then(Value::as_i64) {
         return Some(ns);
     }
+    if let Some(us) = b.get("time_us").and_then(Value::as_u64) {
+        return Some((us as i64).saturating_mul(1_000));
+    }
     if let Some(s) = b.get("time_seconds").and_then(Value::as_u64) {
         return Some((s as i64).saturating_mul(1_000_000_000));
+    }
+    if let Some(id) = str_field(b, &["event"]) {
+        if let Some((sec, _)) = id.split_once('.') {
+            if let Ok(s) = sec.parse::<i64>() {
+                return Some(s.saturating_mul(1_000_000_000));
+            }
+        }
     }
     None
 }
@@ -228,10 +297,70 @@ fn load_pod_lookup(reader: &AnalysisReader) -> BTreeMap<(String, String), String
     out
 }
 
+#[derive(Clone, Debug, Default)]
+struct SupplyContext {
+    // (node, digest) -> Vec<pod_uid>
+    digest_pods: BTreeMap<(String, String), BTreeSet<String>>,
+    // (workload_pod_uid, receiver_pod_uid, event_marker)
+    flow_edges: Vec<(String, String, String)>,
+}
+
+fn load_supply_context(reader: &AnalysisReader) -> SupplyContext {
+    let mut ctx = SupplyContext::default();
+    if let Ok(flows) = reader.image_flows(&QueryFilter {
+        all: true,
+        ..Default::default()
+    }) {
+        for f in flows {
+            if let (Some(w_pod), Some(img)) = (&f.workload.pod_uid, &f.image_identity) {
+                ctx.digest_pods
+                    .entry((f.node_name.clone(), img.digest.to_ascii_lowercase()))
+                    .or_default()
+                    .insert(w_pod.clone());
+                if f.relation == "image_and_workload_post_memory_correlation" {
+                    if let Some(r_pod) = &f.receiver_post.pod_uid {
+                        if w_pod != r_pod {
+                            ctx.flow_edges.push((
+                                w_pod.clone(),
+                                r_pod.clone(),
+                                f.event_marker.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(rows) = reader.chains_by_stored_kind(
+        &QueryFilter {
+            all: true,
+            detail: true,
+            offset: 0,
+            ..Default::default()
+        },
+        &["runtime_image_match"],
+    ) {
+        for r in rows {
+            if let (Some(node), Some(pod), Some(b)) =
+                (&r.src_node, &r.dst_pod_uid, r.basis.as_ref())
+            {
+                if let Some(d) = b["digest"].as_str().filter(|s| s.starts_with("sha256:")) {
+                    ctx.digest_pods
+                        .entry((node.clone(), d.to_ascii_lowercase()))
+                        .or_default()
+                        .insert(pod.clone());
+                }
+            }
+        }
+    }
+    ctx
+}
+
 fn assemble_from_mappings(
     mappings: &[AttackMapping],
     procs: &BTreeMap<(String, i64), ProcNode>,
     pods_by_name: &BTreeMap<(String, String), String>,
+    supply: &SupplyContext,
 ) -> Vec<AttackBehaviorChain> {
     let obs: Vec<&AttackMapping> = mappings
         .iter()
@@ -319,6 +448,35 @@ fn assemble_from_mappings(
                 });
             }
 
+            // 2b. Shared standalone or runtime container sandbox (exact 64-hex container_id).
+            if !linked_proc && same_boot {
+                if let (Some(ca), Some(cb)) = (container_hex_id(a), container_hex_id(b)) {
+                    if ca == cb && !(a.pod_uid.is_some() && a.pod_uid == b.pod_uid) {
+                        let a_start = matches!(a.technique.id, "T1204" | "T1204.003");
+                        let b_start = matches!(b.technique.id, "T1204" | "T1204.003");
+                        let (directed, u, v) = if a_start && !b_start {
+                            (true, i, j)
+                        } else if b_start && !a_start {
+                            (true, j, i)
+                        } else {
+                            (false, i, j)
+                        };
+                        edges.push(Edge {
+                            u,
+                            v,
+                            directed,
+                            kind: "container_sandbox",
+                            summary: format!(
+                                "Shared container sandbox {} on {}",
+                                &ca[..12],
+                                a.node
+                            ),
+                            anchor: ca,
+                        });
+                    }
+                }
+            }
+
             // 3. Cross-pod / cross-node HTTP, token, and credential pivots.
             let check_cross_pod = |src_idx: usize,
                                    dst_idx: usize,
@@ -328,14 +486,19 @@ fn assemble_from_mappings(
                                    _db: &Value|
              -> Option<Edge> {
                 let dst_pod = dst.pod_uid.as_deref()?;
-                for key in ["bound_pod", "source_pod", "target_pod"] {
+                for key in [
+                    "bound_pod",
+                    "source_pod",
+                    "target_pod",
+                    "downstream_pod_uid",
+                ] {
                     if sb.get(key).and_then(Value::as_str) == Some(dst_pod)
                         && src.pod_uid.as_deref() != Some(dst_pod)
                     {
                         return Some(Edge {
                             u: src_idx,
                             v: dst_idx,
-                            directed: key == "target_pod",
+                            directed: matches!(key, "target_pod" | "downstream_pod_uid"),
                             kind: "cross_pod_credential_or_session",
                             summary: format!(
                                 "{} links Pod {} and {}",
@@ -475,6 +638,53 @@ fn assemble_from_mappings(
                         });
                     }
                 }
+                if matches!(up.technique.id, "T1525" | "T1612") {
+                    if let Some(dpod) = dn.pod_uid.as_deref() {
+                        let up_digests = image_digests_of(up);
+                        let dn_digests = image_digests_of(dn);
+                        let matched_digest = up_digests.iter().find(|d| {
+                            dn_digests.contains(d)
+                                || supply
+                                    .digest_pods
+                                    .get(&(up.node.clone(), (*d).clone()))
+                                    .is_some_and(|pods| pods.contains(dpod))
+                        });
+                        if let Some(d) = matched_digest {
+                            return Some(Edge {
+                                u: up_idx,
+                                v: dn_idx,
+                                directed: true,
+                                kind: "image_supply_chain",
+                                summary: format!(
+                                    "Image digest {} links {} on {} to Pod {}",
+                                    &d[..19.min(d.len())],
+                                    up.technique.id,
+                                    up.node,
+                                    dpod
+                                ),
+                                anchor: d.clone(),
+                            });
+                        }
+                    }
+                }
+                if let (Some(upod), Some(dpod)) = (up.pod_uid.as_deref(), dn.pod_uid.as_deref()) {
+                    if let Some((_, _, marker)) = supply
+                        .flow_edges
+                        .iter()
+                        .find(|(w, r, _)| w == upod && r == dpod)
+                    {
+                        return Some(Edge {
+                            u: up_idx,
+                            v: dn_idx,
+                            directed: true,
+                            kind: "image_supply_chain",
+                            summary: format!(
+                                "Image flow marker {marker} links Pod {upod} and Pod {dpod}"
+                            ),
+                            anchor: marker.clone(),
+                        });
+                    }
+                }
                 None
             };
             if let Some(edge) =
@@ -483,7 +693,7 @@ fn assemble_from_mappings(
                 edges.push(edge);
             }
 
-            // 5. Host audit pivots (only via explicit shared account/event reference, never blindly by node).
+            // 5. Host audit pivots (shared account/event reference or shared Linux audit login session).
             if same_boot && a.pod_uid.is_none() && b.pod_uid.is_none() {
                 let ref_hit = (ba["reference_account"].is_string()
                     && ba["reference_account"] == bb["account"]
@@ -495,22 +705,45 @@ fn assemble_from_mappings(
                     && str_field(ba, &["account"]).is_some()
                     && str_field(ba, &["account"]) == str_field(bb, &["account"])
                     && str_field(ba, &["event"]) != str_field(bb, &["event"]);
-                if ref_hit || same_created_account {
+                let shared_ses = a.technique.id != b.technique.id
+                    && audit_session(ba)
+                        .zip(audit_session(bb))
+                        .is_some_and(|(x, y)| x == y);
+                if ref_hit || same_created_account || shared_ses {
                     let (dir, s_u, s_v) = match (timestamp_key(a), timestamp_key(b)) {
                         (Some(t1), Some(t2)) if t1 < t2 => (true, i, j),
                         (Some(t1), Some(t2)) if t2 < t1 => (true, j, i),
                         _ => (false, i, j),
                     };
-                    let acct =
-                        str_field(ba, &["account", "reference_account"]).unwrap_or("account");
-                    edges.push(Edge {
-                        u: s_u,
-                        v: s_v,
-                        directed: dir,
-                        kind: "host_audit_session",
-                        summary: format!("Linux audit account linkage for '{acct}' on {}", a.node),
-                        anchor: acct.to_string(),
-                    });
+                    if let Some((uid, ses)) = audit_session(ba)
+                        .filter(|_| shared_ses && !ref_hit && !same_created_account)
+                    {
+                        edges.push(Edge {
+                            u: s_u,
+                            v: s_v,
+                            directed: dir,
+                            kind: "host_audit_session",
+                            summary: format!(
+                                "Shared Linux audit login session (auid={uid}, ses={ses}) on {}",
+                                a.node
+                            ),
+                            anchor: format!("auid={uid}:ses={ses}"),
+                        });
+                    } else {
+                        let acct =
+                            str_field(ba, &["account", "reference_account"]).unwrap_or("account");
+                        edges.push(Edge {
+                            u: s_u,
+                            v: s_v,
+                            directed: dir,
+                            kind: "host_audit_session",
+                            summary: format!(
+                                "Linux audit account linkage for '{acct}' on {}",
+                                a.node
+                            ),
+                            anchor: acct.to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -564,8 +797,13 @@ fn assemble_from_mappings(
             .iter()
             .filter_map(|&idx| actor_pod_uid(obs[idx]))
             .collect();
+        let container_set: BTreeSet<String> = comp
+            .iter()
+            .filter_map(|&idx| container_hex_id(obs[idx]))
+            .collect();
         let node_set: BTreeSet<String> = comp.iter().map(|&idx| obs[idx].node.clone()).collect();
-        if base_ids.len() < 2 && pod_set.len() < 2 && node_set.len() < 2 {
+        if base_ids.len() < 2 && pod_set.len() < 2 && node_set.len() < 2 && container_set.len() < 2
+        {
             continue;
         }
 
@@ -708,7 +946,8 @@ pub(super) fn build(
     let mappings = reader.attack_mappings_with_images(&full, None, malicious_images)?;
     let procs = load_proc_index(reader);
     let pods_by_name = load_pod_lookup(reader);
-    let mut chains = assemble_from_mappings(&mappings, &procs, &pods_by_name);
+    let supply = load_supply_context(reader);
+    let mut chains = assemble_from_mappings(&mappings, &procs, &pods_by_name, &supply);
 
     if filter.node.is_some()
         || filter.pod.is_some()
@@ -821,7 +1060,12 @@ mod tests {
                 "e4",
             ),
         ];
-        let chains = assemble_from_mappings(&mappings, &procs, &BTreeMap::new());
+        let chains = assemble_from_mappings(
+            &mappings,
+            &procs,
+            &BTreeMap::new(),
+            &SupplyContext::default(),
+        );
         assert_eq!(chains.len(), 1);
         assert_eq!(chains[0].stages.len(), 3);
         assert_eq!(chains[0].nodes, vec!["n1", "n2"]);
@@ -850,7 +1094,88 @@ mod tests {
                 "e2",
             ),
         ];
-        let chains = assemble_from_mappings(&mappings, &BTreeMap::new(), &BTreeMap::new());
+        let chains = assemble_from_mappings(
+            &mappings,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &SupplyContext::default(),
+        );
         assert!(chains.is_empty());
+    }
+
+    #[test]
+    fn links_host_audit_session_container_sandbox_image_supply_and_sa_downstream() {
+        let cid = "a".repeat(64);
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let mappings = vec![
+            mk_mapping(
+                "T1133",
+                "n1",
+                "",
+                json!({"login_uid":1000,"session":7,"time_seconds":100,"account":"op"}),
+                "h1",
+            ),
+            mk_mapping(
+                "T1685",
+                "n1",
+                "",
+                json!({"login_uid":1000,"session":7,"event":"101.000:1","executable":"/usr/sbin/auditctl"}),
+                "h2",
+            ),
+            mk_mapping(
+                "T1204.003",
+                "n1",
+                "",
+                json!({"login_uid":1000,"session":7,"time_us":102_000_000,"container_id":cid,"digest":digest}),
+                "h3",
+            ),
+            mk_mapping(
+                "T1059",
+                "n1",
+                "",
+                json!({"process_key":"500:50","pid":500,"start_ticks":50,"container_id":cid}),
+                "c1",
+            ),
+            mk_mapping(
+                "T1525",
+                "n1",
+                "",
+                json!({"registry_pod":"pod-reg","digest":digest}),
+                "r1",
+            ),
+            mk_mapping(
+                "T1136",
+                "n1",
+                "pod-src",
+                json!({"downstream_pod_uid":"pod-dst","namespace":"app"}),
+                "sa1",
+            ),
+            mk_mapping(
+                "T1613",
+                "n1",
+                "pod-dst",
+                json!({"process_key":"700:70","pid":700,"start_ticks":70}),
+                "d1",
+            ),
+        ];
+        let mut supply = SupplyContext::default();
+        supply
+            .digest_pods
+            .insert(("n1".into(), digest), BTreeSet::from(["pod-src".into()]));
+        supply
+            .flow_edges
+            .push(("pod-src".into(), "pod-dst".into(), "marker-123".into()));
+        let chains = assemble_from_mappings(&mappings, &BTreeMap::new(), &BTreeMap::new(), &supply);
+        assert_eq!(chains.len(), 2);
+        let kinds: BTreeSet<_> = chains
+            .iter()
+            .flat_map(|c| c.pivots.iter().map(|p| p.kind))
+            .collect();
+        assert!(kinds.contains("host_audit_session"));
+        assert!(kinds.contains("container_sandbox"));
+        assert!(kinds.contains("image_supply_chain"));
+        assert!(kinds.contains("cross_pod_credential_or_session"));
+        let total_stages: usize = chains.iter().map(|c| c.stages.len()).sum();
+        assert_eq!(total_stages, 7);
     }
 }

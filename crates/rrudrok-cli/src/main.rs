@@ -154,7 +154,7 @@ struct AnalyzeCmd {
 
 #[derive(Args)]
 #[command(
-    after_help = "Investigation Stages:\n  1. Cluster & Pod Overview : summary, nodes, pods, containers, diff [BASE] [TARGET], pod <POD|--all> [--section]\n  2. K8s Control & Isolation: secrets [--kind|--mismatch-only|--service-account|--token],\n                              account-chains [--service-account], control-sockets, share-host [--kind]\n  3. Cross-Layer Evidence   : between, chains [--kind|--scope], image-flows, requests [--protocol],\n                              sessions [--protocol|--source], drift [--kind|--save-to], timeline [--kind]"
+    after_help = "Investigation Stages:\n  1. Cluster & Pod Overview : summary, nodes, pods, containers, diff [BASE] [TARGET], pod <POD|--all> [--section]\n  2. K8s Control & Isolation: secrets [--kind|--mismatch-only|--service-account|--token],\n                              account-chains [--service-account], control-sockets, share-host [--kind]\n  3. Cross-Layer Evidence   : between, chains [--kind|--scope], image-flows, requests [--protocol],\n                              sessions [--protocol|--source], drift [--kind|--save-to], timeline [--kind],\n                              attack [--technique ID] [--chains] [--matrix PATH.html]"
 )]
 struct ShowCmd {
     #[arg(

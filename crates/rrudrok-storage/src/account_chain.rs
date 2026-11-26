@@ -448,7 +448,11 @@ mod tests {
             source_kind: "core_rw_buffer".into(),
             preview: r#"{"serviceAccountName":"new-sa"}"#.into(),
         };
-        let flows = derive(&api, &[reference.clone()], &QueryFilter::default());
+        let flows = derive(
+            &api,
+            std::slice::from_ref(&reference),
+            &QueryFilter::default(),
+        );
         assert_eq!(flows.len(), 1);
         assert_eq!(flows[0].serviceaccount_creation, "not_recovered");
         assert_eq!(flows[0].new_account_request.http_status, Some(200));
@@ -458,7 +462,12 @@ mod tests {
 
         let mut other_boot = api.clone();
         other_boot.requests[1].scope.boot_id = "other".into();
-        assert!(derive(&other_boot, &[reference.clone()], &QueryFilter::default()).is_empty());
+        assert!(derive(
+            &other_boot,
+            std::slice::from_ref(&reference),
+            &QueryFilter::default()
+        )
+        .is_empty());
 
         let mut wrong_reference = reference;
         wrong_reference.preview = r#"{"serviceAccountName":"new-sa-other"}"#.into();

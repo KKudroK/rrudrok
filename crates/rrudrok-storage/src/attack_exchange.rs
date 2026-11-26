@@ -273,11 +273,9 @@ impl Exchanges {
         found.next().is_none().then_some(one)
     }
     pub(super) fn observe(&self, t: &Task, out: &mut Vec<Observation>) {
-        let Some(actor) = self
-            .peers
-            .iter()
-            .find(|p| p.node == t.node && p.key == t.key && p.uid == t.uid)
-        else {
+        let Some(actor) = self.peers.iter().find(|p| {
+            p.node == t.node && p.key == t.key && Some(p.uid.as_str()) == t.uid.as_deref()
+        }) else {
             return;
         };
         for get in actor

@@ -48,11 +48,17 @@ pub fn steps(r: &AttackMapping) -> Vec<Step> {
     let mut out = Vec::new();
     if let Some(action) = b["observed_behavior"].as_str() {
         if let Some(core) = b["core"].as_str() {
+            let scope_desc = if let Some(uid) = b["pod_uid"].as_str() {
+                format!("파드 UID {uid}")
+            } else if let Some(cid) = b["container_id"].as_str() {
+                format!("컨테이너 {}", &cid[..cid.len().min(12)])
+            } else {
+                "컨테이너".to_string()
+            };
             out.push(step(
                 "커널 · 실행 주체",
                 format!(
-                    "파드 UID {}에서 PID {}가 시작 틱 {}로 식별됐습니다.",
-                    text(b, "pod_uid"),
+                    "{scope_desc}에서 PID {}가 시작 틱 {}로 식별됐습니다.",
                     number(b, "pid"),
                     number(b, "start_ticks")
                 ),

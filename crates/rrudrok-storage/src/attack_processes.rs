@@ -69,18 +69,19 @@ pub(super) fn load(
     }
     let mut packs = Packs::new(dir)?;
     if caps.has_table("process_sections") && caps.has_table("record_refs") {
-        let mut s=conn.prepare("SELECT p.host_pid,p.process_key,r.record_id,r.path,r.byte_offset,r.byte_length,p.pod_uid,p.starttime_ticks,p.container_id
+        let mut s=conn.prepare("SELECT p.host_pid,p.process_key,r.record_id,r.path,r.byte_offset,r.byte_length,IFNULL(p.pod_uid,''),p.starttime_ticks,p.container_id
             FROM processes p JOIN process_sections s ON s.process_key=p.process_key JOIN record_refs r ON s.record_id=r.record_id
             WHERE p.node_name=?1 AND s.engine='kernel' AND r.kind='identity' AND p.core_input_id='core:'||p.target_id AND p.match_status='matched'
-            AND p.pod_uid<>'' AND p.container_id<>'' AND p.starttime_ticks>0 ORDER BY p.host_pid")?;
+            AND (IFNULL(p.pod_uid,'')<>'' OR (p.target_id LIKE 'container:%' AND IFNULL(p.container_id,'')<>'')) AND p.container_id<>'' AND p.starttime_ticks>0 ORDER BY p.host_pid")?;
         let mut rows = s.query([node])?;
         while let Some(r) = rows.next()? {
             let v = packs.record(r.get_ref(3)?.as_str()?, r.get(4)?, r.get(5)?)?;
             let pid: i64 = r.get(0)?;
             let start: i64 = r.get(7)?;
+            let db_uid = r.get_ref(6)?.as_str()?;
             if v["process_key"] != r.get_ref(1)?.as_str()?
                 || v["host_pid"] != pid
-                || v["pod_uid"] != r.get_ref(6)?.as_str()?
+                || v["pod_uid"].as_str().unwrap_or("") != db_uid
                 || v["starttime_ticks"] != start
                 || v["container_id"] != r.get_ref(8)?.as_str()?
             {
@@ -126,6 +127,25 @@ pub(super) fn load(
         && caps.has_table("kernel_sockets")
         && caps.has_table("kernel_fds")
     {
+        let mut unique_pod_by_ip: BTreeMap<String, Option<String>> = BTreeMap::new();
+        if caps.has_table("pod_inventory") {
+            let mut inv = conn.prepare(
+                "SELECT pod_ip, pod_uid FROM pod_inventory WHERE node_name=?1 AND IFNULL(pod_ip,'')<>'' AND IFNULL(pod_uid,'')<>''",
+            )?;
+            let mut irows = inv.query([node])?;
+            while let Some(ir) = irows.next()? {
+                let ip: String = ir.get(0)?;
+                let uid: String = ir.get(1)?;
+                unique_pod_by_ip
+                    .entry(ip)
+                    .and_modify(|slot| {
+                        if slot.as_deref() != Some(uid.as_str()) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert(Some(uid));
+            }
+        }
         let mut msgs=conn.prepare("SELECT id,ts_nsec,message FROM printk_events WHERE facility=0 AND message LIKE '%Possible SYN flooding on port %. Dropping request.%'")?;
         let mut rs = msgs.query([])?;
         while let Some(r) = rs.next()? {
@@ -136,13 +156,29 @@ pub(super) fn load(
             let Some(ts) = r.get::<_, Option<String>>(1)?.and_then(|s| s.parse().ok()) else {
                 continue;
             };
-            let mut stmt=conn.prepare("SELECT s.sock_address,f.process_key FROM kernel_sockets s LEFT JOIN kernel_fds f ON f.sk_address=s.sock_address
-                WHERE upper(s.protocol)='TCP' AND s.state='LISTEN' AND s.src_ip=?1 AND s.src_port=?2 ORDER BY s.sock_address,f.process_key")?;
+            let ep_ip = ep.ip().to_string();
+            let unique_uid = unique_pod_by_ip.get(&ep_ip).and_then(|o| o.as_deref());
+            let mut stmt=conn.prepare("SELECT s.sock_address,f.process_key,s.src_ip,IFNULL(p.pod_uid,'') FROM kernel_sockets s LEFT JOIN kernel_fds f ON f.sk_address=s.sock_address LEFT JOIN processes p ON p.process_key=f.process_key AND p.node_name=?2
+                WHERE upper(s.protocol)='TCP' AND s.state='LISTEN' AND s.src_port=?1 ORDER BY s.sock_address,f.process_key")?;
             let holders = stmt
-                .query_map(params![ep.ip().to_string(), ep.port()], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                .query_map(params![ep.port(), node], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
                 })?
-                .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+                .filter_map(|res| {
+                    res.ok().and_then(|(sk, pk, sip, puid)| {
+                        let ip_matches = sip.as_deref() == Some(ep_ip.as_str())
+                            || (matches!(sip.as_deref(), Some("0.0.0.0" | "::" | "*"))
+                                && !puid.is_empty()
+                                && unique_uid == Some(puid.as_str()));
+                        ip_matches.then_some((sk, pk))
+                    })
+                })
+                .collect::<std::collections::BTreeSet<_>>();
             if holders.len() == 1 {
                 if let Some((sk, Some(key))) = holders.into_iter().next() {
                     p.drops.push((key, r.get(0)?, ts, ep.to_string(), sk))
@@ -173,7 +209,11 @@ pub(super) fn load(
                 && v["scope"]["capture_id"] == run
             {
                 let id: String = r.get(0)?;
-                if v["pod_uid"].as_str().is_some_and(|s| !s.is_empty()) {
+                if v["pod_uid"].as_str().is_some_and(|s| !s.is_empty())
+                    || p.identities
+                        .values()
+                        .any(|(_, idv)| idv["process_key"] == key)
+                {
                     p.isolation.insert(key.clone(), (id.clone(), v.clone()));
                 }
                 iso_all.insert(key, (id, v));
@@ -370,7 +410,8 @@ impl Processes {
                 }
             }
             let cred = &iso["credentials"];
-            if iso["pod_uid"] == t.uid && observed(cred, "euid").and_then(Value::as_u64) == Some(0)
+            if t.uid.as_deref().is_none_or(|u| iso["pod_uid"] == u)
+                && observed(cred, "euid").and_then(Value::as_u64) == Some(0)
             {
                 if let Some(start) = observed(iso, "starttime").and_then(Value::as_u64) {
                     for (event, pid, ts, old, comm) in &self.credential_alerts {
@@ -436,7 +477,9 @@ impl Processes {
         ) else {
             return;
         };
-        if ci["pod_uid"] != t.uid || pi["pod_uid"] != t.uid {
+        if ci["pod_uid"].as_str().filter(|s| !s.is_empty()) != t.uid.as_deref()
+            || pi["pod_uid"].as_str().filter(|s| !s.is_empty()) != t.uid.as_deref()
+        {
             return;
         }
         if matches!(parent, "/usr/bin/su" | "/bin/su") {
@@ -471,7 +514,8 @@ impl Processes {
                                 v["account"] == user
                                     && v["uid"].as_u64() == uid
                                     && v["gid"].as_u64() == gid
-                                    && v["pod_uid"] == t.uid
+                                    && v["pod_uid"].as_str().filter(|s| !s.is_empty())
+                                        == t.uid.as_deref()
                                     && v["container"] == c["container_id"]
                             });
                             let Some((rid, row)) = matches.next() else {
@@ -515,7 +559,12 @@ fn dropped_listener(msg: &str) -> Option<std::net::SocketAddr> {
     let (proto, addr) = msg.trim().split_once(": Possible SYN flooding on port ")?;
     if !matches!(
         proto,
-        "TCP" | "TCPv6" | "request_sock_TCP" | "request_sock_TCPv6"
+        "TCP"
+            | "TCPv6"
+            | "request_sock_TCP"
+            | "request_sock_TCPv6"
+            | "TCP: request_sock_TCP"
+            | "TCP: request_sock_TCPv6"
     ) {
         return None;
     }
@@ -543,7 +592,8 @@ mod tests {
             node: "node",
             boot: "boot",
             run: "run",
-            uid: "pod".into(),
+            uid: Some("pod".into()),
+            cid: "c".into(),
             name: None,
             pid: 42,
             start: 8,
@@ -594,6 +644,12 @@ mod tests {
     fn kernel_pressure_needs_a_specific_listener_and_a_dropped_request() {
         let msg = "TCP: Possible SYN flooding on port 10.1.2.3:443. Dropping request.";
         assert_eq!(dropped_listener(msg).unwrap().port(), 443);
+        let linux68_msg =
+            "TCP: request_sock_TCP: Possible SYN flooding on port 10.42.0.9:8080. Dropping request.";
+        assert_eq!(
+            dropped_listener(linux68_msg).unwrap().to_string(),
+            "10.42.0.9:8080"
+        );
         for other in [
             msg.replace("10.1.2.3", "0.0.0.0"),
             msg.replace("Dropping request", "Sending cookies"),
@@ -616,7 +672,8 @@ mod tests {
             node: "node",
             boot: "boot",
             run: "run",
-            uid: "pod".into(),
+            uid: Some("pod".into()),
+            cid: "c".into(),
             name: None,
             pid: 42,
             start: 8,

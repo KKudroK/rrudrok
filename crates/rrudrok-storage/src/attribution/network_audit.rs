@@ -63,7 +63,11 @@ pub(super) fn collect(
                     && f.get("auid")
                         .is_some_and(|v| v.parse::<u32>().is_ok_and(|n| n != u32::MAX)) =>
             {
-                out.push(Finding{kind:"audit_policy_reduced",actor:f["auid"].into(),subject:"Linux audit policy".into(),summary:"The Linux audit policy was reduced.".into(),basis:json!({"source":super::source("linux_audit",file,Some(off as u64)),"event":id,"login_uid":f["auid"],"operation":f.get("op"),"enabled":f.get("audit_enabled"),"old":f.get("old"),"result":1})});
+                let session = f
+                    .get("ses")
+                    .filter(|v| v.parse::<u32>().is_ok_and(|n| n != u32::MAX))
+                    .copied();
+                out.push(Finding{kind:"audit_policy_reduced",actor:f["auid"].into(),subject:"Linux audit policy".into(),summary:"The Linux audit policy was reduced.".into(),basis:json!({"source":super::source("linux_audit",file,Some(off as u64)),"event":id,"login_uid":f["auid"],"session":session,"operation":f.get("op"),"enabled":f.get("audit_enabled"),"old":f.get("old"),"result":1})});
             }
             Some("SYSCALL")
                 if f.get("arch") == Some(&"c000003e") && f.get("syscall") == Some(&"42") =>
@@ -114,12 +118,16 @@ pub(super) fn collect(
         let Some(seconds) = id.split_once('.').and_then(|(s, _)| s.parse::<u64>().ok()) else {
             continue;
         };
+        let auid = f
+            .get("auid")
+            .filter(|v| v.parse::<u32>().is_ok_and(|n| n != u32::MAX))
+            .copied();
         groups
-            .entry((*pid, *ppid, exe, *uid, *ses))
+            .entry((*pid, *ppid, exe, *uid, *ses, auid))
             .or_insert_with(Vec::new)
             .push((seconds, id, off, addr_off, dst, connected));
     }
-    for ((pid, ppid, exe, uid, session), mut rows) in groups {
+    for ((pid, ppid, exe, uid, session, auid), mut rows) in groups {
         rows.sort();
         for (i, first) in rows.iter().enumerate() {
             let tail = &rows[i..];
@@ -132,7 +140,7 @@ pub(super) fn collect(
                 continue;
             }
             out.push(Finding{kind:"audited_service_probe",actor:exe.clone(),subject:pid.into(),summary:"Connected and refused probes reached distinct service endpoints.".into(),
-                basis:json!({"source":super::source("linux_audit",file,Some(first.2 as u64)),"pid_at_event":pid,"ppid_at_event":ppid,"executable":exe,"euid":uid,"audit_session":session,
+                basis:json!({"source":super::source("linux_audit",file,Some(first.2 as u64)),"pid_at_event":pid,"ppid_at_event":ppid,"executable":exe,"euid":uid,"login_uid":auid,"session":session,"audit_session":session,
                 "events":within.iter().map(|r|json!({"event":r.1,"syscall_offset":r.2,"sockaddr_offset":r.3,"destination":r.4.to_string(),"connected":r.5})).collect::<Vec<_>>()})});
             break;
         }

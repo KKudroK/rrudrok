@@ -446,7 +446,7 @@ pub fn scan_processes(
                 let cmd_path = exe_path
                     .as_deref()
                     .or_else(|| argv.first().map(String::as_str));
-                let is_cron = matches!(comm.as_str(), "cron" | "crond");
+                let is_cron = matches!(comm.as_str(), "cron" | "crond" | "hsflowd");
                 let is_non_distro_bin = crate::is_non_distro_exec_path(cmd_path);
                 let is_non_distro_service = cgroup_path
                     .as_deref()
@@ -1487,6 +1487,17 @@ pub fn extract_container_id_from_cgroup(cg: &str) -> Option<String> {
             let cid = rest.trim_end_matches(".scope");
             if cid.len() >= 12 {
                 return Some(cid.to_string());
+            }
+        }
+        if let Some(rest) = part.strip_prefix("libpod-") {
+            if !rest.starts_with("conmon-") {
+                let cid = rest
+                    .strip_prefix("payload-")
+                    .unwrap_or(rest)
+                    .trim_end_matches(".scope");
+                if cid.len() >= 12 && cid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Some(cid.to_string());
+                }
             }
         }
     }

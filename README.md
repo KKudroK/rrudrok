@@ -33,7 +33,10 @@ rrudrok show share-host --pod namespace/pod --detail
 # 3단계. 교차 계층 파드 통신·세션·변조·타임라인
 rrudrok show between
 rrudrok show chains --detail
-rrudrok show attack
+rrudrok show containers
+rrudrok show account-chains --detail
+rrudrok show image-flows --detail
+rrudrok show attack --chains
 rrudrok show requests --all
 rrudrok show sessions --protocol tls
 rrudrok show drift --detail

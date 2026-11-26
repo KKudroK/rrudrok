@@ -12,15 +12,17 @@ pub(super) fn collect(
     node: &str,
     out: &mut Vec<Finding>,
 ) -> Result<()> {
-    let mut stmt=tx.prepare("SELECT DISTINCT p.process_key,p.host_pid,p.pod_uid,p.core_input_id,s.address_or_path,
+    let mut stmt=tx.prepare("SELECT DISTINCT p.process_key,p.host_pid,IFNULL(p.pod_uid,''),IFNULL(p.container_id,''),p.core_input_id,s.address_or_path,
         s.secret_id,l.raw_value,l.key_or_label
         FROM secret_sightings s JOIN secret_lineage l USING(secret_id)
-        JOIN processes p ON p.pod_uid=s.pod_uid AND p.host_pid=s.host_pid AND p.node_name=s.node_name
+        JOIN processes p ON p.node_name=s.node_name AND p.host_pid=s.host_pid
+         AND ((IFNULL(p.pod_uid,'')<>'' AND p.pod_uid=s.pod_uid)
+              OR (IFNULL(p.pod_uid,'')='' AND p.target_id LIKE 'container:%' AND IFNULL(p.container_id,'')<>'' AND IFNULL(s.pod_uid,'')=''))
         WHERE p.node_name=?1 AND p.match_status='matched' AND p.core_input_id='core:'||p.target_id
           AND p.starttime_ticks>0 AND s.location_kind IN ('core_rw_kv','go_runtime_object')
           AND s.address_or_path IS NOT NULL AND length(l.raw_value)>=8 AND length(l.key_or_label)>0")?;
     let mut values =
-        BTreeMap::<String, Vec<(String, String, String, String, String, String)>>::new();
+        BTreeMap::<String, Vec<(String, String, String, String, String, String, String)>>::new();
     let rows = stmt.query_map([node], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -31,6 +33,7 @@ pub(super) fn collect(
                 r.get(5)?,
                 r.get(6)?,
                 r.get(7)?,
+                r.get(8)?,
             ),
         ))
     })?;
@@ -71,7 +74,7 @@ pub(super) fn collect(
         let Some(bytes) = CapturedFile::read(report, file) else {
             continue;
         };
-        for (uid, core, addr, secret, value, key) in found {
+        for (uid, cid, core, addr, secret, value, key) in found {
             if !addr.starts_with("0x") {
                 continue;
             }
@@ -95,7 +98,7 @@ pub(super) fn collect(
             });
             let Some(off) = hit else { continue };
             out.push(Finding{kind:"open_credential_file",actor:fd.process_key.clone(),subject:fd.path.clone(),summary:"Credential value matched between an open file and the process Core.".into(),
-                basis:json!({"source":super::source("kernel_file_cache",file,Some(off as u64)),"pod_uid":uid,"process_key":fd.process_key,"pid":fd.host_pid,"core":core,
+                basis:json!({"source":super::source("kernel_file_cache",file,Some(off as u64)),"pod_uid":(!uid.is_empty()).then_some(uid.as_str()),"container_id":(!cid.is_empty()).then_some(cid.as_str()),"process_key":fd.process_key,"pid":fd.host_pid,"core":core,
                 "core_address":addr,"credential_id":secret,"key":key,"length":needle.len(),"fd":fd.fd,"inode":ino,"path":fd.path})});
         }
     }

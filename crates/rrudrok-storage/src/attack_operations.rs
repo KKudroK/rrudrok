@@ -366,7 +366,7 @@ fn linux(kind: &str, b: &Value) -> Vec<Behavior> {
             (b["operation"]=="remove_rule" || (b["enabled"]=="0" && matches!(b["old"].as_str(),Some("1"|"2"))))=>
             vec![behavior("T1685","Linux audited successful removal of an audit rule or disabling of auditing.","Linux 감사 기록에서 감사 규칙 삭제 또는 감사 기능 해제의 성공을 확인했습니다.")],
         "audited_file_change" if field(b,"event").is_some() && matches!(b["executable"].as_str(),Some("/usr/bin/shred"|"/bin/shred")) &&
-            b["operation"]=="wrote" && b["syscall"]=="18" && field(b,"write_offset").and_then(|s|u64::from_str_radix(s,16).ok())==Some(0) &&
+            b["operation"]=="wrote" && matches!(b["syscall"].as_str(), Some("1" | "18")) && field(b,"write_offset").and_then(|s|u64::from_str_radix(s,16).ok())==Some(0) &&
             field(b,"return_value").and_then(|v|v.parse::<u64>().ok()).is_some_and(|n|n>0) && b["inode"].as_u64().is_some_and(|n|n>0)=>
             vec![behavior("T1485","Linux audited a successful overwrite at offset zero by the file overwrite utility.","파일 덮어쓰기 도구가 대상 파일의 시작 위치에 실제로 기록한 바이트를 확인했습니다.")],
         "linux_account_event" if b["success"]==true && field(b,"event").is_some() && (field(b,"account").is_some() || (b["event_type"]=="ADD_USER" && b["account_uid"].as_u64().is_some_and(|n| n<u32::MAX as u64))) && field(b,"executable").is_some()=>{

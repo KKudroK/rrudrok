@@ -342,7 +342,7 @@ fn linux_finding(id: &str, e: LinuxEvent, file: &DcacheFileRecord) -> Option<Fin
         summary: format!("{exe} (pid {pid}, euid {euid}) {action} {path}"),
         basis: json!({"source":super::source("linux_audit",file,Some(offset as u64)),"event":id,
             "operation":action,"path":path,"device":device,"inode":inode,"pid_at_event":pid,"executable":exe,
-            "syscall":sys.get("syscall"),"write_offset":sys.get("a3"),"return_value":sys.get("exit"),"euid":euid,"uid":sys.get("uid"),"login_uid":sys.get("auid"),"fsuid":sys.get("fsuid")}),
+            "syscall":sys.get("syscall"),"write_offset":sys.get("a3"),"return_value":sys.get("exit"),"euid":euid,"uid":sys.get("uid"),"login_uid":sys.get("auid"),"session":sys.get("ses"),"fsuid":sys.get("fsuid")}),
     })
 }
 
@@ -381,17 +381,28 @@ fn account_record(line: &str, node: &str, file: &DcacheFileRecord, off: u64) -> 
     let (time, serial) = event.split_once(':')?;
     let secs = time.split('.').next()?.parse::<u64>().ok()?;
     serial.parse::<u64>().ok()?;
-    let payload = body.split('\x1d').next()?.trim().strip_suffix('\'')?;
-    // shadow-utils can emit a free-text operation followed by the numeric UID alone.
+    let (raw_body, enriched_tail) = match body.split_once('\x1d') {
+        Some((r, t)) => (r, Some(t.trim())),
+        None => (body, None),
+    };
+    let payload = raw_body.trim().strip_suffix('\'')?;
+    // shadow-utils and OpenSSH can emit numeric id=<uid> in raw msg and resolved ID="<name>" after \x1d.
     let f = account_fields(kind, payload)?;
-    let account = f
-        .get("acct")
-        .and_then(|s| audit_string(s))
-        .filter(|s| !s.is_empty() && s != "?");
     let account_uid = f
         .get("id")
         .and_then(|id| id.parse::<u32>().ok())
         .filter(|n| *n != u32::MAX);
+    let enriched_id = enriched_tail
+        .filter(|_| account_uid.is_some())
+        .and_then(fields)
+        .and_then(|ef| ef.get("ID").copied())
+        .and_then(audit_string)
+        .filter(|s| !s.is_empty() && s != "?" && !s.starts_with("unknown("));
+    let account = f
+        .get("acct")
+        .and_then(|s| audit_string(s))
+        .filter(|s| !s.is_empty() && s != "?")
+        .or(enriched_id);
     let target = account.clone().or_else(|| {
         if kind == "ADD_USER" {
             account_uid.map(|n| format!("UID {n}"))
@@ -419,13 +430,21 @@ fn account_record(line: &str, node: &str, file: &DcacheFileRecord, off: u64) -> 
     if !success && !(kind == "USER_AUTH" && password && ip.is_some()) {
         return None;
     }
+    let login_uid = prefix
+        .get("auid")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n != u32::MAX);
+    let session = prefix
+        .get("ses")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n != u32::MAX);
     Some(Finding {
         kind: "linux_account_event",
         actor: exe.clone(),
         subject: target.clone(),
         summary: format!("Linux {kind} for {target}"),
         basis: json!({"event_type":kind,"account":account,"account_uid":account_uid,"executable":exe,"success":success,"password_method":password,"local_unix_auth":f.get("op")==Some(&"PAM:authentication") && f.get("grantors").is_some_and(|s|s.split(',').any(|v|v=="pam_unix")),
-        "remote_address":ip.map(|a|a.to_string()),"time_seconds":secs,"event":event,"source":super::source("linux_audit",file,Some(off))}),
+        "remote_address":ip.map(|a|a.to_string()),"login_uid":login_uid,"session":session,"time_seconds":secs,"event":event,"source":super::source("linux_audit",file,Some(off))}),
     })
 }
 
@@ -511,6 +530,13 @@ pub(super) fn linux(
             })
             .collect::<String>()
     };
+    let parse_audit_order = |id: &str| -> Option<(u64, u32, u64)> {
+        let (stamp, seq) = id.split_once(':')?;
+        let (s, ms) = stamp.split_once('.')?;
+        (ms.len() == 3)
+            .then(|| Some((s.parse().ok()?, ms.parse().ok()?, seq.parse().ok()?)))
+            .flatten()
+    };
     for e in &account_events {
         if e.basis["success"] == true && e.basis["event_type"] == "USER_LOGIN" {
             previous.entry(folded(&e.subject)).or_default().push(e);
@@ -523,13 +549,19 @@ pub(super) fn linux(
     }) {
         if let Some(reference) = previous.get(&folded(&e.subject)).and_then(|es| {
             es.iter().find(|r| {
-                r.subject != e.subject
-                    && r.basis["time_seconds"].as_u64() < e.basis["time_seconds"].as_u64()
+                let earlier = match (
+                    r.basis["event"].as_str().and_then(parse_audit_order),
+                    e.basis["event"].as_str().and_then(parse_audit_order),
+                ) {
+                    (Some(ro), Some(eo)) => ro < eo,
+                    _ => r.basis["time_seconds"].as_u64() < e.basis["time_seconds"].as_u64(),
+                };
+                r.subject != e.subject && earlier
             })
         }) {
             out.push(Finding{kind:"similar_account_creation",actor:e.actor.clone(),subject:e.subject.clone(),
                 summary:"A newly created account has a name similar to an earlier login.".into(),
-                basis:json!({"source":e.basis["source"],"account":e.subject,"event":e.basis["event"],"reference_account":reference.subject,
+                basis:json!({"source":e.basis["source"],"account":e.subject,"event":e.basis["event"],"login_uid":e.basis["login_uid"],"session":e.basis["session"],"reference_account":reference.subject,
                     "reference_event":reference.basis["event"],"reference_offset":reference.basis["source"]["offset"]})});
         }
     }
@@ -569,11 +601,141 @@ pub(super) fn linux(
             .into_iter()
             .filter(|e| e.basis["success"] == true),
     );
-    out.extend(
-        events
-            .into_iter()
-            .filter_map(|(id, e)| linux_finding(id, e, file)),
-    );
+    struct OpenShredTarget {
+        path: String,
+        inode: u64,
+        device: String,
+        at_offset_zero: bool,
+    }
+    let event_order = |id: &str| -> (u64, u32, u64) {
+        let Some((stamp, seq)) = id.split_once(':') else {
+            return (0, 0, 0);
+        };
+        let Some((s, ms)) = stamp.split_once('.') else {
+            return (0, 0, 0);
+        };
+        (
+            s.parse().unwrap_or(0),
+            ms.parse().unwrap_or(0),
+            seq.parse().unwrap_or(0),
+        )
+    };
+    let mut ordered_events: Vec<_> = events.into_iter().collect();
+    ordered_events.sort_by_key(|(id, _)| event_order(id));
+    let mut open_shred_fds: BTreeMap<(u32, String, u64), OpenShredTarget> = BTreeMap::new();
+    for (id, e) in ordered_events {
+        let fd_finding = (|| -> Option<Finding> {
+            let (offset, sys) = e.syscall.as_ref()?;
+            let items = sys.get("items")?.parse::<usize>().ok()?;
+            if e.invalid
+                || items != e.paths.len()
+                || !(0..items as u64).all(|i| e.paths.contains_key(&i))
+                || *sys.get("arch")? != "c000003e"
+                || *sys.get("success")? != "yes"
+            {
+                return None;
+            }
+            let exe = audit_string(sys.get("exe")?)?;
+            if exe != "/usr/bin/shred" && exe != "/bin/shred" {
+                return None;
+            }
+            let pid = sys.get("pid")?.parse::<u32>().ok()?;
+            let ret = sys.get("exit")?.parse::<i64>().ok()?;
+            let syscall = *sys.get("syscall")?;
+            if matches!(syscall, "2" | "257") && ret >= 0 {
+                let flag_key = if syscall == "2" { "a1" } else { "a2" };
+                let flags = u64::from_str_radix(sys.get(flag_key)?, 16).ok()?;
+                if !matches!(flags & 3, 1 | 2) {
+                    return None;
+                }
+                let mut candidates = e.paths.values().filter_map(|p| {
+                    if !matches!(p.get("nametype").copied(), Some("NORMAL" | "CREATE")) {
+                        return None;
+                    }
+                    let path = audit_string(p.get("name")?)?;
+                    let inode = p.get("inode")?.parse::<u64>().ok()?;
+                    let mode = u32::from_str_radix(p.get("mode")?, 8).ok()?;
+                    if mode & 0o170000 != 0o100000
+                        || !path.starts_with('/')
+                        || path.split('/').any(|seg| matches!(seg, "." | ".."))
+                        || inode == 0
+                    {
+                        return None;
+                    }
+                    Some((path, inode, (*p.get("dev")?).to_owned()))
+                });
+                let (path, inode, device) = candidates.next()?;
+                if candidates.next().is_some() {
+                    return None;
+                }
+                open_shred_fds.insert(
+                    (pid, exe, ret as u64),
+                    OpenShredTarget {
+                        path,
+                        inode,
+                        device,
+                        at_offset_zero: (flags & 0x400) == 0,
+                    },
+                );
+                return None;
+            }
+            let fd = sys
+                .get("a0")
+                .and_then(|s| u64::from_str_radix(s, 16).ok())?;
+            if syscall == "8" && ret >= 0 {
+                if let Some(target) = open_shred_fds.get_mut(&(pid, exe, fd)) {
+                    target.at_offset_zero = ret == 0;
+                }
+                return None;
+            }
+            if syscall == "3" && ret == 0 {
+                open_shred_fds.remove(&(pid, exe, fd));
+                return None;
+            }
+            if items == 0 && ret > 0 && matches!(syscall, "1" | "18") {
+                let target = open_shred_fds.get_mut(&(pid, exe.clone(), fd))?;
+                let offset_is_zero = if syscall == "18" {
+                    sys.get("a3").and_then(|s| u64::from_str_radix(s, 16).ok()) == Some(0)
+                } else {
+                    let was_zero = target.at_offset_zero;
+                    target.at_offset_zero = false;
+                    was_zero
+                };
+                if !offset_is_zero {
+                    return None;
+                }
+                let euid = sys.get("euid")?.parse::<u32>().ok()?;
+                return Some(Finding {
+                    kind: "audited_file_change",
+                    actor: format!("euid={euid} {exe}"),
+                    subject: target.path.clone(),
+                    summary: format!("{exe} (pid {pid}, euid {euid}) wrote {}", target.path),
+                    basis: json!({
+                        "source": super::source("linux_audit", file, Some(*offset as u64)),
+                        "event": id,
+                        "operation": "wrote",
+                        "path": target.path,
+                        "device": target.device,
+                        "inode": target.inode,
+                        "pid_at_event": pid,
+                        "executable": exe,
+                        "syscall": syscall,
+                        "write_offset": "0",
+                        "return_value": sys.get("exit"),
+                        "euid": euid,
+                        "uid": sys.get("uid"),
+                        "login_uid": sys.get("auid"),
+                        "session": sys.get("ses"),
+                        "fsuid": sys.get("fsuid")
+                    }),
+                });
+            }
+            None
+        })();
+        if let Some(f) = fd_finding.or_else(|| linux_finding(id, e, file)) {
+            out.push(f);
+        }
+    }
     records
 }
 
