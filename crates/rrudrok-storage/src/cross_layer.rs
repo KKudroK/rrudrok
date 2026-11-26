@@ -6124,6 +6124,7 @@ pub(crate) fn populate_cross_layer_chains_with_runtime(
     drop(stmt_chain);
 
     populate_credential_mismatch_chains_from_db(tx, "single_node", Some(node_name))?;
+    populate_shell_token_use_chains_from_db(tx, "single_node")?;
     populate_typed_request_chains(tx)?;
     Ok(())
 }
@@ -10676,6 +10677,388 @@ pub(crate) fn populate_credential_mismatch_chains_from_db(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ShellTokenUse {
+    variable: String,
+    token_file_offset: usize,
+    command_file_offset: usize,
+    response_file_offset: Option<usize>,
+    response_status: Option<u16>,
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.is_empty() || start > haystack.len() {
+        return None;
+    }
+    haystack[start..]
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|offset| start + offset)
+}
+
+fn shell_variable_before_equals(bytes: &[u8], equals: usize) -> Option<String> {
+    if bytes.get(equals) != Some(&b'=') {
+        return None;
+    }
+    let mut start = equals;
+    while start > 0 && equals - start < 64 {
+        let c = bytes[start - 1];
+        if c.is_ascii_alphanumeric() || c == b'_' {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    let name = bytes.get(start..equals)?;
+    if name.is_empty() || !(name[0].is_ascii_alphabetic() || name[0] == b'_') {
+        return None;
+    }
+    // An identifier embedded in a longer word is not a shell assignment.
+    if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        return None;
+    }
+    std::str::from_utf8(name).ok().map(str::to_string)
+}
+
+fn shell_response_status(bytes: &[u8], variable: &str) -> Option<(usize, u16)> {
+    let assignment = format!("{variable}=");
+    let mut start = 0;
+    while let Some(offset) = find_bytes(bytes, assignment.as_bytes(), start) {
+        start = offset + assignment.len();
+        // The command text contains response=$(curl ...); only a retained value
+        // beginning with a JSON object or array is treated as a response buffer.
+        if !matches!(bytes.get(start), Some(&b'{' | &b'[')) {
+            continue;
+        }
+        let end = bytes[start..bytes.len().min(start.saturating_add(65_536))]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|n| start + n)
+            .unwrap_or(bytes.len().min(start.saturating_add(65_536)));
+        if let Some(status_pos) =
+            find_bytes(bytes, b"HTTP_STATUS:", start).filter(|&pos| pos + 15 <= end)
+        {
+            let digits = &bytes[status_pos + 12..status_pos + 15];
+            if digits.iter().all(u8::is_ascii_digit) {
+                let code = std::str::from_utf8(digits).ok()?.parse().ok()?;
+                return Some((offset, code));
+            }
+        }
+    }
+    None
+}
+
+fn shell_token_use(bytes: &[u8], token: &str) -> Option<ShellTokenUse> {
+    if token.len() < 32 {
+        return None;
+    }
+    let mut start = 0;
+    while let Some(token_at) = find_bytes(bytes, token.as_bytes(), start) {
+        start = token_at + token.len();
+        let Some(equals) = token_at.checked_sub(1) else {
+            continue;
+        };
+        let Some(variable) = shell_variable_before_equals(bytes, equals) else {
+            continue;
+        };
+        if bytes
+            .get(start)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'_')
+        {
+            continue;
+        }
+        let header = format!("Authorization: Bearer ${variable}");
+        let mut command_start = 0;
+        while let Some(command_at) = find_bytes(bytes, header.as_bytes(), command_start) {
+            command_start = command_at + header.len();
+            let prefix_start = command_at.saturating_sub(256);
+            let prefix = &bytes[prefix_start..command_at];
+            let Some(curl_rel) = prefix.windows(4).rposition(|window| window == b"curl") else {
+                continue;
+            };
+            let curl_at = prefix_start + curl_rel;
+            if find_bytes(bytes, b"-H", curl_at).is_none_or(|pos| pos >= command_at) {
+                continue;
+            }
+            let response_var = curl_at.checked_sub(3).and_then(|equals| {
+                (bytes.get(curl_at - 2..curl_at) == Some(b"$("))
+                    .then(|| shell_variable_before_equals(bytes, equals))
+                    .flatten()
+            });
+            let response = response_var
+                .as_deref()
+                .and_then(|name| shell_response_status(bytes, name));
+            return Some(ShellTokenUse {
+                variable,
+                token_file_offset: token_at,
+                command_file_offset: command_at,
+                response_file_offset: response.map(|(offset, _)| offset),
+                response_status: response.map(|(_, status)| status),
+            });
+        }
+    }
+    None
+}
+
+/// Correlate a foreign Pod's carved ServiceAccount JWT candidate with a shell
+/// variable passed to curl's Authorization header in that same process Core.
+/// The optional HTTP status is a retained shell variable, not a verified wire
+/// response, so this chain never claims server-side authentication success.
+pub(crate) fn populate_shell_token_use_chains_from_db(tx: &Transaction, scope: &str) -> Result<()> {
+    struct Candidate {
+        secret_id: String,
+        sha256_prefix: String,
+        token: String,
+        claim_node: String,
+        claim_pod_uid: String,
+        claim_pod_name: Option<String>,
+        holder_node: String,
+        holder_pod_uid: String,
+        holder_pod_name: Option<String>,
+        host_pid: i64,
+        comm: Option<String>,
+        core_path: String,
+    }
+    let mut candidates = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT l.secret_id, l.sha256_prefix, l.raw_value,
+                    claim.node_name, l.jwt_pod_uid, claim.pod_name,
+                    sight.node_name, sight.pod_uid, sight.pod_name, sight.host_pid,
+                    sight.comm, input.file_path
+             FROM secret_lineage l
+             JOIN secret_sightings sight ON sight.secret_id=l.secret_id
+             JOIN pod_inventory claim ON claim.pod_uid=l.jwt_pod_uid
+             JOIN pod_inventory holder ON holder.pod_uid=sight.pod_uid
+             JOIN processes proc ON proc.host_pid=sight.host_pid AND proc.pod_uid=sight.pod_uid
+             JOIN inputs input ON input.input_id=proc.core_input_id
+             WHERE l.secret_kind IN ('k8s_sa_jwt_candidate','k8s_sa_jwt')
+               AND l.raw_value IS NOT NULL AND l.jwt_pod_uid IS NOT NULL
+               AND sight.location_kind LIKE 'core_%'
+               AND input.input_kind='poddump_core'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let Some(claim_pod_uid) =
+                normalize_pod_uid(row.get::<_, Option<String>>(4)?.as_deref())
+            else {
+                continue;
+            };
+            let Some(holder_pod_uid) =
+                normalize_pod_uid(row.get::<_, Option<String>>(7)?.as_deref())
+            else {
+                continue;
+            };
+            if claim_pod_uid == holder_pod_uid {
+                continue;
+            }
+            candidates.push(Candidate {
+                secret_id: row.get(0)?,
+                sha256_prefix: row.get(1)?,
+                token: row.get(2)?,
+                claim_node: row.get(3)?,
+                claim_pod_uid,
+                claim_pod_name: row.get(5)?,
+                holder_node: row.get(6)?,
+                holder_pod_uid,
+                holder_pod_name: row.get(8)?,
+                host_pid: row.get(9)?,
+                comm: row.get(10)?,
+                core_path: row.get(11)?,
+            });
+        }
+    }
+    let mut stmt_chain = tx.prepare(INSERT_CHAIN)?;
+    let mut seen = HashSet::new();
+    for candidate in candidates {
+        let key = (
+            candidate.secret_id.clone(),
+            candidate.holder_node.clone(),
+            candidate.holder_pod_uid.clone(),
+            candidate.host_pid,
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        // Shell Cores are normally small. Bound this supplemental byte scan so
+        // large application Cores do not change normal analysis cost.
+        let path = PathBuf::from(&candidate.core_path);
+        if !std::fs::metadata(&path).is_ok_and(|meta| meta.len() <= 64 * 1024 * 1024) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Some(use_evidence) = shell_token_use(&bytes, &candidate.token) else {
+            continue;
+        };
+        let chain_id = format!(
+            "chain:shell-token:{scope}:{}:{}:{}",
+            candidate.sha256_prefix, candidate.holder_pod_uid, candidate.host_pid
+        );
+        let holder_name = candidate
+            .holder_pod_name
+            .as_deref()
+            .unwrap_or(&candidate.holder_pod_uid);
+        let claim_name = candidate
+            .claim_pod_name
+            .as_deref()
+            .unwrap_or(&candidate.claim_pod_uid);
+        stmt_chain.execute(params![
+            chain_id,
+            scope,
+            "credential_shell_token_use",
+            candidate.claim_node,
+            candidate.claim_pod_uid,
+            candidate.claim_pod_name,
+            "JWT_CLAIM_POD",
+            Option::<i64>::None,
+            Option::<String>::None,
+            Option::<String>::None,
+            Option::<i64>::None,
+            Option::<String>::None,
+            Option::<String>::None,
+            candidate.holder_node,
+            candidate.holder_pod_uid,
+            candidate.holder_pod_name,
+            "SHELL_CORE",
+            candidate.host_pid,
+            candidate.comm,
+            Option::<String>::None,
+            Option::<i64>::None,
+            Option::<String>::None,
+            serde_json::to_string(&vec![&candidate.secret_id])?,
+            serde_json::to_string(&vec![&candidate.sha256_prefix])?,
+            Some(format!(
+                "SA token claiming {claim_name} is in {holder_name} shell Core; variable ${} is passed to curl Authorization header; retained shell response status={}",
+                use_evidence.variable,
+                use_evidence
+                    .response_status
+                    .map(|status| status.to_string())
+                    .unwrap_or_else(|| "unavailable".into())
+            )),
+            if use_evidence.response_status.is_some() {
+                "MEDIUM"
+            } else {
+                "LOW"
+            },
+            json!({
+                "secret_id": candidate.secret_id,
+                "jwt_claim_pod_uid": candidate.claim_pod_uid,
+                "holder_pod_uid": candidate.holder_pod_uid,
+                "holder_pid": candidate.host_pid,
+                "token_variable": use_evidence.variable,
+                "token_core_file_offset": use_evidence.token_file_offset,
+                "curl_header_core_file_offset": use_evidence.command_file_offset,
+                "response_core_file_offset": use_evidence.response_file_offset,
+                "shell_response_status": use_evidence.response_status,
+                "status_source": "retained_shell_variable",
+                "network_response_verified": false,
+            })
+            .to_string(),
+        ])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod shell_token_use_tests {
+    use super::*;
+    use crate::writer::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V4};
+
+    const TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.eyJrb2tlbiI6InNvdXJjZSJ9.signature123456789";
+
+    #[test]
+    fn requires_exact_foreign_token_assignment_and_matching_curl_variable() {
+        let core = format!(
+            "stolen={TOKEN}\0response=$(curl -H \"Authorization: Bearer $stolen\" -w 'HTTP_STATUS:%{{http_code}}' \"$api\")\0response={{\"kind\":\"ConfigMap\"}}HTTP_STATUS:200\0"
+        );
+        let found = shell_token_use(core.as_bytes(), TOKEN).unwrap();
+        assert_eq!(found.variable, "stolen");
+        assert_eq!(found.response_status, Some(200));
+        assert!(found.response_file_offset.is_some());
+        assert!(
+            shell_token_use(core.as_bytes(), "different-token-with-at-least-32-bytes").is_none()
+        );
+        assert!(shell_token_use(
+            format!("stolen={TOKEN}\0curl -H \"Authorization: Bearer $own\"").as_bytes(),
+            TOKEN
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn persists_only_foreign_pod_shell_use_and_labels_status_as_local() {
+        let mut db = Connection::open_in_memory().unwrap();
+        for schema in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4] {
+            db.execute_batch(schema).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let core_path = dir.path().join("shell.core");
+        std::fs::write(
+            &core_path,
+            format!(
+                "stolen={TOKEN}\0response=$(curl -H \"Authorization: Bearer $stolen\" -w 'HTTP_STATUS:%{{http_code}}' \"$api\")\0response={{\"ok\":true}}HTTP_STATUS:200\0"
+            ),
+        )
+        .unwrap();
+        let claim = "11111111-1111-1111-1111-111111111111";
+        let holder = "22222222-2222-2222-2222-222222222222";
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO pod_inventory(node_name,pod_uid,pod_name,state,confidence,basis_json)
+             VALUES('node',?1,'source','active','HIGH','{}'),
+                   ('node',?2,'holder','active','HIGH','{}')",
+            params![claim, holder],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO analysis_runs(run_id,started_at,overall_status,boot_id,node_name)
+             VALUES('run','0','complete','boot','node')",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO inputs(input_id,run_id,input_kind,file_path,sha256,size_bytes,capture_status)
+             VALUES('core','run','poddump_core',?1,'',1,'complete')",
+            [core_path.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO processes(process_key,host_pid,comm,pod_uid,core_input_id,match_status,detail_file,json_pointer)
+             VALUES('shell',42,'sh',?1,'core','matched','','')",
+            [holder],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO secret_lineage(secret_id,secret_kind,key_or_label,sha256_prefix,raw_value,jwt_pod_uid)
+             VALUES('jwt','k8s_sa_jwt_candidate','source-sa','deadbeef',?1,?2)",
+            params![TOKEN, claim],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO secret_sightings(secret_id,node_name,pod_uid,pod_name,host_pid,comm,location_kind)
+             VALUES('jwt','node',?1,'holder',42,'sh','core_rw_jwt')",
+            [holder],
+        )
+        .unwrap();
+        populate_shell_token_use_chains_from_db(&tx, "single_node").unwrap();
+        let (kind, confidence, basis): (String, String, String) = tx
+            .query_row(
+                "SELECT chain_kind,confidence,basis_json FROM cross_layer_chains",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "credential_shell_token_use");
+        assert_eq!(confidence, "MEDIUM");
+        let basis: Value = serde_json::from_str(&basis).unwrap();
+        assert_eq!(basis["shell_response_status"], 200);
+        assert_eq!(basis["network_response_verified"], false);
+        assert!(!basis.to_string().contains(TOKEN));
+    }
 }
 
 /// Populate cluster `container_drift_files`, cross-node-enriched `session_buffers`,
