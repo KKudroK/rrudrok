@@ -44,6 +44,26 @@ pub(crate) fn path_matches(
     path == parts.join("/")
 }
 
+fn decode_percent(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
 // Store presence and the response's data type only. Never persist a credential value in the finding.
 fn secret_response(response: &Value) -> Option<(bool, bool)> {
     fn data(secret: &Value) -> (bool, bool) {
@@ -217,9 +237,17 @@ pub(super) fn operation(v: &Value) -> Option<Finding> {
         }
     }
     if sub == "exec" {
-        basis["command_present"] = json!(uri.split_once('?').is_some_and(|(_, q)| q
-            .split('&')
-            .any(|kv| kv.strip_prefix("command=").is_some_and(|v| !v.is_empty()))));
+        let cmds: Vec<String> = uri
+            .split_once('?')
+            .into_iter()
+            .flat_map(|(_, q)| q.split('&'))
+            .filter_map(|kv| kv.strip_prefix("command=").filter(|v| !v.is_empty()))
+            .map(decode_percent)
+            .collect();
+        basis["command_present"] = json!(!cmds.is_empty());
+        if !cmds.is_empty() {
+            basis["exec_command"] = json!(cmds);
+        }
     }
     if matches!(resource, "rolebindings" | "clusterrolebindings") {
         if let Some(role) = response.get("roleRef") {
@@ -267,5 +295,24 @@ mod tests {
             *bad.pointer_mut(path).unwrap() = val;
             assert!(operation(&bad).is_none());
         }
+    }
+
+    #[test]
+    fn completed_exec_preserves_command_present_and_arguments() {
+        let event = json!({
+            "kind":"Event",
+            "apiVersion":"audit.k8s.io/v1",
+            "stage":"ResponseComplete",
+            "auditID":"376e3924-871e-4140-92f3-b8480a040a70",
+            "verb":"create",
+            "requestURI":"/api/v1/namespaces/work/pods/target/exec?command=%2Fbin%2Fsh&command=-c&command=id",
+            "stageTimestamp":"2026-11-01T00:00:00Z",
+            "objectRef":{"resource":"pods","subresource":"exec","namespace":"work","name":"target","apiVersion":"v1"},
+            "user":{"username":"operator"},
+            "responseStatus":{"code":101}
+        });
+        let found = operation(&event).unwrap();
+        assert_eq!(found.basis["command_present"], true);
+        assert_eq!(found.basis["exec_command"], json!(["/bin/sh", "-c", "id"]));
     }
 }

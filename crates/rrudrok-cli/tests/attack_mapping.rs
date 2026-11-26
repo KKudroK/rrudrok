@@ -115,7 +115,7 @@ fn scheduling_uses_owner_identity_and_distinguishes_a_dispatch_from_a_candidate(
 }
 
 #[test]
-fn matrix_shows_all_cells_and_links_evidence_safely() {
+fn matrix_shows_only_clean_board_and_embeds_escaped_formula_payload() {
     let dir = tempfile::tempdir().unwrap();
     let db = database(dir.path());
     let command = "<script>example</script>";
@@ -144,23 +144,219 @@ fn matrix_shows_all_cells_and_links_evidence_safely() {
         String::from_utf8_lossy(&first.stderr)
     );
     let html = std::fs::read_to_string(&path).unwrap();
+    let expected_native = serde_json::from_str::<Value>(include_str!("../src/containers_v20.json"))
+        .unwrap()["tactics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|t| t["techniques"].as_object().unwrap().keys())
+        .filter(|id| rrudrok_storage::attack::native_rule(id))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
     assert!(
-        html.contains(&format!(
-            "{} / 48",
-            serde_json::from_str::<Value>(include_str!("../src/containers_v20.json")).unwrap()
-                ["tactics"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .flat_map(|t| t["techniques"].as_object().unwrap().keys())
-                .filter(|id| rrudrok_storage::attack::native_rule(id))
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-        )) && html.contains("48 / 48")
-            && html.contains("일치 기록 없음")
+        html.contains("0 / 48") && html.contains(&format!("<strong>{expected_native}</strong>"))
     );
-    assert!(html.contains("&lt;script&gt;example") && html.contains("id=\"row-0\""));
+    assert!(!html.contains("행동 확인") && !html.contains("일치 기록 없음"));
+    assert!(!html.contains("파드와 노드별 근거") && !html.contains("기법별 확인 기준"));
+    assert!(
+        !html.contains("Go 1.26")
+            && !html.contains("K3s")
+            && !html.contains("Ubuntu/Linux")
+            && !html.contains("cmd=확인")
+    );
+    assert!(!html.contains("<script>example</script>"));
+    assert!(html.contains("\\u003cscript\\u003eexample\\u003c/script\\u003e"));
+    assert!(html.contains("\"formula\"") && html.contains("\"expression\":\"A ∧ B\""));
     assert!(!report().status.success());
+}
+
+#[test]
+fn attack_serve_rejects_non_loopback_and_serves_read_only_dashboard() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path());
+    insert(
+        &db,
+        "dispatch",
+        "node-a",
+        "host_cron_chain",
+        json!({"source":{"type":"cron_journal","file_id":"f","offset":8},"boot_id":"boot-a",
+        "offset_and_realtime_usec":[[8,100]],"user":"daemon","command":"/bin/true"}),
+    );
+
+    let bad = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["show", "-o"])
+        .arg(dir.path())
+        .args(["attack", "--serve", "0.0.0.0:0"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["show", "-o"])
+        .arg(dir.path())
+        .args(["attack", "--serve", "127.0.0.1:0"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdout = child.stdout.take().unwrap();
+    let mut line = String::new();
+    let mut buf = [0u8; 1];
+    while stdout.read(&mut buf).unwrap_or(0) > 0 {
+        line.push(buf[0] as char);
+        if line.ends_with('\n') {
+            break;
+        }
+    }
+    let addr = line
+        .split("http://")
+        .nth(1)
+        .and_then(|s| s.split('/').next())
+        .unwrap_or("")
+        .to_owned();
+    assert!(addr.starts_with("127.0.0.1:"), "unexpected line: {line}");
+
+    let mut s1 = TcpStream::connect(&addr).unwrap();
+    s1.write_all(b"GET /api/matrix HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut resp = String::new();
+    s1.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    assert!(resp.contains("\"T1053.003\"") && resp.contains("\"terms\""));
+
+    let mut s2 = TcpStream::connect(&addr).unwrap();
+    s2.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut html_resp = String::new();
+    s2.read_to_string(&mut html_resp).unwrap();
+    assert!(html_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(html_resp.contains("id=\"matrix-data\""));
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn attack_from_saved_renders_and_serves_preexported_bundle() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let live_dir = tempfile::tempdir().unwrap();
+    let db = database(live_dir.path());
+    insert(
+        &db,
+        "dispatch",
+        "node-a",
+        "host_cron_chain",
+        json!({"source":{"type":"cron_journal","file_id":"f","offset":8},"boot_id":"boot-a",
+        "offset_and_realtime_usec":[[8,100]],"user":"daemon","command":"/bin/true"}),
+    );
+
+    let attack_out = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["show", "-o"])
+        .arg(live_dir.path())
+        .args(["attack", "--json", "--all", "--detail"])
+        .output()
+        .unwrap();
+    assert!(attack_out.status.success());
+
+    let chains_out = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["show", "-o"])
+        .arg(live_dir.path())
+        .args(["attack", "--chains", "--json"])
+        .output()
+        .unwrap();
+    assert!(chains_out.status.success());
+
+    let saved_dir = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        live_dir.path().join("analysis.db"),
+        saved_dir.path().join("analysis.db"),
+    )
+    .unwrap();
+    std::fs::write(saved_dir.path().join("attack.json"), &attack_out.stdout).unwrap();
+    std::fs::write(saved_dir.path().join("chains.json"), &chains_out.stdout).unwrap();
+
+    // Missing --matrix/--serve or combining --malicious-image with --from-saved must fail cleanly.
+    assert!(!Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["show", "-o"])
+        .arg(saved_dir.path())
+        .args(["attack", "--from-saved"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["show", "-o"])
+        .arg(saved_dir.path())
+        .args([
+            "attack",
+            "--from-saved",
+            "--matrix",
+            saved_dir.path().join("bad.html").to_str().unwrap(),
+            "--malicious-image",
+            &format!("sha256:{}", "a".repeat(64)),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    let out_html = saved_dir.path().join("matrix.html");
+    let mat = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["show", "-o"])
+        .arg(saved_dir.path())
+        .args(["attack", "--from-saved", "--matrix"])
+        .arg(&out_html)
+        .output()
+        .unwrap();
+    assert!(
+        mat.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mat.stderr)
+    );
+    let html = std::fs::read_to_string(&out_html).unwrap();
+    assert!(html.contains("\"T1053.003\"") && html.contains("\"formula\""));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["show", "-o"])
+        .arg(saved_dir.path())
+        .args(["attack", "--from-saved", "--serve", "127.0.0.1:0"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut line = String::new();
+    let mut buf = [0u8; 1];
+    while stdout.read(&mut buf).unwrap_or(0) > 0 {
+        line.push(buf[0] as char);
+        if line.ends_with('\n') {
+            break;
+        }
+    }
+    let addr = line
+        .split("http://")
+        .nth(1)
+        .and_then(|s| s.split('/').next())
+        .unwrap_or("")
+        .to_owned();
+    assert!(addr.starts_with("127.0.0.1:"), "unexpected line: {line}");
+
+    let mut s1 = TcpStream::connect(&addr).unwrap();
+    s1.write_all(b"GET /api/matrix HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut resp = String::new();
+    s1.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    assert!(resp.contains("\"T1053.003\"") && resp.contains("\"terms\""));
+
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[test]

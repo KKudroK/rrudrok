@@ -4,6 +4,7 @@ mod analysis_progress;
 mod api_render;
 mod attack_evidence;
 mod attack_report;
+mod attack_server;
 mod pod_show;
 mod progress_view;
 mod render;
@@ -313,8 +314,14 @@ enum ShowView {
         #[arg(long, conflicts_with_all = ["technique", "matrix"])]
         chains: bool,
         /// Write a standalone Containers Matrix HTML report with all evidence in the selected scope
-        #[arg(long,value_name="NEW_HTML_FILE",conflicts_with_all=["technique","chains","json","limit","offset"])]
+        #[arg(long,value_name="NEW_HTML_FILE",conflicts_with_all=["technique","chains","json","limit","offset","serve"])]
         matrix: Option<PathBuf>,
+        /// Serve an interactive read-only Containers Matrix web dashboard on loopback (default 127.0.0.1:8787)
+        #[arg(long, value_name = "BIND_ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:8787", conflicts_with_all = ["technique", "chains", "json", "limit", "offset", "matrix"])]
+        serve: Option<String>,
+        /// Render pre-exported attack.json and chains.json from the output directory (requires --matrix or --serve)
+        #[arg(long)]
+        from_saved: bool,
     },
     /// Cross-layer semantic evidence chains (runtime -> FD -> socket/conntrack -> peer / dead-pod RAM)
     #[command(visible_alias = "chain")]
@@ -850,8 +857,45 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
             technique,
             chains,
             matrix,
+            serve,
             malicious_image,
+            from_saved,
         } => {
+            if *from_saved {
+                anyhow::ensure!(
+                    matrix.is_some() || serve.is_some(),
+                    "--from-saved requires --matrix or --serve"
+                );
+                anyhow::ensure!(
+                    technique.is_none()
+                        && !*chains
+                        && malicious_image.is_empty()
+                        && cmd.node.is_none()
+                        && cmd.pod.is_none()
+                        && cmd.pid.is_none()
+                        && cmd.target_id.is_none(),
+                    "--from-saved renders pre-exported attack.json/chains.json and cannot combine with --malicious-image or scope filters"
+                );
+            }
+            let load_dashboard = || -> Result<_> {
+                let f = QueryFilter {
+                    all: true,
+                    offset: 0,
+                    detail: true,
+                    ..base_filter.clone()
+                };
+                let diagnostics = reader.diagnostics(&f)?;
+                if *from_saved {
+                    let (data, chain_rows) = attack_report::load_saved(out_dir)?;
+                    Ok((data, chain_rows, diagnostics))
+                } else {
+                    let data = reader.attack_mappings_with_images(&f, None, malicious_image)?;
+                    let chain_rows = reader
+                        .attack_chains(&f, malicious_image)
+                        .unwrap_or_default();
+                    Ok((data, chain_rows, diagnostics))
+                }
+            };
             if *chains {
                 let chain_rows = read_list_page(&base_filter, json_out, |f| {
                     reader.attack_chains(f, malicious_image)
@@ -863,19 +907,35 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 }
                 return Ok(());
             }
+            if let Some(bind_addr) = serve {
+                let listener = attack_server::bind_loopback(bind_addr)?;
+                let (data, chain_rows, diagnostics) = load_dashboard()?;
+                let html = attack_report::render_html(
+                    &data,
+                    &chain_rows,
+                    base_filter.pod.as_deref(),
+                    &diagnostics,
+                )?;
+                let json = serde_json::to_string_pretty(&attack_report::build_payload(
+                    &data,
+                    &chain_rows,
+                    base_filter.pod.as_deref(),
+                    &diagnostics,
+                )?)?;
+                return attack_server::serve_listener(
+                    listener,
+                    std::sync::Arc::new(attack_server::ServerPayload { html, json }),
+                );
+            }
             if let Some(path) = matrix {
-                let f = QueryFilter {
-                    all: true,
-                    offset: 0,
-                    detail: true,
-                    ..base_filter.clone()
-                };
-                let data = reader.attack_mappings_with_images(&f, None, malicious_image)?;
-                let chain_rows = reader
-                    .attack_chains(&f, malicious_image)
-                    .unwrap_or_default();
-                let diagnostics = reader.diagnostics(&f)?;
-                attack_report::write(path, &data, &chain_rows, f.pod.as_deref(), &diagnostics)?;
+                let (data, chain_rows, diagnostics) = load_dashboard()?;
+                attack_report::write(
+                    path,
+                    &data,
+                    &chain_rows,
+                    base_filter.pod.as_deref(),
+                    &diagnostics,
+                )?;
                 println!("Wrote Containers Matrix report to {}", path.display());
                 return Ok(());
             }

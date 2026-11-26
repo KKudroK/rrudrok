@@ -88,10 +88,11 @@ Containers Matrix의 48개 기법마다 메모리에서 확인할 수 있는 구
 rrudrok show -o result attack --matrix case_matrix.html
 rrudrok show -o result attack --chains
 rrudrok show -o result attack --pod <POD_UID> --matrix pod_matrix.html
+rrudrok show -o result attack --serve 127.0.0.1:8787
 rrudrok show -o result attack --technique T1613 --detail
 ```
 
-HTML은 인터넷 없이 열 수 있습니다. 기법을 선택하면 어떤 계층에서 무엇을 읽었고, 어떤 값이 같아서 두 기록을 연결했는지 보여 줍니다. **원본 근거 위치**에서 Core의 주소와 길이, 커널에서 복원한 파일 안의 바이트 위치를 볼 수 있습니다. `--chains`와 Matrix의 체인 보기는 같은 노드·부팅의 프로세스 계보(`process_lineage`), 동일 파드 샌드박스(`pod_sandbox`), 파드·노드 간 토큰·세션 피벗(`cross_pod_credential_or_session`), 호스트 이미지 빌드 일치(`host_to_workload_image`), 제어 평면 권한·생성·실행 대상(`control_plane_to_workload`), 호스트 감사 계정 연결(`host_audit_session`)처럼 구체적인 연결 근거가 확인될 때만 행동을 한 흐름으로 묶습니다. 단순 동시 관측만으로 실행 순서를 단정하지 않습니다.
+HTML 또는 `--serve` 로컬 웹 대시보드(`http://127.0.0.1:8787/`)는 인터넷 없이 열 수 있습니다. 메인 보드에는 Containers Matrix만 표시하고, 기법을 누르면 판정 공식(`A ∧ B ∧ ...`)의 각 변수에 들어간 실제 값, 메모리·커널 단계별 분석 근거, 연결된 다단계 행동 체인을 서랍 패널에서 보여 줍니다. `--chains`와 대시보드의 체인 보기는 같은 노드·부팅의 프로세스 계보(`process_lineage`), 동일 파드/컨테이너 샌드박스(`pod_sandbox`, `container_sandbox`), 파드·노드 간 토큰·세션 피벗(`cross_pod_credential_or_session`), 호스트 이미지 빌드·공급망 일치(`host_to_workload_image`, `image_supply_chain`), 제어 평면 권한·생성·실행 대상(`control_plane_to_workload`), 호스트 감사 계정·세션 연결(`host_audit_session`)처럼 구체적인 연결 근거가 확인될 때만 행동을 한 흐름으로 묶습니다. 단순 동시 관측만으로 실행 순서를 단정하지 않습니다.
 
 특정 기법과 `--detail`을 함께 지정하면 관련 행동 기록이 있지만 판정이 멈춘 경우에만 `INSUFFICIENT EVIDENCE`와 빠진 조건을 보여 줍니다. 프로그램 이름, 토큰 보유, 일반 이미지 사용, 서버에 남은 목록 조회 한 줄로는 후보를 만들지 않습니다. 매핑 조회와 HTML 생성은 기존 DB를 읽기만 합니다. 이전 분석기가 파드 생성 응답의 UID를 저장하지 않은 수집본은 T1610의 연결을 복원할 수 없습니다. 그 근거가 필요할 때만 보관한 원본을 새 분석기로 다시 읽으면 됩니다.
 
@@ -154,6 +155,8 @@ Core 경로는 명세 파일의 폴더를 기준으로 해석합니다. 노드�
 ### 2. 공통 조회 및 출력 제어 옵션
 
 `show` 명령에서는 `--node`, `--pod`, `--target-id`, `--pid`, `--limit`, `--offset`, `--all`, `--detail`로 범위를 조절할 수 있습니다. 모든 명령은 `--json`, `--quiet`, `--color <auto|always|never>`, `--width <40..500>`을 지원합니다.
+
+`show -o <OUT_DIR> attack --serve [127.0.0.1:8787]`을 실행하면 Matrix 중심의 읽기 전용 로컬 웹 대시보드를 띄워 기법별 판정 공식, 변수 실제값, 메모리 근거와 체인을 확인할 수 있습니다.(`records/details.jsonl` 없이 `attack.json`·`chains.json`만 보관한 번들은 `--from-saved`를 함께 지정합니다.)
 
 예를 들어 `rrudrok show pod default/web-app-0`으로 파드 상태를 보고, `rrudrok show pod default/web-app-0 --section secrets --limit 1 --detail`로 첫 시크릿의 원문과 발견 위치를 확인합니다. 전체 시크릿은 같은 섹션에서 `--all`로 열 수 있습니다.
 
