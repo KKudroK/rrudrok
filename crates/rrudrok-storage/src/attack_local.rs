@@ -221,7 +221,7 @@ fn read_node(
             out.push(AttackMapping{technique:technique(a.id).expect("registered technique"),status:MappingStatus::Observed,behavior:a.english.into(),
                 limitation: if a.kind == "go_client_response" { "The client retained a completed response. Independent server confirmation and user intent are unknown." } else { "This evidence identifies the observed operation. It does not establish intent or identify a person." },run_id:run.into(),
                 node:node.into(),boot_id:Some(boot.into()),pod_uid:t.uid.clone(),pod_name:t.name.clone(),built_image_used_by_pod:None,
-                evidence_ids:a.refs,conditions:vec![Check{condition:"captured_task",label:"같은 부팅의 실제 프로세스·시작 번호·파드 UID와 Core가 일치",met:true},
+                evidence_ids:a.refs,conditions:vec![Check{condition:"captured_task",label:crate::attack::patterns::CAPTURED_TASK,met:true},
                     Check{condition:a.kind,label:a.korean,met:true}],basis:f.detail.then_some(a.basis)});
         }
     }
@@ -254,6 +254,7 @@ pub(super) fn collect(
     {
         return Ok(());
     }
+    let selected_target = reader.resolve_target_filter(f)?;
     let events = if selected(want, &["T1528", "T1550", "T1550.001", "T1613", "T1069"]) {
         api_events(reader, boots)?
     } else {
@@ -316,6 +317,16 @@ pub(super) fn collect(
             {
                 continue;
             }
+            let mut sub_filter = f.clone();
+            if let Some(target) = &selected_target {
+                let Some((node_id, source_target)) = target.source_target() else {
+                    continue;
+                };
+                if node_id != sub.node_id {
+                    continue;
+                }
+                sub_filter.target_id = Some(source_target.to_owned());
+            }
             let (sub_run, sub_boot): (String, Option<String>) = sub.conn.query_row(
                 "SELECT run_id,boot_id FROM analysis_runs LIMIT 1",
                 [],
@@ -327,7 +338,7 @@ pub(super) fn collect(
                     &sub.conn,
                     &sub.caps,
                     &sub.dir,
-                    f,
+                    &sub_filter,
                     want,
                     (
                         &sub.node_name,
@@ -438,7 +449,7 @@ fn unlinked(
             out.push(Observation {
                 id: "T1070",
                 english: "A captured process retained an unlinked log or audit file.",
-                korean: "파드 프로세스가 이름 연결이 삭제된 로그 또는 감사 파일을 여전히 열고 있습니다. 삭제한 주체는 확인되지 않았습니다.",
+                korean: crate::attack::patterns::UNLINKED_LOG_FD,
                 kind: "unlinked_log_fd",
                 basis: json!({"path":path,"fd":fd,"inode":inode,"inode_number":r.get::<_,String>(3)?,"file_address":r.get::<_,String>(4)?}),
                 refs: vec![format!("{} fd {fd} inode {inode}", t.key)],
@@ -466,8 +477,9 @@ fn unlinked(
             }
             out.push(Observation {
                 id: "T1070",
-                english: "A captured process is executing from an unlinked or memfd executable image.",
-                korean: "파드 프로세스가 디스크 연결이 끊어진 실행 파일 또는 memfd 이미지로 실행 중입니다.",
+                english:
+                    "A captured process is executing from an unlinked or memfd executable image.",
+                korean: crate::attack::patterns::UNLINKED_ACTIVE_EXECUTABLE,
                 kind: "unlinked_active_executable",
                 basis: json!({"path":path,"anomaly_rowid":aid}),
                 refs: vec![format!("kernel_code_anomalies:{aid}"), t.key.clone()],
@@ -619,7 +631,7 @@ fn api(
                         })
                     {
                         for id in ["T1528", "T1550", "T1550.001"] {
-                            out.push(Observation{id,kind:"bound_token_cross_pod",english:"A captured client used another Pod's bound token in the request authenticated by the API server.",korean:"클라이언트 파드가 다른 파드에 발급된 토큰으로 요청했고 API 서버가 같은 요청 번호와 발급 대상 UID로 인증했습니다.",basis:json!({"bound_pod":bound,"service_account":subject,"audit_node":server,"audit_boot":server_boot,"url":a.url,"request_address":req,"response_address":res,"response_audit_id":audit_id,"source":event["source"]}),refs:vec![q.id.clone(),token.id.clone(),record.clone()]});
+                            out.push(Observation{id,kind:"bound_token_cross_pod",english:"A captured client used another Pod's bound token in the request authenticated by the API server.",korean:crate::attack::patterns::BOUND_TOKEN_CROSS_POD,basis:json!({"bound_pod":bound,"service_account":subject,"audit_node":server,"audit_boot":server_boot,"url":a.url,"request_address":req,"response_address":res,"response_audit_id":audit_id,"source":event["source"]}),refs:vec![q.id.clone(),token.id.clone(),record.clone()]});
                         }
                     }
                 }
@@ -642,7 +654,7 @@ fn api(
             (
                 "T1613",
                 "The captured Go client received HTTP 200 for a Kubernetes resource discovery list.",
-                "Go 클라이언트가 Kubernetes API로 리소스 목록을 요청하고 HTTP 200과 요청 번호를 받았습니다.",
+                crate::attack::patterns::GO_CLIENT_RESPONSE_T1613,
             )
         } else if matches!(
             (group, resource, target.operation.as_str()),
@@ -655,11 +667,20 @@ fn api(
             (
                 "T1069",
                 "The captured Go client received HTTP 200 for a role or binding query.",
-                "Go 클라이언트가 역할 또는 권한 연결을 조회하고 HTTP 200과 요청 번호를 받았습니다.",
+                crate::attack::patterns::GO_CLIENT_RESPONSE_T1069,
             )
         } else {
             continue;
         };
+        if id == "T1069"
+            && audit_corroborated_for_task.is_some_and(|(_, _, _, event)| {
+                event["authenticated_user"]
+                    .as_str()
+                    .is_some_and(super::operations::internal_rbac_reconciler)
+            })
+        {
+            continue;
+        }
         let mut refs = vec![row.get(0)?];
         let mut basis = json!({"url":a.url,"request_address":req,"response_address":res,"response_audit_id":audit_id,"response_status":r.status,
             "request_evidence":a.evidence,"response_evidence":r.evidence});
@@ -714,7 +735,7 @@ fn error_disclosure(
         if v["type_name"] != "errors.errorString" || v["fields"]["s"] != format!("{label}={raw}") {
             continue;
         }
-        out.push(Observation{id:"T1552",kind:"credential_in_error",english:"A Go error retained an entire plaintext credential from the process environment.",korean:"환경변수의 자격 값 전체가 같은 프로세스의 Go 오류 메시지에 그대로 복사되어 있었습니다.",basis:json!({"environment_key":label,"go_type":v["type_name"],"object_address":v["address"]}),refs:vec![row.get(2)?,format!("secret_sightings:{}",row.get::<_,i64>(6)?)]});
+        out.push(Observation{id:"T1552",kind:"credential_in_error",english:"A Go error retained an entire plaintext credential from the process environment.",korean:crate::attack::patterns::CREDENTIAL_IN_ERROR,basis:json!({"environment_key":label,"go_type":v["type_name"],"object_address":v["address"]}),refs:vec![row.get(2)?,format!("secret_sightings:{}",row.get::<_,i64>(6)?)]});
     }
     Ok(())
 }
@@ -771,7 +792,15 @@ fn credential_files(conn: &Connection, t: &Task, out: &mut Vec<Observation>) -> 
             }
         }
         for id in ["T1552", "T1552.001"] {
-            out.push(Observation{id,english:"The same credential was recovered from an open file and the process Core.",korean:"프로세스가 연 파일의 메모리 캐시와 같은 프로세스의 메모리에서 같은 자격 값을 확인했습니다.",kind:"open_credential_file",basis:v.clone(),refs:refs.clone()});
+            out.push(Observation {
+                id,
+                english:
+                    "The same credential was recovered from an open file and the process Core.",
+                korean: crate::attack::patterns::OPEN_CREDENTIAL_FILE,
+                kind: "open_credential_file",
+                basis: v.clone(),
+                refs: refs.clone(),
+            });
         }
     }
     Ok(())
@@ -845,9 +874,9 @@ fn captured_operations(conn: &Connection, t: &Task, out: &mut Vec<Observation>) 
         }
         let (ids,kind,en,ko):(&[&'static str],_,_,_)=match kind_name{
             "web_file_disclosure" if b["status"]==200 && b["source"]["type"]=="modsecurity_transaction" && b["source"]["offset"].is_u64() && b["fd"].is_i64() && b["inode"].is_string() && b["sock_address"].is_string() && b["response_length"].as_u64().is_some_and(|n|n>=32)=>
-                (&["T1190"],"public_file_disclosure","A public client received bytes matching a protected file held by the web server.","외부 요청이 웹 루트 밖의 시스템 파일을 가리켰고 응답 본문이 서버가 연 파일의 원본 바이트와 일치했습니다."),
+                (&["T1190"],"public_file_disclosure","A public client received bytes matching a protected file held by the web server.",crate::attack::patterns::PUBLIC_FILE_DISCLOSURE),
             "accepted_mining_share" if b["source"]=="kernel_socket_queues" && b["fd"].is_i64() && b["request_id"].is_u64() && ["job_skb","submit_skb","reply_skb","sock_address"].iter().all(|k|b[*k].is_string())=>
-                (&["T1496","T1496.001"],"accepted_mining_share","A process submitted a share for a pool job and the pool accepted it.","커널 소켓에서 채굴 작업과 같은 번호의 결과 제출, 풀의 수락 응답을 확인했습니다."),
+                (&["T1496","T1496.001"],"accepted_mining_share","A process submitted a share for a pool job and the pool accepted it.",crate::attack::patterns::ACCEPTED_MINING_SHARE),
             _=>continue
         };
         for id in ids {

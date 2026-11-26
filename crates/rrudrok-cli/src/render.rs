@@ -1898,7 +1898,7 @@ pub fn render_attack_chain_summary(
             .iter()
             .map(|s| s.technique_id.as_str())
             .collect::<Vec<_>>()
-            .join(" -> ");
+            .join(", ");
         println!(
             "  {}  [{}]  nodes={}  pods={}  {}",
             safe_text(&c.chain_id),
@@ -1928,10 +1928,10 @@ pub fn render_attack_chains(
             if c.pod_uids.is_empty() {
                 "host".to_string()
             } else {
-                c.pod_uids.join(",")
+                safe_text(&c.pod_uids.join(",")).to_string()
             }
         );
-        println!("  Tactics     {}", safe_text(&c.tactics.join(" -> ")));
+        println!("  Tactics     {}", safe_text(&c.tactics.join(", ")));
         for s in &c.stages {
             println!(
                 "  Stage {:>2}    {} ({})  [{}]  node={}  pod={}  pid={}",
@@ -1962,8 +1962,9 @@ pub fn render_attack_chains(
             println!("  Pivots:");
             for p in &c.pivots {
                 println!(
-                    "    [stage {} -> {}] {}  {}  (anchor={})",
+                    "    [record {} {} {}] {}  {}  (anchor={})",
                     p.from_stage,
+                    if p.time_ordered { "->" } else { "<->" },
                     p.to_stage,
                     p.kind,
                     safe_text(&p.summary),

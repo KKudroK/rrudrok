@@ -12,7 +12,7 @@ const ACTOR: Requirement = ("actor", "기록에 남은 계정 또는 프로세�
 const fn action(label: &'static str) -> [Requirement; 3] {
     [ORIGIN, ACTOR, ("action", label)]
 }
-pub(super) fn requirements(id: &str) -> &'static [Requirement] {
+pub fn requirements(id: &str) -> &'static [Requirement] {
     match id {
         "T1053.007" => {
             &const {
@@ -180,6 +180,15 @@ fn success_login_ip(b: &Value) -> bool {
     };
     crate::attribution::public_ipv4(ip)
 }
+pub(super) fn internal_rbac_reconciler(user: &str) -> bool {
+    matches!(
+        user,
+        "system:apiserver"
+            | "system:k3s-supervisor"
+            | "system:kube-controller-manager"
+            | "system:kube-scheduler"
+    )
+}
 fn operation(b: &Value) -> Vec<Behavior> {
     let mut out = Vec::new();
     let (Some(verb), Some(resource), Some(code), Some(path), Some(user)) = (
@@ -212,13 +221,9 @@ fn operation(b: &Value) -> Vec<Behavior> {
     }
     let uid = field(b, "object_uid").is_some_and(super::super::attribution::audit_uuid);
     let named = field(b, "object_name").is_some();
-    let is_internal_rbac_reconciler = matches!(
-        user,
-        "system:apiserver"
-            | "system:k3s-supervisor"
-            | "system:kube-controller-manager"
-            | "system:kube-scheduler"
-    );
+    let direct_user = b["effective_user"]
+        .as_str()
+        .is_none_or(|effective| effective == user);
     match (group, resource, sub, verb, code) {
         (
             "rbac.authorization.k8s.io",
@@ -226,7 +231,7 @@ fn operation(b: &Value) -> Vec<Behavior> {
             "",
             "get" | "list",
             200,
-        ) if !is_internal_rbac_reconciler => out.push(behavior(
+        ) if !(direct_user && internal_rbac_reconciler(user)) => out.push(behavior(
             "T1069",
             "The API server completed a role or binding query.",
             "API 서버가 역할 또는 권한 연결 조회에 성공 응답을 보냈습니다.",
@@ -262,7 +267,8 @@ fn operation(b: &Value) -> Vec<Behavior> {
         ("", "serviceaccounts", "", "create", 201)
             if uid
                 && named
-                && !(user == "system:serviceaccount:kube-system:service-account-controller"
+                && !(direct_user
+                    && user == "system:serviceaccount:kube-system:service-account-controller"
                     && b["object_name"] == "default") =>
         {
             out.push(behavior(
@@ -271,7 +277,18 @@ fn operation(b: &Value) -> Vec<Behavior> {
                 "API 서버가 서비스 계정을 만들고 새 계정의 고유 번호를 반환했습니다.",
             ))
         }
-        ("", "pods", "exec", "get" | "create", 101) if named && b["command_present"] == true => {
+        ("", "pods", "exec", "get" | "create", 101)
+            if named
+                && b["command_present"] == true
+                && b.get("exec_command").is_none_or(|v| {
+                    v.as_array().is_some_and(|args| {
+                        args.first()
+                            .and_then(|a| a.as_str())
+                            .is_some_and(|s| !s.is_empty())
+                            && args.iter().all(|a| a.is_string())
+                    })
+                }) =>
+        {
             for id in ["T1059.013", "T1609", "T1059"] {
                 out.push(behavior(
                     id,
@@ -391,22 +408,10 @@ fn linux(kind: &str, b: &Value) -> Vec<Behavior> {
         _=>vec![]
     }
 }
-pub(super) fn map(
-    chain: &ChainView,
-    b: &Value,
-    boot: &str,
-    run: &str,
-    selected: Option<&str>,
-    f: &QueryFilter,
-    out: &mut Vec<AttackMapping>,
-) {
-    // These records identify a server-side account, not its originating process.
-    if f.pod.is_some() || f.pid.is_some() || f.target_id.is_some() {
-        return;
-    }
-    let actions = if chain.chain_kind == "k8s_resource_operation" {
+fn actions(kind: &str, b: &Value, boot: &str) -> Vec<Behavior> {
+    if kind == "k8s_resource_operation" {
         operation(b)
-    } else if chain.chain_kind == "sampled_link_pressure"
+    } else if kind == "sampled_link_pressure"
         && b["boot_id"] == boot
         && b["source"] == "local_sflow_agent"
         && b["discarded"].as_u64().is_some_and(|n| n > 0)
@@ -417,8 +422,39 @@ pub(super) fn map(
     {
         vec![behavior("T1498","A local sFlow agent measured concentrated inbound UDP traffic, high link utilization and growing discards.","노드의 트래픽 측정 프로그램이 한 주소에 집중된 UDP 유입과 같은 인터페이스의 대역폭 포화·패킷 폐기를 기록했습니다.")]
     } else {
-        linux(&chain.chain_kind, b)
-    };
+        linux(kind, b)
+    }
+}
+
+pub fn stored_operation_matches(kind: &str, b: &Value, boot: &str, id: &str) -> bool {
+    actions(kind, b, boot).iter().any(|a| a.id == id)
+}
+
+pub(super) fn map(
+    chain: &ChainView,
+    b: &Value,
+    boot: &str,
+    run: &str,
+    selected: Option<&str>,
+    f: &QueryFilter,
+    out: &mut Vec<AttackMapping>,
+) {
+    // These records identify a server-side account, not its originating process.
+    if f.pod.is_some()
+        || f.pid.is_some()
+        || f.target_id.is_some()
+        || f.node.as_deref().is_some_and(|n| {
+            !chain
+                .src_node
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains(&n.to_lowercase())
+        })
+    {
+        return;
+    }
+    let actions = actions(&chain.chain_kind, b, boot);
     for a in actions {
         if selected.is_some_and(|id| id != a.id) {
             continue;
@@ -452,6 +488,14 @@ pub(super) fn known_image(
         || f.pid.is_some()
         || f.target_id.is_some()
         || f.pod.is_some()
+        || f.node.as_deref().is_some_and(|n| {
+            !chain
+                .src_node
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains(&n.to_lowercase())
+        })
     {
         return;
     }

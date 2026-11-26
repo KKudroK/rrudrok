@@ -321,6 +321,31 @@ fn attack_from_saved_renders_and_serves_preexported_bundle() {
     );
     let html = std::fs::read_to_string(&out_html).unwrap();
     assert!(html.contains("\"T1053.003\"") && html.contains("\"formula\""));
+    assert!(
+        html.contains("✓ 참") && html.contains("판정 공식 & 변수 실제값"),
+        "expected restored formula labels in rendered HTML"
+    );
+    assert!(
+        html.contains("source.type == \\\"cron_journal\\\"")
+            || html.contains("source.type == \"cron_journal\""),
+        "expected computational operator rule in rendered HTML"
+    );
+
+    let mut invalid: Value = serde_json::from_slice(&attack_out.stdout).unwrap();
+    invalid[0]["conditions"][0]["met"] = json!(false);
+    std::fs::write(saved_dir.path().join("attack.json"), invalid.to_string()).unwrap();
+    let rejected = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["show", "-o"])
+        .arg(saved_dir.path())
+        .args(["attack", "--from-saved", "--matrix"])
+        .arg(saved_dir.path().join("invalid.html"))
+        .output()
+        .unwrap();
+    assert!(
+        !rejected.status.success()
+            && String::from_utf8_lossy(&rejected.stderr).contains("contradicts")
+    );
+    std::fs::write(saved_dir.path().join("attack.json"), &attack_out.stdout).unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
         .args(["show", "-o"])
@@ -550,4 +575,150 @@ fn sampled_traffic_needs_measured_discards_at_the_same_boot() {
     )
     .unwrap();
     assert!(query(dir.path(), &["--technique", "T1498", "--all"]).is_empty());
+}
+
+#[test]
+fn saved_mode_rejects_forged_evidence_and_deployment_links_cross_node_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path());
+    let worker_uid = "3b6689a4-c862-46d7-8f4a-a614a0411812";
+    let creation = json!({"source":{"type":"apiserver_audit","file_id":"audit","offset":128},"verb":"create","response_code":201,"audit_id":"event","authenticated_user":"operator",
+        "request_uri":"/api/v1/namespaces/demo/pods","object_uid":worker_uid,"object_name":"worker-pod","namespace":"demo"});
+    insert(&db, "creation", "node-a", "k8s_pod_created", creation);
+    db.execute_batch(
+        "INSERT INTO pod_inventory(node_name,pod_uid,pod_name,pod_namespace,state,pause_pid,confidence,basis_json)
+         VALUES('node-b','3b6689a4-c862-46d7-8f4a-a614a0411812','worker-pod','demo','target',50,'HIGH','{}');
+         INSERT INTO processes(process_key,node_name,host_pid,starttime_ticks,pod_uid,comm,container_id,core_input_id,cgroup_path,match_status,detail_file,json_pointer)
+         VALUES('88:123','node-b',88,123,'3b6689a4-c862-46d7-8f4a-a614a0411812','work','y','core:88:123','/kubepods/pod3b6689a4-c862-46d7-8f4a-a614a0411812/worker','matched','','');",
+    )
+    .unwrap();
+
+    let rows = query(dir.path(), &["--technique", "T1610", "--all", "--detail"]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["node"], "node-b");
+    assert_eq!(rows[0]["basis"]["audit_node"], "node-a");
+
+    // Flipping node-b -> node-a without matching task on node-a must fail --from-saved validation.
+    let mut forged = serde_json::to_value(&rows).unwrap();
+    forged[0]["node"] = json!("node-a");
+    forged[0]["boot_id"] = json!("boot-a");
+    std::fs::write(dir.path().join("attack.json"), forged.to_string()).unwrap();
+    std::fs::write(dir.path().join("chains.json"), "[]").unwrap();
+    let bad = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["show", "-o"])
+        .arg(dir.path())
+        .args(["attack", "--from-saved", "--matrix"])
+        .arg(dir.path().join("bad1.html"))
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    // Forged k8s_serviceaccount_memory_chain T1136 without api_usage_records must fail too.
+    let forged_t1136 = json!([{
+        "technique": {"id": "T1136", "name": "Create Account", "definition_version": "2.0", "url": "https://attack.mitre.org/versions/v20/techniques/T1136/"},
+        "status": "observed",
+        "behavior": "forged",
+        "limitation": "test",
+        "run_id": "run-1",
+        "node": "node-a",
+        "boot_id": "boot-a",
+        "pod_uid": worker_uid,
+        "evidence_ids": ["api:req:1", "api:tok:1", "api:req:2"],
+        "conditions": [
+            {"condition": "producer", "label": "같은 수집 노드에서 확인된 기록 작성자와 원본 위치", "met": true},
+            {"condition": "actor", "label": "기록에 남은 계정 또는 프로세스와 대상이 확인됨", "met": true},
+            {"condition": "action", "label": "계정 생성 성공 및 생성 대상 확인", "met": true}
+        ],
+        "basis": {
+            "pattern": "k8s_serviceaccount_memory_chain",
+            "source_request_id": "api:req:1",
+            "token_id": "api:tok:1",
+            "new_account_request_id": "api:req:2"
+        }
+    }]);
+    std::fs::write(dir.path().join("attack.json"), forged_t1136.to_string()).unwrap();
+    let bad_t1136 = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["show", "-o"])
+        .arg(dir.path())
+        .args(["attack", "--from-saved", "--matrix"])
+        .arg(dir.path().join("bad2.html"))
+        .output()
+        .unwrap();
+    assert!(!bad_t1136.status.success());
+
+    // Valid go_k8s_pod_list (T1613) keeps host_pid on cross_layer_chains.dst_pid rather than basis_json,
+    // so --from-saved must accept a valid saved export and reject a tampered pod_uid.
+    let list_dir = tempfile::tempdir().unwrap();
+    let list_db = database(list_dir.path());
+    let bytes = json!([{"input_id":"core:12:233","address":256,"length":8}]);
+    list_db.execute_batch("INSERT INTO processes(process_key,target_id,node_name,host_pid,starttime_ticks,pod_uid,core_input_id,match_status,detail_file,json_pointer) VALUES('12:233','12:233','node-a',12,233,'pod-1','core:12:233','matched','','')").unwrap();
+    let uri = "/api/v1/namespaces/farm/pods";
+    let list_basis = json!({
+        "source": "go_response_and_apiserver_audit",
+        "capture_id": "run-1",
+        "boot_id": "boot-a",
+        "target_id": "12:233",
+        "process_key": "12:233",
+        "pod_uid": "pod-1",
+        "response_audit_id": "event-id",
+        "url": format!("https://api.example.invalid{uri}"),
+        "method": "GET",
+        "response_status": 200,
+        "request_address": 256,
+        "response_address": 320,
+        "response_evidence": bytes,
+        "request_evidence": bytes,
+        "audit": {
+            "source": {"type": "apiserver_audit", "file_id": "42", "offset": 32},
+            "audit_id": "event-id",
+            "bound_pod_uid": "pod-1",
+            "authenticated_user": "sample",
+            "request_uri": uri,
+            "response_code": 200,
+            "object": {"resource": "pods", "namespace": "farm"},
+            "verb": "list"
+        }
+    });
+    insert(&list_db, "list-1", "node-a", "go_k8s_pod_list", list_basis);
+    list_db
+        .execute(
+            "UPDATE cross_layer_chains SET dst_pod_uid='pod-1', dst_pid=12 WHERE chain_id='list-1'",
+            [],
+        )
+        .unwrap();
+    let list_rows = query(
+        list_dir.path(),
+        &["--technique", "T1613", "--all", "--detail"],
+    );
+    assert_eq!(list_rows.len(), 1);
+    std::fs::write(
+        list_dir.path().join("attack.json"),
+        serde_json::to_string(&list_rows).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(list_dir.path().join("chains.json"), "[]").unwrap();
+    let ok_list = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["show", "-o"])
+        .arg(list_dir.path())
+        .args(["attack", "--from-saved", "--matrix"])
+        .arg(list_dir.path().join("ok_list.html"))
+        .output()
+        .unwrap();
+    assert!(
+        ok_list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_list.stderr)
+    );
+
+    let mut tampered = serde_json::to_value(&list_rows).unwrap();
+    tampered[0]["pod_uid"] = json!("pod-forged");
+    std::fs::write(list_dir.path().join("attack.json"), tampered.to_string()).unwrap();
+    let bad_list = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["show", "-o"])
+        .arg(list_dir.path())
+        .args(["attack", "--from-saved", "--matrix"])
+        .arg(list_dir.path().join("bad_list.html"))
+        .output()
+        .unwrap();
+    assert!(!bad_list.status.success());
 }

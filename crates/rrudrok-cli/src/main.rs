@@ -873,8 +873,8 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                         && cmd.node.is_none()
                         && cmd.pod.is_none()
                         && cmd.pid.is_none()
-                        && cmd.target_id.is_none(),
-                    "--from-saved renders pre-exported attack.json/chains.json and cannot combine with --malicious-image or scope filters"
+                        && cmd.target_id.is_none() && cmd.offset==0 && cmd.limit.is_none(),
+                    "--from-saved renders pre-exported attack.json/chains.json and cannot combine with --malicious-image or scope/pagination filters"
                 );
             }
             let load_dashboard = || -> Result<_> {
@@ -885,15 +885,28 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                     ..base_filter.clone()
                 };
                 let diagnostics = reader.diagnostics(&f)?;
+                let run_id = reader
+                    .conn
+                    .query_row("SELECT run_id FROM analysis_runs LIMIT 1", [], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .unwrap_or_default();
+                let nodes: Vec<String> = if reader.caps.has_table("capture_nodes") {
+                    reader
+                        .conn
+                        .prepare("SELECT DISTINCT node_name FROM capture_nodes ORDER BY node_name")?
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<std::result::Result<Vec<_>, _>>()?
+                } else {
+                    Vec::new()
+                };
                 if *from_saved {
-                    let (data, chain_rows) = attack_report::load_saved(out_dir)?;
-                    Ok((data, chain_rows, diagnostics))
+                    let (data, chain_rows) = attack_report::load_saved(&reader)?;
+                    Ok((data, chain_rows, diagnostics, run_id, nodes))
                 } else {
                     let data = reader.attack_mappings_with_images(&f, None, malicious_image)?;
-                    let chain_rows = reader
-                        .attack_chains(&f, malicious_image)
-                        .unwrap_or_default();
-                    Ok((data, chain_rows, diagnostics))
+                    let chain_rows = reader.attack_chains(&f, malicious_image)?;
+                    Ok((data, chain_rows, diagnostics, run_id, nodes))
                 }
             };
             if *chains {
@@ -909,18 +922,25 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
             }
             if let Some(bind_addr) = serve {
                 let listener = attack_server::bind_loopback(bind_addr)?;
-                let (data, chain_rows, diagnostics) = load_dashboard()?;
+                let (data, chain_rows, diagnostics, fallback_run, fallback_nodes) =
+                    load_dashboard()?;
                 let html = attack_report::render_html(
                     &data,
                     &chain_rows,
                     base_filter.pod.as_deref(),
+                    *from_saved,
                     &diagnostics,
+                    &fallback_run,
+                    &fallback_nodes,
                 )?;
                 let json = serde_json::to_string_pretty(&attack_report::build_payload(
                     &data,
                     &chain_rows,
                     base_filter.pod.as_deref(),
+                    *from_saved,
                     &diagnostics,
+                    &fallback_run,
+                    &fallback_nodes,
                 )?)?;
                 return attack_server::serve_listener(
                     listener,
@@ -928,13 +948,17 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 );
             }
             if let Some(path) = matrix {
-                let (data, chain_rows, diagnostics) = load_dashboard()?;
+                let (data, chain_rows, diagnostics, fallback_run, fallback_nodes) =
+                    load_dashboard()?;
                 attack_report::write(
                     path,
                     &data,
                     &chain_rows,
                     base_filter.pod.as_deref(),
+                    *from_saved,
                     &diagnostics,
+                    &fallback_run,
+                    &fallback_nodes,
                 )?;
                 println!("Wrote Containers Matrix report to {}", path.display());
                 return Ok(());
@@ -947,7 +971,8 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
             } else {
                 render::render_attack(&data, col);
                 if technique.is_none() {
-                    if let Ok(chain_rows) = reader.attack_chains(&base_filter, malicious_image) {
+                    {
+                        let chain_rows = reader.attack_chains(&base_filter, malicious_image)?;
                         if !chain_rows.is_empty() {
                             render::render_attack_chain_summary(&chain_rows, col);
                         }

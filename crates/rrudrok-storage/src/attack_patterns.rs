@@ -10,6 +10,115 @@ pub struct Check {
 }
 type Requirement = (&'static str, &'static str);
 
+pub(super) const CAPTURED_TASK: &str = "같은 부팅의 실제 프로세스·시작 번호·파드 UID와 Core가 일치";
+pub(super) const BOUND_TOKEN_CROSS_POD: &str = "클라이언트 파드가 다른 파드에 발급된 토큰으로 요청했고 API 서버가 같은 요청 번호와 발급 대상 UID로 인증했습니다.";
+pub(super) const CROSS_SERVICE_TOKEN_USE: &str = "한 파드의 응답에 있던 애플리케이션 토큰이 다른 서비스로 보낸 인증 헤더와 일치했고 클라이언트가 성공 응답을 받았습니다.";
+pub(super) const CROSS_SERVICE_CREDENTIAL_REUSE: &str = "한 서비스에서 받은 계정·암호 목록 중 서로 다른 두 쌍 이상이 다른 서비스로 제출됐고, 그중 한 계정의 로그인 성공 응답도 확인했습니다.";
+pub(super) const CREDENTIAL_RESPONSE: &str =
+    "요청에 인증 헤더가 없었고 클라이언트와 상대 파드에서 자격 값이 든 같은 응답을 복원했습니다.";
+pub(super) const INIT_IDENTITY_MISMATCH: &str = "실제 호스트 초기화 프로그램과 같은 이름과 절대 경로를 표시하지만 커널이 확인한 실행 파일은 다릅니다.";
+pub(super) const PROCESS_IDENTITY_MISMATCH: &str = "프로세스의 이름·인자 경로가 정상 시스템 프로그램이나 커널 스레드 형식을 띄지만 커널이 확인한 실제 실행 파일과 다릅니다.";
+pub(super) const HOST_ROOT_TRANSITION_KERNEL_CHILD: &str = "컨테이너 내부 프로세스의 자식 프로세스가 호스트 마운트 이름공간과 호스트 루트에서 실행 중인 것을 커널에서 확인했습니다.";
+pub(super) const LISTENER_REQUEST_DROP: &str = "TCP 연결 대기열이 차서 커널이 요청을 버렸습니다. 당시 주소를 듣는 소켓과 파드 프로세스가 하나로 연결됩니다.";
+pub(super) const KERNEL_CREDENTIAL_CORRUPTION: &str = "커널 무결성 감시기가 예상과 다른 관리자 권한을 기록했고 같은 실행 프로세스에서도 유효 사용자 번호 0을 확인했습니다.";
+pub(super) const CONTAINER_CRON_DISPATCH: &str = "같은 컨테이너에서 예약 실행 프로그램 cron과 이 프로그램이 시작한 자식 프로세스를 확인했습니다.";
+pub(super) const SHELL_DISPATCH: &str =
+    "명령을 인자로 받은 셸과 같은 컨테이너에서 셸이 실행한 자식 프로세스를 확인했습니다.";
+pub(super) const UNIX_ACCOUNT_SWITCH: &str = "계정 전환 프로그램이 지정한 계정으로 자식 프로세스를 시작했고 커널에서 부모와 다른 사용자 번호를 확인했습니다.";
+pub(super) const HOST_ROOT_TRANSITION: &str = "같은 컨테이너의 부모는 파드 파일시스템 안에 있지만 자식의 마운트 공간과 루트가 호스트와 일치합니다.";
+pub(super) const PROVIDED_BANDWIDTH: &str = "대역폭 제공 프로그램에서 서로 다른 제공자와 이용자 사이의 완료된 세션 및 양방향 전송량을 복원했습니다.";
+pub(super) const TYPED_LOGIN_SESSION: &str =
+    "인증 성공 기록의 계정·출발지와 같은 계정 번호의 세션이 Go 메모리에서 이어집니다.";
+pub(super) const TYPED_PASSWORD_HISTORY_T1110: &str =
+    "같은 출발지와 서비스에서 5분 안에 암호 인증 실패가 반복됐습니다.";
+pub(super) const TYPED_PASSWORD_HISTORY_T1110_001: &str =
+    "한 계정에 서로 다른 암호를 3개 이상 제출했고 인증이 실패했습니다.";
+pub(super) const TYPED_PASSWORD_HISTORY_T1110_003: &str =
+    "같은 암호를 서로 다른 계정 3개 이상에 제출했고 인증이 실패했습니다.";
+pub(super) const UNLINKED_LOG_FD: &str = "파드 프로세스가 이름 연결이 삭제된 로그 또는 감사 파일을 여전히 열고 있습니다. 삭제한 주체는 확인되지 않았습니다.";
+pub(super) const UNLINKED_ACTIVE_EXECUTABLE: &str =
+    "파드 프로세스가 디스크 연결이 끊어진 실행 파일 또는 memfd 이미지로 실행 중입니다.";
+pub(super) const GO_CLIENT_RESPONSE_T1069: &str =
+    "Go 클라이언트가 역할 또는 권한 연결을 조회하고 HTTP 200과 요청 번호를 받았습니다.";
+pub(super) const GO_CLIENT_RESPONSE_T1613: &str =
+    "Go 클라이언트가 Kubernetes API로 리소스 목록을 요청하고 HTTP 200과 요청 번호를 받았습니다.";
+pub(super) const CREDENTIAL_IN_ERROR: &str =
+    "환경변수의 자격 값 전체가 같은 프로세스의 Go 오류 메시지에 그대로 복사되어 있었습니다.";
+pub(super) const OPEN_CREDENTIAL_FILE: &str =
+    "프로세스가 연 파일의 메모리 캐시와 같은 프로세스의 메모리에서 같은 자격 값을 확인했습니다.";
+pub(super) const PUBLIC_FILE_DISCLOSURE: &str = "외부 요청이 웹 루트 밖의 시스템 파일을 가리켰고 응답 본문이 서버가 연 파일의 원본 바이트와 일치했습니다.";
+pub(super) const ACCEPTED_MINING_SHARE: &str =
+    "커널 소켓에서 채굴 작업과 같은 번호의 결과 제출, 풀의 수락 응답을 확인했습니다.";
+
+pub fn local_requirement(id: &str, pattern: &str) -> Option<Requirement> {
+    Some(match (id, pattern) {
+        (_, "captured_task") => ("captured_task", CAPTURED_TASK),
+        ("T1528" | "T1550" | "T1550.001", "bound_token_cross_pod") => {
+            ("bound_token_cross_pod", BOUND_TOKEN_CROSS_POD)
+        }
+        ("T1528" | "T1550" | "T1550.001", "cross_service_token_use") => {
+            ("cross_service_token_use", CROSS_SERVICE_TOKEN_USE)
+        }
+        ("T1110.004", "cross_service_credential_reuse") => (
+            "cross_service_credential_reuse",
+            CROSS_SERVICE_CREDENTIAL_REUSE,
+        ),
+        ("T1552" | "T1552.007", "credential_response") => {
+            ("credential_response", CREDENTIAL_RESPONSE)
+        }
+        ("T1036" | "T1036.005", "init_identity_mismatch") => {
+            ("init_identity_mismatch", INIT_IDENTITY_MISMATCH)
+        }
+        ("T1036" | "T1036.005", "process_identity_mismatch") => {
+            ("process_identity_mismatch", PROCESS_IDENTITY_MISMATCH)
+        }
+        ("T1611", "host_root_transition_kernel_child") => (
+            "host_root_transition_kernel_child",
+            HOST_ROOT_TRANSITION_KERNEL_CHILD,
+        ),
+        ("T1499", "listener_request_drop") => ("listener_request_drop", LISTENER_REQUEST_DROP),
+        ("T1068", "kernel_credential_corruption") => {
+            ("kernel_credential_corruption", KERNEL_CREDENTIAL_CORRUPTION)
+        }
+        ("T1053", "container_cron_dispatch") => {
+            ("container_cron_dispatch", CONTAINER_CRON_DISPATCH)
+        }
+        ("T1059", "shell_dispatch") => ("shell_dispatch", SHELL_DISPATCH),
+        ("T1078" | "T1078.003", "unix_account_switch") => {
+            ("unix_account_switch", UNIX_ACCOUNT_SWITCH)
+        }
+        ("T1611", "host_root_transition") => ("host_root_transition", HOST_ROOT_TRANSITION),
+        ("T1496" | "T1496.002", "provided_bandwidth") => ("provided_bandwidth", PROVIDED_BANDWIDTH),
+        ("T1078" | "T1078.001", "typed_login_session") => {
+            ("typed_login_session", TYPED_LOGIN_SESSION)
+        }
+        ("T1110", "typed_password_history") => {
+            ("typed_password_history", TYPED_PASSWORD_HISTORY_T1110)
+        }
+        ("T1110.001", "typed_password_history") => {
+            ("typed_password_history", TYPED_PASSWORD_HISTORY_T1110_001)
+        }
+        ("T1110.003", "typed_password_history") => {
+            ("typed_password_history", TYPED_PASSWORD_HISTORY_T1110_003)
+        }
+        ("T1070", "unlinked_log_fd") => ("unlinked_log_fd", UNLINKED_LOG_FD),
+        ("T1070", "unlinked_active_executable") => {
+            ("unlinked_active_executable", UNLINKED_ACTIVE_EXECUTABLE)
+        }
+        ("T1069", "go_client_response") => ("go_client_response", GO_CLIENT_RESPONSE_T1069),
+        ("T1613", "go_client_response") => ("go_client_response", GO_CLIENT_RESPONSE_T1613),
+        ("T1552", "credential_in_error") => ("credential_in_error", CREDENTIAL_IN_ERROR),
+        ("T1552" | "T1552.001", "open_credential_file") => {
+            ("open_credential_file", OPEN_CREDENTIAL_FILE)
+        }
+        ("T1190", "public_file_disclosure") => ("public_file_disclosure", PUBLIC_FILE_DISCLOSURE),
+        ("T1496" | "T1496.001", "accepted_mining_share") => {
+            ("accepted_mining_share", ACCEPTED_MINING_SHARE)
+        }
+        _ => return None,
+    })
+}
+
 const BUILD: [Requirement; 3] = [
     (
         "same_boot",

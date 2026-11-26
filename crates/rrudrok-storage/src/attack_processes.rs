@@ -309,7 +309,7 @@ impl Processes {
             {
                 emitted_init_masq = true;
                 for tid in ["T1036", "T1036.005"] {
-                    out.push(Observation{id:tid,english:"The process advertised the host init executable path while running a different executable.",korean:"실제 호스트 초기화 프로그램과 같은 이름과 절대 경로를 표시하지만 커널이 확인한 실행 파일은 다릅니다.",kind:"init_identity_mismatch",basis:json!({"advertised":path,"actual":c["exe_path"]}),refs:vec![id.clone(),child_id.clone()]});
+                    out.push(Observation{id:tid,english:"The process advertised the host init executable path while running a different executable.",korean:crate::attack::patterns::INIT_IDENTITY_MISMATCH,kind:"init_identity_mismatch",basis:json!({"advertised":path,"actual":c["exe_path"]}),refs:vec![id.clone(),child_id.clone()]});
                 }
             }
         }
@@ -363,7 +363,7 @@ impl Processes {
                         out.push(Observation {
                             id: tid,
                             english: "The process advertised a system binary or kernel thread identity that differs from its kernel executable file.",
-                            korean: "프로세스의 이름·인자 경로가 정상 시스템 프로그램이나 커널 스레드 형식을 띄지만 커널이 확인한 실제 실행 파일과 다릅니다.",
+                            korean: crate::attack::patterns::PROCESS_IDENTITY_MISMATCH,
                             kind: "process_identity_mismatch",
                             basis: json!({"advertised":adv_label,"comm":comm,"actual":exe}),
                             refs: vec![child_id.clone()],
@@ -390,7 +390,7 @@ impl Processes {
                                 out.push(Observation {
                                     id: "T1611",
                                     english: "A container parent spawned a live kernel child running in the host mount namespace and host root.",
-                                    korean: "컨테이너 내부 프로세스의 자식 프로세스가 호스트 마운트 이름공간과 호스트 루트에서 실행 중인 것을 커널에서 확인했습니다.",
+                                    korean: crate::attack::patterns::HOST_ROOT_TRANSITION_KERNEL_CHILD,
                                     kind: "host_root_transition_kernel_child",
                                     basis: json!({"parent_process_key":t.key,"child_process_key":kc.process_key,"child_pid":kc.pid,"child_comm":kc.comm,"child_exe":kc.exe,"host_mount_namespace":h_ns,"parent_mount_namespace":c_ns,"host_root":hr}),
                                     refs: vec![child_id.clone(), ca.clone(), kc.isolation_id.clone(), kc.process_key.clone()],
@@ -405,7 +405,7 @@ impl Processes {
             if let Some(start) = observed(iso, "starttime").and_then(Value::as_u64) {
                 for (key, ev, ts, endpoint, socket) in &self.drops {
                     if key == &t.key && *ts >= start {
-                        out.push(Observation{id:"T1499",kind:"listener_request_drop",english:"The kernel dropped a TCP request at a full SYN backlog on this listener.",korean:"TCP 연결 대기열이 차서 커널이 요청을 버렸습니다. 당시 주소를 듣는 소켓과 파드 프로세스가 하나로 연결됩니다.",basis:json!({"endpoint":endpoint,"socket":socket,"kernel_time_ns":ts,"task_start_ns":start}),refs:vec![id.clone(),child_id.clone(),format!("printk:{ev}")]});
+                        out.push(Observation{id:"T1499",kind:"listener_request_drop",english:"The kernel dropped a TCP request at a full SYN backlog on this listener.",korean:crate::attack::patterns::LISTENER_REQUEST_DROP,basis:json!({"endpoint":endpoint,"socket":socket,"kernel_time_ns":ts,"task_start_ns":start}),refs:vec![id.clone(),child_id.clone(),format!("printk:{ev}")]});
                     }
                 }
             }
@@ -416,7 +416,7 @@ impl Processes {
                 if let Some(start) = observed(iso, "starttime").and_then(Value::as_u64) {
                     for (event, pid, ts, old, comm) in &self.credential_alerts {
                         if *pid == t.pid && *ts >= start && c["comm"] == comm.as_str() {
-                            out.push(Observation{id:"T1068",english:"The kernel integrity monitor found unexpected root credentials, corroborated by the live task.",korean:"커널 무결성 감시기가 예상과 다른 관리자 권한을 기록했고 같은 실행 프로세스에서도 유효 사용자 번호 0을 확인했습니다.",kind:"kernel_credential_corruption",
+                            out.push(Observation{id:"T1068",english:"The kernel integrity monitor found unexpected root credentials, corroborated by the live task.",korean:crate::attack::patterns::KERNEL_CREDENTIAL_CORRUPTION,kind:"kernel_credential_corruption",
                                 basis:json!({"expected_euid":old,"observed_euid":0,"kernel_seq_record":event,"kernel_time_ns":ts,"task_start_ns":start}),refs:vec![id.clone(),child_id.clone(),format!("printk:{event}")]});
                         }
                     }
@@ -444,7 +444,14 @@ impl Processes {
             && child.starts_with('/')
             && child != parent
         {
-            out.push(Observation{id:"T1053",english:"A captured container cron process dispatched a live child process.",korean:"같은 컨테이너에서 예약 실행 프로그램 cron과 이 프로그램이 시작한 자식 프로세스를 확인했습니다.",kind:"container_cron_dispatch",basis:basis.clone(),refs:refs.clone()});
+            out.push(Observation {
+                id: "T1053",
+                english: "A captured container cron process dispatched a live child process.",
+                korean: crate::attack::patterns::CONTAINER_CRON_DISPATCH,
+                kind: "container_cron_dispatch",
+                basis: basis.clone(),
+                refs: refs.clone(),
+            });
         }
         let argv = [&p["argv"], &p["stack_argv"]]
             .into_iter()
@@ -466,7 +473,14 @@ impl Processes {
             })
         }) && child.starts_with('/')
         {
-            out.push(Observation{id:"T1059",english:"A captured shell running an inline command had a live child process.",korean:"명령을 인자로 받은 셸과 같은 컨테이너에서 셸이 실행한 자식 프로세스를 확인했습니다.",kind:"shell_dispatch",basis:basis.clone(),refs:refs.clone()});
+            out.push(Observation {
+                id: "T1059",
+                english: "A captured shell running an inline command had a live child process.",
+                korean: crate::attack::patterns::SHELL_DISPATCH,
+                kind: "shell_dispatch",
+                basis: basis.clone(),
+                refs: refs.clone(),
+            });
         }
         let (Some(h), Some((ca, ci)), Some((pa, pi))) = (
             &self.host,
@@ -527,7 +541,7 @@ impl Processes {
                             proof.push(rid.clone());
                             b["account_record"] = row.clone();
                         }
-                        out.push(Observation{id,kind:"unix_account_switch",english:"The account switcher launched a child with the requested identity.",korean:"계정 전환 프로그램이 지정한 계정으로 자식 프로세스를 시작했고 커널에서 부모와 다른 사용자 번호를 확인했습니다.",basis:b,refs:proof});
+                        out.push(Observation{id,kind:"unix_account_switch",english:"The account switcher launched a child with the requested identity.",korean:crate::attack::patterns::UNIX_ACCOUNT_SWITCH,basis:b,refs:proof});
                     }
                 }
             }
@@ -549,7 +563,7 @@ impl Processes {
             && ns(pi).is_some()
             && ns(pi) != ns(h)
         {
-            out.push(Observation{id:"T1611",english:"A container child had the host mount namespace and root while its parent remained in the container root.",korean:"같은 컨테이너의 부모는 파드 파일시스템 안에 있지만 자식의 마운트 공간과 루트가 호스트와 일치합니다.",kind:"host_root_transition",
+            out.push(Observation{id:"T1611",english:"A container child had the host mount namespace and root while its parent remained in the container root.",korean:crate::attack::patterns::HOST_ROOT_TRANSITION,kind:"host_root_transition",
                 basis:json!({"parent_process_key":p["process_key"],"parent_exe":parent,"child_exe":child,"host_mount_namespace":ns(h),"parent_mount_namespace":ns(pi),"host_root":hr}),refs:[refs,vec![ca.clone(),pa.clone()]].concat()});
         }
     }

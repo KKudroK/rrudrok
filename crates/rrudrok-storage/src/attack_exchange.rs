@@ -312,7 +312,7 @@ impl Exchanges {
                     }
                     for id in kinds {
                         out.push(Observation{id,english:"A client and peer retained the same credential-bearing response to an unauthenticated read.",
-                        korean:"요청에 인증 헤더가 없었고 클라이언트와 상대 파드에서 자격 값이 든 같은 응답을 복원했습니다.",kind:"credential_response",
+                        korean:crate::attack::patterns::CREDENTIAL_RESPONSE,kind:"credential_response",
                         basis:json!({"source_node":issuer.node,"source_pod":issuer.uid,"source_ip":issuer.ip.to_string(),"request":get.uri}),refs:evidence.iter().map(|s|(*s).clone()).collect()});
                     }
                 }
@@ -347,7 +347,7 @@ impl Exchanges {
                                 out.push(Observation {
                                     id: "T1110.004",
                                     english: "Two services and the client retained evidence that multiple distinct exported credentials were submitted and one account authenticated.",
-                                    korean: "한 서비스에서 받은 계정·암호 목록 중 서로 다른 두 쌍 이상이 다른 서비스로 제출됐고, 그중 한 계정의 로그인 성공 응답도 확인했습니다.",
+                                    korean: crate::attack::patterns::CROSS_SERVICE_CREDENTIAL_REUSE,
                                     kind: "cross_service_credential_reuse",
                                     basis: json!({"source_node":issuer.node,"source_pod":issuer.uid,"target_node":target.node,"target_pod":target.uid,"source_request":get.uri,"target_request":use_.uri,"exported_pairs":credentials.len(),"matching_pairs":count}),
                                     refs: ids,
@@ -374,7 +374,7 @@ impl Exchanges {
                         refs.extend([origin.clone(), destination.clone()]);
                         for id in ["T1528", "T1550", "T1550.001"] {
                             out.push(Observation{id,english:"An application token obtained from one Pod was presented to a different service in a successful request.",
-                                korean:"한 파드의 응답에 있던 애플리케이션 토큰이 다른 서비스로 보낸 인증 헤더와 일치했고 클라이언트가 성공 응답을 받았습니다.",kind:"cross_service_token_use",
+                                korean:crate::attack::patterns::CROSS_SERVICE_TOKEN_USE,kind:"cross_service_token_use",
                                 basis:json!({"source_node":issuer.node,"source_pod":issuer.uid,"target_node":target.node,"target_pod":target.uid,"source_request":get.uri,"target_request":use_.uri,"response_status":use_.status}),refs:refs.clone()});
                         }
                     }

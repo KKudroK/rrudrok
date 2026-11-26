@@ -76,7 +76,7 @@ select{max-width:100%}
 .term-state{margin-left:auto;font-size:11px;color:#b8b9c7}
 .term-met .term-state{color:#cbb8ff}
 .term-rule{font-size:11.5px;color:#9b9cad;margin-bottom:4px;font-family:Consolas,monospace}
-.term-actual{font-size:12px;background:#181a24;border-radius:4px;padding:5px 7px;margin-bottom:4px}
+.term-actual{overflow-wrap:anywhere;font-size:12px;background:#181a24;border-radius:4px;padding:5px 7px;margin-bottom:4px}
 .term-actual .term-k{color:var(--muted)}
 .term-actual code{color:#f0f0f8}
 .term-src{font-size:11px;color:#8e8fa0}

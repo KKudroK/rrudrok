@@ -11,10 +11,12 @@ pub(crate) fn path_matches(
     verb: &str,
 ) -> bool {
     let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
-    if query.split('&').any(|pair| {
-        let key = pair.split('=').next().unwrap_or("");
-        key.eq_ignore_ascii_case("dryRun") || key.contains(['%', '+', ';']) || pair.contains(';')
-    }) {
+    if query.contains(';')
+        || query.split('&').any(|part| {
+            let key = part.split_once('=').map_or(part, |(k, _)| k);
+            decode_percent(key).is_none_or(|k| k.eq_ignore_ascii_case("dryRun"))
+        })
+    {
         return false;
     }
     let mut parts = if group.is_empty() {
@@ -44,24 +46,21 @@ pub(crate) fn path_matches(
     path == parts.join("/")
 }
 
-fn decode_percent(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
+fn decode_percent(raw: &str) -> Option<String> {
+    let mut input = raw.bytes();
+    let mut decoded = Vec::with_capacity(raw.len());
+    while let Some(byte) = input.next() {
+        decoded.push(match byte {
+            b'%' => {
+                let high = char::from(input.next()?).to_digit(16)?;
+                let low = char::from(input.next()?).to_digit(16)?;
+                (16 * high + low) as u8
             }
-        }
-        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
-        i += 1;
+            b'+' => b' ',
+            byte => byte,
+        });
     }
-    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+    String::from_utf8(decoded).ok()
 }
 
 // Store presence and the response's data type only. Never persist a credential value in the finding.
@@ -241,10 +240,13 @@ pub(super) fn operation(v: &Value) -> Option<Finding> {
             .split_once('?')
             .into_iter()
             .flat_map(|(_, q)| q.split('&'))
-            .filter_map(|kv| kv.strip_prefix("command=").filter(|v| !v.is_empty()))
+            .filter_map(|kv| {
+                let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
+                (decode_percent(key).as_deref() == Some("command")).then_some(value)
+            })
             .map(decode_percent)
-            .collect();
-        basis["command_present"] = json!(!cmds.is_empty());
+            .collect::<Option<_>>()?;
+        basis["command_present"] = json!(cmds.first().is_some_and(|s| !s.is_empty()));
         if !cmds.is_empty() {
             basis["exec_command"] = json!(cmds);
         }
@@ -314,5 +316,28 @@ mod tests {
         let found = operation(&event).unwrap();
         assert_eq!(found.basis["command_present"], true);
         assert_eq!(found.basis["exec_command"], json!(["/bin/sh", "-c", "id"]));
+    }
+    #[test]
+    fn query_arguments_keep_boundaries_and_reject_unreadable_values() {
+        assert_eq!(
+            decode_percent("two+words%2B").as_deref(),
+            Some("two words+")
+        );
+        for invalid in ["%", "%0", "%ff", "%+1"] {
+            assert!(decode_percent(invalid).is_none());
+        }
+        let mut event = json!({"kind":"Event","apiVersion":"audit.k8s.io/v1","stage":"ResponseComplete",
+            "auditID":"376e3924-871e-4140-92f3-b8480a040a70","verb":"get","stageTimestamp":"2026-01-01T00:00:00Z",
+            "objectRef":{"resource":"pods","subresource":"exec","name":"sample","namespace":"lab"},"user":{"username":"operator"},"responseStatus":{"code":101}});
+        let path = "/api/v1/namespaces/lab/pods/sample/exec";
+        event["requestURI"] = json!(format!(
+            "{path}?%63ommand=printf&command=&command=two+words"
+        ));
+        assert_eq!(
+            operation(&event).unwrap().basis["exec_command"],
+            json!(["printf", "", "two words"])
+        );
+        event["requestURI"] = json!(format!("{path}?command=&command=arg"));
+        assert_eq!(operation(&event).unwrap().basis["command_present"], false);
     }
 }

@@ -75,7 +75,9 @@ fn evidence(request: &ApiRequestRecord) -> AccountRequestEvidence {
 }
 
 fn same_capture(a: &ApiRequestRecord, b: &ApiRequestRecord) -> bool {
-    a.scope.node_name.eq_ignore_ascii_case(&b.scope.node_name)
+    !a.scope.capture_id.is_empty()
+        && a.scope.capture_id == b.scope.capture_id
+        && a.scope.node_name.eq_ignore_ascii_case(&b.scope.node_name)
         && a.scope.boot_id.eq_ignore_ascii_case(&b.scope.boot_id)
         && !a.scope.boot_id.is_empty()
 }
@@ -365,9 +367,9 @@ mod tests {
             id: id.into(),
             token_id: token.into(),
             scope: CaptureScope {
+                capture_id: "cap-1".into(),
                 node_name: "node".into(),
                 boot_id: "boot".into(),
-                ..Default::default()
             },
             holder: ApiLocation {
                 pod_uid: Some(uid.into()),
@@ -464,6 +466,15 @@ mod tests {
         other_boot.requests[1].scope.boot_id = "other".into();
         assert!(derive(
             &other_boot,
+            std::slice::from_ref(&reference),
+            &QueryFilter::default()
+        )
+        .is_empty());
+
+        let mut other_capture = api.clone();
+        other_capture.requests[1].scope.capture_id = "cap-other".into();
+        assert!(derive(
+            &other_capture,
             std::slice::from_ref(&reference),
             &QueryFilter::default()
         )

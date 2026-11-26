@@ -14,8 +14,9 @@ mod local;
 mod operations;
 #[path = "attack_patterns.rs"]
 mod patterns;
-pub use chains::{AttackBehaviorChain, ChainPivot, ChainStage};
-pub use patterns::{requirements, Check};
+pub use chains::{chains_from_records, AttackBehaviorChain, ChainPivot, ChainStage};
+pub use operations::{requirements as operation_requirements, stored_operation_matches};
+pub use patterns::{local_requirement, requirements, Check};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -153,8 +154,8 @@ impl AnalysisReader {
         if !caps.has_col("processes", "node_name") {
             return Ok(false);
         }
-        let found=conn.query_row("SELECT EXISTS(SELECT 1 FROM processes WHERE node_name=?1 AND process_key=?2 AND target_id=?3
-            AND pod_uid=?4 AND host_pid=?5 AND starttime_ticks>0 AND match_status='matched' AND core_input_id='core:'||target_id)",
+        let found=conn.query_row("SELECT EXISTS(SELECT 1 FROM processes WHERE node_name=?1 AND (process_key=?2 OR process_key=?1||':'||?2) AND target_id=?3
+            AND pod_uid=?4 AND host_pid=?5 AND starttime_ticks>0 AND match_status='matched' AND (core_input_id='core:'||target_id OR core_input_id=?1||':core:'||target_id))",
             params![node,field(b,"process_key"),field(b,"target_id"),chain.dst_pod_uid,chain.dst_pid],|r|r.get(0))?;
         Ok(found)
     }
@@ -202,6 +203,104 @@ impl AnalysisReader {
         Ok(None)
     }
 
+    fn deployed_task_in_cluster(
+        &self,
+        audit_node: &str,
+        boots: &BTreeMap<String, String>,
+        uid: &str,
+    ) -> Result<Option<(String, Value)>> {
+        if let Some(task) = self.deployed_task(audit_node, uid)? {
+            return Ok(Some((audit_node.to_owned(), task)));
+        }
+        let mut matches = Vec::new();
+        for candidate in boots.keys().filter(|n| n.as_str() != audit_node) {
+            if let Some(task) = self.deployed_task(candidate, uid)? {
+                matches.push((candidate.clone(), task));
+            }
+        }
+        Ok((matches.len() == 1).then(|| matches.into_iter().next().unwrap()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_saved_non_op(
+        &self,
+        kind: &str,
+        row_node: &str,
+        row_boot: Option<&str>,
+        db_dst_pod_uid: Option<&str>,
+        db_dst_pid: Option<i64>,
+        row_pod_name: Option<&str>,
+        stored: &Value,
+    ) -> Result<Vec<Check>> {
+        let chain = ChainView {
+            chain_id: String::new(),
+            scope: String::new(),
+            chain_kind: kind.to_owned(),
+            src_node: Some(row_node.to_owned()),
+            src_pod_uid: None,
+            src_pod_name: None,
+            src_pod_state: None,
+            src_pid: None,
+            src_comm: None,
+            src_runtime_actor: None,
+            src_fd: None,
+            src_endpoint: None,
+            service_vip: None,
+            dst_node: Some(row_node.to_owned()),
+            dst_pod_uid: db_dst_pod_uid.map(str::to_owned),
+            dst_pod_name: row_pod_name.map(str::to_owned),
+            dst_pod_state: None,
+            dst_pid: db_dst_pid,
+            dst_comm: None,
+            dst_runtime_actor: None,
+            dst_fd: None,
+            dst_endpoint: None,
+            data_artifacts: Vec::new(),
+            correlation_ids: Vec::new(),
+            payload_summary: None,
+            confidence: String::new(),
+            basis: Some(stored.clone()),
+        };
+        Ok(match kind {
+            "host_image_build_chain" => patterns::build(stored, row_boot),
+            "k8s_controller_chain" => patterns::owners(&chain, stored),
+            "host_cron_chain" => patterns::cron(stored, row_boot),
+            "go_k8s_pod_list" => {
+                let capture = if self.sub_nodes.is_empty() {
+                    Some(self.conn.query_row(
+                        "SELECT run_id FROM analysis_runs LIMIT 1",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )?)
+                } else {
+                    let mut runs = self.sub_nodes.iter().filter(|s| s.node_name == row_node);
+                    let one = runs.next();
+                    if runs.next().is_none() {
+                        one.and_then(|s| {
+                            s.conn
+                                .query_row("SELECT run_id FROM analysis_runs LIMIT 1", [], |r| {
+                                    r.get::<_, String>(0)
+                                })
+                                .ok()
+                        })
+                    } else {
+                        None
+                    }
+                };
+                let task_matches = self.matched_go_task(row_node, &chain, stored)?;
+                patterns::list(&chain, stored, row_boot, capture.as_deref(), task_matches)
+            }
+            "k8s_pod_created" => {
+                let task = match field(stored, "object_uid") {
+                    Some(uid) => self.deployed_task(row_node, uid)?,
+                    None => None,
+                };
+                patterns::deployment(&chain, stored, task.as_ref(), row_boot)
+            }
+            _ => Vec::new(),
+        })
+    }
+
     pub fn attack_chains(
         &self,
         filter: &QueryFilter,
@@ -224,6 +323,27 @@ impl AnalysisReader {
         technique: Option<&str>,
         malicious_images: &[String],
     ) -> Result<Vec<AttackMapping>> {
+        fn require_pack(
+            dir: &std::path::Path,
+            conn: &rusqlite::Connection,
+            caps: &crate::reader::DbCapabilities,
+        ) -> Result<()> {
+            if caps.has_col("record_refs", "path")
+                && conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM record_refs WHERE path='records/details.jsonl')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                std::fs::File::open(dir.join("records/details.jsonl"))
+                    .context("Missing required evidence pack records/details.jsonl")?;
+            }
+            Ok(())
+        }
+        require_pack(&self.out_dir, &self.conn, &self.caps)?;
+        for sub in &self.sub_nodes {
+            require_pack(&sub.dir, &sub.conn, &sub.caps)?;
+        }
         ensure!(
             malicious_images
                 .iter()
@@ -280,6 +400,7 @@ impl AnalysisReader {
                 all: true,
                 offset: 0,
                 detail: true,
+                node: None,
                 ..filter.clone()
             },
             &kinds,
@@ -353,6 +474,8 @@ impl AnalysisReader {
                     &mut results,
                 );
             }
+            let mut target_node = node.to_owned();
+            let mut target_boot = boot;
             let (tech, conditions, behavior, limit) = match chain.chain_kind.as_str() {
                 "host_image_build_chain" if b["local_build_event"].is_object() => {
                     let checks = patterns::build(b, boot);
@@ -392,23 +515,45 @@ impl AnalysisReader {
                      "A successful list does not identify intent or later use of the response.")
                 }
                 "k8s_pod_created" => {
-                    let task = match field(b, "object_uid") {
-                        Some(uid) => self.deployed_task(node, uid)?,
+                    let matched = match field(b, "object_uid") {
+                        Some(uid) => self.deployed_task_in_cluster(node, &boots, uid)?,
                         None => None,
                     };
-                    let checks = patterns::deployment(chain, b, task.as_ref(), boot);
+                    let (wnode, wboot, task) = match matched {
+                        Some((wnode, task)) => {
+                            let wboot = boots.get(&wnode).map(String::as_str);
+                            (wnode, wboot, Some(task))
+                        }
+                        None => (node.to_owned(), boot, None),
+                    };
+                    let checks = patterns::deployment(chain, b, task.as_ref(), wboot);
                     if let Some(task) = task {
                         if let Some(key) = field(&task, "process_key") {
                             evidence_ids.push(key.to_owned());
                         }
+                        if wnode != node {
+                            details["audit_node"] = node.into();
+                            if let Some(ab) = boot {
+                                details["audit_boot_id"] = ab.into();
+                            }
+                        }
                         details["workload_task"] = task;
                     }
+                    target_node = wnode;
+                    target_boot = wboot;
                     (DEPLOY, checks,
                      "Compared the Pod creation event with a captured container process.",
                      "The audit identifies the submitting account. Deployment intent is unknown.")
                 }
                 _ => continue,
             };
+            if filter
+                .node
+                .as_deref()
+                .is_some_and(|n| !target_node.to_lowercase().contains(&n.to_lowercase()))
+            {
+                continue;
+            }
             if selected.as_deref().is_some_and(|id| id != tech.id) {
                 continue;
             }
@@ -430,7 +575,7 @@ impl AnalysisReader {
                 continue;
             }
             if tech.id == DISCOVERY.id && status == Observed {
-                if let Some(key) = list_identity(node, pod.as_deref(), &details) {
+                if let Some(key) = list_identity(&target_node, pod.as_deref(), &details) {
                     confirmed_lists.insert(key);
                 }
             }
@@ -440,8 +585,8 @@ impl AnalysisReader {
                 behavior: behavior.into(),
                 limitation: limit,
                 run_id: run_id.clone(),
-                node: node.into(),
-                boot_id: boot.map(str::to_owned),
+                node: target_node,
+                boot_id: target_boot.map(str::to_owned),
                 pod_name: pod.as_ref().and(chain.dst_pod_name.clone()),
                 pod_uid: pod,
                 built_image_used_by_pod: used,
@@ -531,7 +676,9 @@ impl AnalysisReader {
                     if node.is_empty() {
                         continue;
                     }
-                    let boot = boots.get(&node).cloned();
+                    let Some(boot) = boots.get(&node).cloned() else {
+                        continue;
+                    };
                     let basis_val = serde_json::json!({
                         "pattern": "k8s_serviceaccount_memory_chain",
                         "observed_behavior": "소스 파드 메모리에서 새 ServiceAccount 생성 요청과 HTTP 201 응답을 복원했고 후속 파드가 생성된 계정 토큰을 사용했습니다.",
@@ -554,7 +701,7 @@ impl AnalysisReader {
                         limitation: "Token cryptographic signature and exact creation-to-use ordering are not proven from memory alone.",
                         run_id: run_id.clone(),
                         node,
-                        boot_id: boot,
+                        boot_id: Some(boot),
                         pod_uid: Some(src_pod.to_owned()),
                         pod_name: ch.source_request.pod_name.clone(),
                         built_image_used_by_pod: None,

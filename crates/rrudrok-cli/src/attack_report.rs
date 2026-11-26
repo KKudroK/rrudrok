@@ -1,7 +1,5 @@
 use anyhow::{bail, Context, Result};
-use rrudrok_storage::attack::{
-    self, AttackBehaviorChain, AttackMapping, ChainPivot, ChainStage, Check, MappingStatus,
-};
+use rrudrok_storage::attack::{self, AttackBehaviorChain, AttackMapping, Check, MappingStatus};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -54,7 +52,7 @@ fn scope_title(r: &AttackMapping) -> String {
         .and_then(|b| b["container_id"].as_str())
         .filter(|s| !s.is_empty())
     {
-        return format!("container:{}", &cid[..cid.len().min(12)]);
+        return format!("container:{}", cid.chars().take(12).collect::<String>());
     }
     format!("host:{}", r.node)
 }
@@ -83,7 +81,10 @@ pub fn build_payload(
     rows: &[AttackMapping],
     chains: &[AttackBehaviorChain],
     selected_pod: Option<&str>,
+    from_saved: bool,
     diagnostics: &[rrudrok_storage::reader::DiagnosticView],
+    fallback_run_id: &str,
+    fallback_nodes: &[String],
 ) -> Result<Value> {
     let catalog: Catalog = serde_json::from_str(include_str!("containers_v20.json"))?;
     let ids: BTreeSet<_> = catalog
@@ -112,12 +113,12 @@ pub fn build_payload(
     }
 
     let mut by_tech = BTreeMap::<&str, Vec<(usize, &AttackMapping)>>::new();
-    let mut pod_siblings = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut pod_siblings = BTreeMap::<(&str, Option<&str>, &str), BTreeSet<String>>::new();
     for (i, r) in rows.iter().enumerate() {
         by_tech.entry(r.technique.id).or_default().push((i, r));
         if let Some(uid) = r.pod_uid.as_deref().filter(|s| !s.is_empty()) {
             pod_siblings
-                .entry(uid.to_owned())
+                .entry((r.node.as_str(), r.boot_id.as_deref(), uid))
                 .or_default()
                 .insert(r.technique.id.to_owned());
         }
@@ -183,7 +184,10 @@ pub fn build_payload(
                         let siblings: Vec<String> = r
                             .pod_uid
                             .as_deref()
-                            .and_then(|uid| pod_siblings.get(uid))
+                            .filter(|s| !s.is_empty())
+                            .and_then(|uid| {
+                                pod_siblings.get(&(r.node.as_str(), r.boot_id.as_deref(), uid))
+                            })
                             .map(|s| s.iter().cloned().collect())
                             .unwrap_or_default();
                         json!({
@@ -233,16 +237,24 @@ pub fn build_payload(
         })
         .count();
     let native_count = ids.iter().filter(|id| attack::native_rule(id)).count();
-    let run_id = rows.first().map(|r| r.run_id.clone()).unwrap_or_default();
-    let nodes: Vec<String> = rows
+    let run_id = rows
+        .first()
+        .map(|r| r.run_id.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_run_id.to_owned());
+    let mut node_set: BTreeSet<String> = rows
         .iter()
         .map(|r| r.node.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
+        .filter(|s| !s.is_empty())
         .collect();
+    if node_set.is_empty() {
+        node_set.extend(fallback_nodes.iter().cloned());
+    }
+    let nodes: Vec<String> = node_set.into_iter().collect();
 
     Ok(json!({
         "source": catalog.source,
+        "record_source": if from_saved {"saved_export"} else {"live_analysis"},
         "run_id": run_id,
         "nodes": nodes,
         "selected_pod": selected_pod,
@@ -258,10 +270,21 @@ pub fn render_html(
     rows: &[AttackMapping],
     chains: &[AttackBehaviorChain],
     selected_pod: Option<&str>,
+    from_saved: bool,
     diagnostics: &[rrudrok_storage::reader::DiagnosticView],
+    fallback_run_id: &str,
+    fallback_nodes: &[String],
 ) -> Result<String> {
     let catalog: Catalog = serde_json::from_str(include_str!("containers_v20.json"))?;
-    let payload = build_payload(rows, chains, selected_pod, diagnostics)?;
+    let payload = build_payload(
+        rows,
+        chains,
+        selected_pod,
+        from_saved,
+        diagnostics,
+        fallback_run_id,
+        fallback_nodes,
+    )?;
     let ids: BTreeSet<_> = catalog
         .tactics
         .iter()
@@ -290,14 +313,20 @@ pub fn render_html(
     );
     page.push_str(include_str!("attack_matrix.css"));
     page.push_str("</style></head><body><header><h1>MITRE ATT&amp;CK® · Containers Matrix</h1>");
-    if let Some(row) = rows.first() {
-        let nodes: BTreeSet<_> = rows.iter().map(|r| r.node.as_str()).collect();
-        let node = if nodes.len() == 1 {
-            esc(&row.node)
-        } else {
-            format!("{}개", nodes.len())
+    if from_saved {
+        page.push_str("<p>저장된 판정 기록을 표시합니다. 원본 덤프에서 판정 조건을 다시 검사하지 않았습니다. 기록 사이의 연결은 현재 기준으로 다시 계산했습니다.</p>");
+    }
+    if let Some(run_text) = payload["run_id"].as_str().filter(|s| !s.is_empty()) {
+        let mut nodes: BTreeSet<&str> = rows.iter().map(|r| r.node.as_str()).collect();
+        if nodes.is_empty() {
+            nodes.extend(fallback_nodes.iter().map(String::as_str));
+        }
+        let node = match nodes.len() {
+            0 => "미확인".to_owned(),
+            1 => esc(nodes.iter().next().unwrap()),
+            n => format!("{n}개"),
         };
-        write!(page, "<p>분석 {} · 노드 {node}</p>", esc(&row.run_id))?;
+        write!(page, "<p>분석 {} · 노드 {node}</p>", esc(run_text))?;
     } else {
         page.push_str("<p>선택한 범위에서 일치하는 근거가 없습니다.</p>");
     }
@@ -335,7 +364,7 @@ pub fn render_html(
                 .iter()
                 .map(|s| s.technique_id.as_str())
                 .collect::<Vec<_>>()
-                .join(" → ");
+                .join(" · ");
             write!(
                 page,
                 "<option value=\"{}\">{} ({}단계): {}</option>",
@@ -345,7 +374,7 @@ pub fn render_html(
                 esc(&seq)
             )?;
         }
-        page.push_str("</select><button type=\"button\" id=\"chain-highlight\">Matrix 강조</button><button type=\"button\" id=\"chain-inspect\">체인 흐름 보기</button></div>");
+        page.push_str("</select><button type=\"button\" id=\"chain-highlight\">Matrix 강조</button><button type=\"button\" id=\"chain-inspect\">연결 근거 보기</button></div>");
     }
     write!(
         page,
@@ -394,14 +423,26 @@ pub fn render_html(
     Ok(page)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn write(
     path: &Path,
     rows: &[AttackMapping],
     chains: &[AttackBehaviorChain],
     selected_pod: Option<&str>,
+    from_saved: bool,
     diagnostics: &[rrudrok_storage::reader::DiagnosticView],
+    fallback_run_id: &str,
+    fallback_nodes: &[String],
 ) -> Result<()> {
-    let page = render_html(rows, chains, selected_pod, diagnostics)?;
+    let page = render_html(
+        rows,
+        chains,
+        selected_pod,
+        from_saved,
+        diagnostics,
+        fallback_run_id,
+        fallback_nodes,
+    )?;
     let mut handle = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -427,8 +468,7 @@ struct SavedCheck {
 struct SavedMapping {
     technique: SavedTechnique,
     status: String,
-    behavior: String,
-    limitation: String,
+
     run_id: String,
     node: String,
     boot_id: Option<String>,
@@ -441,227 +481,351 @@ struct SavedMapping {
 }
 
 #[derive(Deserialize)]
-struct SavedChainStage {
+struct SavedStage {
     step_index: usize,
     technique_id: String,
-    technique_name: String,
-    tactic: String,
     node: String,
     pod_uid: Option<String>,
-    pod_name: Option<String>,
-    process_key: Option<String>,
-    host_pid: Option<i64>,
-    behavior: String,
     evidence_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
-struct SavedChainPivot {
-    kind: String,
+struct SavedPivot {
     from_stage: usize,
     to_stage: usize,
-    summary: String,
-    anchor_id: String,
+    kind: String,
 }
 
 #[derive(Deserialize)]
 struct SavedChain {
     chain_id: String,
-    nodes: Vec<String>,
-    pod_uids: Vec<String>,
-    tactics: Vec<String>,
+    stages: Vec<SavedStage>,
+    pivots: Vec<SavedPivot>,
     technique_ids: Vec<String>,
     order_status: String,
-    stages: Vec<SavedChainStage>,
-    pivots: Vec<SavedChainPivot>,
-    limitation: String,
 }
 
-fn static_mapping_limitation(s: &str) -> Result<&'static str> {
-    match s {
-        "A successful list does not identify intent or later use of the response." => Ok("A successful list does not identify intent or later use of the response."),
-        "Dispatch does not identify the schedule entry or prove the command outcome." => Ok("Dispatch does not identify the schedule entry or prove the command outcome."),
-        "Ownership does not identify the scheduler or the command outcome." => Ok("Ownership does not identify the scheduler or the command outcome."),
-        "The audit identifies the submitting account. Deployment intent is unknown." => Ok("The audit identifies the submitting account. Deployment intent is unknown."),
-        "The build record does not identify the requesting person or intent." => Ok("The build record does not identify the requesting person or intent."),
-        "The client retained a completed response. Independent server confirmation and user intent are unknown." => Ok("The client retained a completed response. Independent server confirmation and user intent are unknown."),
-        "The event records an operation. Its purpose and authorization require separate context." => Ok("The event records an operation. Its purpose and authorization require separate context."),
-        "The supplied image classification is external. The capture establishes the operation and digest." => Ok("The supplied image classification is external. The capture establishes the operation and digest."),
-        "This evidence identifies the observed operation. It does not establish intent or identify a person." => Ok("This evidence identifies the observed operation. It does not establish intent or identify a person."),
-        "Token cryptographic signature and exact creation-to-use ordering are not proven from memory alone." => Ok("Token cryptographic signature and exact creation-to-use ordering are not proven from memory alone."),
-        other => bail!("unsupported saved mapping limitation: {other}"),
-    }
+fn archive<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    use std::io::Read;
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    let file = fs::File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= LIMIT, "Saved JSON exceeds 64 MiB");
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("Invalid saved data at {}", path.display()))
 }
 
-fn static_requirement(
-    tech_id: &str,
-    cond: &str,
-    label: &str,
-) -> Result<(&'static str, &'static str)> {
-    if let Some(&(c, l)) = attack::requirements(tech_id)
-        .iter()
-        .find(|&&(c, l)| c == cond && l == label)
+fn saved_conditions(row: &SavedMapping) -> Result<Vec<Check>> {
+    let id = &row.technique.id;
+    let b = row
+        .basis
+        .as_ref()
+        .filter(|v| v.is_object())
+        .context("Saved mappings require detailed basis fields")?;
+    let expected = if let Some(pattern) = b["pattern"]
+        .as_str()
+        .filter(|p| *p != "k8s_serviceaccount_memory_chain")
     {
-        return Ok((c, l));
-    }
-    for t in attack::SUPPORTED {
-        if let Some(&(c, l)) = attack::requirements(t.id)
-            .iter()
-            .find(|&&(c, l)| c == cond && l == label)
-        {
-            return Ok((c, l));
-        }
-    }
-    const EXTRA_CHECKS: &[(&str, &str)] = &[
-        ("accepted_mining_share", "커널 소켓에서 채굴 작업과 같은 번호의 결과 제출, 풀의 수락 응답을 확인했습니다."),
-        ("action", "API 서버가 일정과 컨테이너 정의가 있는 CronJob 생성을 완료"),
-        ("action", "Kubernetes 이벤트 삭제 완료 또는 열린 로그 파일의 연결 해제 확인"),
-        ("action", "Linux 감사 설정 변경 성공 및 기존 규칙 제거 또는 감사 기능 해제 확인"),
-        ("action", "같은 인터페이스의 연속 측정에서 수신 대역폭 포화·폐기 증가와 같은 목적지로 집중된 다수 출발지 확인"),
-        ("action", "계정 생성 성공 및 생성 대상 확인"),
-        ("action", "계정의 암호 또는 권한이 실제로 변경됨"),
-        ("action", "기존 로그인 계정과 이름이 닮은 별도 계정의 생성 성공 확인"),
-        ("action", "내부 레지스트리의 업로드 완료·저장 바이트 해시와 분석자가 지정한 악성 이미지 해시가 일치"),
-        ("action", "덮어쓰기 도구가 대상 파일의 시작 위치에 데이터를 실제로 기록한 감사 이벤트"),
-        ("action", "동일 감사 주체가 1분 안에 서로 다른 서비스 주소 3개 이상에 연결하고 성공과 거부를 모두 기록"),
-        ("action", "복구 스냅샷의 고유 번호와 삭제 완료 확인"),
-        ("action", "생성된 권한 연결의 역할과 권한을 받은 주체 확인"),
-        ("action", "실제로 사용된 계정과 성공한 로그인 또는 인증된 명령 실행 확인"),
-        ("action", "역할 또는 권한 연결 목록의 조회 성공"),
-        ("action", "예약 관리자의 실행 또는 예약 객체의 생성 성공 확인"),
-        ("action", "외부 IP에서 SSH 서비스로 성공한 로그인 확인"),
-        ("action", "컨테이너 API에서 자격 정보가 든 Secret을 읽었거나 파일·프로세스에서 같은 값 확인"),
-        ("action", "컨테이너 명령 실행 요청의 대상·명령 인자와 서버의 연결 수락 확인"),
-        ("action", "컨테이너 서비스 생성 성공 또는 호스트 서비스 설정의 실제 변경 확인"),
-        ("action", "터미널에 입력한 이미지 실행 명령·같은 로그인 세션의 실제 시작·지정한 악성 이미지 해시 일치"),
-        ("actor", "기록에 남은 계정 또는 프로세스와 대상이 확인됨"),
-        ("bound_token_cross_pod", "클라이언트 파드가 다른 파드에 발급된 토큰으로 요청했고 API 서버가 같은 요청 번호와 발급 대상 UID로 인증했습니다."),
-        ("capture_identity", "같은 노드의 부팅 번호와 해당 수집본 번호 일치"),
-        ("captured_pod", "소유 관계의 파드 UID와 분석 대상 파드 UID 일치"),
-        ("captured_task", "같은 부팅의 실제 프로세스·시작 번호·파드 UID와 Core가 일치"),
-        ("created_pod", "API 서버의 실제 파드 생성 완료 기록과 HTTP 201·감사 파일 위치 확인"),
-        ("credential_in_error", "환경변수의 자격 값 전체가 같은 프로세스의 Go 오류 메시지에 그대로 복사되어 있었습니다."),
-        ("cross_service_credential_reuse", "한 서비스에서 받은 계정·암호 목록 중 서로 다른 두 쌍 이상이 다른 서비스로 제출됐고, 그중 한 계정의 로그인 성공 응답도 확인했습니다."),
-        ("cross_service_token_use", "한 파드의 응답에 있던 애플리케이션 토큰이 다른 서비스로 보낸 인증 헤더와 일치했고 클라이언트가 성공 응답을 받았습니다."),
-        ("dispatched", "해당 항목에서 전달된 명령 또는 실제 자식 프로세스를 식별"),
-        ("distinct_objects", "세 객체 각각의 고유 번호 확인"),
-        ("go_client_response", "Go 클라이언트가 Kubernetes API로 리소스 목록을 요청하고 HTTP 200과 요청 번호를 받았습니다."),
-        ("go_client_response", "Go 클라이언트가 역할 또는 권한 연결을 조회하고 HTTP 200과 요청 번호를 받았습니다."),
-        ("go_objects", "같은 프로세스 Core에서 Go 요청·응답 객체 주소와 원본 바이트 위치 확인"),
-        ("host_root_transition", "같은 컨테이너의 부모는 파드 파일시스템 안에 있지만 자식의 마운트 공간과 루트가 호스트와 일치합니다."),
-        ("image_identity", "완료 항목에서 빌드 결과의 이미지 식별값 확인"),
-        ("journal_event", "빌드 완료 항목의 파일 번호·바이트 위치·기록 시각 확인"),
-        ("listener_request_drop", "TCP 연결 대기열이 차서 커널이 요청을 버렸습니다. 당시 주소를 듣는 소켓과 파드 프로세스가 하나로 연결됩니다."),
-        ("open_credential_file", "프로세스가 연 파일의 메모리 캐시와 같은 프로세스의 메모리에서 같은 자격 값을 확인했습니다."),
-        ("owner_links", "같은 네임스페이스에서 Pod → Job → CronJob 소유 관계 확인"),
-        ("pod_identity", "서버가 반환한 파드 UID·이름·네임스페이스와 커널에서 찾은 파드 일치"),
-        ("pod_identity", "프로세스의 파드 UID와 API 서버가 인증한 파드 UID 일치"),
-        ("process_identity_mismatch", "프로세스의 이름·인자 경로가 정상 시스템 프로그램이나 커널 스레드 형식을 띄지만 커널이 확인한 실제 실행 파일과 다릅니다."),
-        ("producer", "같은 수집 노드에서 확인된 기록 작성자와 원본 위치"),
-        ("provided_bandwidth", "대역폭 제공 프로그램에서 서로 다른 제공자와 이용자 사이의 완료된 세션 및 양방향 전송량을 복원했습니다."),
-        ("public_file_disclosure", "외부 요청이 웹 루트 밖의 시스템 파일을 가리켰고 응답 본문이 서버가 연 파일의 원본 바이트와 일치했습니다."),
-        ("request_identity", "Go 응답과 서버 감사 이벤트의 고유 요청 번호 일치"),
-        ("same_boot", "메모리에서 읽은 빌드 저널과 수집 노드의 부팅 번호가 일치"),
-        ("scheduler_origin", "동일 부팅의 cron 저널 항목 또는 커널의 직접 부모·자식 관계 확인"),
-        ("shell_dispatch", "명령을 인자로 받은 셸과 같은 컨테이너에서 셸이 실행한 자식 프로세스를 확인했습니다."),
-        ("successful_list", "두 기록에서 같은 네임스페이스의 파드 목록 경로와 HTTP 200 확인"),
-        ("typed_login_session", "인증 성공 기록의 계정·출발지와 같은 계정 번호의 세션이 Go 메모리에서 이어집니다."),
-        ("typed_password_history", "같은 암호를 서로 다른 계정 3개 이상에 제출했고 인증이 실패했습니다."),
-        ("typed_password_history", "같은 출발지와 서비스에서 5분 안에 암호 인증 실패가 반복됐습니다."),
-        ("typed_password_history", "한 계정에 서로 다른 암호를 3개 이상 제출했고 인증이 실패했습니다."),
-        ("unix_account_switch", "계정 전환 프로그램이 지정한 계정으로 자식 프로세스를 시작했고 커널에서 부모와 다른 사용자 번호를 확인했습니다."),
-        ("unlinked_active_executable", "파드 프로세스가 디스크 연결이 끊어진 실행 파일 또는 memfd 이미지로 실행 중입니다."),
-        ("unlinked_log_fd", "파드 프로세스가 이름 연결이 삭제된 로그 또는 감사 파일을 여전히 열고 있습니다. 삭제한 주체는 확인되지 않았습니다."),
-        ("workload_task", "같은 노드·파드에서 수집된 일반 컨테이너의 Core와 커널 프로세스 시작 식별값 확인"),
-    ];
-    if let Some(&(c, l)) = EXTRA_CHECKS.iter().find(|&&(c, l)| c == cond && l == label) {
-        return Ok((c, l));
-    }
-    bail!("unsupported saved condition '{cond}' for {tech_id}")
-}
-
-fn static_tactic(s: &str) -> Result<&'static str> {
-    match s {
-        "Initial Access" => Ok("Initial Access"),
-        "Execution" => Ok("Execution"),
-        "Persistence" => Ok("Persistence"),
-        "Privilege Escalation" => Ok("Privilege Escalation"),
-        "Stealth" => Ok("Stealth"),
-        "Defense Impairment" => Ok("Defense Impairment"),
-        "Credential Access" => Ok("Credential Access"),
-        "Discovery" => Ok("Discovery"),
-        "Lateral Movement" => Ok("Lateral Movement"),
-        "Impact" => Ok("Impact"),
-        "Other" => Ok("Other"),
-        other => bail!("unsupported saved tactic: {other}"),
-    }
-}
-
-fn static_pivot_kind(s: &str) -> Result<&'static str> {
-    match s {
-        "process_lineage" => Ok("process_lineage"),
-        "pod_sandbox" => Ok("pod_sandbox"),
-        "container_sandbox" => Ok("container_sandbox"),
-        "cross_pod_credential_or_session" => Ok("cross_pod_credential_or_session"),
-        "host_to_workload_image" => Ok("host_to_workload_image"),
-        "control_plane_to_workload" => Ok("control_plane_to_workload"),
-        "image_supply_chain" => Ok("image_supply_chain"),
-        "host_audit_session" => Ok("host_audit_session"),
-        other => bail!("unsupported saved pivot kind: {other}"),
-    }
-}
-
-fn static_order_status(s: &str) -> Result<&'static str> {
-    match s {
-        "partially_ordered" => Ok("partially_ordered"),
-        "ordered" => Ok("ordered"),
-        "unordered" => Ok("unordered"),
-        other => bail!("unsupported saved chain order_status: {other}"),
-    }
-}
-
-fn static_chain_limitation(s: &str) -> Result<&'static str> {
-    match s {
-        "Chain links reflect shared process ancestry, pod sandbox, controller UID, token lineage, or corroborated HTTP/audit pivots; they do not establish single-actor intent." => Ok("Chain links reflect shared process ancestry, pod sandbox, controller UID, token lineage, or corroborated HTTP/audit pivots; they do not establish single-actor intent."),
-        other => bail!("unsupported saved chain limitation: {other}"),
-    }
-}
-
-pub fn load_saved(out_dir: &Path) -> Result<(Vec<AttackMapping>, Vec<AttackBehaviorChain>)> {
-    let attack_path = out_dir.join("attack.json");
-    let chains_path = out_dir.join("chains.json");
-    let attack_raw = fs::read_to_string(&attack_path)
-        .with_context(|| format!("missing saved mappings at {}", attack_path.display()))?;
-    let chains_raw = fs::read_to_string(&chains_path)
-        .with_context(|| format!("missing saved chains at {}", chains_path.display()))?;
-    let saved_rows: Vec<SavedMapping> = serde_json::from_str(&attack_raw)
-        .with_context(|| format!("invalid JSON in {}", attack_path.display()))?;
-    let saved_chains: Vec<SavedChain> = serde_json::from_str(&chains_raw)
-        .with_context(|| format!("invalid JSON in {}", chains_path.display()))?;
-
-    let mut rows = Vec::with_capacity(saved_rows.len());
-    for row in saved_rows {
-        let tech = attack::technique(&row.technique.id)
-            .with_context(|| format!("unknown saved technique {}", row.technique.id))?;
-        let status = match row.status.as_str() {
-            "observed" => MappingStatus::Observed,
-            "insufficient_evidence" => MappingStatus::InsufficientEvidence,
-            other => bail!("unsupported saved mapping status: {other}"),
-        };
-        let mut conditions = Vec::with_capacity(row.conditions.len());
-        for c in row.conditions {
-            let (condition, label) = static_requirement(tech.id, &c.condition, &c.label)?;
-            conditions.push(Check {
+        anyhow::ensure!(
+            pattern != "captured_task",
+            "Invalid saved observation pattern"
+        );
+        vec![
+            attack::local_requirement(id, "captured_task").unwrap(),
+            attack::local_requirement(id, pattern)
+                .context("Unknown observation for this technique")?,
+        ]
+    } else if row
+        .conditions
+        .first()
+        .is_some_and(|c| c.condition == "producer")
+    {
+        attack::operation_requirements(id).to_vec()
+    } else {
+        attack::requirements(id).to_vec()
+    };
+    anyhow::ensure!(
+        !expected.is_empty() && expected.len() == row.conditions.len(),
+        "Invalid saved condition count for {id}"
+    );
+    expected
+        .into_iter()
+        .zip(&row.conditions)
+        .map(|((condition, label), c)| {
+            anyhow::ensure!(
+                condition == c.condition && label == c.label,
+                "Unexpected saved condition for {id}"
+            );
+            Ok(Check {
                 condition,
                 label,
                 met: c.met,
-            });
+            })
+        })
+        .collect()
+}
+
+fn validate_saved_basis(
+    reader: &rrudrok_storage::reader::AnalysisReader,
+    row: &SavedMapping,
+) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    let b = row.basis.as_ref().context("Missing saved basis")?;
+    let local = row
+        .conditions
+        .first()
+        .is_some_and(|c| c.condition == "captured_task");
+    let sub = reader
+        .sub_nodes
+        .iter()
+        .find(|sub| sub.node_name == row.node);
+    let conn = sub.map_or(&reader.conn, |s| &s.conn);
+    let caps = sub.map_or(&reader.caps, |s| &s.caps);
+    if local {
+        let matched: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM processes WHERE node_name=?1 AND (process_key=?2 OR process_key=?1||':'||?2) AND host_pid=?3 AND starttime_ticks=?4 AND (core_input_id=?5 OR core_input_id=?1||':'||?5) AND IFNULL(pod_uid,'')=IFNULL(?6,'') AND match_status='matched')",
+            rusqlite::params![
+                row.node,
+                b["process_key"].as_str(),
+                b["pid"].as_i64(),
+                b["start_ticks"].as_i64(),
+                b["core"].as_str(),
+                row.pod_uid
+            ],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(matched, "Saved process identity does not match analysis.db");
+    }
+    let ev0 = &row.evidence_ids[0];
+    let audit_node = b["audit_node"].as_str().unwrap_or(&row.node);
+    let prefixed_ev0 = format!("{audit_node}:{ev0}");
+    type ChainDbRow = (String, String, Option<String>, Option<i64>, String);
+    let lookup = |db: &rusqlite::Connection,
+                  c: &rrudrok_storage::reader::DbCapabilities|
+     -> Result<Option<ChainDbRow>> {
+        if !c.has_table("cross_layer_chains") {
+            return Ok(None);
         }
-        rows.push(AttackMapping {
+        db.query_row(
+            "SELECT chain_kind,src_node,dst_pod_uid,dst_pid,basis_json FROM cross_layer_chains WHERE chain_id=?1 OR chain_id=?2 LIMIT 1",
+            [ev0.as_str(), prefixed_ev0.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(Into::into)
+    };
+    let found = match lookup(&reader.conn, &reader.caps)? {
+        Some(hit) => Some(hit),
+        None => lookup(conn, caps)?,
+    };
+    if let Some((kind, node, db_dst_pod_uid, db_dst_pid, raw)) = found {
+        let stored: Value = serde_json::from_str(&raw)?;
+        let fields = stored.as_object().context("Invalid database evidence")?;
+        anyhow::ensure!(
+            node == audit_node && fields.iter().all(|(k, v)| b.get(k) == Some(v)),
+            "Saved record conflicts with analysis.db"
+        );
+        if row.conditions[0].condition == "producer" {
+            let image = match kind.as_str() {
+                "registry_manifest_put" => Some(&["T1525"][..]),
+                "terminal_image_start" => Some(&["T1204", "T1204.003"][..]),
+                _ => None,
+            };
+            let valid = image.map_or_else(
+                || {
+                    attack::stored_operation_matches(
+                        &kind,
+                        &stored,
+                        row.boot_id.as_deref().unwrap_or(""),
+                        &row.technique.id,
+                    )
+                },
+                |ids| {
+                    ids.contains(&row.technique.id.as_str())
+                        && stored["digest"].as_str().is_some_and(|digest| {
+                            row.evidence_ids.contains(&format!("indicator:{digest}"))
+                        })
+                },
+            );
+            anyhow::ensure!(
+                valid
+                    && b.as_object()
+                        .is_some_and(|obj| obj.keys().all(|k| fields.contains_key(k)
+                            || k == "observed_behavior"
+                            || (image.is_some() && k == "indicator_source"))),
+                "Saved mapping differs from the stored operation"
+            );
+        } else if !local {
+            let expected = match kind.as_str() {
+                "k8s_pod_created" => "T1610",
+                "host_cron_chain" => "T1053.003",
+                "host_image_build_chain" => "T1612",
+                "go_k8s_pod_list" => "T1613",
+                "k8s_controller_chain" => "T1053.007",
+                _ => bail!("Unexpected evidence kind for saved mapping"),
+            };
+            anyhow::ensure!(
+                row.technique.id == expected,
+                "Saved technique differs from the database record type"
+            );
+            anyhow::ensure!(
+                if kind == "host_image_build_chain" {
+                    row.pod_uid.is_none() || row.pod_uid == db_dst_pod_uid
+                } else {
+                    row.pod_uid == db_dst_pod_uid
+                },
+                "Saved Pod UID conflicts with analysis.db"
+            );
+            let verified = reader.verify_saved_non_op(
+                &kind,
+                &row.node,
+                row.boot_id.as_deref(),
+                db_dst_pod_uid.as_deref(),
+                db_dst_pid,
+                row.pod_name.as_deref(),
+                &stored,
+            )?;
+            anyhow::ensure!(
+                verified.len() == row.conditions.len()
+                    && verified
+                        .iter()
+                        .zip(&row.conditions)
+                        .all(|(v, s)| v.condition == s.condition && v.met == s.met),
+                "Saved non-operation status conflicts with analysis.db"
+            );
+        }
+    } else if !local
+        && b["pattern"] == "k8s_serviceaccount_memory_chain"
+        && row.technique.id == "T1136"
+    {
+        anyhow::ensure!(
+            caps.has_table("api_usage_records")
+                && row.evidence_ids.len() == 3
+                && b["source_request_id"].as_str() == Some(row.evidence_ids[0].as_str())
+                && b["token_id"].as_str() == Some(row.evidence_ids[1].as_str())
+                && b["new_account_request_id"].as_str() == Some(row.evidence_ids[2].as_str()),
+            "Saved T1136 memory chain lacks complete evidence references"
+        );
+        for id in &row.evidence_ids {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM api_usage_records WHERE id=?1 AND node_name=?2 AND boot_id IS ?3)",
+                rusqlite::params![id, row.node, row.boot_id],
+                |r| r.get(0),
+            )?;
+            anyhow::ensure!(
+                exists,
+                "Saved T1136 evidence {id} is missing from analysis.db"
+            );
+        }
+    } else if local {
+        let verified = if ev0.starts_with("api:") && caps.has_table("api_usage_records") {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM api_usage_records WHERE id=?1 AND node_name=?2 AND boot_id IS ?3)",
+                rusqlite::params![ev0, row.node, row.boot_id],
+                |r| r.get::<_, bool>(0),
+            )?
+        } else if (ev0.starts_with("runtime:") || ev0.starts_with("kernel:"))
+            && caps.has_table("record_refs")
+        {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM record_refs WHERE record_id=?1)",
+                [ev0],
+                |r| r.get::<_, bool>(0),
+            )?
+        } else if ev0.starts_with("isolation:") && caps.has_table("isolation_tasks") {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM isolation_tasks WHERE id=?1 AND node_name=?2 AND boot_id IS ?3)",
+                rusqlite::params![ev0, row.node, row.boot_id],
+                |r| r.get::<_, bool>(0),
+            )?
+        } else if let Some(aid) = ev0
+            .strip_prefix("kernel_code_anomalies:")
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|_| caps.has_table("kernel_code_anomalies"))
+        {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM kernel_code_anomalies WHERE rowid=?1 AND node_name=?2)",
+                rusqlite::params![aid, row.node],
+                |r| r.get::<_, bool>(0),
+            )?
+        } else if b["pattern"] == "unlinked_log_fd" && caps.has_table("kernel_fds") {
+            let pk = b["process_key"].as_str().unwrap_or("");
+            let prefixed_pk = format!("{}:{pk}", row.node);
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM kernel_fds WHERE (process_key=?1 OR process_key=?2) AND fd=?3 AND inode_address=?4)",
+                rusqlite::params![pk, prefixed_pk, b["fd"].as_i64(), b["inode"].as_str()],
+                |r| r.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
+        anyhow::ensure!(
+            verified,
+            "Saved local observation is missing verified database evidence"
+        );
+    } else {
+        bail!("Saved observation is missing its database evidence");
+    }
+    Ok(())
+}
+
+pub fn load_saved(
+    reader: &rrudrok_storage::reader::AnalysisReader,
+) -> Result<(Vec<AttackMapping>, Vec<AttackBehaviorChain>)> {
+    let saved: Vec<SavedMapping> = archive(&reader.out_dir.join("attack.json"))?;
+    // The chain builder compares every pair. Bound work before accepting external exports.
+    anyhow::ensure!(
+        saved.len() <= 512,
+        "Saved dashboard exceeds 512 observations; use live analysis or a scoped export"
+    );
+    let archived: Vec<SavedChain> = archive(&reader.out_dir.join("chains.json"))?;
+    let run: String = reader
+        .conn
+        .query_row("SELECT run_id FROM analysis_runs", [], |r| r.get(0))?;
+    let mut stmt = reader
+        .conn
+        .prepare("SELECT node_name,boot_id FROM capture_nodes")?;
+    let scopes = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let mut rows = Vec::new();
+    let mut identities = BTreeSet::new();
+    for row in saved {
+        let tech = attack::technique(&row.technique.id).context("Unknown saved technique")?;
+        let conditions = saved_conditions(&row)?;
+        let status = match row.status.as_str() {
+            "observed" if conditions.iter().all(|c| c.met) => MappingStatus::Observed,
+            "insufficient_evidence" if conditions.iter().any(|c| !c.met) => {
+                MappingStatus::InsufficientEvidence
+            }
+            _ => bail!("Saved status contradicts conditions"),
+        };
+        anyhow::ensure!(
+            row.run_id == run
+                && scopes.contains(&(row.node.clone(), row.boot_id.clone()))
+                && !row.evidence_ids.is_empty()
+                && row.evidence_ids.iter().all(|id| !id.is_empty()),
+            "Saved record does not identify evidence in this analysis"
+        );
+        validate_saved_basis(reader, &row)?;
+        anyhow::ensure!(
+            identities.insert((
+                tech.id.to_owned(),
+                row.node.clone(),
+                row.pod_uid.clone(),
+                row.evidence_ids.clone(),
+            )),
+            "Duplicate saved observation"
+        );
+        let mut mapping = AttackMapping {
             technique: tech,
             status,
-            behavior: row.behavior,
-            limitation: static_mapping_limitation(&row.limitation)?,
+            behavior: String::new(),
+            conditions,
+            limitation: "Stored assessment. Original evidence was not re-evaluated.",
             run_id: row.run_id,
             node: row.node,
             boot_id: row.boot_id,
@@ -669,51 +833,59 @@ pub fn load_saved(out_dir: &Path) -> Result<(Vec<AttackMapping>, Vec<AttackBehav
             pod_name: row.pod_name,
             built_image_used_by_pod: row.built_image_used_by_pod,
             evidence_ids: row.evidence_ids,
-            conditions,
             basis: row.basis,
-        });
+        };
+        mapping.behavior = crate::attack_evidence::describe(&mapping);
+        rows.push(mapping);
     }
-
-    let mut chains = Vec::with_capacity(saved_chains.len());
-    for ch in saved_chains {
-        let mut stages = Vec::with_capacity(ch.stages.len());
-        for st in ch.stages {
-            stages.push(ChainStage {
-                step_index: st.step_index,
-                technique_id: st.technique_id,
-                technique_name: st.technique_name,
-                tactic: static_tactic(&st.tactic)?,
-                node: st.node,
-                pod_uid: st.pod_uid,
-                pod_name: st.pod_name,
-                process_key: st.process_key,
-                host_pid: st.host_pid,
-                behavior: st.behavior,
-                evidence_ids: st.evidence_ids,
-            });
+    let mut chain_ids = BTreeSet::new();
+    for ch in archived {
+        let n = ch.stages.len();
+        let valid_ids: BTreeSet<_> = ch.stages.iter().map(|s| s.technique_id.as_str()).collect();
+        anyhow::ensure!(
+            n >= 2
+                && !ch.pivots.is_empty()
+                && !ch.chain_id.is_empty()
+                && chain_ids.insert(ch.chain_id)
+                && matches!(
+                    ch.order_status.as_str(),
+                    "partially_ordered" | "unordered_concurrent" | "unordered"
+                )
+                && valid_ids == ch.technique_ids.iter().map(String::as_str).collect(),
+            "Invalid saved chain metadata"
+        );
+        for (i, st) in ch.stages.into_iter().enumerate() {
+            anyhow::ensure!(
+                st.step_index == i + 1
+                    && identities.contains(&(
+                        st.technique_id,
+                        st.node,
+                        st.pod_uid,
+                        st.evidence_ids
+                    )),
+                "Saved chain stage has no matching observation"
+            );
         }
-        let mut pivots = Vec::with_capacity(ch.pivots.len());
-        for pv in ch.pivots {
-            pivots.push(ChainPivot {
-                kind: static_pivot_kind(&pv.kind)?,
-                from_stage: pv.from_stage,
-                to_stage: pv.to_stage,
-                summary: pv.summary,
-                anchor_id: pv.anchor_id,
-            });
+        for p in ch.pivots {
+            anyhow::ensure!(
+                (1..=n).contains(&p.from_stage)
+                    && (1..=n).contains(&p.to_stage)
+                    && p.from_stage != p.to_stage
+                    && matches!(
+                        p.kind.as_str(),
+                        "process_lineage"
+                            | "pod_sandbox"
+                            | "container_sandbox"
+                            | "cross_pod_credential_or_session"
+                            | "host_to_workload_image"
+                            | "control_plane_to_workload"
+                            | "image_supply_chain"
+                            | "host_audit_session"
+                    ),
+                "Invalid saved chain link"
+            );
         }
-        chains.push(AttackBehaviorChain {
-            chain_id: ch.chain_id,
-            nodes: ch.nodes,
-            pod_uids: ch.pod_uids,
-            tactics: ch.tactics,
-            technique_ids: ch.technique_ids,
-            order_status: static_order_status(&ch.order_status)?,
-            stages,
-            pivots,
-            limitation: static_chain_limitation(&ch.limitation)?,
-        });
     }
-
+    let chains = attack::chains_from_records(reader, &rows)?;
     Ok((rows, chains))
 }

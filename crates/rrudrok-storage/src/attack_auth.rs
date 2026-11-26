@@ -123,7 +123,15 @@ pub(super) fn observe(v: &Value, record: String, want: Option<&str>, out: &mut V
         if let Some(session) = provided_session(v) {
             for id in ["T1496", "T1496.002"] {
                 if want.is_none_or(|w| w == id) {
-                    out.push(Observation {id, kind:"provided_bandwidth", english:"A provider completed a relay session with traffic in both directions.", korean:"대역폭 제공 프로그램에서 서로 다른 제공자와 이용자 사이의 완료된 세션 및 양방향 전송량을 복원했습니다.", basis:session.clone(), refs:vec![record.clone()]});
+                    out.push(Observation {
+                        id,
+                        kind: "provided_bandwidth",
+                        english:
+                            "A provider completed a relay session with traffic in both directions.",
+                        korean: crate::attack::patterns::PROVIDED_BANDWIDTH,
+                        basis: session.clone(),
+                        refs: vec![record.clone()],
+                    });
                 }
             }
         }
@@ -186,9 +194,13 @@ pub(super) fn observe(v: &Value, record: String, want: Option<&str>, out: &mut V
                 if id == "T1078.001" && !is_default {
                     continue;
                 }
-                add(id,"The service recorded a successful login and a matching live account session.",
-                    "인증 성공 기록의 계정·출발지와 같은 계정 번호의 세션이 Go 메모리에서 이어집니다.","typed_login_session",
-                    json!({"account":a.user,"account_uid":uid,"default_account":is_default,"timestamp_ns":a.ts}));
+                add(
+                    id,
+                    "The service recorded a successful login and a matching live account session.",
+                    crate::attack::patterns::TYPED_LOGIN_SESSION,
+                    "typed_login_session",
+                    json!({"account":a.user,"account_uid":uid,"default_account":is_default,"timestamp_ns":a.ts}),
+                );
             }
         }
         let ordered: Vec<_> = attempts.iter().collect();
@@ -212,17 +224,17 @@ pub(super) fn observe(v: &Value, record: String, want: Option<&str>, out: &mut V
                 (
                     "T1110",
                     failures >= 3,
-                    "같은 출발지와 서비스에서 5분 안에 암호 인증 실패가 반복됐습니다.",
+                    crate::attack::patterns::TYPED_PASSWORD_HISTORY_T1110,
                 ),
                 (
                     "T1110.001",
                     by_user.values().any(|s| s.len() >= 3),
-                    "한 계정에 서로 다른 암호를 3개 이상 제출했고 인증이 실패했습니다.",
+                    crate::attack::patterns::TYPED_PASSWORD_HISTORY_T1110_001,
                 ),
                 (
                     "T1110.003",
                     by_pass.values().any(|s| s.len() >= 3),
-                    "같은 암호를 서로 다른 계정 3개 이상에 제출했고 인증이 실패했습니다.",
+                    crate::attack::patterns::TYPED_PASSWORD_HISTORY_T1110_003,
                 ),
             ] {
                 if met && reported.insert(id) {

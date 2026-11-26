@@ -100,7 +100,7 @@
       body.append(renderFormula(tf));
       if (t.diagnostics && t.diagnostics.length) {
         const dbox = el("section", null, "box");
-        dbox.append(el("h3", "감사/수집 범위 상태"));
+        dbox.append(el("h3", "수집한 감사 기록"));
         const ul = el("ul", null, "checks");
         for (const d of t.diagnostics) {
           ul.append(el("li", d.node + " · " + d.label + " — " + d.reason));
@@ -126,12 +126,14 @@
     if (r.siblings && r.siblings.length > 1) {
       const chips = el("nav", null, "chips");
       for (const sid of r.siblings) {
+        const ix = (techniques[sid]?.records || []).findIndex(other => other.pod_uid === r.pod_uid && other.node === r.node && (other.boot_id || null) === (r.boot_id || null));
+        if (ix < 0) continue;
         const btn = el("button", sid, "chip" + (sid === id ? " active" : ""));
         btn.type = "button";
-        btn.addEventListener("click", () => openTechnique(sid, 0));
+        btn.addEventListener("click", () => openTechnique(sid, ix));
         chips.append(btn);
       }
-      body.append(chips);
+      if (chips.childElementCount > 1) body.append(chips);
     }
 
     if (recs.length > 1) {
@@ -167,13 +169,13 @@
       body.append(ol);
     }
 
-    const relatedChains = chains.filter(c => (c.technique_ids || []).includes(id));
+    const relatedChains = chains.filter(c => c.stages.some(s => sameRecord(s, id, r)));
     if (relatedChains.length) {
       const cbox = el("section", null, "box");
-      cbox.append(el("h3", `이 기법이 포함된 행동 체인 (${relatedChains.length}건)`));
+      cbox.append(el("h3", `이 기록과 연결된 행동 묶음 (${relatedChains.length}건)`));
       for (const c of relatedChains) {
         const row = el("div", null, "drawer-chain");
-        const seq = (c.stages || []).map(s => s.technique_id).join(" → ");
+        const seq = (c.stages || []).map(s => s.technique_id).join(" · ");
         row.append(el("strong", c.chain_id + " "), el("span", seq));
         const btn = el("button", "Matrix 강조", "mini-btn");
         btn.type = "button";
@@ -188,7 +190,7 @@
     }
 
     const det = el("details", null, "box locations");
-    det.append(el("summary", "원본 좌표 및 상세 필드"));
+    det.append(el("summary", "원본 위치와 기록 번호"));
     const dl = document.createElement("dl");
     for (const loc of (r.locations || [])) {
       dl.append(el("dt", loc.label), el("dd", loc.value));
@@ -207,12 +209,18 @@
     drawer.scrollTop = 0;
   }
 
+  function sameRecord(stage, id, record) {
+    return stage.technique_id === id && stage.node === record.node && (stage.boot_id || null) === (record.boot_id || null) &&
+      stage.pod_uid === record.pod_uid &&
+      stage.evidence_ids.length === record.evidence_ids.length && stage.evidence_ids.every((eid, i) => eid === record.evidence_ids[i]);
+  }
+
   function openChainModal(chainId) {
     const c = chains.find(x => x.chain_id === chainId);
     if (!c) return;
     body.replaceChildren();
-    body.append(el("span", c.chain_id + " · " + c.order_status, "badge seen"));
-    const h = el("h2", (c.tactics || []).join(" → "));
+    body.append(el("span", c.chain_id + (c.order_status === "partially_ordered" ? " · 일부 기록의 시각 확인" : " · 발생 순서 미확인"), "badge seen"));
+    const h = el("h2", (c.tactics || []).join(" · "));
     h.id = "drawer-heading";
     body.append(h);
     body.append(el("p", `노드 ${(c.nodes || []).join(", ")} · 파드 ${(c.pod_uids || []).length}개 · ${(c.stages || []).length}단계`, "meta"));
@@ -223,15 +231,19 @@
       highlightChain(c.chain_id);
       drawer.close();
     });
-    body.append(el("div", null, "chips")).append(hbtn);
+    const actions = el("div", null, "chips");
+    actions.append(hbtn);
+    body.append(actions);
 
-    body.append(el("h3", "행동 단계 흐름", "section-title"));
+    body.append(el("h3", "서로 연결된 기록", "section-title"));
     const ol = el("ol", null, "steps");
     for (const s of (c.stages || [])) {
       const li = document.createElement("li");
       const btn = el("button", `${s.technique_id} · ${s.technique_name}`, "chip");
       btn.type = "button";
-      btn.addEventListener("click", () => openTechnique(s.technique_id, 0));
+      const ix = (techniques[s.technique_id]?.records || []).findIndex(r => sameRecord(s, s.technique_id, r));
+      btn.disabled = ix < 0;
+      btn.addEventListener("click", () => openTechnique(s.technique_id, ix));
       li.append(btn, el("p", `${s.tactic} · ${s.node} · ${s.pod_name || s.pod_uid || "host"}`));
       ol.append(li);
     }
@@ -239,10 +251,10 @@
 
     if (c.pivots && c.pivots.length) {
       const pbox = el("section", null, "box");
-      pbox.append(el("h3", "연결 피벗(Pivot) 근거"));
+      pbox.append(el("h3", "두 기록을 연결한 근거"));
       const ul = el("ul", null, "checks");
       for (const p of c.pivots) {
-        ul.append(el("li", `[${p.kind}] 단계 ${p.from_stage}→${p.to_stage}: ${p.summary} (${p.anchor_id})`));
+        ul.append(el("li", `[${p.kind}] 기록 ${p.from_stage} ${p.time_ordered ? "→" : "↔"} ${p.to_stage}: ${p.summary} (${p.anchor_id})`));
       }
       pbox.append(ul);
       body.append(pbox);
@@ -302,6 +314,10 @@
 
   close.addEventListener("click", () => drawer.close());
   drawer.addEventListener("click", ev => {
-    if (ev.target === drawer && ev.clientX < drawer.getBoundingClientRect().left) drawer.close();
+    if (ev.target !== drawer) return;
+    const rect = drawer.getBoundingClientRect();
+    if (ev.clientX < rect.left || ev.clientX > rect.right || ev.clientY < rect.top || ev.clientY > rect.bottom) {
+      drawer.close();
+    }
   });
 })();
