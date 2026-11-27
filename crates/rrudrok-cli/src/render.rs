@@ -2680,16 +2680,129 @@ pub fn render_controllers(items: &[rrudrok_storage::reader::ControllerView], col
         );
         if col.detail {
             println!(
-                "    Source  {}  PID {}",
+                "    Evidence  {}  PID {}",
                 safe_text(&item.source),
                 item.host_pid
                     .map(|pid| pid.to_string())
                     .unwrap_or_else(|| "-".into())
             );
             if let Some(obj) = &item.definition {
-                println!("    Definition  {}", safe_text(&obj.to_string()));
+                render_controller_definition(obj);
             } else {
                 println!("    Definition unavailable");
+            }
+        }
+    }
+    if col.detail && !items.is_empty() {
+        println!("Use --json for the full recovered definition. Declared settings do not prove execution.");
+    }
+}
+
+fn render_controller_definition(definition: &Value) {
+    let pod_spec = definition
+        .pointer("/spec/template/spec")
+        .or_else(|| definition.pointer("/spec/jobTemplate/spec/template/spec"));
+    let Some(pod_spec) = pod_spec else {
+        println!("    Definition");
+        for line in serde_json::to_string_pretty(definition)
+            .unwrap_or_else(|_| definition.to_string())
+            .lines()
+        {
+            println!("      {}", safe_text(line));
+        }
+        return;
+    };
+
+    if let Some(replicas) = definition.pointer("/spec/replicas").and_then(Value::as_u64) {
+        println!("    Replicas  {replicas}");
+    }
+    if let Some(selectors) = pod_spec.get("nodeSelector").and_then(Value::as_object) {
+        for (key, value) in selectors {
+            if let Some(value) = value.as_str() {
+                println!("    Node selector  {}={}", safe_text(key), safe_text(value));
+            }
+        }
+    }
+
+    for (field, label) in [
+        ("initContainers", "Init container"),
+        ("containers", "Container"),
+    ] {
+        let Some(containers) = pod_spec.get(field).and_then(Value::as_array) else {
+            continue;
+        };
+        for container in containers {
+            let name = container.get("name").and_then(Value::as_str).unwrap_or("-");
+            println!("    {}  {}", label, safe_text(name));
+            if let Some(image) = container.get("image").and_then(Value::as_str) {
+                println!("      Image       {}", safe_text(image));
+            }
+            if let Some(privileged) = container
+                .pointer("/securityContext/privileged")
+                .and_then(Value::as_bool)
+            {
+                println!("      Privileged  {privileged}");
+            }
+            render_controller_argv("Command", container.get("command"));
+            render_controller_argv("Args", container.get("args"));
+            if let Some(mounts) = container.get("volumeMounts").and_then(Value::as_array) {
+                for mount in mounts {
+                    let path = mount
+                        .get("mountPath")
+                        .and_then(Value::as_str)
+                        .unwrap_or("-");
+                    let name = mount.get("name").and_then(Value::as_str).unwrap_or("-");
+                    let read_only = mount
+                        .get("readOnly")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    println!(
+                        "      Mount       {} <- {}{}",
+                        safe_text(path),
+                        safe_text(name),
+                        if read_only { " (read-only)" } else { "" }
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(volumes) = pod_spec.get("volumes").and_then(Value::as_array) {
+        for volume in volumes {
+            let name = volume.get("name").and_then(Value::as_str).unwrap_or("-");
+            if let Some(claim) = volume
+                .pointer("/persistentVolumeClaim/claimName")
+                .and_then(Value::as_str)
+            {
+                println!("    Volume  {}  PVC {}", safe_text(name), safe_text(claim));
+            } else if let Some(path) = volume.pointer("/hostPath/path").and_then(Value::as_str) {
+                println!("    Volume  {}  hostPath", safe_text(name));
+                println!("      Path  {}", safe_text(path));
+            } else {
+                println!("    Volume  {}  (other source)", safe_text(name));
+            }
+        }
+    }
+}
+
+fn render_controller_argv(label: &str, value: Option<&Value>) {
+    let Some(parts) = value.and_then(Value::as_array) else {
+        return;
+    };
+    let parts: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
+    if parts.is_empty() {
+        return;
+    }
+    if parts
+        .iter()
+        .all(|part| !part.contains('\n') && !part.contains('\r'))
+    {
+        println!("      {label:<11}{}", safe_text(&parts.join(" ")));
+    } else {
+        println!("      {label}");
+        for part in parts {
+            for line in part.lines() {
+                println!("        {}", safe_text(line));
             }
         }
     }
