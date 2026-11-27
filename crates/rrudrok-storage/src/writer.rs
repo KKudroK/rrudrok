@@ -235,7 +235,7 @@ pub fn write_analysis_outputs_with_progress_options(
     progress: &rrudrok_core::progress::Reporter,
     skip_aead_core_scan: bool,
 ) -> Result<SingleNodeWriteSummary> {
-    let path = crate::observations::extract(p, skip_aead_core_scan)?;
+    let path = crate::observations::extract_with_progress(p, skip_aead_core_scan, progress)?;
     crate::observations::project(&path, p.out_dir, progress).map(|(summary, _)| summary)
 }
 
@@ -945,7 +945,7 @@ pub(crate) fn project(
             let comm = inputs
                 .core(t)
                 .ok()
-                .and_then(|c| c.prpsinfo.map(|pr| pr.fname))
+                .and_then(|c| c.prpsinfo.as_ref().map(|pr| pr.fname.clone()))
                 .or_else(|| {
                     t.executable.as_deref().and_then(|e| {
                         Path::new(e)
@@ -2531,6 +2531,8 @@ pub(crate) fn project(
         &p.kernel_report.fds,
         Some(&p.kernel_report.control_trace),
         p.runtime_results,
+        inputs,
+        p.pod_targets,
     )?;
     crate::cross_layer::populate_common_forensic_chains_with_inputs(
         p.out_dir,

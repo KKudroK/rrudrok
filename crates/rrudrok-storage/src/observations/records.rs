@@ -43,12 +43,23 @@ pub(super) fn load<T: DeserializeOwned>(db: &Connection, family: &str) -> Result
     ensure!(result.len() == count, "Missing observations in {family}");
     Ok(result)
 }
-pub(super) fn payload(db: &Connection, bytes: &[u8]) -> Result<[u8; 32]> {
-    let digest: [u8; 32] = Sha256::digest(bytes).into();
-    let value = bytes.iter().any(|&b| b != 0).then_some(bytes);
+pub(super) fn payload_digest(bytes: &[u8]) -> ([u8; 32], bool) {
+    (Sha256::digest(bytes).into(), bytes.iter().any(|&b| b != 0))
+}
+pub(super) fn insert_payload(
+    db: &Connection,
+    digest: [u8; 32],
+    bytes: &[u8],
+    non_zero: bool,
+) -> Result<[u8; 32]> {
+    let value = non_zero.then_some(bytes);
     db.prepare_cached("INSERT INTO payload VALUES(?,?,?) ON CONFLICT(digest) DO NOTHING")?
         .execute(params![digest, bytes.len(), value])?;
     Ok(digest)
+}
+pub(super) fn payload(db: &Connection, bytes: &[u8]) -> Result<[u8; 32]> {
+    let (digest, non_zero) = payload_digest(bytes);
+    insert_payload(db, digest, bytes, non_zero)
 }
 pub(super) fn unpack(digest: [u8; 32], length: usize, bytes: Option<&[u8]>) -> Result<Vec<u8>> {
     let data = match bytes {

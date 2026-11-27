@@ -173,6 +173,23 @@ impl AnalysisProgress {
         Ok(())
     }
 
+    pub fn configure_replay(&self, nodes: &[(String, bool)]) {
+        self.dashboard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .verify_hashes = nodes.iter().any(|(_, verify)| *verify);
+        for (name, _) in nodes {
+            let progress = self.reporter.for_node(name);
+            progress.pending("input", "queued");
+            progress.pending("kernel", "queued");
+            progress.pending("storage", "queued");
+        }
+        if nodes.len() > 1 {
+            self.reporter.pending("cluster", "queued");
+        }
+        self.reporter.pending("finalize", "queued");
+    }
+
     pub fn finish(&mut self) {
         if self.finished {
             return;

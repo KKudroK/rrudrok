@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -27,7 +29,7 @@ pub(super) struct Header {
     pub node_name: String,
     pub started_at: String,
     pub(super) finished_at: String,
-    verify_hashes: bool,
+    pub(super) verify_hashes: bool,
     skip_aead_core_scan: bool,
     isf_path: PathBuf,
     pod_core_dirs: Vec<PathBuf>,
@@ -198,6 +200,25 @@ fn case(db: &Connection, h: &Header) -> Result<DumpCase> {
     })
 }
 
+pub(super) fn restricted_kernel(db: &Connection, original: &LinuxKernel) -> Result<LinuxKernel> {
+    let case = Arc::new(memory::restricted_case(db, &original.case)?);
+    let layer = PageTable::from_observations(
+        Arc::clone(&case),
+        original.root_pgt_physical,
+        memory::translations(db)?,
+    );
+    Ok(LinuxKernel {
+        case,
+        isf: Arc::clone(&original.isf),
+        layer,
+        relocation: original.relocation,
+        root_pgt_physical: original.root_pgt_physical,
+        banner_physical: original.banner_physical,
+        direct_base: original.direct_base,
+        vmemmap_base: original.vmemmap_base,
+    })
+}
+
 pub(super) fn project(
     db: &Connection,
     h: &Header,
@@ -301,11 +322,12 @@ pub(super) fn project(
         started_at: &h.started_at,
         finished_at: &h.finished_at,
     };
+    let cores = RefCell::new(HashMap::new());
     writer::project(
         &p,
         progress,
         h.skip_aead_core_scan,
-        Inputs::Observations(db),
+        Inputs::observations(db, &cores),
         published_dir,
     )
     .context("Project stored node observations")

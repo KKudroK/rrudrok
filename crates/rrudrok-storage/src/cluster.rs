@@ -246,7 +246,7 @@ fn analyze_single_node_inner(
     let target_pids: HashSet<i64> = pod_targets.iter().map(|t| t.host_pid).collect();
 
     let kernel_stage = progress.start("kernel", "kernel analysis");
-    let kernel_report = rrudrok_kernel::analyze_kernel_with_isolation_options_and_progress(
+    let mut kernel_report = rrudrok_kernel::analyze_kernel_with_isolation_options_and_progress(
         Arc::clone(&case),
         isf,
         &target_pids,
@@ -308,11 +308,34 @@ fn analyze_single_node_inner(
         finished_at: &finished_at,
     };
     let stage = progress.start("storage", "write node results / correlate evidence");
-    let observations = crate::observations::extract(&wp, spec.skip_aead_core_scan)?;
-
+    let obs_path =
+        crate::observations::extract_with_progress(&wp, spec.skip_aead_core_scan, &progress)?;
+    let restricted = crate::observations::open_restricted_kernel(&obs_path, &kernel_report.kernel)?;
+    #[allow(clippy::arc_with_non_send_sync)]
+    {
+        kernel_report.kernel = Arc::new(restricted);
+    }
+    let wp_projected = WriteParams {
+        out_dir,
+        run_id: &rid,
+        kernel_report: &kernel_report,
+        isf_path: &isf_path,
+        pod_manifests: &manifests,
+        pod_targets: &pod_targets,
+        pod_core_dirs: &spec.pod_core_dirs,
+        runtime_results: &runtime_results,
+        verify_hashes: spec.verify_hashes,
+        started_at: &started_at,
+        finished_at: &finished_at,
+    };
+    let result = crate::observations::project_in_memory(
+        &obs_path,
+        &wp_projected,
+        &progress,
+        spec.skip_aead_core_scan,
+    )?;
     drop(kernel_report);
     drop(runtime_results);
-    let result = crate::observations::project(&observations, out_dir, &progress)?;
     stage.finish("complete");
     Ok(result)
 }

@@ -1,8 +1,9 @@
-use super::records::{copy_verified_payload, payload, unpack};
+use super::records::{copy_verified_payload, insert_payload, payload_digest, unpack};
 use anyhow::{ensure, Context, Result};
 use memmap2::{Mmap, MmapMut};
+use rayon::prelude::*;
 use rrudrok_core::{
-    capture::{PhysRange, RangeStatus},
+    capture::{DumpCase, PhysRange, RangeStatus},
     elf_core::{
         ElfCore, FileByteRange, MappedFileEntry, MappingInfo, PodTarget, PrPsInfo, PrStatus,
         PtLoadSegment,
@@ -77,7 +78,7 @@ pub(super) fn save_kernel(db: &Connection, report: &KernelAnalysisReport) -> Res
         }
     }
     let mut pages = pages.into_iter().peekable();
-    let mut insert = db.prepare_cached("INSERT INTO physical_span VALUES(?,?,?)")?;
+    let mut pending: Vec<(u64, u64, &[u8])> = Vec::new();
     while let Some(first) = pages.next() {
         let start = first * PAGE;
         let mut end = start.checked_add(PAGE).context("Invalid physical page")?;
@@ -104,11 +105,23 @@ pub(super) fn save_kernel(db: &Connection, report: &KernelAnalysisReport) -> Res
                     .case
                     .slice_physical(pos, (stop - pos) as usize)
                     .context("Truncated physical observation")?;
-                insert.execute(params![pos, off, payload(db, data)?])?;
+                pending.push((pos, off, data));
             }
             pos = stop;
             index += 1;
         }
+    }
+    let hashed: Vec<_> = pending
+        .par_iter()
+        .map(|(_, _, data)| payload_digest(data))
+        .collect();
+    let mut insert = db.prepare_cached("INSERT INTO physical_span VALUES(?,?,?)")?;
+    for ((pos, off, data), (digest, non_zero)) in pending.into_iter().zip(hashed) {
+        insert.execute(params![
+            pos,
+            off,
+            insert_payload(db, digest, data, non_zero)?
+        ])?;
     }
     Ok(())
 }
@@ -219,18 +232,46 @@ pub(super) fn save_core(db: &Connection, t: &PodTarget) -> Result<()> {
         "INSERT INTO core_image VALUES(?,?,?,NULL)",
         params![t.target_id, serde_json::to_string(&layout)?, core.map.len()],
     )?;
-    let mut stmt = db.prepare_cached("INSERT INTO core_span VALUES(?,?,?)")?;
+    let mut chunks: Vec<(u64, u64)> = Vec::new();
     for span in rrudrok_core::elf_core::normalize_file_byte_ranges(&spans) {
         for start in (span.start..span.end).step_by(CHUNK as usize) {
-            let end = span.end.min(start + CHUNK);
-            stmt.execute(params![
-                t.target_id,
-                start,
-                payload(db, &core.map[start as usize..end as usize])?
-            ])?;
+            chunks.push((start, span.end.min(start + CHUNK)));
         }
     }
+    let map = &core.map;
+    let hashed: Vec<_> = chunks
+        .par_iter()
+        .map(|&(start, end)| payload_digest(&map[start as usize..end as usize]))
+        .collect();
+    let mut stmt = db.prepare_cached("INSERT INTO core_span VALUES(?,?,?)")?;
+    for ((start, end), (digest, non_zero)) in chunks.into_iter().zip(hashed) {
+        let data = &map[start as usize..end as usize];
+        stmt.execute(params![
+            t.target_id,
+            start,
+            insert_payload(db, digest, data, non_zero)?
+        ])?;
+    }
     Ok(())
+}
+
+pub(super) fn restricted_case(db: &Connection, template: &DumpCase) -> Result<DumpCase> {
+    let physical = load_physical(db)?;
+    Ok(DumpCase {
+        directory: template.directory.clone(),
+        image_path: template.image_path.clone(),
+        ledger_path: template.ledger_path.clone(),
+        manifest: template.manifest.clone(),
+        capture_record: template.capture_record.clone(),
+        manifest_sha256: template.manifest_sha256.clone(),
+        image_size: template.image_size,
+        ram_ranges: template.ram_ranges.clone(),
+        selected_bytes: template.selected_bytes,
+        policy_excluded_bytes: template.policy_excluded_bytes,
+        ranges: physical.ranges,
+        map: physical.map,
+        observed_offsets: Some(physical.offsets),
+    })
 }
 
 pub(super) fn load_core(db: &Connection, t: &PodTarget) -> Result<ElfCore> {

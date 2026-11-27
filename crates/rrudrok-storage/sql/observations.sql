@@ -13,11 +13,11 @@ CREATE TABLE observed_record (
     family TEXT NOT NULL REFERENCES record_family, ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
     data TEXT NOT NULL CHECK(json_valid(data)), digest BLOB NOT NULL CHECK(length(digest)=32),
     PRIMARY KEY(family, ordinal)
-) WITHOUT ROWID, STRICT;
+) STRICT;
 CREATE TABLE payload (
     digest BLOB PRIMARY KEY CHECK(length(digest)=32), length INTEGER NOT NULL CHECK(length>0),
     bytes BLOB CHECK(bytes IS NULL OR length(bytes)=length)
-) WITHOUT ROWID, STRICT;
+) STRICT;
 -- NULL bytes represent an observed all-zero chunk. Missing ranges have no row.
 CREATE TABLE physical_span (
     address INTEGER PRIMARY KEY CHECK(address>=0), source_offset INTEGER NOT NULL CHECK(source_offset>=0),

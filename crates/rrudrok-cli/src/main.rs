@@ -5,6 +5,7 @@ mod api_render;
 mod attack_evidence;
 mod attack_report;
 mod attack_server;
+mod memory_show;
 mod pod_show;
 mod progress_view;
 mod render;
@@ -34,7 +35,7 @@ use std::time::Instant;
     name = "rrudrok",
     version,
     about = "Kubernetes memory forensics",
-    after_help = "Start: rrudrok init case.json\nAnalyze: rrudrok analyze --case case.json -o result\nBrowse: rrudrok use result && rrudrok show pods"
+    after_help = "Start: rrudrok init case.json\nAnalyze: rrudrok analyze --case case.json -o result\nReplay: rrudrok replay --observations result/observations.db -o replayed\nBrowse: rrudrok use result && rrudrok show summary"
 )]
 struct Cli {
     #[arg(long, global = true, help = "Emit machine-readable JSON")]
@@ -72,9 +73,17 @@ enum Commands {
     Analyze(AnalyzeCmd),
     /// Recalculate a result from sealed node observation databases
     Replay {
-        #[arg(long = "observations", required = true)]
+        #[arg(
+            long = "observations",
+            required = true,
+            help = "Sealed per-node observations.db path (repeatable)"
+        )]
         observations: Vec<PathBuf>,
-        #[arg(long, short = 'o')]
+        #[arg(
+            long,
+            short = 'o',
+            help = "Output directory for recalculated analysis.db and details"
+        )]
         out: PathBuf,
     },
     /// Inspect Kubernetes forensic findings across 3 investigation stages (Schema v9..v2)
@@ -162,7 +171,7 @@ struct AnalyzeCmd {
 
 #[derive(Args)]
 #[command(
-    after_help = "Investigation Stages:\n  1. Cluster & Pod Overview : summary, nodes, pods, containers, diff [BASE] [TARGET], pod <POD|--all> [--section]\n  2. K8s Control & Isolation: secrets [--kind|--mismatch-only|--service-account|--token],\n                              account-chains [--service-account], control-sockets, share-host [--kind]\n  3. Cross-Layer Evidence   : between, chains [--kind|--scope], image-flows, requests [--protocol],\n                              sessions [--protocol|--source], drift [--kind|--save-to], timeline [--kind],\n                              attack [--technique ID] [--chains] [--matrix PATH.html]"
+    after_help = "Investigation Stages:\n  1. Cluster & Pod Overview : summary, nodes, pods, containers, diff [BASE] [TARGET], pod <POD|--all> [--section],\n                              memory --pod <POD> <QUERY>, structure <TYPE> <HEX_ADDR> [--field NAME]\n  2. K8s Control & Isolation: secrets [--kind|--mismatch-only|--service-account|--token],\n                              account-chains [--service-account], control-sockets, share-host [--kind]\n  3. Cross-Layer Evidence   : between, chains [--kind|--scope], image-flows, requests [--protocol],\n                              sessions [--protocol|--source], drift [--kind|--save-to], timeline [--kind],\n                              attack [--technique ID] [--chains] [--matrix PATH.html]"
 )]
 struct ShowCmd {
     #[arg(
@@ -280,6 +289,11 @@ enum ShowView {
             help = "Comma-separated case sections to show (01..10 or boundary,containers,between,chains,secrets,sessions,drift,control,share-host,gaps)"
         )]
         sections: Vec<String>,
+    },
+    /// Search recovered Pod process memory objects by address or retained text
+    Memory {
+        /// Address, object ID, or text to find in recovered runtime objects
+        query: String,
     },
     /// Credential lineage with SA request/response relations under --detail
     #[command(visible_alias = "lineage")]
@@ -756,7 +770,17 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 .context("Expected a hexadecimal kernel address")?;
             let data =
                 reader.structure_fields(cmd.node.as_deref(), type_name, value, field.as_deref())?;
-            println!("{}", serde_json::to_string_pretty(&data)?);
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                render::render_structure(
+                    &data,
+                    cmd.offset,
+                    cmd.limit.map_or(16, |n| n.get()),
+                    cmd.all,
+                    col,
+                );
+            }
         }
         ShowView::ShareHost {
             kind: Some(HostKind::Sharing),
@@ -882,6 +906,9 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 json_out,
                 col,
             )?;
+        }
+        ShowView::Memory { query } => {
+            memory_show::show(&reader, cmd, query, json_out, col)?;
         }
         ShowView::Between => {
             let data = reader.between(&base_filter)?;
@@ -1214,18 +1241,57 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Replay { observations, out } => {
-            rrudrok_storage::observations::replay(observations, out, &Default::default())?;
+            let t0 = Instant::now();
+            let mut progress = analysis_progress::AnalysisProgress::new(
+                !cli.quiet && !cli.json,
+                t0,
+                col.enabled(),
+            );
+            let mut verify_hashes = false;
+            let outcome = (|| -> Result<()> {
+                let stage = progress
+                    .reporter
+                    .start("input", "validate inputs / node and boot identity");
+                let nodes = rrudrok_storage::observations::inspect_replay_nodes(observations)?;
+                verify_hashes = nodes.iter().any(|(_, v)| *v);
+                progress.configure_replay(&nodes);
+                stage.finish("complete");
+                rrudrok_storage::observations::replay(observations, out, &progress.reporter)?;
+                let fin = progress.reporter.start("finalize", "save timing records");
+                fin.finish("complete");
+                Ok(())
+            })();
+            let saved = if out.exists() {
+                progress.save(
+                    out,
+                    verify_hashes,
+                    if outcome.is_ok() {
+                        "finished"
+                    } else {
+                        "failed"
+                    },
+                )
+            } else {
+                Ok(())
+            };
+            progress.finish();
+            outcome?;
+            saved?;
+            let elapsed_ms = t0.elapsed().as_millis();
             if cli.json {
                 println!(
                     "{}",
-                    serde_json::json!({"output":out,"nodes":observations.len()})
+                    serde_json::json!({
+                        "output": out,
+                        "nodes": observations.len(),
+                        "elapsed_ms": elapsed_ms,
+                    })
                 );
             } else if !cli.quiet {
-                println!(
-                    "Replayed {} node(s) into {}",
-                    observations.len(),
-                    out.display()
-                );
+                println!("{}", col.cyan("rrudrok observation replay complete"));
+                println!("  nodes       : {}", observations.len());
+                println!("  output_dir  : {} (analysis.db)", out.display());
+                println!("  elapsed_ms  : {elapsed_ms}");
             }
             Ok(())
         }

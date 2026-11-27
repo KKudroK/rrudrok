@@ -1553,9 +1553,123 @@ fn format_chain_side(c: &ChainView, is_dst: bool, detail: bool) -> String {
     parts.join(" ")
 }
 
+fn subprocess_command(c: &ChainView) -> Option<String> {
+    let mut summary = c.payload_summary.as_deref()?.trim();
+    if let Some(pid) = c.dst_pid {
+        if let Some(command) = summary.strip_suffix(&format!(" child_pid={pid}")) {
+            summary = command;
+        }
+    }
+    let path = c.src_endpoint.as_deref()?;
+    // The stored summary combines the executable path with args, whose first
+    // element is often the same path (argv[0]). Show it only once.
+    let args = summary.strip_prefix(path)?.trim_start();
+    let args = args
+        .strip_prefix(path)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .unwrap_or(args);
+    Some(format!("{path} {args}").trim().to_string())
+}
+
+fn render_subprocess_chain(c: &ChainView, col: &Colorizer) {
+    evidence_divider(&c.chain_id, col);
+    println!(
+        "{}  {}",
+        col.cyan("Subprocess command"),
+        col.badge(&c.confidence)
+    );
+    println!(
+        "  Source       {} / {}",
+        c.src_node.as_deref().unwrap_or("unknown node"),
+        c.src_pod_name.as_deref().unwrap_or("unknown Pod")
+    );
+    println!(
+        "  Process      {}{}",
+        c.src_comm.as_deref().unwrap_or("unknown"),
+        c.src_pid
+            .map(|pid| format!(" (PID {pid})"))
+            .unwrap_or_default()
+    );
+    if let Some(command) = subprocess_command(c) {
+        let args: Vec<_> = command.split_whitespace().collect();
+        if args.first().is_some_and(|path| path.ends_with("/crictl")) {
+            println!("  Program      {}", col.cyan(args[0]));
+            let endpoint = args.windows(2).find(|pair| pair[0] == "--runtime-endpoint");
+            if let Some(pair) = endpoint {
+                println!("  Runtime      {}", pair[1]);
+            }
+            if let Some(index) = args.iter().position(|arg| *arg == "exec") {
+                println!("  Action       exec in existing container");
+                if let Some(container) = args.get(index + 1) {
+                    println!("  Container    {container}");
+                }
+                if args.len() > index + 2 {
+                    println!("  Run          {}", col.cyan(&args[index + 2..].join(" ")));
+                }
+            } else {
+                let action = args
+                    .iter()
+                    .position(|arg| *arg == "ps")
+                    .map(|index| ("ps", index));
+                if let Some((name, index)) = action {
+                    println!("  Action       {name}");
+                    if args.len() > index + 1 {
+                        println!("  Arguments    {}", args[index + 1..].join(" "));
+                    }
+                } else {
+                    recovered_text("COMMAND", &command, col);
+                }
+            }
+        } else {
+            recovered_text("COMMAND", &command, col);
+        }
+    } else if let Some(summary) = c.payload_summary.as_deref() {
+        recovered_text("COMMAND RECORD", summary, col);
+    }
+    if let Some(pid) = c.dst_pid {
+        if let Some(pod) = c.dst_pod_name.as_deref() {
+            println!("  Child        PID {pid}, mapped to {pod}");
+        } else {
+            println!("  Child        reported PID {pid}; process and Pod not matched");
+        }
+    }
+    if let Some(address) = c.src_runtime_actor.as_deref() {
+        println!("  Memory       {address}");
+    }
+    println!("  Limit        Command record; completion and exit status not established here.");
+}
+
 fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
     if !col.detail {
         for c in chains.iter().take(limit) {
+            if c.chain_kind == "exec_subprocess_chain" {
+                let command = subprocess_command(c).unwrap_or_default();
+                let action = if command.split_whitespace().any(|arg| arg == "exec") {
+                    "exec"
+                } else if command.split_whitespace().any(|arg| arg == "ps") {
+                    "ps"
+                } else {
+                    "command"
+                };
+                let program = c
+                    .src_endpoint
+                    .as_deref()
+                    .and_then(|path| path.rsplit('/').next())
+                    .unwrap_or("subprocess");
+                println!(
+                    "  {}  {}  {} {}",
+                    brief(&c.chain_id, 32),
+                    col.badge(&c.confidence),
+                    program,
+                    action
+                );
+                println!(
+                    "    {} in {}  (use --detail for command and limits)",
+                    c.src_comm.as_deref().unwrap_or("unknown process"),
+                    c.src_pod_name.as_deref().unwrap_or("unknown Pod")
+                );
+                continue;
+            }
             println!(
                 "  {}  {}  {}",
                 brief(&c.chain_id, 32),
@@ -1585,6 +1699,10 @@ fn render_chain_lines(chains: &[ChainView], limit: usize, col: &Colorizer) {
         return;
     }
     for c in chains.iter().take(limit) {
+        if c.chain_kind == "exec_subprocess_chain" {
+            render_subprocess_chain(c, col);
+            continue;
+        }
         let src = format_chain_side(c, false, col.detail);
         let dst = format_chain_side(c, true, col.detail);
         evidence_divider(&c.chain_kind, col);
@@ -3527,9 +3645,150 @@ pub fn render_host_access(v: &rrudrok_storage::isolation::HostAccessView, col: &
     println!("FD held does not prove completed I/O or RPC sender. Mount flags alone do not establish permission.");
 }
 
+fn format_bit_offset(bit_offset: u64) -> String {
+    if bit_offset % 8 == 0 {
+        format!("+{:#x}", bit_offset / 8)
+    } else {
+        format!("+{:#x}+{}b", bit_offset / 8, bit_offset % 8)
+    }
+}
+
+fn format_structure_value(field: &Value) -> String {
+    if let Some(val) = field.get("unsigned_bits").and_then(|v| v.as_u64()) {
+        if val >= 10 {
+            format!("{val} ({val:#x})")
+        } else {
+            val.to_string()
+        }
+    } else if let Some(hex) = field.get("storage_hex").and_then(|v| v.as_str()) {
+        safe_text(hex)
+    } else {
+        "-".to_string()
+    }
+}
+
+pub fn render_structure(v: &Value, offset: usize, limit: usize, all: bool, col: &Colorizer) {
+    let type_name = v.get("type").and_then(|x| x.as_str()).unwrap_or("-");
+    let address = v.get("address").and_then(|x| x.as_str()).unwrap_or("-");
+    let node = v.get("node").and_then(|x| x.as_str()).unwrap_or("-");
+    let boot = v.get("boot_id").and_then(|x| x.as_str()).unwrap_or("-");
+    let size_bytes = v.get("size_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+    let available_bytes = v
+        .get("available_bytes")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let fragments = v
+        .get("source_fragments")
+        .and_then(|x| x.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let status = if size_bytes == 0 || available_bytes == 0 {
+        "UNAVAILABLE"
+    } else if available_bytes >= size_bytes {
+        "COMPLETE"
+    } else {
+        "PARTIAL"
+    };
+
+    println!(
+        "{}  {} @ {}  {}",
+        col.bold("Structure"),
+        col.cyan(&safe_text(type_name)),
+        safe_text(address),
+        col.badge(status)
+    );
+    println!(
+        "  node={}  boot_id={}  bytes={}/{}  fragments={}",
+        safe_text(node),
+        safe_text(boot),
+        available_bytes,
+        size_bytes,
+        fragments
+    );
+
+    let empty = Vec::new();
+    let fields = v.get("fields").and_then(|x| x.as_array()).unwrap_or(&empty);
+    let total = fields.len();
+    if total == 0 {
+        println!("0 fields");
+        return;
+    }
+    let page_limit = if all { total } else { limit.max(1) };
+    let selected: Vec<&Value> = fields.iter().skip(offset).take(page_limit).collect();
+    println!(
+        "  Fields: {} of {} (offset {})",
+        selected.len(),
+        total,
+        offset
+    );
+    if selected.is_empty() {
+        println!("0 fields in requested slice (total {total})");
+        return;
+    }
+    let rows: Vec<Vec<String>> = selected
+        .iter()
+        .map(|f| {
+            let member = f.get("member").and_then(|x| x.as_str()).unwrap_or("-");
+            let ftype = f.get("type").and_then(|x| x.as_str()).unwrap_or("-");
+            let bit_off = f.get("bit_offset").and_then(|x| x.as_u64()).unwrap_or(0);
+            let bit_w = f
+                .get("bit_width")
+                .and_then(|x| x.as_u64())
+                .map(|w| w.to_string())
+                .unwrap_or_else(|| "-".into());
+            let fstatus = f
+                .get("status")
+                .and_then(|x| x.as_str())
+                .unwrap_or("unknown");
+            vec![
+                safe_text(member),
+                safe_text(ftype),
+                format_bit_offset(bit_off),
+                bit_w,
+                col.badge(fstatus),
+                format_structure_value(f),
+            ]
+        })
+        .collect();
+    print_table(
+        &["FIELD", "TYPE", "OFFSET", "BITS", "STATUS", "VALUE"],
+        &rows,
+        col,
+    );
+    if offset + selected.len() < total {
+        println!(
+            "{}",
+            col.dim(&format!(
+                "Next: --offset {}   |   All fields: --all",
+                offset + selected.len()
+            ))
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_structure_formats_partial_fields_and_pagination() {
+        let data = serde_json::json!({
+            "node": "worker-1",
+            "boot_id": "boot-123",
+            "type": "task_struct",
+            "address": "0xffff888001000000",
+            "size_bytes": 64,
+            "available_bytes": 32,
+            "source_fragments": [{"offset": 0, "length": 32}],
+            "fields": [
+                {"member": "pid", "type": "int", "bit_offset": 0, "bit_width": 32, "status": "available", "unsigned_bits": 42},
+                {"member": "cred", "type": "void *", "bit_offset": 64, "bit_width": 64, "status": "read_error", "storage_hex": "0000000000000000"}
+            ]
+        });
+        let col = Colorizer::new("never");
+        render_structure(&data, 0, 1, false, &col);
+        render_structure(&data, 0, 16, true, &col);
+    }
 
     #[test]
     fn ansi_stripping_and_visible_width_preserve_table_column_alignment() {

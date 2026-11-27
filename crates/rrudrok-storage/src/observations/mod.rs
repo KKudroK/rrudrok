@@ -14,16 +14,21 @@ use rrudrok_core::{
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::{
-    collections::BTreeSet,
+    cell::RefCell,
+    collections::{BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub const DATABASE: &str = "observations.db";
 #[derive(Clone, Copy)]
 pub(crate) enum Inputs<'a> {
     Capture,
-    Observations(&'a Connection),
+    Observations {
+        db: &'a Connection,
+        cores: &'a RefCell<HashMap<String, Arc<ElfCore>>>,
+    },
 }
 
 fn query_identity(db: &Connection, path: &Path) -> Result<Option<(String, u64)>> {
@@ -46,11 +51,29 @@ fn query_identity(db: &Connection, path: &Path) -> Result<Option<(String, u64)>>
     Ok(None)
 }
 
-impl Inputs<'_> {
-    pub(crate) fn core(self, t: &PodTarget) -> Result<ElfCore> {
+impl<'a> Inputs<'a> {
+    pub(crate) fn observations(
+        db: &'a Connection,
+        cores: &'a RefCell<HashMap<String, Arc<ElfCore>>>,
+    ) -> Self {
+        Self::Observations { db, cores }
+    }
+    pub(crate) fn core(self, t: &PodTarget) -> Result<Arc<ElfCore>> {
         match self {
-            Self::Capture => ElfCore::open_with_mappings(&t.core_path, &t.manifest_mappings),
-            Self::Observations(db) => memory::load_core(db, t),
+            Self::Capture => Ok(Arc::new(ElfCore::open_with_mappings(
+                &t.core_path,
+                &t.manifest_mappings,
+            )?)),
+            Self::Observations { db, cores } => {
+                if let Some(cached) = cores.borrow().get(&t.target_id).cloned() {
+                    return Ok(cached);
+                }
+                let loaded = Arc::new(memory::load_core(db, t)?);
+                cores
+                    .borrow_mut()
+                    .insert(t.target_id.clone(), Arc::clone(&loaded));
+                Ok(loaded)
+            }
         }
     }
     pub(crate) fn fingerprint(
@@ -61,7 +84,7 @@ impl Inputs<'_> {
     ) -> Result<(String, u64)> {
         match self {
             Self::Capture => writer::input_fingerprint(path, verify, known),
-            Self::Observations(db) => query_identity(db, path)?
+            Self::Observations { db, .. } => query_identity(db, path)?
                 .with_context(|| format!("Missing stored input identity for {}", path.display())),
         }
     }
@@ -70,7 +93,7 @@ impl Inputs<'_> {
         if self.exists(&native)? {
             return Ok(Some(native));
         }
-        if matches!(self, Self::Observations(_)) {
+        if matches!(self, Self::Observations { .. }) {
             // Paths describe the acquisition host. Preserve its separator when replaying on another OS.
             let root = directory.to_string_lossy();
             for separator in ["/", r"\"] {
@@ -88,7 +111,7 @@ impl Inputs<'_> {
     pub(crate) fn exists(self, path: &Path) -> Result<bool> {
         match self {
             Self::Capture => Ok(path.is_file()),
-            Self::Observations(db) => Ok(query_identity(db, path)?.is_some()),
+            Self::Observations { db, .. } => Ok(query_identity(db, path)?.is_some()),
         }
     }
 }
@@ -169,13 +192,26 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
     );
     Ok(db)
 }
-pub(crate) fn extract(p: &WriteParams<'_>, skip: bool) -> Result<PathBuf> {
+pub(crate) fn extract_with_progress(
+    p: &WriteParams<'_>,
+    skip: bool,
+    progress: &Reporter,
+) -> Result<PathBuf> {
+    let stage = progress.start("storage", "seal node observations");
     fs::create_dir_all(p.out_dir)?;
     let path = p.out_dir.join(DATABASE);
     let file = tempfile::NamedTempFile::new_in(p.out_dir)?;
     {
         let mut db = Connection::open(file.path())?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE;")?;
+        db.execute_batch(
+            "PRAGMA page_size = 32768;
+             PRAGMA journal_mode = OFF;
+             PRAGMA synchronous = OFF;
+             PRAGMA locking_mode = EXCLUSIVE;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -65536;
+             PRAGMA foreign_keys = ON;",
+        )?;
         let tx = db.transaction()?;
         tx.execute_batch(include_str!("../../sql/observations.sql"))?;
         node::save(&tx, p, skip)?;
@@ -185,9 +221,35 @@ pub(crate) fn extract(p: &WriteParams<'_>, skip: bool) -> Result<PathBuf> {
         )?;
         tx.commit()?;
     }
+    file.as_file().sync_all()?;
     file.persist_noclobber(&path)
         .with_context(|| format!("Publish observation database {}", path.display()))?;
+    stage.finish("complete");
     Ok(path)
+}
+pub(crate) fn open_restricted_kernel(
+    path: &Path,
+    original: &rrudrok_core::linux::LinuxKernel,
+) -> Result<rrudrok_core::linux::LinuxKernel> {
+    let db = open(path)?;
+    node::restricted_kernel(&db, original)
+}
+pub(crate) fn project_in_memory(
+    path: &Path,
+    p: &WriteParams<'_>,
+    progress: &Reporter,
+    skip: bool,
+) -> Result<(writer::SingleNodeWriteSummary, Connection)> {
+    let db = open(path)?;
+    let cores = RefCell::new(HashMap::new());
+    writer::project(
+        p,
+        progress,
+        skip,
+        Inputs::observations(&db, &cores),
+        p.out_dir,
+    )
+    .context("Project sealed node observations")
 }
 pub(crate) fn project(
     path: &Path,
@@ -198,6 +260,38 @@ pub(crate) fn project(
     node::project(&db, &node::header(&db)?, out, out, progress)
 }
 pub(crate) use memory::read_file_extent;
+
+pub fn inspect_replay_nodes(paths: &[PathBuf]) -> Result<Vec<(String, bool)>> {
+    ensure!(
+        !paths.is_empty(),
+        "Supply at least one observation database"
+    );
+    let mut headers = Vec::with_capacity(paths.len());
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        let db = open(path)?;
+        let h = node::header(&db)?;
+        ensure!(
+            seen.insert((h.node_name.clone(), h.manifest_sha256.clone())),
+            "Duplicate node capture"
+        );
+        headers.push((
+            (
+                slugify_node(&h.node_name),
+                h.node_name.clone(),
+                h.boot_id.clone(),
+                h.manifest_sha256.clone(),
+            ),
+            h.node_name,
+            h.verify_hashes,
+        ));
+    }
+    headers.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(headers
+        .into_iter()
+        .map(|(_, node_name, verify)| (node_name, verify))
+        .collect())
+}
 
 /// Replay needs only independently sealed node extractions. Nothing in the source directory is used implicitly.
 pub fn replay(paths: &[PathBuf], out: &Path, progress: &Reporter) -> Result<()> {
@@ -258,6 +352,8 @@ pub(crate) fn rebuild(
             name = format!("{base}_{i}");
             i += 1;
         }
+        let nprog = progress.for_node(&h.node_name);
+        let in_stage = nprog.start("input", "verify sealed observations.db");
         run_ids.insert(h.run_id.clone());
         started = Some(match started {
             Some(prev) => prev.min(h.started_at.clone()),
@@ -276,13 +372,17 @@ pub(crate) fn rebuild(
         fs::copy(path, dir.join(DATABASE))?;
         let published_dir = out.join(dir.strip_prefix(staging.path())?);
         let copied = open(&dir.join(DATABASE))?;
+        in_stage.finish("complete");
+        nprog.start("kernel", "kernel analysis").finish("complete");
+        let st = nprog.start("storage", "write node results / correlate evidence");
         let (_, rows) = node::project(
             &copied,
             &node::header(&copied)?,
             &dir,
             &published_dir,
-            progress,
+            &nprog,
         )?;
+        st.finish("complete");
         nodes.push(cluster::NodeProjection {
             slug: name,
             dir,
@@ -290,6 +390,7 @@ pub(crate) fn rebuild(
         });
     }
     let summary = if nodes.len() > 1 {
+        let cs = progress.start("cluster", "merge nodes / cross-node evidence chains");
         fs::create_dir_all(staging.path().join("details"))?;
         let id = if run_ids.len() == 1 {
             run_ids.pop_first().unwrap()
@@ -304,6 +405,7 @@ pub(crate) fn rebuild(
             &nodes,
         )?;
         summary.out_dir = out.clone();
+        cs.finish("complete");
         Some(summary)
     } else {
         None
@@ -312,6 +414,11 @@ pub(crate) fn rebuild(
     fs::rename(staging.path(), &out)
         .with_context(|| format!("Publish replay {}", out.display()))?;
     Ok(summary)
+}
+
+#[cfg(test)]
+pub(crate) fn save_core_for_test(db: &Connection, t: &PodTarget) -> Result<()> {
+    memory::save_core(db, t)
 }
 
 #[cfg(test)]
@@ -345,7 +452,8 @@ mod tests {
             query_identity(&conn, Path::new(r"\var\tmp\node1\manifest.json")).unwrap(),
             Some(("abc123".into(), 42))
         );
-        assert!(Inputs::Observations(&conn)
+        let cores = RefCell::new(HashMap::new());
+        assert!(Inputs::observations(&conn, &cores)
             .exists(Path::new(r"\var\tmp\node1\manifest.json"))
             .unwrap());
         assert!(seal::verify(&conn).is_ok());

@@ -362,7 +362,7 @@ fn assemble_hybrid_drift_bytes(
     inputs: crate::observations::Inputs<'_>,
     kernel_report: &KernelAnalysisReport,
     pod_targets: &[PodTarget],
-    core_cache: &mut HashMap<usize, Option<ElfCore>>,
+    core_cache: &mut HashMap<usize, Option<std::sync::Arc<ElfCore>>>,
     drift_kind: &str,
     path: &str,
     host_pid: Option<i64>,
@@ -908,7 +908,7 @@ pub(crate) fn populate_container_drift_with_targets(
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
     let mut drift_idx = 0usize;
     let mut recovered_go_mod_by_pid_path: HashMap<(Option<i64>, String), String> = HashMap::new();
-    let mut core_cache: HashMap<usize, Option<ElfCore>> = HashMap::new();
+    let mut core_cache: HashMap<usize, Option<std::sync::Arc<ElfCore>>> = HashMap::new();
 
     let mut stmt_drift = tx.prepare(
         "INSERT OR REPLACE INTO container_drift_files(
