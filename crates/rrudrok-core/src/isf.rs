@@ -1,44 +1,45 @@
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IsfSymbol {
     pub address: u64,
     pub type_info: Option<Value>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IsfField {
     pub offset: u64,
     pub type_info: Value,
     pub anonymous: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IsfUserType {
     pub kind: String,
     pub size: u64,
     pub fields: HashMap<String, IsfField>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IsfBaseType {
     pub size: u64,
     pub signed: bool,
     pub kind: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IsfEnum {
     pub size: u64,
     pub constants: HashMap<String, i128>,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Isf {
     pub symbols: HashMap<String, IsfSymbol>,
     pub sorted_symbols: Vec<(u64, String)>,

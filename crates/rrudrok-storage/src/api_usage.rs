@@ -4,7 +4,7 @@ use crate::{
     writer::WriteParams,
 };
 use anyhow::Result;
-use rrudrok_core::{api_usage::*, control_socket::CaptureScope, elf_core::ElfCore};
+use rrudrok_core::{api_usage::*, control_socket::CaptureScope};
 use rusqlite::{params, Connection, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -165,6 +165,7 @@ pub(crate) fn write_record(
 }
 /// Reads full captured ELF bytes, never session preview text. Work is capped per core.
 pub(crate) fn recover_requests(
+    inputs: crate::observations::Inputs<'_>,
     tx: &Transaction<'_>,
     p: &WriteParams<'_>,
     scope: &CaptureScope,
@@ -188,7 +189,7 @@ pub(crate) fn recover_requests(
             }
         }
         // Generic HTTP recovery is independent of runtime version support.
-        match ElfCore::open_with_mappings(&target.core_path, &target.manifest_mappings) {
+        match inputs.core(target) {
             Ok(core) => {
                 let mut budget = 64usize << 20;
                 let mut count = 0;

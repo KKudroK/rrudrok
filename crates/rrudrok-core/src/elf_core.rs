@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PtLoadSegment {
     pub p_offset: u64,
     pub p_vaddr: u64,
@@ -16,7 +16,7 @@ pub struct PtLoadSegment {
     pub p_flags: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MappedFileEntry {
     pub start: u64,
     pub end: u64,
@@ -24,7 +24,7 @@ pub struct MappedFileEntry {
     pub path: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PrStatus {
     pub pid: i32,
     pub sig: i32,
@@ -53,7 +53,7 @@ pub struct PrStatus {
     pub gs_base: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PrPsInfo {
     pub pid: i32,
     pub ppid: i32,
@@ -61,7 +61,7 @@ pub struct PrPsInfo {
     pub psargs: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MappingInfo {
     pub start: u64,
     pub end: u64,
@@ -1802,7 +1802,7 @@ pub struct PodManifestProcess {
     pub container_name: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PodTarget {
     pub target_id: String,
     pub host_pid: i64,
@@ -1824,7 +1824,7 @@ pub struct PodTarget {
     pub manifest_mappings: Vec<MappingInfo>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PodManifestLoaded {
     pub manifest_path: PathBuf,
     pub manifest_sha256: String,

@@ -69,7 +69,7 @@
       card.append(top);
       card.append(el("div", "규칙: " + t.rule, "term-rule"));
       const actual = el("div", null, "term-actual");
-      actual.append(el("span", "실제 값 ", "term-k"), el("code", t.actual));
+      actual.append(el("span", t.origin === "archived" ? "저장된 실제 값 " : "실제 값 ", "term-k"), el("code", t.actual));
       card.append(actual);
       if (t.source) {
         card.append(el("div", "출처: " + t.source, "term-src"));
@@ -120,7 +120,8 @@
       return;
     }
 
-    const r = recs[Math.min(recordIndex, recs.length - 1)];
+    const clampedIndex = Math.max(0, Math.min(recordIndex, recs.length - 1));
+    const r = recs[clampedIndex];
     body.append(el("p", `${r.scope} · 노드 ${r.node} · 부팅 ${r.boot_id || "미확인"} · 분석 ${r.run_id}`, "meta"));
 
     if (r.siblings && r.siblings.length > 1) {
@@ -142,7 +143,7 @@
       recs.forEach((item, idx) => {
         const opt = el("option", `${idx + 1}. ${item.scope} · ${item.behavior}`);
         opt.value = String(idx);
-        opt.selected = idx === recordIndex;
+        opt.selected = idx === clampedIndex;
         sel.append(opt);
       });
       sel.addEventListener("change", () => openTechnique(id, Number(sel.value)));

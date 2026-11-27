@@ -151,6 +151,19 @@ fn api_time(m: &AttackMapping) -> Option<i64> {
         .timestamp_nanos_opt()
 }
 
+// Audit file IDs are local to a capture, including when a deployment is shown on its worker.
+fn audit_clock(m: &AttackMapping) -> Option<(&str, &str, &str)> {
+    let b = m.basis.as_ref()?;
+    let explicit_node = str_field(b, &["audit_node"]);
+    let node = explicit_node.unwrap_or(&m.node);
+    let boot = if explicit_node.is_some() {
+        str_field(b, &["audit_boot_id", "audit_boot"])?
+    } else {
+        m.boot_id.as_deref()?
+    };
+    Some((node, boot, str_field(&b["source"], &["file_id"])?))
+}
+
 type ProcIndex = BTreeMap<(String, String, i64), ProcNode>;
 
 fn load_proc_index(reader: &AnalysisReader) -> Result<ProcIndex> {
@@ -266,10 +279,31 @@ fn load_supply_context(reader: &AnalysisReader) -> Result<SupplyContext> {
         .collect())
 }
 
+type PodLocations = BTreeMap<String, BTreeSet<String>>;
+
+fn captured_pod_locations(reader: &AnalysisReader) -> Result<PodLocations> {
+    let mut places = PodLocations::new();
+    for table in ["pod_inventory", "processes"] {
+        if !reader.caps.has_col(table, "pod_uid") {
+            continue;
+        }
+        let sql = format!(
+            "SELECT DISTINCT pod_uid,node_name FROM {table} WHERE pod_uid<>'' AND node_name<>''"
+        );
+        let mut stmt = reader.conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            places.entry(row.get(0)?).or_default().insert(row.get(1)?);
+        }
+    }
+    Ok(places)
+}
+
 fn assemble_from_mappings(
     mappings: &[AttackMapping],
     procs: &ProcIndex,
     supply: &SupplyContext,
+    captured: &PodLocations,
 ) -> Vec<AttackBehaviorChain> {
     let obs: Vec<&AttackMapping> = mappings
         .iter()
@@ -320,22 +354,22 @@ fn assemble_from_mappings(
                 && (node_boots[&(&a.run_id, &a.node)].len() != 1
                     || node_boots[&(&b.run_id, &b.node)].len() != 1
                     || [a, b].iter().any(|m| {
-                        m.pod_uid
-                            .as_ref()
-                            .is_some_and(|uid| pod_scopes[&(&m.run_id, uid)].len() != 1)
+                        m.pod_uid.as_ref().is_some_and(|uid| {
+                            pod_scopes[&(&m.run_id, uid)].len() != 1
+                                || captured
+                                    .get(uid)
+                                    .is_some_and(|ns| ns.len() != 1 || !ns.contains(&m.node))
+                        })
                     }))
             {
                 continue;
             }
             let mut link = |kind, anchor: String, summary: String| {
-                let times = local
-                    .then(|| api_time(a).zip(api_time(b)))
-                    .flatten()
-                    .filter(|(x, y)| {
-                        x != y
-                            && ba["source"]["file_id"] == bb["source"]["file_id"]
-                            && ba["source"]["file_id"].is_string()
-                    });
+                let times = audit_clock(a)
+                    .zip(audit_clock(b))
+                    .filter(|(x, y)| x == y)
+                    .and_then(|_| api_time(a).zip(api_time(b)))
+                    .filter(|(x, y)| x != y);
                 let (u, v) = if times.is_some_and(|(x, y)| x > y) {
                     (j, i)
                 } else {
@@ -462,6 +496,7 @@ fn assemble_from_mappings(
                     !s.is_empty()
                         && (Some(*s) == dst.pod_uid.as_deref()
                             || Some(*s) == db["bound_pod_uid"].as_str())
+                        && (local || captured.get(*s).is_some_and(|ns| ns.len() == 1))
                         && src.technique.id != dst.technique.id
                 }) {
                     link(
@@ -604,7 +639,7 @@ fn assemble_from_mappings(
         comp.sort_by_key(|&idx| {
             let m = obs[idx];
             (
-                api_time(m).unwrap_or(i64::MAX),
+                audit_clock(m).zip(api_time(m)),
                 primary_tactic(m.technique.id).0,
                 m.node.clone(),
                 m.pod_uid.clone().unwrap_or_default(),
@@ -735,6 +770,7 @@ pub fn chains_from_records(
         rows,
         &load_proc_index(reader)?,
         &load_supply_context(reader)?,
+        &captured_pod_locations(reader)?,
     ))
 }
 
@@ -860,7 +896,12 @@ mod tests {
                 "e4",
             ),
         ];
-        let chains = assemble_from_mappings(&mappings, &procs, &SupplyContext::default());
+        let chains = assemble_from_mappings(
+            &mappings,
+            &procs,
+            &SupplyContext::default(),
+            &PodLocations::new(),
+        );
         assert_eq!(chains.len(), 1);
         assert_eq!(chains[0].stages.len(), 3);
         assert_eq!(chains[0].nodes, vec!["n1", "n2"]);
@@ -889,7 +930,12 @@ mod tests {
                 "e2",
             ),
         ];
-        let chains = assemble_from_mappings(&mappings, &BTreeMap::new(), &SupplyContext::default());
+        let chains = assemble_from_mappings(
+            &mappings,
+            &BTreeMap::new(),
+            &SupplyContext::default(),
+            &PodLocations::new(),
+        );
         assert!(chains.is_empty());
     }
 
@@ -950,7 +996,8 @@ mod tests {
         ];
         let mut supply = SupplyContext::default();
         supply.insert(("n1".into(), "pod-src".into(), digest, "manifest".into()));
-        let chains = assemble_from_mappings(&mappings, &BTreeMap::new(), &supply);
+        let chains =
+            assemble_from_mappings(&mappings, &BTreeMap::new(), &supply, &PodLocations::new());
         assert_eq!(chains.len(), 2);
         let kinds: BTreeSet<_> = chains
             .iter()
@@ -983,7 +1030,13 @@ mod tests {
                 ProcNode { ppid: 9, start: 30 },
             ),
         ]);
-        assert!(assemble_from_mappings(&[p, c], &index, &SupplyContext::default()).is_empty());
+        assert!(assemble_from_mappings(
+            &[p, c],
+            &index,
+            &SupplyContext::default(),
+            &PodLocations::new()
+        )
+        .is_empty());
         for other_run in [false, true] {
             let a = mk_mapping("T1610", "n", "pod-a", json!({"object_uid":"pod-a"}), "a");
             let mut b = mk_mapping("T1070", "n", "pod-a", json!({}), "b");
@@ -992,7 +1045,13 @@ mod tests {
             } else {
                 b.boot_id = Some("other".into());
             }
-            assert!(assemble_from_mappings(&[a, b], &index, &SupplyContext::default()).is_empty());
+            assert!(assemble_from_mappings(
+                &[a, b],
+                &index,
+                &SupplyContext::default(),
+                &PodLocations::new()
+            )
+            .is_empty());
         }
     }
 
@@ -1000,7 +1059,12 @@ mod tests {
     fn a_sandbox_association_has_no_implied_time_order() {
         let a = mk_mapping("T1059", "n", "pod-a", json!({"timestamp_ns":12}), "a");
         let b = mk_mapping("T1070", "n", "pod-a", json!({"time_seconds":42}), "b");
-        let chains = assemble_from_mappings(&[a, b], &ProcIndex::new(), &SupplyContext::new());
+        let chains = assemble_from_mappings(
+            &[a, b],
+            &ProcIndex::new(),
+            &SupplyContext::new(),
+            &PodLocations::new(),
+        );
         assert_eq!(chains[0].order_status, "unordered");
         assert!(chains[0].pivots.iter().all(|p| !p.time_ordered));
     }
@@ -1011,7 +1075,13 @@ mod tests {
             mk_mapping("T1059", "node", "pod", basis.clone(), "e1"),
             mk_mapping("T1609", "node", "pod", basis, "e2"),
         ];
-        assert!(assemble_from_mappings(&rows, &ProcIndex::new(), &SupplyContext::new()).is_empty());
+        assert!(assemble_from_mappings(
+            &rows,
+            &ProcIndex::new(),
+            &SupplyContext::new(),
+            &PodLocations::new()
+        )
+        .is_empty());
     }
 
     #[test]
@@ -1023,17 +1093,24 @@ mod tests {
             mk_mapping("T1110", "n1", "pod-a", history.clone(), "obj:1"),
             mk_mapping("T1110.001", "n1", "pod-a", history.clone(), "obj:1"),
         ];
-        assert!(
-            assemble_from_mappings(&same_pattern, &ProcIndex::new(), &SupplyContext::new())
-                .is_empty()
-        );
+        assert!(assemble_from_mappings(
+            &same_pattern,
+            &ProcIndex::new(),
+            &SupplyContext::new(),
+            &PodLocations::new()
+        )
+        .is_empty());
 
         let distinct_patterns = [
             mk_mapping("T1110", "n1", "pod-a", history, "obj:1"),
             mk_mapping("T1078", "n1", "pod-a", login, "obj:1"),
         ];
-        let chains =
-            assemble_from_mappings(&distinct_patterns, &ProcIndex::new(), &SupplyContext::new());
+        let chains = assemble_from_mappings(
+            &distinct_patterns,
+            &ProcIndex::new(),
+            &SupplyContext::new(),
+            &PodLocations::new(),
+        );
         assert_eq!(chains.len(), 1);
         assert_eq!(chains[0].stages.len(), 2);
         assert_eq!(chains[0].pivots[0].kind, "process_lineage");
@@ -1059,9 +1136,31 @@ mod tests {
                 "api:1",
             ),
         ];
-        let chains = assemble_from_mappings(&rows, &ProcIndex::new(), &SupplyContext::new());
+        let chains = assemble_from_mappings(
+            &rows,
+            &ProcIndex::new(),
+            &SupplyContext::new(),
+            &PodLocations::new(),
+        );
         assert_eq!(chains.len(), 1);
         assert_eq!(chains[0].nodes, vec!["n1", "n2"]);
         assert_eq!(chains[0].pivots[0].kind, "cross_pod_credential_or_session");
+    }
+    #[test]
+    fn different_audit_nodes_cannot_order_events_on_the_same_worker() {
+        let a = json!({"audit_node":"control","audit_boot_id":"control-boot","audit_id":"a","source":{"type":"apiserver_audit","file_id":"1"},"time":"2026-01-01T00:00:00Z"});
+        let b = json!({"audit_id":"b","source":{"type":"apiserver_audit","file_id":"1"},"time":"2026-01-01T00:00:01Z"});
+        let rows = [
+            mk_mapping("T1610", "worker", "pod", a, "r1"),
+            mk_mapping("T1609", "worker", "pod", b, "r2"),
+        ];
+        let chains = assemble_from_mappings(
+            &rows,
+            &ProcIndex::new(),
+            &SupplyContext::new(),
+            &PodLocations::new(),
+        );
+        assert_eq!(chains[0].order_status, "unordered");
+        assert!(chains[0].pivots.iter().all(|p| !p.time_ordered));
     }
 }

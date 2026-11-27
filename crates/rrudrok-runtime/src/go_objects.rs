@@ -7,7 +7,7 @@ use rrudrok_core::elf_core::ElfCore;
 use rrudrok_core::elf_image::ElfAnalysisContext;
 use rrudrok_core::tls_crypto::scan_aes_key_schedules;
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 #[path = "go_api.rs"]
 mod api;
@@ -602,7 +602,7 @@ fn descriptor_byte_span(core: &ElfCore, addr: u64, info: &AbiTypeInfo, is_go127:
 
 pub(crate) struct TypeCatalog {
     pub(crate) secs: ModuleSections,
-    pub(crate) types: HashMap<u64, AbiTypeInfo>,
+    pub(crate) types: BTreeMap<u64, AbiTypeInfo>,
     pub(crate) itabs: HashMap<u64, (u64, u64)>, // itab_va -> (inter_type_va, concrete_type_va)
 }
 
@@ -870,7 +870,7 @@ fn build_type_catalog(core: &ElfCore, mod_va: u64, is_go127: bool) -> Option<Typ
 
     let mut catalog = TypeCatalog {
         secs,
-        types: HashMap::new(),
+        types: BTreeMap::new(),
         itabs: HashMap::new(),
     };
     let mut queue: VecDeque<u64> = VecDeque::new();
@@ -2365,7 +2365,7 @@ struct StaticGoTypeInfo {
     global_ptr_types: HashMap<u64, u64>,
     known_alloc_types: HashSet<u64>,
     global_names: HashMap<u64, String>,
-    dwarf_global_types: HashMap<u64, String>,
+    dwarf_global_types: BTreeMap<u64, String>,
 }
 
 fn infer_go_static_types(
@@ -2379,7 +2379,7 @@ fn infer_go_static_types(
         global_ptr_types: HashMap::new(),
         known_alloc_types: HashSet::new(),
         global_names: HashMap::new(),
-        dwarf_global_types: HashMap::new(),
+        dwarf_global_types: BTreeMap::new(),
     };
 
     for sym in &ctx.object_symbols {
@@ -3325,7 +3325,9 @@ pub(crate) fn recover_go_objects_with_catalog(
     ];
 
     // 1. Recover global variable roots across .data / .bss / .noptrdata / .noptrbss (pointer & value globals).
-    let preferred_known: Vec<u64> = static_info.known_alloc_types.iter().copied().collect();
+    let mut preferred_known: Vec<u64> = static_info.known_alloc_types.iter().copied().collect();
+    // The bounded search returns the first acceptable type. The address is its stable key.
+    preferred_known.sort_unstable();
     for (sec_label, s, e) in mod_writable {
         if s == 0 || e <= s || (e - s) > (64 << 20) || collector.is_full() {
             continue;

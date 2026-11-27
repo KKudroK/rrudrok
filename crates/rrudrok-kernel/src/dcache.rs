@@ -3,10 +3,10 @@ use crate::processes::{is_kvaddr, resolve_dentry_path};
 use crate::slab::VfsResidualRecord;
 use anyhow::{Context, Result};
 use rrudrok_core::linux::LinuxKernel;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DcacheFileRecord {
     pub file_id: String,
     pub path: String,

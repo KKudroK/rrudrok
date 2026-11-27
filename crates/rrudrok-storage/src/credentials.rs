@@ -6,12 +6,11 @@ use crate::{
 };
 use anyhow::Result;
 use rrudrok_core::{api_usage::*, control_socket::CaptureScope};
-use rusqlite::{params, Connection, OpenFlags, Transaction};
+#[cfg(test)]
+use rusqlite::Connection;
+use rusqlite::{params, Transaction};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-};
+use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ApiLocation {
@@ -181,7 +180,11 @@ pub(crate) fn runtime_location(
         ).unwrap_or(base)
 }
 /// Combine existing credential discovery with request/response observations once.
-pub(crate) fn populate_credentials(tx: &Transaction<'_>, p: &WriteParams<'_>) -> Result<usize> {
+pub(crate) fn populate_credentials(
+    tx: &Transaction<'_>,
+    p: &WriteParams<'_>,
+    inputs: crate::observations::Inputs<'_>,
+) -> Result<usize> {
     let scope = CaptureScope {
         capture_id: p.run_id.into(),
         node_name: p.kernel_report.node_name.clone(),
@@ -280,7 +283,7 @@ pub(crate) fn populate_credentials(tx: &Transaction<'_>, p: &WriteParams<'_>) ->
         b.token(raw.trim(), l);
     }
     let (requests, request_reasons) =
-        api_usage::recover_requests(tx, p, &scope, capture_time, &mut b)?;
+        api_usage::recover_requests(inputs, tx, p, &scope, capture_time, &mut b)?;
     reasons.extend(request_reasons);
     crate::lineage::populate_secret_lineage(
         tx,
@@ -420,7 +423,7 @@ pub(crate) fn project_tokens(tx: &Transaction<'_>, registry: &CredentialRegistry
 /// Never rerun prefix-based discovery or infer bound UID from a reused Pod name.
 pub(crate) fn project_cluster_tokens(
     tx: &Transaction<'_>,
-    node_dirs: &[(String, PathBuf)],
+    node_dirs: &[crate::cluster::NodeProjection],
 ) -> Result<()> {
     let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='api_usage_records')",
@@ -440,9 +443,7 @@ pub(crate) fn project_cluster_tokens(
             .and_modify(|old| old.locations.extend(t.locations.clone()))
             .or_insert(t);
     }
-    for (slug, dir) in node_dirs {
-        let db =
-            Connection::open_with_flags(dir.join("analysis.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    for crate::cluster::NodeProjection { slug, rows: db, .. } in node_dirs {
         let Ok(mut stmt) = db
             .prepare("SELECT secret_id,raw_value,secret_kind FROM secret_lineage WHERE raw_value IS NOT NULL")
         else {
@@ -596,7 +597,7 @@ mod tests {
     fn cluster_keeps_common_token_ids_and_does_not_promote_candidates() {
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
-        let dirs: Vec<(String, PathBuf)> = vec![
+        let dirs: Vec<(String, std::path::PathBuf)> = vec![
             ("n1".into(), a.path().to_path_buf()),
             ("n2".into(), b.path().to_path_buf()),
         ];
@@ -654,7 +655,11 @@ mod tests {
             tx.commit().unwrap();
         }
         let tx = dest.transaction().unwrap();
-        crate::lineage::merge_cluster_secret_lineage(&tx, &dirs).unwrap();
+        crate::lineage::merge_cluster_secret_lineage(
+            &tx,
+            &crate::cluster::open_legacy_catalogs(&dirs).unwrap(),
+        )
+        .unwrap();
         tx.commit().unwrap();
         let candidate_spread:i64=dest.query_row("SELECT cross_pod_spread FROM secret_lineage WHERE secret_kind='k8s_sa_jwt_candidate'",[],|r|r.get(0)).unwrap();
         assert_eq!(

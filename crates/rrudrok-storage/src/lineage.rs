@@ -9,10 +9,9 @@ use rrudrok_kernel::slab::VfsResidualRecord;
 use rrudrok_kernel::KernelAnalysisReport;
 use rrudrok_runtime::core_scan::{is_secret_key_name, sha256_prefix_8, try_decode_jwt, CoreJwtHit};
 use rrudrok_runtime::TargetAnalysisResult;
-use rusqlite::{params, Connection, OpenFlags, Transaction};
+use rusqlite::{params, Transaction};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
 
 use crate::credentials::{ApiLocation, CredentialRegistry};
 use crate::net::{normalize_pod_uid, parse_pod_path};
@@ -1708,7 +1707,7 @@ pub(crate) fn populate_secret_lineage_with_inputs(
 /// and scan all nodes for cross-node / cross-pod sightings of each recovered secret.
 pub(crate) fn merge_cluster_secret_lineage(
     tx: &Transaction,
-    node_dirs: &[(String, PathBuf)],
+    node_dirs: &[crate::cluster::NodeProjection],
 ) -> Result<()> {
     let mut pod_node_by_uid: HashMap<String, (String, Option<String>, Option<String>)> =
         HashMap::new();
@@ -1734,12 +1733,7 @@ pub(crate) fn merge_cluster_secret_lineage(
     let mut sightings_by_sec: HashMap<String, Vec<SightingDraft>> = HashMap::new();
     let mut origin_node_by_sec: HashMap<String, String> = HashMap::new();
 
-    for (_, dir) in node_dirs {
-        let Ok(ndb) =
-            Connection::open_with_flags(dir.join("analysis.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
-        else {
-            continue;
-        };
+    for crate::cluster::NodeProjection { rows: ndb, .. } in node_dirs {
         let has_table = |name: &str| -> bool {
             ndb.query_row(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",

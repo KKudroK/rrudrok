@@ -2,6 +2,7 @@ use crate::capture::DumpCase;
 use anyhow::{bail, Result};
 use lru::LruCache;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ pub enum PageMapResult {
 pub struct PageTable {
     pub case: Arc<DumpCase>,
     pub dtb: u64,
+    observed: Option<BTreeMap<u64, u64>>,
     cache: RefCell<LruCache<u64, PageMapResult>>,
 }
 
@@ -25,7 +27,16 @@ impl PageTable {
         Self {
             case,
             dtb: dtb & PHYS_MASK,
+            observed: None,
             cache: RefCell::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
+        }
+    }
+
+    /// Kernel virtual pages whose translation was observed during extraction.
+    pub fn from_observations(case: Arc<DumpCase>, dtb: u64, pages: BTreeMap<u64, u64>) -> Self {
+        Self {
+            observed: Some(pages),
+            ..Self::new(case, dtb)
         }
     }
 
@@ -51,6 +62,15 @@ impl PageTable {
             return Ok(PageMapResult::Unmapped { step_size: 4096 });
         }
         let page_va = va & !4095;
+        if let Some(observed) = &self.observed {
+            return Ok(match observed.get(&page_va) {
+                Some(&phys) => PageMapResult::Mapped {
+                    phys,
+                    page_size: 4096,
+                },
+                None => PageMapResult::Unmapped { step_size: 4096 },
+            });
+        }
         if let Some(&cached) = self.cache.borrow_mut().get(&page_va) {
             return Ok(cached);
         }

@@ -241,7 +241,7 @@ pub fn slugify_node(name: &str) -> String {
         }
     }
     let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
+    if matches!(trimmed, "" | "." | "..") {
         "node".to_string()
     } else {
         trimmed.to_string()

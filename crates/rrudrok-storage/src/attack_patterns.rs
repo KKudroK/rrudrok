@@ -1,12 +1,13 @@
 //! Required observations for each supported behavior. A missing check never implies a benign capture.
-use super::{field, image_key, manifest_digest, same_boot, ChainView, Value};
+use super::{field, image_key, ChainView, Value};
 use serde::Serialize;
 use std::collections::BTreeSet;
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Check {
     pub condition: &'static str,
     pub label: &'static str,
     pub met: bool,
+    pub evaluation: super::Evaluation,
 }
 type Requirement = (&'static str, &'static str);
 
@@ -200,63 +201,27 @@ pub fn requirements(id: &str) -> &'static [Requirement] {
         id => super::operations::requirements(id),
     }
 }
-fn checks<const N: usize>(names: &[Requirement; N], values: [bool; N]) -> Vec<Check> {
-    names
-        .iter()
-        .zip(values)
-        .map(|(&(condition, label), met)| Check {
-            condition,
-            label,
-            met,
-        })
-        .collect()
-}
+use super::formula::checks;
+use serde_json::json;
+
 pub(super) fn build(b: &Value, boot: Option<&str>) -> Vec<Check> {
-    let event = &b["local_build_event"];
-    checks(
-        &BUILD,
-        [
-            same_boot(event, boot),
-            b["source"] == "podman_journal"
-                && field(event, "file_id").is_some()
-                && event["entry_offset"].is_u64()
-                && event["realtime_usec"].is_u64(),
-            field(event, "config_digest")
-                .and_then(manifest_digest)
-                .is_some(),
-        ],
-    )
+    checks("T1612", "build", &BUILD, b, &json!({"capture_boot":boot}))
 }
 pub(super) fn owners(c: &ChainView, b: &Value) -> Vec<Check> {
     let path = b["pod_to_controller"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let [pod, job, cron, ..] = path else {
-        return checks(&SCHEDULE, [false, false, false]);
-    };
-    let objects = [pod, job, cron];
-    let uids = objects
+    let ids = path
         .iter()
+        .take(3)
         .filter_map(|v| field(v, "uid"))
         .collect::<BTreeSet<_>>();
-    let links = b["source"] == "metadata.ownerReferences"
-        && pod["kind"] == "Pod"
-        && job["kind"] == "Job"
-        && cron["kind"] == "CronJob"
-        && field(pod, "namespace").is_some()
-        && objects
-            .iter()
-            .all(|v| v["namespace"] == pod["namespace"] && field(v, "name").is_some());
-    checks(
-        &SCHEDULE,
-        [
-            links,
-            uids.len() == 3,
-            field(pod, "uid").is_some_and(|uid| Some(uid) == c.dst_pod_uid.as_deref())
-                && pod["uid"] == b["pod_uid"],
-        ],
-    )
+    let facts = json!({"owner_count":path.len(),"pod":path.first(),"job":path.get(1),"cron":path.get(2),"distinct_owner_uids":ids.len(),"chain.dst_pod_uid":c.dst_pod_uid});
+    checks("T1053.007", "owners", &SCHEDULE, b, &facts)
+}
+fn namespace_pods_path(ns: Option<&str>) -> Option<String> {
+    ns.map(|ns| format!("/api/v1/namespaces/{ns}/pods"))
 }
 pub(super) fn list(
     c: &ChainView,
@@ -266,117 +231,52 @@ pub(super) fn list(
     task_matches: bool,
 ) -> Vec<Check> {
     let audit = &b["audit"];
-    let src = &audit["source"];
-    let source = src["type"] == "apiserver_audit"
-        && field(src, "file_id").is_some()
-        && src["offset"].is_u64();
-    let core = field(b, "target_id").map(|target| format!("core:{target}"));
-    let ranges = |records: &Value| {
-        records.as_array().is_some_and(|rs| {
-            !rs.is_empty()
-                && rs.iter().all(|r| {
-                    r["length"].as_u64().is_some_and(|n| n > 0)
-                        && core.is_some()
+    let core = field(b, "target_id").map(|t| format!("core:{t}"));
+    let ranges = |rs: &Value| {
+        rs.as_array().is_some_and(|rows| {
+            !rows.is_empty()
+                && rows.iter().all(|r| {
+                    core.is_some()
                         && field(r, "input_id") == core.as_deref()
+                        && r["length"].as_u64().is_some_and(|n| n > 0)
                         && r["address"].as_u64().is_some_and(|n| n > 0)
                 })
         })
     };
-    let client = task_matches
-        && b["source"] == "go_response_and_apiserver_audit"
-        && field(b, "process_key").is_some()
-        && field(b, "target_id").is_some()
-        && b["request_address"].as_u64().is_some_and(|n| n > 0)
-        && b["response_address"].as_u64().is_some_and(|n| n > 0)
-        && ranges(&b["request_evidence"])
-        && ranges(&b["response_evidence"]);
-    let uid = field(b, "pod_uid");
-    let uri = field(audit, "request_uri");
     let url = field(b, "url")
         .and_then(|u| {
             u.strip_prefix("https://")
                 .or_else(|| u.strip_prefix("http://"))
         })
         .and_then(|s| s.find('/').map(|i| &s[i..]));
-    let listing = field(&audit["object"], "namespace").is_some_and(|ns| {
-        uri.is_some_and(|u| {
-            u.split('?').next() == Some(format!("/api/v1/namespaces/{ns}/pods").as_str())
-        })
-    }) && uri == url
-        && b["method"] == "GET"
-        && b["response_status"] == 200
-        && audit["response_code"] == 200
-        && audit["verb"] == "list"
-        && audit["object"]["resource"] == "pods";
-    checks(
-        &LIST,
-        [
-            same_boot(b, boot) && capture.is_some() && field(b, "capture_id") == capture,
-            client,
-            uid.is_some()
-                && uid == c.dst_pod_uid.as_deref()
-                && uid == field(audit, "bound_pod_uid"),
-            source
-                && field(b, "response_audit_id")
-                    .is_some_and(|id| Some(id) == field(audit, "audit_id")),
-            listing,
-        ],
-    )
+    let facts = json!({"capture_boot":boot,"capture_id_from_db":capture,"matched_go_task":task_matches,"chain.dst_pod_uid":c.dst_pod_uid,"url_path_and_query":url,"request_path":field(audit,"request_uri").and_then(|s|s.split('?').next()),"namespace_pods_path":namespace_pods_path(field(&audit["object"],"namespace")),"request_ranges_match_core":ranges(&b["request_evidence"]),"response_ranges_match_core":ranges(&b["response_evidence"])});
+    checks("T1613", "list", &LIST, b, &facts)
 }
 pub(super) fn deployment(
     c: &ChainView,
     b: &Value,
-    task: Option<&Value>,
+    task: Option<&super::DeployedTask>,
     boot: Option<&str>,
 ) -> Vec<Check> {
-    let src = &b["source"];
-    let uid = field(b, "object_uid");
-    let namespace = field(b, "namespace");
-    let audit = namespace.is_some_and(|ns| {
-        field(b, "request_uri").and_then(|s| s.split('?').next())
-            == Some(format!("/api/v1/namespaces/{ns}/pods").as_str())
-    }) && src["type"] == "apiserver_audit"
-        && field(src, "file_id").is_some()
-        && src["offset"].is_u64()
-        && field(b, "audit_id").is_some()
-        && b["verb"] == "create"
-        && b["response_code"] == 201
-        && field(b, "authenticated_user").is_some();
-    let identity = uid.is_some()
-        && uid == c.dst_pod_uid.as_deref()
-        && task.is_some_and(|t| {
-            uid == field(t, "pod_uid")
-                && field(b, "object_name").is_some()
-                && b["object_name"] == t["pod_name"]
-                && namespace.is_some()
-                && b["namespace"] == t["namespace"]
-        });
-    checks(&DEPLOY, [audit, identity, boot.is_some() && task.is_some()])
+    let facts = json!({"chain.dst_pod_uid":c.dst_pod_uid,"capture_boot":boot,"workload_task":task.map(|t|&t.basis),"identity":task.map(|t|&t.inputs),"request_path":field(b,"request_uri").and_then(|s|s.split('?').next()),"namespace_pods_path":namespace_pods_path(field(b,"namespace"))});
+    checks("T1610", "deployment", &DEPLOY, b, &facts)
 }
 pub(super) fn cron(b: &Value, boot: Option<&str>) -> Vec<Check> {
-    let src = &b["source"];
-    let parent = field(b, "parent_process_key");
-    let child = field(b, "process_key");
-    if src == "kernel_parent" {
-        return checks(
-            &CRON,
-            [
-                parent.is_some() && child.is_some() && parent != child,
-                child.is_some(),
-            ],
-        );
-    }
-    let origin = src["type"] == "cron_journal"
-        && same_boot(b, boot)
-        && field(src, "file_id").is_some()
-        && src["offset"].is_u64();
-    let dispatch = field(b, "command").is_some()
-        && field(b, "user").is_some()
-        && b["offset_and_realtime_usec"].as_array().is_some_and(|rs| {
-            rs.iter()
-                .any(|r| r[0].is_u64() && r[0] == src["offset"] && r[1].is_u64())
-        });
-    checks(&CRON, [origin, dispatch])
+    let matched = b["offset_and_realtime_usec"].as_array().is_some_and(|rs| {
+        rs.iter()
+            .any(|r| r[0].is_u64() && r[0] == b["source"]["offset"] && r[1].is_u64())
+    });
+    checks(
+        "T1053.003",
+        if b["source"] == "kernel_parent" {
+            "kernel_parent"
+        } else {
+            "cron_journal"
+        },
+        &CRON,
+        b,
+        &json!({"capture_boot":boot,"matching_offset_and_time":matched}),
+    )
 }
 // An OCI document alone cannot attribute an image to a local build or a Pod.
 pub(super) fn pod_uses_build<'a>(c: &'a ChainView, b: &'a Value) -> Option<super::ImageKey<'a>> {

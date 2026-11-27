@@ -23,6 +23,8 @@ pub(super) struct KernelEscapeChild {
     exe: String,
     comm: String,
     isolation_id: String,
+    mount_namespace: u64,
+    root: Value,
 }
 pub(super) struct Processes {
     identities: BTreeMap<i64, (String, Value)>,
@@ -72,7 +74,8 @@ pub(super) fn load(
         let mut s=conn.prepare("SELECT p.host_pid,p.process_key,r.record_id,r.path,r.byte_offset,r.byte_length,IFNULL(p.pod_uid,''),p.starttime_ticks,p.container_id
             FROM processes p JOIN process_sections s ON s.process_key=p.process_key JOIN record_refs r ON s.record_id=r.record_id
             WHERE p.node_name=?1 AND s.engine='kernel' AND r.kind='identity' AND p.core_input_id='core:'||p.target_id AND p.match_status='matched'
-            AND (IFNULL(p.pod_uid,'')<>'' OR (p.target_id LIKE 'container:%' AND IFNULL(p.container_id,'')<>'')) AND p.container_id<>'' AND p.starttime_ticks>0 ORDER BY p.host_pid")?;
+            AND (IFNULL(p.pod_uid,'')<>'' OR (p.target_id LIKE 'container:%' AND IFNULL(p.container_id,'')<>'')) AND p.container_id<>'' AND p.starttime_ticks>0
+            AND p.host_pid IN (SELECT host_pid FROM processes WHERE node_name=?1 GROUP BY host_pid HAVING count(DISTINCT process_key)=1) ORDER BY p.host_pid")?;
         let mut rows = s.query([node])?;
         while let Some(r) = rows.next()? {
             let v = packs.record(r.get_ref(3)?.as_str()?, r.get(4)?, r.get(5)?)?;
@@ -235,7 +238,10 @@ pub(super) fn load(
                         let key: String = r.get(3)?;
                         let comm: String = r.get(4)?;
                         if let Some((cid, ci)) = iso_all.get(&key) {
-                            if observed(ci, "root") == Some(hr) && ns_mnt(ci) == Some(h_ns) {
+                            if let Some((child_root, child_ns)) = observed(ci, "root")
+                                .zip(ns_mnt(ci))
+                                .filter(|(root, ns)| *root == hr && *ns == h_ns)
+                            {
                                 p.kernel_children_by_ppid.entry(ppid).or_default().push(
                                     KernelEscapeChild {
                                         process_key: key,
@@ -244,6 +250,8 @@ pub(super) fn load(
                                         exe: ci["exe_path"].as_str().unwrap_or("").to_string(),
                                         comm,
                                         isolation_id: cid.clone(),
+                                        mount_namespace: child_ns,
+                                        root: child_root.clone(),
                                     },
                                 );
                             }
@@ -294,6 +302,9 @@ impl Processes {
         let Some((child_id, c)) = self.identities.get(&t.pid) else {
             return;
         };
+        if c["process_key"] != t.key {
+            return;
+        }
         let argv0 = [&c["stack_argv"], &c["argv"]]
             .iter()
             .filter_map(|v| v.as_array())
@@ -309,7 +320,7 @@ impl Processes {
             {
                 emitted_init_masq = true;
                 for tid in ["T1036", "T1036.005"] {
-                    out.push(Observation{id:tid,english:"The process advertised the host init executable path while running a different executable.",korean:crate::attack::patterns::INIT_IDENTITY_MISMATCH,kind:"init_identity_mismatch",basis:json!({"advertised":path,"actual":c["exe_path"]}),refs:vec![id.clone(),child_id.clone()]});
+                    out.push(Observation{id:tid,english:"The process advertised the host init executable path while running a different executable.",korean:crate::attack::patterns::INIT_IDENTITY_MISMATCH,kind:"init_identity_mismatch",inputs:json!({"argv0":argv0,"comm":c["comm"],"spoofed_comm":c["spoofed_comm"],"actual_is_systemd":c["exe_path"].as_str().is_some_and(|s|s.ends_with("/systemd"))}),basis:json!({"advertised":path,"actual":c["exe_path"]}),refs:vec![id.clone(),child_id.clone()]});
                 }
             }
         }
@@ -320,7 +331,12 @@ impl Processes {
                 let comm = c["comm"].as_str().unwrap_or("");
                 let adv = argv0.unwrap_or("");
                 let adv_base = adv.rsplit('/').next().unwrap_or(adv);
+                let bracketed_adv = adv
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .filter(|s| !s.is_empty());
                 let claims_system_or_kthread = (comm.starts_with('[') && comm.ends_with(']'))
+                    || bracketed_adv.is_some()
                     || ((adv.starts_with("/usr/lib/systemd/")
                         || adv.starts_with("/lib/systemd/")
                         || adv.starts_with("/usr/sbin/")
@@ -349,14 +365,20 @@ impl Processes {
                     && !exe_base.starts_with(comm);
                 let advertised_identity_matches_comm = (comm.starts_with('[')
                     && comm.ends_with(']'))
+                    || bracketed_adv.is_some_and(|inner| {
+                        inner.starts_with(comm)
+                            || comm == inner.chars().take(15).collect::<String>()
+                    })
                     || (!adv_base.is_empty()
                         && (adv_base.starts_with(comm)
                             || comm == adv_base.chars().take(15).collect::<String>()));
+                let wrapper_excluded = !is_legit_wrapper(exe_base)
+                    && !is_legit_wrapper(adv_base)
+                    && bracketed_adv.is_none_or(|inner| !is_legit_wrapper(inner));
                 if claims_system_or_kthread
                     && comm_differs_from_exe
                     && advertised_identity_matches_comm
-                    && !is_legit_wrapper(exe_base)
-                    && !is_legit_wrapper(adv_base)
+                    && wrapper_excluded
                 {
                     let adv_label = if adv.is_empty() { comm } else { adv };
                     for tid in ["T1036", "T1036.005"] {
@@ -365,6 +387,13 @@ impl Processes {
                             english: "The process advertised a system binary or kernel thread identity that differs from its kernel executable file.",
                             korean: crate::attack::patterns::PROCESS_IDENTITY_MISMATCH,
                             kind: "process_identity_mismatch",
+                            inputs: json!({
+                                "spoofed_comm": c["spoofed_comm"],
+                                "system_or_kthread_claim": claims_system_or_kthread,
+                                "comm_differs_from_exe": comm_differs_from_exe,
+                                "advertised_matches_comm": advertised_identity_matches_comm,
+                                "wrapper_excluded": wrapper_excluded,
+                            }),
                             basis: json!({"advertised":adv_label,"comm":comm,"actual":exe}),
                             refs: vec![child_id.clone()],
                         });
@@ -391,7 +420,7 @@ impl Processes {
                                     id: "T1611",
                                     english: "A container parent spawned a live kernel child running in the host mount namespace and host root.",
                                     korean: crate::attack::patterns::HOST_ROOT_TRANSITION_KERNEL_CHILD,
-                                    kind: "host_root_transition_kernel_child",
+                                    kind: "host_root_transition_kernel_child",inputs:json!({"child_mount_namespace":kc.mount_namespace,"child_root_matches_host":kc.root==*hr,"parent_root_matches_host":cr==hr}),
                                     basis: json!({"parent_process_key":t.key,"child_process_key":kc.process_key,"child_pid":kc.pid,"child_comm":kc.comm,"child_exe":kc.exe,"host_mount_namespace":h_ns,"parent_mount_namespace":c_ns,"host_root":hr}),
                                     refs: vec![child_id.clone(), ca.clone(), kc.isolation_id.clone(), kc.process_key.clone()],
                                 });
@@ -405,7 +434,7 @@ impl Processes {
             if let Some(start) = observed(iso, "starttime").and_then(Value::as_u64) {
                 for (key, ev, ts, endpoint, socket) in &self.drops {
                     if key == &t.key && *ts >= start {
-                        out.push(Observation{id:"T1499",kind:"listener_request_drop",english:"The kernel dropped a TCP request at a full SYN backlog on this listener.",korean:crate::attack::patterns::LISTENER_REQUEST_DROP,basis:json!({"endpoint":endpoint,"socket":socket,"kernel_time_ns":ts,"task_start_ns":start}),refs:vec![id.clone(),child_id.clone(),format!("printk:{ev}")]});
+                        out.push(Observation{id:"T1499",kind:"listener_request_drop",inputs:json!({"listener_process_key":key}),english:"The kernel dropped a TCP request at a full SYN backlog on this listener.",korean:crate::attack::patterns::LISTENER_REQUEST_DROP,basis:json!({"endpoint":endpoint,"socket":socket,"kernel_time_ns":ts,"task_start_ns":start}),refs:vec![id.clone(),child_id.clone(),format!("printk:{ev}")]});
                     }
                 }
             }
@@ -416,7 +445,7 @@ impl Processes {
                 if let Some(start) = observed(iso, "starttime").and_then(Value::as_u64) {
                     for (event, pid, ts, old, comm) in &self.credential_alerts {
                         if *pid == t.pid && *ts >= start && c["comm"] == comm.as_str() {
-                            out.push(Observation{id:"T1068",english:"The kernel integrity monitor found unexpected root credentials, corroborated by the live task.",korean:crate::attack::patterns::KERNEL_CREDENTIAL_CORRUPTION,kind:"kernel_credential_corruption",
+                            out.push(Observation{id:"T1068",english:"The kernel integrity monitor found unexpected root credentials, corroborated by the live task.",korean:crate::attack::patterns::KERNEL_CREDENTIAL_CORRUPTION,kind:"kernel_credential_corruption",inputs:json!({"event_pid":pid,"observed_euid":observed(cred,"euid")}),
                                 basis:json!({"expected_euid":old,"observed_euid":0,"kernel_seq_record":event,"kernel_time_ns":ts,"task_start_ns":start}),refs:vec![id.clone(),child_id.clone(),format!("printk:{event}")]});
                         }
                     }
@@ -427,8 +456,7 @@ impl Processes {
         else {
             return;
         };
-        if c["process_key"] != t.key
-            || p["container_id"] != c["container_id"]
+        if p["container_id"] != c["container_id"]
             || p["pod_uid"] != c["pod_uid"]
             || !p["starttime_ticks"].as_i64().is_some_and(|n| n <= t.start)
             || p["process_key"] == c["process_key"]
@@ -449,6 +477,7 @@ impl Processes {
                 english: "A captured container cron process dispatched a live child process.",
                 korean: crate::attack::patterns::CONTAINER_CRON_DISPATCH,
                 kind: "container_cron_dispatch",
+                inputs: json!({"child_start":t.start,"parent_start":p["starttime_ticks"]}),
                 basis: basis.clone(),
                 refs: refs.clone(),
             });
@@ -477,7 +506,7 @@ impl Processes {
                 id: "T1059",
                 english: "A captured shell running an inline command had a live child process.",
                 korean: crate::attack::patterns::SHELL_DISPATCH,
-                kind: "shell_dispatch",
+                kind: "shell_dispatch", inputs:json!({"child_start":t.start,"parent_start":p["starttime_ticks"],"inline_command":argv.into_iter().flat_map(|a|a.windows(2)).find_map(|args|(args[0]=="-c").then(||args[1].as_str()).flatten().filter(|s|!s.trim().is_empty()))}),
                 basis: basis.clone(),
                 refs: refs.clone(),
             });
@@ -541,7 +570,7 @@ impl Processes {
                             proof.push(rid.clone());
                             b["account_record"] = row.clone();
                         }
-                        out.push(Observation{id,kind:"unix_account_switch",english:"The account switcher launched a child with the requested identity.",korean:crate::attack::patterns::UNIX_ACCOUNT_SWITCH,basis:b,refs:proof});
+                        out.push(Observation{id,kind:"unix_account_switch",inputs:json!({"child_euid":euid,"parent_euid":observed(&pi["credentials"],"euid")}),english:"The account switcher launched a child with the requested identity.",korean:crate::attack::patterns::UNIX_ACCOUNT_SWITCH,basis:b,refs:proof});
                     }
                 }
             }
@@ -563,7 +592,7 @@ impl Processes {
             && ns(pi).is_some()
             && ns(pi) != ns(h)
         {
-            out.push(Observation{id:"T1611",english:"A container child had the host mount namespace and root while its parent remained in the container root.",korean:crate::attack::patterns::HOST_ROOT_TRANSITION,kind:"host_root_transition",
+            out.push(Observation{id:"T1611",english:"A container child had the host mount namespace and root while its parent remained in the container root.",korean:crate::attack::patterns::HOST_ROOT_TRANSITION,kind:"host_root_transition",inputs:json!({"child_mount_namespace":ns(ci),"child_root_matches_host":cr==hr,"parent_root_matches_host":pr==hr}),
                 basis:json!({"parent_process_key":p["process_key"],"parent_exe":parent,"child_exe":child,"host_mount_namespace":ns(h),"parent_mount_namespace":ns(pi),"host_root":hr}),refs:[refs,vec![ca.clone(),pa.clone()]].concat()});
         }
     }
@@ -720,6 +749,8 @@ mod tests {
                     exe: "/bin/sh".into(),
                     comm: "sh".into(),
                     isolation_id: "ki".into(),
+                    mount_namespace: 100,
+                    root: json!({"mnt":100,"dentry":10}),
                 }],
             )]),
         };
@@ -744,5 +775,70 @@ mod tests {
         let mut out_b = vec![];
         ps_benign.observe(&task, &mut out_b);
         assert!(out_b.is_empty());
+
+        let kthread_spoof = json!({
+            "process_key": "42:8",
+            "ppid": 1,
+            "container_id": "c",
+            "pod_uid": "pod",
+            "comm": "kthreadd_worker",
+            "spoofed_comm": true,
+            "stack_argv": ["[kthreadd_worker]", "arg1"],
+            "exe_path": "/usr/local/bin/worker"
+        });
+        let ps_kthread = Processes {
+            identities: BTreeMap::from([(42, ("c".into(), kthread_spoof))]),
+            isolation: BTreeMap::new(),
+            host: None,
+            init: None,
+            accounts: BTreeMap::new(),
+            drops: vec![],
+            credential_alerts: vec![],
+            kernel_children_by_ppid: BTreeMap::new(),
+        };
+        let mut out_k = vec![];
+        ps_kthread.observe(&task, &mut out_k);
+        let k_checks: Vec<_> = out_k.iter_mut().map(|o| o.bind_task(&task)).collect();
+        let k_ids: std::collections::BTreeSet<_> = out_k.iter().map(|o| o.id).collect();
+        assert_eq!(
+            k_ids,
+            std::collections::BTreeSet::from(["T1036", "T1036.005"])
+        );
+        assert!(k_checks.iter().all(|c| c.met));
+        let op_names: std::collections::BTreeSet<_> = k_checks[0]
+            .evaluation
+            .operands
+            .iter()
+            .map(|o| o.name.as_str())
+            .collect();
+        assert!(
+            op_names.contains("advertised")
+                && op_names.contains("comm")
+                && op_names.contains("actual")
+        );
+
+        let mismatched_bracket = json!({
+            "process_key": "42:8",
+            "ppid": 1,
+            "container_id": "c",
+            "pod_uid": "pod",
+            "comm": "other_name",
+            "spoofed_comm": true,
+            "stack_argv": ["[kthreadd_worker]"],
+            "exe_path": "/usr/local/bin/worker"
+        });
+        let ps_mismatch = Processes {
+            identities: BTreeMap::from([(42, ("c".into(), mismatched_bracket))]),
+            isolation: BTreeMap::new(),
+            host: None,
+            init: None,
+            accounts: BTreeMap::new(),
+            drops: vec![],
+            credential_alerts: vec![],
+            kernel_children_by_ppid: BTreeMap::new(),
+        };
+        let mut out_m = vec![];
+        ps_mismatch.observe(&task, &mut out_m);
+        assert!(out_m.is_empty());
     }
 }

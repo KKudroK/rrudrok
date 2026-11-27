@@ -5,12 +5,12 @@ use anyhow::Result;
 use rrudrok_core::elf_core::extract_pod_uid_from_cgroup;
 use rrudrok_core::linux::LinuxKernel;
 use rrudrok_core::paging::PageTable;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostMountExposure {
     pub mountpoint: String,
     pub source_path: String,
@@ -18,7 +18,7 @@ pub struct HostMountExposure {
     pub exposure_kind: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProcessRecord {
     pub process_key: String,
     pub task_address: String,
@@ -47,7 +47,7 @@ pub struct ProcessRecord {
     pub host_mounts: Vec<HostMountExposure>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KernelThreadActivityRecord {
     pub process_key: String,
     pub tid: i64,
@@ -64,7 +64,7 @@ pub struct KernelThreadActivityRecord {
     pub kernel_frames: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KernelSyscallBufferRecord {
     pub process_key: String,
     pub tid: i64,
@@ -78,7 +78,7 @@ pub struct KernelSyscallBufferRecord {
     pub raw_hex: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelFdRecord {
     pub process_key: String,
     pub host_pid: i64,
@@ -95,7 +95,7 @@ pub struct KernelFdRecord {
     pub mapping_address: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelThreadRecord {
     pub process_key: String,
     pub tid: i64,

@@ -10,7 +10,11 @@ use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AccountRequestEvidence {
+    #[serde(skip_serializing)]
+    pub capture_id: String,
     pub request_id: String,
+    pub node_name: String,
+    pub boot_id: String,
     pub pod_uid: Option<String>,
     pub pod_name: Option<String>,
     pub host_pid: i64,
@@ -61,7 +65,10 @@ fn account_name_in_workload(preview: &str, name: &str) -> bool {
 
 fn evidence(request: &ApiRequestRecord) -> AccountRequestEvidence {
     AccountRequestEvidence {
+        capture_id: request.scope.capture_id.clone(),
         request_id: request.id.clone(),
+        node_name: request.scope.node_name.clone(),
+        boot_id: request.scope.boot_id.clone(),
         pod_uid: request.holder.pod_uid.clone(),
         pod_name: request.holder.pod_name.clone(),
         host_pid: request.holder.host_pid,
@@ -77,6 +84,7 @@ fn evidence(request: &ApiRequestRecord) -> AccountRequestEvidence {
 fn same_capture(a: &ApiRequestRecord, b: &ApiRequestRecord) -> bool {
     !a.scope.capture_id.is_empty()
         && a.scope.capture_id == b.scope.capture_id
+        && !a.scope.node_name.is_empty()
         && a.scope.node_name.eq_ignore_ascii_case(&b.scope.node_name)
         && a.scope.boot_id.eq_ignore_ascii_case(&b.scope.boot_id)
         && !a.scope.boot_id.is_empty()
@@ -283,7 +291,13 @@ fn derive(
                 }
                 .to_string(),
                 relation: if direct_creation.is_some() {
-                    if source_request.artifact.response.is_some() {
+                    if source_request.artifact.response.is_some()
+                        && target_request
+                            .artifact
+                            .response
+                            .as_ref()
+                            .is_some_and(|r| (200..300).contains(&r.status))
+                    {
                         "named_create_and_token_use_memory_correlation"
                     } else {
                         "partial_memory_correlation"
@@ -561,5 +575,15 @@ mod tests {
             partial[0].serviceaccount_creation,
             "named_request_without_response"
         );
+        assert_eq!(partial[0].relation, "partial_memory_correlation");
+
+        api.requests[0].artifact.response = Some(ResponseArtifact {
+            status: 201,
+            ..Default::default()
+        });
+        api.requests[1].artifact.response.as_mut().unwrap().status = 401;
+        let denied_use = derive(&api, &[], &QueryFilter::default());
+        assert_eq!(denied_use.len(), 1);
+        assert_eq!(denied_use[0].relation, "partial_memory_correlation");
     }
 }

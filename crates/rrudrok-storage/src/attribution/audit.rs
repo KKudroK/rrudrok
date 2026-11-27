@@ -170,17 +170,28 @@ fn api_change(v: &Value) -> Option<Finding> {
     })
 }
 
+#[cfg(test)]
 pub(super) fn kubernetes(
     data: &CapturedFile,
     file: &DcacheFileRecord,
     out: &mut Vec<Finding>,
 ) -> usize {
+    kubernetes_records(
+        data.lines()
+            .filter_map(|(off, line)| serde_json::from_slice(line).ok().map(|v| (off, v))),
+        file,
+        out,
+    )
+}
+
+pub(super) fn kubernetes_records(
+    rows: impl IntoIterator<Item = (usize, Value)>,
+    file: &DcacheFileRecord,
+    out: &mut Vec<Finding>,
+) -> usize {
     let mut records = 0;
     let mut events = BTreeMap::new();
-    for (off, line) in data.lines() {
-        let Ok(raw) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
+    for (off, raw) in rows {
         if raw["apiVersion"] == "audit.k8s.io/v1"
             && raw["kind"] == "Event"
             && raw["auditID"].is_string()

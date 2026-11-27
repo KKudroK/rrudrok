@@ -8,12 +8,7 @@ use rrudrok_core::{control_socket::ControlTrace, isolation::*};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IsolationView {
@@ -166,14 +161,6 @@ pub(crate) fn persist_isolation(
     }
     Ok(1 + tasks.len() + snapshot.mounts.len() + snapshot.accesses.len())
 }
-fn read_value(base: &Path, path: &str, offset: u64, len: u64) -> Result<Value> {
-    anyhow::ensure!(len <= 64 << 20, "isolation metadata record exceeds budget");
-    let mut file = File::open(base.join(path))?;
-    file.seek(SeekFrom::Start(offset))?;
-    let mut data = vec![0; len as usize];
-    file.read_exact(&mut data)?;
-    Ok(serde_json::from_slice(&data)?)
-}
 fn rows<T: DeserializeOwned>(
     reader: &AnalysisReader,
     table: &str,
@@ -201,14 +188,11 @@ fn rows<T: DeserializeOwned>(
         stmt.query_map(params![filter.node], decode)?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
+    let mut packs = crate::evidence::packs::Packs::new(&reader.out_dir)?;
     refs.into_iter()
-        .map(|(p, o, l)| {
-            Ok(serde_json::from_value(read_value(
-                &reader.out_dir,
-                &p,
-                o,
-                l,
-            )?)?)
+        .map(|(path, offset, len)| {
+            anyhow::ensure!(len <= 64 << 20, "isolation metadata record exceeds budget");
+            Ok(serde_json::from_value(packs.record(&path, offset, len)?)?)
         })
         .collect()
 }
@@ -445,7 +429,7 @@ impl AnalysisReader {
                 )
                 .optional()?;
             if let Some((p, o, l)) = result {
-                return read_value(&self.out_dir, &p, o, l);
+                return crate::evidence::packs::Packs::new(&self.out_dir)?.record(&p, o, l);
             }
         }
         anyhow::bail!("No isolation record matching '{id}'")
@@ -492,6 +476,7 @@ mod tests {
     use super::*;
     use crate::writer::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6};
     use rrudrok_core::control_socket::*;
+    use std::path::Path;
     fn fixture(dir: &Path, node: &str, capture: &str) -> String {
         let mut db = Connection::open(dir.join("analysis.db")).unwrap();
         for schema in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6] {

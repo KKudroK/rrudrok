@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rrudrok_core::capture::DumpCase;
-use rrudrok_core::elf_core::{ElfCore, PodManifestLoaded, PodTarget};
+use rrudrok_core::elf_core::{PodManifestLoaded, PodTarget};
 use rrudrok_kernel::processes::{KernelThreadRecord, ProcessRecord};
 use rrudrok_kernel::tty::KernelTtyBufferRecord;
 use rrudrok_kernel::KernelAnalysisReport;
@@ -151,7 +151,7 @@ impl BinPackWriter {
     }
 }
 
-fn input_fingerprint(
+pub(crate) fn input_fingerprint(
     path: &Path,
     verify_hashes: bool,
     precomputed_sha: Option<&str>,
@@ -235,6 +235,17 @@ pub fn write_analysis_outputs_with_progress_options(
     progress: &rrudrok_core::progress::Reporter,
     skip_aead_core_scan: bool,
 ) -> Result<SingleNodeWriteSummary> {
+    let path = crate::observations::extract(p, skip_aead_core_scan)?;
+    crate::observations::project(&path, p.out_dir, progress).map(|(summary, _)| summary)
+}
+
+pub(crate) fn project(
+    p: &WriteParams<'_>,
+    progress: &rrudrok_core::progress::Reporter,
+    skip_aead_core_scan: bool,
+    inputs: crate::observations::Inputs<'_>,
+    published_dir: &Path,
+) -> Result<(SingleNodeWriteSummary, Connection)> {
     let stage = progress.start("storage", "input fingerprints / evidence records");
     fs::create_dir_all(p.out_dir)?;
     fs::create_dir_all(p.out_dir.join("details/memory_reads"))?;
@@ -242,12 +253,10 @@ pub fn write_analysis_outputs_with_progress_options(
     fs::create_dir_all(p.out_dir.join("blobs"))?;
 
     let db_path = p.out_dir.join("analysis.db");
-    let mut conn = Connection::open(&db_path)?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;",
-    )?;
+    // Stage two starts with an empty private SQL workspace. Its on-disk catalog is an export for show.
+    let mut conn = Connection::open_in_memory()?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    crate::evidence::install(&conn)?;
     conn.execute_batch(SCHEMA_V1)?;
     conn.execute_batch(SCHEMA_V2)?;
     conn.execute_batch(SCHEMA_V4)?;
@@ -389,7 +398,7 @@ pub fn write_analysis_outputs_with_progress_options(
         "isf_path": p.isf_path.to_string_lossy(),
         "poddump_manifests": p.pod_manifests.iter().map(|m| m.manifest_path.to_string_lossy().to_string()).collect::<Vec<_>>(),
         "poddump_core_dirs": p.pod_core_dirs.iter().map(|d| d.to_string_lossy().to_string()).collect::<Vec<_>>(),
-        "output_dir": p.out_dir.to_string_lossy(),
+        "output_dir": published_dir.to_string_lossy(),
         "verify_hashes": p.verify_hashes,
         "clock_ticks": 100,
     });
@@ -446,7 +455,7 @@ pub fn write_analysis_outputs_with_progress_options(
     )?;
 
     // 2. `inputs` (preserving exact Python input_ids/input_kinds!)
-    let (lime_sha, lime_sz) = input_fingerprint(&case.image_path, p.verify_hashes, None)?;
+    let (lime_sha, lime_sz) = inputs.fingerprint(&case.image_path, p.verify_hashes, None)?;
     let cap_start = case.started_at();
     let cap_end = case.finished_at();
     let kernel_cap_status = case
@@ -473,10 +482,9 @@ pub fn write_analysis_outputs_with_progress_options(
     )?;
     inserted_input_ids.insert("lime:primary".to_string());
 
-    let man_path = case.directory.join("manifest.json");
-    if man_path.is_file() {
+    if let Some(man_path) = inputs.kernel_manifest(&case.directory)? {
         let (man_sha, man_sz) =
-            input_fingerprint(&man_path, p.verify_hashes, Some(&case.manifest_sha256))?;
+            inputs.fingerprint(&man_path, p.verify_hashes, Some(&case.manifest_sha256))?;
         tx.execute(
             "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, captured_started_at, captured_ended_at, capture_status)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -495,8 +503,8 @@ pub fn write_analysis_outputs_with_progress_options(
         inserted_input_ids.insert("kernel:manifest".to_string());
     }
 
-    if case.ledger_path != case.image_path && case.ledger_path.is_file() {
-        let (rng_sha, rng_sz) = input_fingerprint(&case.ledger_path, p.verify_hashes, None)?;
+    if case.ledger_path != case.image_path && inputs.exists(&case.ledger_path)? {
+        let (rng_sha, rng_sz) = inputs.fingerprint(&case.ledger_path, p.verify_hashes, None)?;
         tx.execute(
             "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, captured_started_at, captured_ended_at, capture_status)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -515,7 +523,7 @@ pub fn write_analysis_outputs_with_progress_options(
         inserted_input_ids.insert("kernel:ranges".to_string());
     }
 
-    let (isf_sha, isf_sz) = input_fingerprint(p.isf_path, p.verify_hashes, None)?;
+    let (isf_sha, isf_sz) = inputs.fingerprint(p.isf_path, p.verify_hashes, None)?;
     tx.execute(
         "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, captured_started_at, captured_ended_at, capture_status)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -534,7 +542,7 @@ pub fn write_analysis_outputs_with_progress_options(
     inserted_input_ids.insert("kernel:isf".to_string());
 
     for (idx, m) in p.pod_manifests.iter().enumerate() {
-        let (_, m_sz) = input_fingerprint(&m.manifest_path, false, Some(&m.manifest_sha256))?;
+        let (_, m_sz) = inputs.fingerprint(&m.manifest_path, false, Some(&m.manifest_sha256))?;
         let mid = format!("pod:manifest:{idx}");
         tx.execute(
             "INSERT OR IGNORE INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, captured_started_at, captured_ended_at, capture_status)
@@ -562,8 +570,7 @@ pub fn write_analysis_outputs_with_progress_options(
             continue;
         }
         let input_id = format!("container:manifest:{}", external_manifests.len() - 1);
-        let sha = rrudrok_core::capture::sha256_file(&t.manifest_path)?;
-        let size = fs::metadata(&t.manifest_path)?.len();
+        let (sha, size) = inputs.fingerprint(&t.manifest_path, true, None)?;
         tx.execute(
             "INSERT INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, capture_status)
              VALUES (?1, ?2, 'container_core_manifest', ?3, ?4, ?5, 'provided')",
@@ -586,7 +593,11 @@ pub fn write_analysis_outputs_with_progress_options(
         } else {
             None
         };
-        let (c_sha, c_sz) = input_fingerprint(&t.core_path, p.verify_hashes, pre)?;
+        let (c_sha, c_sz) = if inputs.exists(&t.core_path)? {
+            inputs.fingerprint(&t.core_path, p.verify_hashes, pre)?
+        } else {
+            (pre.unwrap_or("").to_string(), 0)
+        };
         tx.execute(
             "INSERT OR IGNORE INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, captured_started_at, captured_ended_at, capture_status)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -931,7 +942,8 @@ pub fn write_analysis_outputs_with_progress_options(
                 continue;
             }
             let pkey = format!("core_only:{}", t.target_id);
-            let comm = ElfCore::open(&t.core_path)
+            let comm = inputs
+                .core(t)
                 .ok()
                 .and_then(|c| c.prpsinfo.map(|pr| pr.fname))
                 .or_else(|| {
@@ -1006,7 +1018,7 @@ pub fn write_analysis_outputs_with_progress_options(
             if mem_src == "daemon_core" {
                 if let Some(cpath) = prov.payload.get("core_path").and_then(Value::as_str) {
                     let cp = PathBuf::from(cpath);
-                    if let Ok((dsha, dsz)) = input_fingerprint(&cp, p.verify_hashes, None) {
+                    if let Ok((dsha, dsz)) = inputs.fingerprint(&cp, p.verify_hashes, None) {
                         tx.execute(
                             "INSERT OR IGNORE INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, captured_started_at, captured_ended_at, capture_status)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -2436,6 +2448,9 @@ pub fn write_analysis_outputs_with_progress_options(
     }
 
     stage.finish("complete");
+    let stage = progress.start("storage", "source observations");
+    crate::evidence::collect(&tx, p, &node_name, &boot_id)?;
+    stage.finish("complete");
     let stage = progress.start("storage", "Pod inventory / intra-node relations");
     // 13. Derive Pod Inventory, backfill Pod metadata on live/dead tasks, and detect intra-node relations
     populate_pod_inventory_and_backfill(
@@ -2452,6 +2467,7 @@ pub fn write_analysis_outputs_with_progress_options(
     // 14. Container drift, runtime handles, session buffers, secret lineage, and cross-layer semantic chains
     let stage = progress.start("storage", "container drift / recovered ELF analysis");
     crate::drift::populate_container_drift_with_targets(
+        inputs,
         &tx,
         &node_name,
         p.kernel_report,
@@ -2463,6 +2479,7 @@ pub fn write_analysis_outputs_with_progress_options(
         &mut inserted_records,
     )?;
     stage.finish("complete");
+    crate::evidence::finish_extraction(&tx)?;
     let stage = progress.start("storage", "session handles and buffers");
     crate::cross_layer::populate_handles_and_sessions(
         &tx,
@@ -2476,15 +2493,14 @@ pub fn write_analysis_outputs_with_progress_options(
     )?;
     stage.finish("complete");
     let stage = progress.start("storage", "credentials and API requests");
-    record_count += crate::credentials::populate_credentials(&tx, p)?;
+    record_count += crate::credentials::populate_credentials(&tx, p, inputs)?;
     stage.finish("complete");
     let stage = progress.start("storage", "AEAD recovery");
     crate::cross_layer::populate_symmetric_aead_decryption_with_targets(
+        inputs,
         &tx,
         &node_name,
-        p.kernel_report,
-        p.pod_targets,
-        p.runtime_results,
+        p,
         Some(&mut blob_pack),
         skip_aead_core_scan,
     )?;
@@ -2516,13 +2532,16 @@ pub fn write_analysis_outputs_with_progress_options(
         Some(&p.kernel_report.control_trace),
         p.runtime_results,
     )?;
-    crate::cross_layer::populate_common_forensic_chains(
+    crate::cross_layer::populate_common_forensic_chains_with_inputs(
+        p.out_dir,
+        inputs,
         &tx,
         &node_name,
         p.pod_targets,
         p.kernel_report,
     )?;
     crate::pod_discovery::link(&tx, &node_name, &p.kernel_report.boot_id, p.run_id)?;
+    crate::evidence::correlate(&tx)?;
     stage.finish("complete");
     let stage = progress.start("storage", "flush records / commit database");
 
@@ -2551,20 +2570,24 @@ pub fn write_analysis_outputs_with_progress_options(
         &ksum_sha,
     )?;
 
-    let mut packs = vec![json!({
-        "path": details_rel,
-        "size_bytes": details_sz,
-        "sha256": details_sha,
-    })];
-    if blob_sz > 0 {
-        packs.push(json!({
-            "path": blob_rel,
-            "size_bytes": blob_sz,
-            "sha256": blob_sha,
-        }));
+    let mut packs = Vec::new();
+    let mut evidence_packs = tx.prepare(
+        "SELECT path,size_bytes,sha256 FROM artifacts
+         WHERE path LIKE 'blobs/%' OR path LIKE '%.jsonl' ORDER BY path",
+    )?;
+    for pack in evidence_packs.query_map([], |row| {
+        Ok(json!({
+            "path": row.get::<_, String>(0)?,
+            "size_bytes": row.get::<_, u64>(1)?,
+            "sha256": row.get::<_, String>(2)?,
+        }))
+    })? {
+        packs.push(pack?);
     }
+    drop(evidence_packs);
     let manifest_val = json!({
         "storage_version": 9,
+        "evidence_format": 1,
         "packs": packs,
         "record_count": record_count,
     });
@@ -2574,7 +2597,7 @@ pub fn write_analysis_outputs_with_progress_options(
     let result_val = json!({
         "run_id": p.run_id,
         "status": overall_status,
-        "output_dir": p.out_dir.to_string_lossy(),
+        "output_dir": published_dir.to_string_lossy(),
         "engines": [
             { "engine_name": "runtime", "status": runtime_status },
             { "engine_name": "kernel", "status": kernel_status },
@@ -2613,23 +2636,33 @@ pub fn write_analysis_outputs_with_progress_options(
     )?;
 
     tx.commit()?;
-    crate::reader::materialize_schema_v9_views(p.out_dir, &mut conn)?;
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
+    anyhow::ensure!(
+        !db_path.exists(),
+        "Catalog already exists: {}",
+        db_path.display()
+    );
+    conn.backup(rusqlite::DatabaseName::Main, &db_path, None)?;
+    let mut catalog = Connection::open(&db_path)?;
+    crate::reader::materialize_schema_v9_views(p.out_dir, &mut catalog)?;
+    catalog.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
     stage.finish("complete");
 
-    Ok(SingleNodeWriteSummary {
-        out_dir: p.out_dir.to_path_buf(),
-        run_id: p.run_id.to_string(),
-        overall_status: overall_status.to_string(),
-        node_name,
-        boot_id,
-        kernel_release,
-        capture_policy,
-        post_analysis_hash_verified: p.verify_hashes,
-        record_count,
-        warning_count,
-        error_count,
-    })
+    Ok((
+        SingleNodeWriteSummary {
+            out_dir: p.out_dir.to_path_buf(),
+            run_id: p.run_id.to_string(),
+            overall_status: overall_status.to_string(),
+            node_name,
+            boot_id,
+            kernel_release,
+            capture_policy,
+            post_analysis_hash_verified: p.verify_hashes,
+            record_count,
+            warning_count,
+            error_count,
+        },
+        conn,
+    ))
 }
 
 fn build_kernel_summary_json(

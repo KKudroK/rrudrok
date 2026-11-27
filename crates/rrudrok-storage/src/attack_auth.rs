@@ -67,47 +67,30 @@ fn attempt(v: &Value) -> Option<((IpAddr, &str), Attempt<'_>)> {
     ))
 }
 // The concrete Go contract identifies the producer. A generic byte counter also fits many normal services.
-fn provided_session(v: &Value) -> Option<Value> {
+fn provided_session(v: &Value) -> Option<(Value, Value)> {
     let typ = v["type_name"].as_str()?.trim_start_matches('*');
-    if typ != "github.com/mysteriumnetwork/node/tequilapi/contract.SessionDTO"
-        && !(typ == "contract.SessionDTO"
-            && v["producer_module"] == "github.com/mysteriumnetwork/node")
-    {
-        return None;
-    }
-    let f = &v["fields"];
-    if f["Direction"] != "Provided"
-        || f["Status"] != "Completed"
-        || !matches!(f["ServiceType"].as_str(), Some("wireguard" | "openvpn"))
-    {
-        return None;
-    }
-    let provider = f["ProviderID"].as_str()?;
-    let consumer = f["ConsumerID"].as_str()?;
-    let identity = |s: &str| {
-        s.strip_prefix("0x").is_some_and(|v| {
-            v.len() == 40
-                && v.bytes().all(|b| b.is_ascii_hexdigit())
-                && v.bytes().any(|b| b != b'0')
-        })
-    };
-    let session = f["ID"].as_str()?;
-    if !crate::attribution::audit_uuid(session)
-        || !identity(provider)
-        || !identity(consumer)
-        || provider.eq_ignore_ascii_case(consumer)
-    {
-        return None;
-    }
-    DateTime::parse_from_rfc3339(f["CreatedAt"].as_str()?).ok()?;
-    for key in ["BytesReceived", "BytesSent", "Duration"] {
-        if f[key].as_u64()? == 0 {
-            return None;
-        }
-    }
-    Some(
-        json!({"go_type":typ,"object_address":v["address"],"session":session,"provider":provider,"consumer":consumer,"received_bytes":f["BytesReceived"],"sent_bytes":f["BytesSent"],"duration_seconds":f["Duration"],"service":f["ServiceType"]}),
+    let fields = &v["fields"];
+    let basis = json!({
+        "go_type":typ,"object_address":v["address"],"session":fields["ID"],"provider":fields["ProviderID"],
+        "consumer":fields["ConsumerID"],"received_bytes":fields["BytesReceived"],"sent_bytes":fields["BytesSent"],
+        "duration_seconds":fields["Duration"],"service":fields["ServiceType"]
+    });
+    let inputs = json!({
+        "producer_module":v["producer_module"],"direction":fields["Direction"],"session_status":fields["Status"],
+        "created_at":fields["CreatedAt"]
+    });
+    let matched = crate::attack::formula::evaluate(
+        "T1496.002",
+        "provided_bandwidth",
+        (
+            "provided_bandwidth",
+            crate::attack::patterns::PROVIDED_BANDWIDTH,
+        ),
+        &basis,
+        &inputs,
     )
+    .met;
+    matched.then_some((basis, inputs))
 }
 fn entries(m: &Map<String, Value>) -> impl Iterator<Item = &Value> {
     m.values()
@@ -120,7 +103,7 @@ pub(super) fn observe(v: &Value, record: String, want: Option<&str>, out: &mut V
         return;
     };
     if want.is_none_or(|id| matches!(id, "T1496" | "T1496.002")) {
-        if let Some(session) = provided_session(v) {
+        if let Some((session, inputs)) = provided_session(v) {
             for id in ["T1496", "T1496.002"] {
                 if want.is_none_or(|w| w == id) {
                     out.push(Observation {
@@ -129,6 +112,7 @@ pub(super) fn observe(v: &Value, record: String, want: Option<&str>, out: &mut V
                         english:
                             "A provider completed a relay session with traffic in both directions.",
                         korean: crate::attack::patterns::PROVIDED_BANDWIDTH,
+                        inputs: inputs.clone(),
                         basis: session.clone(),
                         refs: vec![record.clone()],
                     });
@@ -163,7 +147,7 @@ pub(super) fn observe(v: &Value, record: String, want: Option<&str>, out: &mut V
         }
     }
     for ((address, service), attempts) in batches {
-        let mut add = |id, english, korean, kind, mut basis: Value| {
+        let mut add = |id, english, korean, kind, mut basis: Value, inputs: Value| {
             if want.is_some_and(|x| x != id) {
                 return;
             }
@@ -176,20 +160,19 @@ pub(super) fn observe(v: &Value, record: String, want: Option<&str>, out: &mut V
                 english,
                 korean,
                 kind,
+                inputs,
                 basis,
                 refs: vec![record.clone()],
             });
         };
         for a in attempts.iter().filter(|a| a.success) {
-            let mut candidates = accounts.iter().filter(|((user, pw), uid, _)| {
+            let candidates = accounts.iter().filter(|((user, pw), uid, _)| {
                 *user == a.user && *pw == a.pass && sessions.contains(&(*user, *uid, address))
             });
-            let Some((_, uid, is_default)) = candidates.next() else {
+            let candidates = candidates.collect::<Vec<_>>();
+            let [(_, uid, is_default)] = candidates.as_slice() else {
                 continue;
             };
-            if candidates.next().is_some() {
-                continue;
-            }
             for id in ["T1078", "T1078.001"] {
                 if id == "T1078.001" && !is_default {
                     continue;
@@ -200,6 +183,7 @@ pub(super) fn observe(v: &Value, record: String, want: Option<&str>, out: &mut V
                     crate::attack::patterns::TYPED_LOGIN_SESSION,
                     "typed_login_session",
                     json!({"account":a.user,"account_uid":uid,"default_account":is_default,"timestamp_ns":a.ts}),
+                    json!({"attempt_authenticated":a.success,"matching_accounts":candidates.len(),"session_uid":sessions.get(&(a.user,*uid,address)).map(|s|s.1),"session_ip":sessions.get(&(a.user,*uid,address)).map(|s|s.2.to_string())}),
                 );
             }
         }
@@ -220,26 +204,32 @@ pub(super) fn observe(v: &Value, record: String, want: Option<&str>, out: &mut V
                 by_user.entry(a.user).or_default().insert(a.pass);
                 by_pass.entry(a.pass).or_default().insert(a.user);
             }
-            for (id, met, korean) in [
+            for (id, korean) in [
                 (
                     "T1110",
-                    failures >= 3,
                     crate::attack::patterns::TYPED_PASSWORD_HISTORY_T1110,
                 ),
                 (
                     "T1110.001",
-                    by_user.values().any(|s| s.len() >= 3),
                     crate::attack::patterns::TYPED_PASSWORD_HISTORY_T1110_001,
                 ),
                 (
                     "T1110.003",
-                    by_pass.values().any(|s| s.len() >= 3),
                     crate::attack::patterns::TYPED_PASSWORD_HISTORY_T1110_003,
                 ),
             ] {
-                if met && reported.insert(id) {
+                let inputs = json!({"failed_events":failures,"window_ns":window.last().unwrap().ts.abs_diff(first.ts),"max_passwords_per_account":by_user.values().map(BTreeSet::len).max(),"max_accounts_per_password":by_pass.values().map(BTreeSet::len).max()});
+                if crate::attack::formula::evaluate(
+                    id,
+                    "typed_password_history",
+                    ("typed_password_history", korean),
+                    &Value::Null,
+                    &inputs,
+                )
+                .met && reported.insert(id)
+                {
                     add(id,"A typed authentication history contained a repeated password attempt pattern.",korean,"typed_password_history",
-                        json!({"failed_events":failures,"accounts":by_user.keys().collect::<Vec<_>>(),"distinct_passwords":by_pass.len(),"first_ns":first.ts,"last_ns":window.last().unwrap().ts}));
+                        json!({"failed_events":failures,"accounts":by_user.keys().collect::<Vec<_>>(),"distinct_passwords":by_pass.len(),"first_ns":first.ts,"last_ns":window.last().unwrap().ts}),inputs);
                 }
             }
         }
@@ -276,6 +266,21 @@ mod tests {
         );
         assert_eq!(run(vec![a.clone(), a, b.clone()]), 0);
         assert_eq!(run(vec![event("00:00:00", "one"), b, c]), 0);
+
+        let pre_epoch = [
+            json!({"source_ip":"10.1.2.3","service":"one","user_name":"reader","password":"p1","authenticated":false,"timestamp":"1969-12-31T23:59:50Z"}),
+            json!({"source_ip":"10.1.2.3","service":"one","user_name":"reader","password":"p2","authenticated":false,"timestamp":"1969-12-31T23:59:55Z"}),
+            json!({"source_ip":"10.1.2.3","service":"one","user_name":"reader","password":"p3","authenticated":false,"timestamp":"1969-12-31T23:59:59Z"}),
+        ];
+        let mut out = vec![];
+        observe(
+            &json!({"fields":{"events":pre_epoch}}),
+            "ref".into(),
+            Some("T1110.001"),
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].inputs["window_ns"], 9_000_000_000_u64);
     }
     #[test]
     fn provider_requires_successful_bidirectional_service_and_real_producer() {

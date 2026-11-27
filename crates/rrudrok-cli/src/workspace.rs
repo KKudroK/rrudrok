@@ -192,7 +192,7 @@ pub fn init_case(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn save_case_scope(out: &Path, cluster: Option<&str>, specs: &[NodeInputSpec]) -> Result<()> {
+pub fn case_scope(cluster: Option<&str>, specs: &[NodeInputSpec]) -> Result<Vec<u8>> {
     let nodes = specs
         .iter()
         .map(|spec| {
@@ -208,14 +208,9 @@ pub fn save_case_scope(out: &Path, cluster: Option<&str>, specs: &[NodeInputSpec
             }))
         })
         .collect::<Result<Vec<_>>>()?;
-    fs::write(
-        out.join("case_scope.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "version": 1, "cluster": cluster, "nodes": nodes,
-            "atomic_snapshot": false
-        }))?,
-    )?;
-    Ok(())
+    Ok(serde_json::to_vec_pretty(&serde_json::json!({
+        "version": 1, "cluster": cluster, "nodes": nodes, "atomic_snapshot": false
+    }))?)
 }
 
 #[derive(Deserialize, Serialize)]

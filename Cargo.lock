@@ -809,6 +809,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "hex",
+ "memmap2",
  "rayon",
  "rrudrok-core",
  "rrudrok-kernel",

@@ -20,7 +20,9 @@ pub struct FormulaTerm {
     pub var: String,
     pub title: String,
     pub condition: &'static str,
-    pub rule: &'static str,
+    pub rule: String,
+    pub origin: Option<attack::EvaluationOrigin>,
+    pub operands: Vec<attack::Operand>,
     pub actual: String,
     pub met: bool,
     pub source: String,
@@ -119,22 +121,6 @@ fn push_kv(parts: &mut Vec<String>, key: &str, val: &Value) {
     }
 }
 
-fn format_source_ref(src: &Value) -> String {
-    if let Some(s) = src.as_str().filter(|s| !s.is_empty()) {
-        return format!("source={s}");
-    }
-    let Some(obj) = src.as_object() else {
-        return String::new();
-    };
-    let mut parts = Vec::new();
-    for key in ["type", "file_id", "offset", "path", "inode_address"] {
-        if let Some(val) = obj.get(key) {
-            push_kv(&mut parts, key, val);
-        }
-    }
-    parts.join(" · ")
-}
-
 fn source_loc(v: &Value) -> String {
     if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
         return s.to_owned();
@@ -186,16 +172,6 @@ fn format_object_ref(obj: &Value) -> Option<String> {
         target.push_str(sub);
     }
     (!target.is_empty()).then_some(target)
-}
-
-fn join_str_array(v: &Value, sep: &str) -> Option<String> {
-    let arr = v.as_array()?;
-    let items: Vec<&str> = arr
-        .iter()
-        .filter_map(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .collect();
-    (!items.is_empty()).then(|| items.join(sep))
 }
 
 fn step(layer: &'static str, text: String, source: String) -> Step {
@@ -287,806 +263,7 @@ fn condition_title(condition: &str) -> &'static str {
     }
 }
 
-fn condition_rule(tech_id: &str, condition: &str, b: &Value) -> &'static str {
-    let src_type = opt_text(&b["source"], "type");
-    match condition {
-        "producer" => {
-            if b["local_build_event"].is_object() {
-                "source == \"podman_journal\" ∧ boot_id == capture_boot ∧ entry_offset >= 0"
-            } else if src_type == Some("apiserver_audit") {
-                "source.type == \"apiserver_audit\" ∧ file_id != \"\" ∧ source.offset >= 0 ∧ uuid(audit_id) ∧ time != \"\""
-            } else if src_type == Some("linux_audit") {
-                "source.type == \"linux_audit\" ∧ file_id != \"\" ∧ source.offset >= 0"
-            } else if b["source"] == "local_sflow_agent" {
-                "source == \"local_sflow_agent\" ∧ boot_id == capture_boot ∧ first_packet != last_packet"
-            } else if b["terminal_source"].is_object() {
-                "source.type == \"podman_journal\" ∧ terminal_source.type == \"linux_audit\" ∧ boot_id == capture_boot"
-            } else if b["blob"].is_object() {
-                "source.type == \"registry_access\" ∧ blob.type == \"registry_blob\" ∧ repository_link.type == \"registry_revision\""
-            } else if b["pattern"] == "k8s_serviceaccount_memory_chain"
-                || tech_id == "T1136" && b.get("source_request_id").is_some()
-            {
-                "api_usage.source == \"go_typed_request\" ∧ source_request_id != \"\" ∧ token_id != \"\" ∧ new_account_request_id != \"\""
-            } else {
-                "source.type ∈ {apiserver_audit, linux_audit, podman_journal, registry_access, local_sflow_agent} ∧ file_id != \"\""
-            }
-        }
-        "actor" => {
-            if tech_id == "T1069" {
-                "authenticated_user != \"\" ∧ !(effective_user == authenticated_user ∧ authenticated_user ∈ {system:apiserver, system:k3s-supervisor, system:kube-controller-manager, system:kube-scheduler})"
-            } else if tech_id == "T1136"
-                && (b["pattern"] == "k8s_serviceaccount_memory_chain"
-                    || b.get("source_pod_uid").is_some())
-            {
-                "source_pod_uid != \"\" ∧ downstream_pod_uid != \"\" ∧ source_pod_uid != downstream_pod_uid ∧ service_account != \"\""
-            } else if tech_id == "T1136" && (src_type == Some("apiserver_audit") || b.is_null()) {
-                "uuid(object_uid) ∧ object_name != \"\" ∧ !(authenticated_user == \"system:serviceaccount:kube-system:service-account-controller\" ∧ object_name == \"default\")"
-            } else if src_type == Some("apiserver_audit") {
-                "authenticated_user != \"\" ∧ object.resource == resource ∧ object.subresource == subresource ∧ operation_path(request_path, verb) == true"
-            } else if src_type == Some("linux_audit") {
-                "event != \"\" ∧ executable != \"\" ∧ (account != \"\" ∨ account_uid < u32::MAX ∨ pid_at_event != \"\")"
-            } else if b["source"] == "local_sflow_agent" {
-                "boot_id == capture_boot ∧ sources >= 16"
-            } else {
-                "actor_identity != \"\" ∧ target_object != \"\""
-            }
-        }
-        "action" => match tech_id {
-            "T1069" => {
-                "group == \"rbac.authorization.k8s.io\" ∧ resource ∈ {roles, clusterroles, rolebindings, clusterrolebindings} ∧ verb ∈ {get, list} ∧ response_code == 200"
-            }
-            "T1098.006" => {
-                "group == \"rbac.authorization.k8s.io\" ∧ resource ∈ {rolebindings, clusterrolebindings} ∧ verb == \"create\" ∧ response_code == 201 ∧ role_ref.kind ∈ {Role, ClusterRole} ∧ len(subjects) >= 1"
-            }
-            "T1098" => {
-                if src_type == Some("linux_audit") {
-                    "source.type == \"linux_audit\" ∧ event_type == \"USER_CHAUTHTOK\" ∧ success == true"
-                } else {
-                    "(resource ∈ {rolebindings, clusterrolebindings} ∧ verb == \"create\" ∧ response_code == 201 ∧ len(subjects) >= 1) ∨ (event_type == \"USER_CHAUTHTOK\" ∧ success == true)"
-                }
-            }
-            "T1136" => {
-                if b["pattern"] == "k8s_serviceaccount_memory_chain" {
-                    "source_method == \"POST\" ∧ response_status == 201 ∧ token.bound_pod_uid == downstream_pod_uid"
-                } else if src_type == Some("linux_audit") {
-                    "source.type == \"linux_audit\" ∧ event_type == \"ADD_USER\" ∧ success == true"
-                } else {
-                    "(resource == \"serviceaccounts\" ∧ verb == \"create\" ∧ response_code == 201) ∨ (event_type == \"ADD_USER\" ∧ success == true)"
-                }
-            }
-            "T1136.001" => "source.type == \"linux_audit\" ∧ event_type == \"ADD_USER\" ∧ success == true",
-            "T1059" | "T1059.013" | "T1609" => {
-                "resource == \"pods\" ∧ subresource == \"exec\" ∧ verb ∈ {get, create} ∧ response_code == 101 ∧ command_present == true ∧ exec_command[0] != \"\""
-            }
-            "T1078" => {
-                if src_type == Some("linux_audit") {
-                    "executable == \"/usr/sbin/sshd\" ∧ event_type == \"USER_LOGIN\" ∧ success == true ∧ public_ipv4(remote_address) == true"
-                } else {
-                    "(subresource == \"exec\" ∧ response_code == 101 ∧ authenticated_user ∈ system:serviceaccount:* ∧ effective_user == authenticated_user ∧ uuid(bound_pod_uid)) ∨ (event_type == \"USER_LOGIN\" ∧ success == true)"
-                }
-            }
-            "T1078.001" => {
-                "subresource == \"exec\" ∧ response_code == 101 ∧ authenticated_user == \"system:serviceaccount:<ns>:default\" ∧ effective_user == authenticated_user ∧ uuid(bound_pod_uid)"
-            }
-            "T1078.003" => {
-                "source.type == \"linux_audit\" ∧ event_type == \"USER_AUTH\" ∧ local_unix_auth == true ∧ success == true"
-            }
-            "T1053.007" | "T1053" => {
-                "group == \"batch\" ∧ resource == \"cronjobs\" ∧ verb == \"create\" ∧ response_code == 201 ∧ scheduled_template == true"
-            }
-            "T1543.005" => {
-                "group == \"apps\" ∧ resource == \"daemonsets\" ∧ verb == \"create\" ∧ response_code == 201 ∧ workload_template == true"
-            }
-            "T1543" => {
-                if src_type == Some("linux_audit") {
-                    "operation ∈ {created, wrote, renamed into place} ∧ path ∈ /etc|lib|run/systemd/system/*.service ∧ inode > 0"
-                } else {
-                    "(group == \"apps\" ∧ resource == \"daemonsets\" ∧ verb == \"create\" ∧ response_code == 201) ∨ (path ∈ systemd_unit_dirs ∧ inode > 0)"
-                }
-            }
-            "T1552.007" | "T1552" => {
-                "resource == \"secrets\" ∧ verb ∈ {get, list} ∧ response_code == 200 ∧ credential_field_returned == true"
-            }
-            "T1552.001" => "inode == source.inode_address ∧ core_address != \"\" ∧ credential_id != \"\"",
-            "T1070" => {
-                "group ∈ {\"\", \"events.k8s.io\"} ∧ resource == \"events\" ∧ verb == \"delete\" ∧ response_code == 200 ∧ deletion_complete == true"
-            }
-            "T1490" => {
-                "group == \"snapshot.storage.k8s.io\" ∧ resource ∈ {volumesnapshots, volumesnapshotcontents} ∧ verb == \"delete\" ∧ response_code == 200 ∧ deletion_complete == true"
-            }
-            "T1046" => {
-                "distinct(events.destination) >= 3 ∧ any(events.connected == true) ∧ any(events.connected == false)"
-            }
-            "T1685" => {
-                "result == 1 ∧ (operation == \"remove_rule\" ∨ (enabled == \"0\" ∧ old ∈ {\"1\", \"2\"}))"
-            }
-            "T1485" => {
-                "executable ∈ {/usr/bin/shred, /bin/shred} ∧ operation == \"wrote\" ∧ syscall ∈ {1, 18} ∧ write_offset == 0 ∧ return_value > 0 ∧ inode > 0"
-            }
-            "T1110" => "remote_address != \"\" ∧ distinct(events.id) >= 3",
-            "T1110.001" => "distinct(account_passwords) >= 3 ∧ authenticated == false",
-            "T1110.003" => "distinct(accounts_for_password) >= 3 ∧ authenticated == false",
-            "T1110.004" => "exported_pairs >= 2 ∧ matching_pairs >= 2 ∧ response.authenticated == true",
-            "T1036" | "T1036.010" => {
-                "account != reference_account ∧ event != \"\" ∧ reference_event != \"\" ∧ reference_offset >= 0"
-            }
-            "T1036.005" => "spoofed_comm == true ∧ exe_path != advertised_path",
-            "T1133" => {
-                "executable == \"/usr/sbin/sshd\" ∧ event_type == \"USER_LOGIN\" ∧ success == true ∧ public_ipv4(remote_address) == true"
-            }
-            "T1498" => "boot_id == capture_boot ∧ sources >= 16 ∧ discarded > 0 ∧ first_packet != last_packet",
-            "T1525" => {
-                "status == 201 ∧ digest ∈ analyst_indicators ∧ uuid(registry_pod) ∧ uuid(request_id)"
-            }
-            "T1204" | "T1204.003" => {
-                "digest ∈ analyst_indicators ∧ image.digest == digest ∧ len(container_id) == 64 ∧ login_uid >= 0"
-            }
-            _ => "operation_completed == true ∧ criteria_matched == true",
-        },
-        "captured_task" => {
-            "boot_id == capture_boot ∧ match_status == \"matched\" ∧ cgroup_pod_uid == task.pod_uid ∧ core_input_id == \"core:\" + target_id ∧ starttime_ticks > 0"
-        }
-        "same_boot" => {
-            "source == \"podman_journal\" ∧ local_build_event.boot_id == capture_boot"
-        }
-        "journal_event" => {
-            "source == \"podman_journal\" ∧ file_id != \"\" ∧ entry_offset >= 0 ∧ realtime_usec >= 0"
-        }
-        "image_identity" => {
-            "valid_sha256(local_build_event.config_digest) == true"
-        }
-        "owner_links" => {
-            "source == \"metadata.ownerReferences\" ∧ kinds == [Pod, Job, CronJob] ∧ same_namespace == true"
-        }
-        "distinct_objects" => "count_distinct([Pod.uid, Job.uid, CronJob.uid]) == 3",
-        "captured_pod" => "owner_chain[0].uid == chain.dst_pod_uid ∧ owner_chain[0].uid == pod_uid",
-        "capture_identity" => "boot_id == capture_boot ∧ capture_id == run_id",
-        "go_objects" => {
-            "source == \"go_response_and_apiserver_audit\" ∧ request_address > 0 ∧ response_address > 0 ∧ all(evidence.input_id == core ∧ length > 0)"
-        }
-        "pod_identity" => {
-            if tech_id == "T1610" {
-                "object_uid == workload_task.pod_uid ∧ object_name == workload_task.pod_name ∧ namespace == workload_task.namespace"
-            } else {
-                "pod_uid == chain.dst_pod_uid ∧ pod_uid == audit.bound_pod_uid"
-            }
-        }
-        "request_identity" => {
-            "audit.source.type == \"apiserver_audit\" ∧ audit.source.offset >= 0 ∧ response_audit_id == audit.audit_id"
-        }
-        "successful_list" => {
-            "method == \"GET\" ∧ response_status == 200 ∧ audit.verb == \"list\" ∧ audit.response_code == 200 ∧ path(url) == audit.request_uri"
-        }
-        "created_pod" => {
-            "source.type == \"apiserver_audit\" ∧ verb == \"create\" ∧ response_code == 201 ∧ request_uri == \"/api/v1/namespaces/<ns>/pods\" ∧ uuid(audit_id)"
-        }
-        "workload_task" => {
-            "host_pid != pause_pid ∧ match_status == \"matched\" ∧ cgroup_pod_uid == object_uid ∧ container_id != \"\""
-        }
-        "scheduler_origin" => {
-            "(source.type == \"cron_journal\" ∧ boot_id == capture_boot ∧ source.offset >= 0) ∨ (source == \"kernel_parent\" ∧ parent_process_key != process_key)"
-        }
-        "dispatched" => {
-            "(command != \"\" ∧ user != \"\" ∧ any(offset_and_realtime_usec.offset == source.offset)) ∨ (process_key != \"\")"
-        }
-        "bound_token_cross_pod" => {
-            "token.claims.bound_pod_uid != task.pod_uid ∧ audit.bound_pod_uid == token.claims.bound_pod_uid ∧ audit.audit_id == response_audit_id ∧ response_status == 200"
-        }
-        "cross_service_token_use" => {
-            "origin_pod != target_pod ∧ request.bearer_token ∈ issuer.tokens ∧ target.stored_token == origin.stored_token ∧ response_status ∈ 200..299"
-        }
-        "cross_service_credential_reuse" => {
-            "len(exported_pairs) >= 2 ∧ matching_pairs >= 2 ∧ response.authenticated == true ∧ response.username ∈ submitted_users"
-        }
-        "credential_response" => {
-            "request.has_credentials == false ∧ status == 200 ∧ client_wire.raw == server_wire.raw ∧ credential_fields_present(body) == true"
-        }
-        "init_identity_mismatch" => {
-            "argv[0] == init_exe_path ∧ comm == \"systemd\" ∧ spoofed_comm == true ∧ !exe_path.ends_with(\"/systemd\")"
-        }
-        "process_identity_mismatch" => {
-            "spoofed_comm == true ∧ comm != exe_base ∧ system_or_kthread_claim == true ∧ wrapper_excluded == true"
-        }
-        "host_root_transition_kernel_child" => {
-            "parent.mnt_ns != host.mnt_ns ∧ child.ppid == parent.pid ∧ child.mnt_ns == host.mnt_ns ∧ child.root == host.root"
-        }
-        "host_root_transition" => {
-            "parent.container_id == child.container_id ∧ parent.root != host.root ∧ child.mnt_ns == host.mnt_ns ∧ child.root == host.root"
-        }
-        "listener_request_drop" => {
-            "printk_syn_flood == true ∧ tcp_listen_socket_holders == 1 ∧ kernel_time_ns >= task_start_ns"
-        }
-        "kernel_credential_corruption" => {
-            "lkrg_euid_corruption == true ∧ actual_euid == 0 ∧ expected_euid > 0 ∧ kernel_time_ns >= task_start_ns"
-        }
-        "container_cron_dispatch" => {
-            "parent.container_id == child.container_id ∧ parent.exe ∈ cron_bins ∧ child.exe != parent.exe ∧ parent.start <= child.start"
-        }
-        "shell_dispatch" => {
-            "parent.container_id == child.container_id ∧ parent.exe ∈ shells ∧ \"-c\" ∈ parent.argv ∧ cmd != \"\" ∧ child.exe != \"\""
-        }
-        "unix_account_switch" => {
-            "parent.exe ∈ {/usr/bin/su, /bin/su} ∧ child.uid == child.euid ∧ child.euid != parent.euid"
-        }
-        "provided_bandwidth" => {
-            "Direction == \"Provided\" ∧ Status == \"Completed\" ∧ ProviderID != ConsumerID ∧ BytesSent > 0 ∧ BytesReceived > 0"
-        }
-        "typed_login_session" => {
-            "attempt.authenticated == true ∧ session.uid == account.uid ∧ session.source_ip == attempt.source_ip"
-        }
-        "typed_password_history" => match tech_id {
-            "T1110.001" => "window <= 300s ∧ distinct_passwords(same_account) >= 3 ∧ authenticated == false",
-            "T1110.003" => "window <= 300s ∧ distinct_accounts(same_password) >= 3 ∧ authenticated == false",
-            _ => "window <= 300s ∧ failed_events(same_ip, same_service) >= 3",
-        },
-        "unlinked_log_fd" => "kernel_fd.unlinked == true ∧ fd_process_key == task.key ∧ inode_address != \"\"",
-        "unlinked_active_executable" => {
-            "kernel_code_anomaly.kind == \"UNLINKED_EXEC_ACTIVE\" ∧ host_pid == task.pid ∧ backing_path != \"\""
-        }
-        "go_client_response" => match tech_id {
-            "T1069" => {
-                "method == \"GET\" ∧ response_status == 200 ∧ group == \"rbac.authorization.k8s.io\" ∧ uuid(response_audit_id)"
-            }
-            _ => {
-                "method == \"GET\" ∧ response_status == 200 ∧ target_resource == \"list\" ∧ uuid(response_audit_id)"
-            }
-        },
-        "credential_in_error" => {
-            "secret_sighting.location == \"core_environ\" ∧ errorString.s == key + \"=\" + raw_value ∧ len(raw_value) >= 8"
-        }
-        "open_credential_file" => {
-            "source.type == \"kernel_file_cache\" ∧ inode == source.inode_address ∧ core_address != \"\" ∧ credential_id != \"\""
-        }
-        "public_file_disclosure" => {
-            "source.type == \"modsecurity_transaction\" ∧ status == 200 ∧ response_length >= 32 ∧ fd_inode == disclosed_inode"
-        }
-        "accepted_mining_share" => {
-            "source == \"kernel_socket_queues\" ∧ job_skb != \"\" ∧ submit_skb != \"\" ∧ reply_skb != \"\" ∧ request_id > 0"
-        }
-        _ => "criteria_matched == true",
-    }
-}
-
-fn push_string_list(parts: &mut Vec<String>, key: &str, v: &Value) {
-    if let Some(arr) = v.as_array() {
-        let items: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
-        if !items.is_empty() {
-            parts.push(format!("{key}=[{}]", items.join(", ")));
-        }
-    }
-}
-
-fn condition_actual(condition: &str, boot_id: Option<&str>, b: &Value) -> String {
-    let mut parts = Vec::new();
-    match condition {
-        "producer" => {
-            if let Some(ev) = b.pointer("/local_build_event").filter(|v| v.is_object()) {
-                if let Some(src) = b.get("source").and_then(Value::as_str) {
-                    parts.push(format!("source={src}"));
-                }
-                for key in ["file_id", "entry_offset", "realtime_usec", "boot_id"] {
-                    if let Some(v) = ev.get(key) {
-                        push_kv(&mut parts, key, v);
-                    }
-                }
-            } else {
-                let s = format_source_ref(&b["source"]);
-                if !s.is_empty() {
-                    parts.push(s);
-                }
-                let ts = format_source_ref(&b["terminal_source"]);
-                if !ts.is_empty() {
-                    parts.push(format!("terminal_({ts})"));
-                }
-                if let Some(blob) = b["blob"].as_object() {
-                    if let Some(fid) = blob.get("file_id").and_then(Value::as_str) {
-                        parts.push(format!("blob_file_id={fid}"));
-                    }
-                }
-                if let Some(rev) = b["repository_link"].as_object() {
-                    if let Some(fid) = rev.get("file_id").and_then(Value::as_str) {
-                        parts.push(format!("revision_file_id={fid}"));
-                    }
-                }
-                for key in [
-                    "audit_id",
-                    "event",
-                    "time",
-                    "time_seconds",
-                    "time_us",
-                    "boot_id",
-                    "socket",
-                    "fd",
-                    "first_packet",
-                    "last_packet",
-                    "source_request_id",
-                    "token_id",
-                    "new_account_request_id",
-                ] {
-                    if let Some(v) = b.get(key) {
-                        push_kv(&mut parts, key, v);
-                    }
-                }
-                if !b.get("boot_id").is_some_and(|v| !v.is_null()) {
-                    if let Some(bid) = boot_id.filter(|s| !s.is_empty()) {
-                        parts.push(format!("boot_id={bid}"));
-                    }
-                }
-            }
-        }
-        "actor" => {
-            if let Some(user) = opt_text(b, "authenticated_user") {
-                parts.push(format!("actor={user}"));
-            }
-            if let Some(sa) = opt_text(b, "source_account") {
-                parts.push(format!("source_account={sa}"));
-            }
-            if let Some(eff) = opt_text(b, "effective_user") {
-                if opt_text(b, "authenticated_user") != Some(eff) {
-                    parts.push(format!("effective_user={eff}"));
-                }
-            }
-            if let Some(target) = format_object_ref(&b["object"]) {
-                parts.push(format!("target={target}"));
-            }
-            for key in [
-                "object_uid",
-                "bound_pod_uid",
-                "source_pod_uid",
-                "downstream_pod_uid",
-                "service_account",
-                "account",
-                "account_uid",
-                "reference_account",
-                "executable",
-                "pid_at_event",
-                "ppid_at_event",
-                "login_uid",
-                "session",
-                "euid",
-                "uid",
-                "remote_address",
-                "agent",
-                "interface",
-                "destination",
-                "registry_pod",
-                "process_key",
-                "container_id",
-            ] {
-                if let Some(v) = b.get(key) {
-                    push_kv(&mut parts, key, v);
-                }
-            }
-        }
-        "action" => {
-            for key in [
-                "verb",
-                "request_path",
-                "response_code",
-                "status",
-                "command_present",
-            ] {
-                if let Some(v) = b.get(key) {
-                    push_kv(&mut parts, key, v);
-                }
-            }
-            if let Some(arr) = b["exec_command"].as_array() {
-                let cmds: Vec<String> = arr
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(|s| {
-                        if s.is_empty() {
-                            "\"\"".to_owned()
-                        } else {
-                            s.to_owned()
-                        }
-                    })
-                    .collect();
-                if !cmds.is_empty() {
-                    parts.push(format!("exec_command={}", cmds.join(" ")));
-                }
-            }
-            if let Some(role) = b["role_ref"].as_object() {
-                let kind = role.get("kind").and_then(Value::as_str).unwrap_or("");
-                let name = role.get("name").and_then(Value::as_str).unwrap_or("");
-                if !kind.is_empty() || !name.is_empty() {
-                    parts.push(format!("role_ref={kind}:{name}"));
-                }
-            }
-            if let Some(subjs) = b["subjects"].as_array() {
-                let list: Vec<String> = subjs
-                    .iter()
-                    .filter_map(|s| {
-                        let k = s.get("kind").and_then(Value::as_str)?;
-                        let n = s.get("name").and_then(Value::as_str)?;
-                        let ns = s.get("namespace").and_then(Value::as_str);
-                        Some(match ns {
-                            Some(ns) if !ns.is_empty() => format!("{k}:{ns}/{n}"),
-                            _ => format!("{k}:{n}"),
-                        })
-                    })
-                    .collect();
-                if !list.is_empty() {
-                    parts.push(format!("subjects=[{}]", list.join(", ")));
-                }
-            }
-            for key in [
-                "workload_template",
-                "scheduled_template",
-                "deletion_complete",
-                "credential_field_returned",
-                "secret_data_returned",
-                "event_type",
-                "success",
-                "local_unix_auth",
-                "password_method",
-                "operation",
-                "enabled",
-                "old",
-                "result",
-                "syscall",
-                "write_offset",
-                "return_value",
-                "inode",
-                "path",
-                "device",
-                "reference_event",
-                "reference_offset",
-                "sources",
-                "interval_ms",
-                "input_bytes",
-                "discarded",
-                "image",
-                "digest",
-                "repository",
-                "request_id",
-                "request_address",
-                "response_address",
-                "host",
-                "account_count",
-                "event_count",
-                "first_second",
-            ] {
-                if let Some(v) = b.get(key) {
-                    push_kv(&mut parts, key, v);
-                }
-            }
-            if let Some(ev) = b["events"].as_array() {
-                let ok = ev.iter().filter(|e| e["connected"] == true).count();
-                let refused = ev.iter().filter(|e| e["connected"] == false).count();
-                let dsts: Vec<&str> = ev
-                    .iter()
-                    .filter_map(|e| e["destination"].as_str())
-                    .take(4)
-                    .collect();
-                if ok + refused > 0 {
-                    parts.push(format!(
-                        "events={}건 (connected={ok}, refused={refused}) [{}]",
-                        ev.len(),
-                        dsts.join(", ")
-                    ));
-                } else {
-                    let ids: Vec<&str> = ev.iter().filter_map(|e| e["id"].as_str()).collect();
-                    if !ids.is_empty() {
-                        parts.push(format!("events={}건 [{}]", ids.len(), ids.join(", ")));
-                    }
-                }
-            }
-        }
-        "captured_task" => {
-            if let Some(bid) = opt_text(b, "boot_id").or(boot_id.filter(|s| !s.is_empty())) {
-                parts.push(format!("boot_id={bid}"));
-            }
-            for key in [
-                "process_key",
-                "pid",
-                "start_ticks",
-                "pod_uid",
-                "container_id",
-                "core",
-            ] {
-                if let Some(v) = b.get(key) {
-                    push_kv(&mut parts, key, v);
-                }
-            }
-        }
-        "same_boot" => {
-            if let Some(ev) = b.pointer("/local_build_event").filter(|v| v.is_object()) {
-                if let Some(v) = ev.get("boot_id") {
-                    push_kv(&mut parts, "boot_id", v);
-                }
-            }
-            if let Some(v) = b.get("boot_id") {
-                push_kv(&mut parts, "boot_id", v);
-            }
-            if parts.is_empty() {
-                if let Some(bid) = boot_id.filter(|s| !s.is_empty()) {
-                    parts.push(format!("boot_id={bid}"));
-                }
-            }
-        }
-        "journal_event" => {
-            let s = format_source_ref(&b["source"]);
-            if !s.is_empty() {
-                parts.push(s);
-            }
-            if let Some(ev) = b.pointer("/local_build_event").filter(|v| v.is_object()) {
-                for key in ["file_id", "entry_offset", "realtime_usec"] {
-                    if let Some(v) = ev.get(key) {
-                        push_kv(&mut parts, key, v);
-                    }
-                }
-            }
-        }
-        "image_identity" => {
-            if let Some(v) = b.pointer("/local_build_event/config_digest") {
-                push_kv(&mut parts, "config_digest", v);
-            }
-            if let Some(v) = b.pointer("/runtime_image/digest") {
-                push_kv(&mut parts, "runtime_image_digest", v);
-            }
-            if let Some(v) = b.pointer("/runtime_image/digest_kind") {
-                push_kv(&mut parts, "digest_kind", v);
-            }
-        }
-        "owner_links" => {
-            let s = format_source_ref(&b["source"]);
-            if !s.is_empty() {
-                parts.push(s);
-            }
-            if let Some(chain) = b["pod_to_controller"].as_array() {
-                let nodes: Vec<String> = chain
-                    .iter()
-                    .filter_map(|o| {
-                        let k = o.get("kind").and_then(Value::as_str)?;
-                        let n = o.get("name").and_then(Value::as_str)?;
-                        let ns = o.get("namespace").and_then(Value::as_str).unwrap_or("");
-                        Some(if ns.is_empty() {
-                            format!("{k}:{n}")
-                        } else {
-                            format!("{k}:{ns}/{n}")
-                        })
-                    })
-                    .collect();
-                if !nodes.is_empty() {
-                    parts.push(format!("chain={}", nodes.join(" -> ")));
-                }
-            } else {
-                for key in ["controller_kind", "controller_namespace", "controller_name"] {
-                    if let Some(v) = b.get(key) {
-                        push_kv(&mut parts, key, v);
-                    }
-                }
-            }
-        }
-        "distinct_objects" => {
-            if let Some(chain) = b["pod_to_controller"].as_array() {
-                for o in chain {
-                    if let (Some(k), Some(u)) = (
-                        o.get("kind").and_then(Value::as_str),
-                        o.get("uid").and_then(Value::as_str),
-                    ) {
-                        parts.push(format!("{k}_uid={u}"));
-                    }
-                }
-            } else if let Some(v) = b.get("controller_uid") {
-                push_kv(&mut parts, "controller_uid", v);
-            }
-        }
-        "captured_pod" => {
-            if let Some(v) = b.get("pod_uid") {
-                push_kv(&mut parts, "pod_uid", v);
-            }
-            if let Some(v) = b.pointer("/pod_to_controller/0/uid") {
-                push_kv(&mut parts, "owner_pod_uid", v);
-            }
-        }
-        "capture_identity" => {
-            for key in ["capture_id", "boot_id"] {
-                if let Some(v) = b.get(key) {
-                    push_kv(&mut parts, key, v);
-                }
-            }
-        }
-        "go_objects" => {
-            for key in [
-                "target_id",
-                "process_key",
-                "request_address",
-                "response_address",
-            ] {
-                if let Some(v) = b.get(key) {
-                    push_kv(&mut parts, key, v);
-                }
-            }
-            if let Some(n) = b["request_evidence"].as_array().map(Vec::len) {
-                parts.push(format!("request_evidence={n}건"));
-            }
-            if let Some(n) = b["response_evidence"].as_array().map(Vec::len) {
-                parts.push(format!("response_evidence={n}건"));
-            }
-        }
-        "pod_identity" => {
-            if b.get("object_uid").is_some() {
-                for key in ["object_uid", "object_name", "namespace", "audit_node"] {
-                    if let Some(v) = b.get(key) {
-                        push_kv(&mut parts, key, v);
-                    }
-                }
-            } else {
-                if let Some(v) = b.get("pod_uid") {
-                    push_kv(&mut parts, "pod_uid", v);
-                }
-                if let Some(v) = b.pointer("/audit/bound_pod_uid") {
-                    push_kv(&mut parts, "audit_bound_pod_uid", v);
-                }
-                if let Some(v) = b.pointer("/audit/authenticated_user") {
-                    push_kv(&mut parts, "authenticated_user", v);
-                }
-            }
-        }
-        "request_identity" => {
-            for key in ["response_audit_id", "api_request_id"] {
-                if let Some(v) = b.get(key) {
-                    push_kv(&mut parts, key, v);
-                }
-            }
-            if let Some(v) = b.pointer("/audit/audit_id") {
-                push_kv(&mut parts, "audit_id", v);
-            }
-            let src = format_source_ref(&b["audit"]["source"]);
-            if !src.is_empty() {
-                parts.push(format!("audit_source=({src})"));
-            }
-        }
-        "successful_list" => {
-            for key in ["method", "url", "response_status"] {
-                if let Some(v) = b.get(key) {
-                    push_kv(&mut parts, key, v);
-                }
-            }
-            for (ptr, k) in [
-                ("/audit/verb", "audit_verb"),
-                ("/audit/response_code", "audit_code"),
-                ("/audit/request_uri", "audit_uri"),
-            ] {
-                if let Some(v) = b.pointer(ptr) {
-                    push_kv(&mut parts, k, v);
-                }
-            }
-        }
-        "created_pod" => {
-            for key in [
-                "verb",
-                "request_uri",
-                "response_code",
-                "audit_id",
-                "time",
-                "authenticated_user",
-            ] {
-                if let Some(v) = b.get(key) {
-                    push_kv(&mut parts, key, v);
-                }
-            }
-            let s = format_source_ref(&b["source"]);
-            if !s.is_empty() {
-                parts.push(s);
-            }
-        }
-        "workload_task" => {
-            if let Some(wt) = b["workload_task"].as_object() {
-                for key in [
-                    "process_key",
-                    "pid",
-                    "start_ticks",
-                    "core",
-                    "container_id",
-                    "comm",
-                ] {
-                    if let Some(v) = wt.get(key) {
-                        push_kv(&mut parts, key, v);
-                    }
-                }
-            } else if let Some(v) = b.get("workload_task") {
-                push_kv(&mut parts, "workload_task", v);
-            }
-        }
-        "scheduler_origin" => {
-            let s = format_source_ref(&b["source"]);
-            if !s.is_empty() {
-                parts.push(s);
-            }
-            for key in ["boot_id", "parent_process_key"] {
-                if let Some(v) = b.get(key) {
-                    push_kv(&mut parts, key, v);
-                }
-            }
-        }
-        "dispatched" => {
-            for key in ["user", "command", "dispatch_count", "process_key"] {
-                if let Some(v) = b.get(key) {
-                    push_kv(&mut parts, key, v);
-                }
-            }
-            if let Some(first) = b.pointer("/offset_and_realtime_usec/0") {
-                if let (Some(off), Some(ts)) = (first[0].as_u64(), first[1].as_u64()) {
-                    parts.push(format!("offset={off} · realtime_usec={ts}"));
-                }
-            }
-            push_string_list(&mut parts, "argv", &b["argv"]);
-        }
-        _ => {
-            let Some(obj) = b.as_object() else {
-                return "이 조건의 세부 값이 저장되지 않았습니다.".into();
-            };
-            const TASK_KEYS: &[&str] = &[
-                "process_key",
-                "pid",
-                "start_ticks",
-                "pod_uid",
-                "container_id",
-                "core",
-                "boot_id",
-                "observed_behavior",
-                "pattern",
-                "origin_capture_id",
-            ];
-            for (k, v) in obj {
-                if v.is_null() || TASK_KEYS.contains(&k.as_str()) {
-                    continue;
-                }
-                match k.as_str() {
-                    "source" => {
-                        let s = format_source_ref(v);
-                        if !s.is_empty() {
-                            parts.push(s);
-                        }
-                    }
-                    "audit" => {
-                        for (ptr, name) in [
-                            ("/audit/audit_id", "audit_id"),
-                            ("/audit/authenticated_user", "audit_user"),
-                            ("/audit/request_uri", "audit_uri"),
-                            ("/audit/response_code", "audit_code"),
-                        ] {
-                            if let Some(av) = b.pointer(ptr) {
-                                push_kv(&mut parts, name, av);
-                            }
-                        }
-                    }
-                    "host_root" => {
-                        if let (Some(mnt), Some(dentry)) = (v["mnt"].as_u64(), v["dentry"].as_u64())
-                        {
-                            parts.push(format!("host_root=mnt:{mnt:#x},dentry:{dentry:#x}"));
-                        }
-                    }
-                    "account_record" => {
-                        for ak in ["account", "uid", "gid", "core_address"] {
-                            if let Some(av) = v.get(ak) {
-                                push_kv(&mut parts, ak, av);
-                            }
-                        }
-                    }
-                    "request_evidence" | "response_evidence" => {
-                        if let Some(n) = v.as_array().map(Vec::len) {
-                            parts.push(format!("{k}={n}건"));
-                        }
-                    }
-                    "accounts" => push_string_list(&mut parts, k, v),
-                    _ => push_kv(&mut parts, k, v),
-                }
-            }
-        }
-    }
-    if parts.is_empty() {
-        "이 조건의 세부 값이 저장되지 않았습니다.".into()
-    } else {
-        parts.join(" · ")
-    }
-}
-
 pub fn formula(r: &AttackMapping) -> DecisionFormula {
-    let b = r.basis.as_ref().unwrap_or(&Value::Null);
     let terms: Vec<_> = r
         .conditions
         .iter()
@@ -1095,8 +272,10 @@ pub fn formula(r: &AttackMapping) -> DecisionFormula {
             var: variable(i),
             title: condition_title(c.condition).into(),
             condition: c.condition,
-            rule: condition_rule(r.technique.id, c.condition, b),
-            actual: condition_actual(c.condition, r.boot_id.as_deref(), b),
+            rule: c.evaluation.rule.clone(),
+            actual: c.evaluation.actual(),
+            operands: c.evaluation.operands.clone(),
+            origin: Some(c.evaluation.origin),
             met: c.met,
             source: r.evidence_ids.join(", "),
         })
@@ -1106,9 +285,15 @@ pub fn formula(r: &AttackMapping) -> DecisionFormula {
         passed: r.status == MappingStatus::Observed
             && !terms.is_empty()
             && terms.iter().all(|c| c.met),
-        analysis_summary:
-            "각 변수는 분석기가 실제 검사한 연산 조건과 관측 값입니다. 모든 조건이 참일 때만 관측됨으로 확정합니다."
-                .into(),
+        analysis_summary: if terms
+            .iter()
+            .any(|t| t.origin == Some(attack::EvaluationOrigin::Archived))
+        {
+            "저장 당시의 판정입니다. 원본이 빠진 조건에는 보관된 값만 표시합니다."
+        } else {
+            "분석기가 비교한 규칙과 실제 값을 표시합니다."
+        }
+        .into(),
         terms,
     }
 }
@@ -1118,7 +303,9 @@ fn step_list_for_basis(r: &AttackMapping, b: &Value) -> Option<Vec<Step>> {
     if source_type == Some("apiserver_audit") && b["verb"].is_string() {
         let verb = text_or(b, "verb", "-");
         let code = scalar_or(b, "response_code", "-");
-        let path = text_or(b, "request_path", "-");
+        let path = opt_text(b, "request_path")
+            .or_else(|| opt_text(b, "request_uri"))
+            .unwrap_or("-");
         let user = text_or(b, "authenticated_user", "-");
         let eff = opt_text(b, "effective_user")
             .filter(|e| *e != user)
@@ -1152,10 +339,11 @@ fn step_list_for_basis(r: &AttackMapping, b: &Value) -> Option<Vec<Step>> {
             ),
         ];
         if b["command_present"] == true {
-            let cmd_detail = join_str_array(&b["exec_command"], " ").map_or_else(
-                || "command_present=true (요청 URI에 non-empty command= 파라미터 존재)".to_owned(),
-                |cmd| format!("exec_command=`{cmd}`"),
-            );
+            let cmd_detail = if b["exec_command"].is_array() {
+                format!("exec_command={}", b["exec_command"])
+            } else {
+                "명령이 포함됐다는 기록만 남았고 인자 목록은 저장되지 않았습니다".to_owned()
+            };
             out.push(step(
                 "3단계 · pods/exec 업그레이드 및 명령 인자 확인",
                 format!("대상 `{target}`에 대해 HTTP {code} exec 스트림이 열렸고, {cmd_detail}를 확인했습니다."),
@@ -1213,11 +401,26 @@ fn step_list_for_basis(r: &AttackMapping, b: &Value) -> Option<Vec<Step>> {
                 ),
                 format!("object_uid={}", uid.unwrap_or("-")),
             ));
+        } else if let Some(task) = b["workload_task"].as_object() {
+            let pid = task.get("pid").and_then(Value::as_i64);
+            if let (Some(pid), Some(core)) = (pid, task.get("core").and_then(Value::as_str)) {
+                out.push(step(
+                    "3단계 · 파드 생성 기록과 실행 중인 프로세스 대조",
+                    format!(
+                        "감사 기록의 파드 UID가 노드 {}의 PID {pid}에서 확인됐습니다.",
+                        r.node
+                    ),
+                    format!(
+                        "pod_uid={} · core={core}",
+                        r.pod_uid.as_deref().unwrap_or("-")
+                    ),
+                ));
+            }
         } else if r.technique.id == "T1136" {
             out.push(step(
                 "3단계 · 신규 ServiceAccount 생성 객체 확인",
                 format!(
-                    "컨트롤러 기본 계정이 아닌 `{target}`(UID `{}`) ServiceAccount가 생성됐습니다.",
+                    "`{target}`(UID `{}`) ServiceAccount가 생성됐습니다.",
                     uid.unwrap_or("-")
                 ),
                 format!(
@@ -1231,9 +434,7 @@ fn step_list_for_basis(r: &AttackMapping, b: &Value) -> Option<Vec<Step>> {
         } else if r.technique.id == "T1069" {
             out.push(step(
                 "3단계 · RBAC 권한 조회 주체 확인",
-                format!(
-                    "클러스터 내부 조정자가 아닌 주체 `{user}`가 `{path}` 권한 목록을 조회했습니다."
-                ),
+                format!("인증된 계정 `{user}`가 `{path}` 권한 목록을 조회했습니다."),
                 format!("resource={}", text_or(b, "resource", "rbac")),
             ));
         }
@@ -1241,8 +442,8 @@ fn step_list_for_basis(r: &AttackMapping, b: &Value) -> Option<Vec<Step>> {
     }
 
     if source_type == Some("linux_audit") {
-        let event = text_or(b, "event", "-");
-        let exe = text_or(b, "executable", "-");
+        let event = text_or(b, "event", "개별 사건 번호 미저장");
+        let exe = text_or(b, "executable", "실행 파일 경로 미저장");
         let mut out = vec![step(
             "1단계 · 커널 파일 캐시에서 Linux 감사 원문 복원",
             format!(
@@ -1250,11 +451,20 @@ fn step_list_for_basis(r: &AttackMapping, b: &Value) -> Option<Vec<Step>> {
             ),
             source_loc(&b["source"]),
         )];
-        if b["pattern"].as_str() == Some("audited_service_probe") || b["events"].is_array() {
+        if r.technique.id == "T1046" && b["events"].is_array() {
             out.push(step(
                 "2단계 · 다중 TCP 연결 시도(성공·거부) 사건 집계",
                 "사건 집합과 대상 주소를 비교해 실제 연결 성공과 거부가 함께 기록된 동작을 확인했습니다.".into(),
                 format!("events={}", b["events"].as_array().map_or(0, Vec::len)),
+            ));
+        } else if r.technique.id == "T1110" && b["events"].is_array() {
+            out.push(step(
+                "2단계 · 반복된 암호 인증 실패",
+                format!(
+                    "같은 원격 주소에서 발생한 인증 실패 기록 {}건을 묶었습니다.",
+                    b["events"].as_array().map_or(0, Vec::len)
+                ),
+                format!("remote_address={}", text_or(b, "remote_address", "-")),
             ));
         } else if b["operation"].is_string() && b["path"].is_string() {
             out.push(step(
@@ -1383,7 +593,7 @@ pub fn steps(r: &AttackMapping) -> Vec<Step> {
             let scope_desc = if let Some(uid) = opt_text(b, "pod_uid") {
                 format!("파드 UID {uid}")
             } else if let Some(cid) = opt_text(b, "container_id") {
-                format!("컨테이너 {}", &cid[..cid.len().min(12)])
+                format!("컨테이너 {}", cid.chars().take(12).collect::<String>())
             } else {
                 "프로세스".to_string()
             };
@@ -1398,10 +608,16 @@ pub fn steps(r: &AttackMapping) -> Vec<Step> {
             ));
         }
         if let Some(source) = opt_text(b, "source_pod") {
+            let actor_ref = format!(
+                "파드 `{}` 프로세스 `{}` (`{}`)",
+                opt_text(b, "pod_uid").unwrap_or("-"),
+                text_or(b, "process_key", "-"),
+                text_or(b, "core", "-")
+            );
             out.push(step(
-                "1단계 · 원본 파드 응답과 메모리 버퍼 비교",
+                "1단계 · 실행 프로세스 메모리와 원본 서비스 응답 대조",
                 format!(
-                    "파드 {source}의 응답({} {})이 클라이언트 메모리 버퍼와 연결됐습니다.",
+                    "{actor_ref}의 Core에서 파드 `{source}`가 보낸 응답({} {})과 동일한 HTTP 원문이 양쪽 프로세스에서 확인됐습니다.",
                     opt_text(b, "source_request").unwrap_or("-"),
                     text_or(b, "source_ip", "")
                 ),
@@ -1414,9 +630,9 @@ pub fn steps(r: &AttackMapping) -> Vec<Step> {
             ));
             if let Some(target) = opt_text(b, "target_pod") {
                 out.push(step(
-                    "2단계 · 후속 파드 요청·응답 상관 검증",
+                    "2단계 · 동일 실행 프로세스의 후속 서비스 요청·성공 응답 상관 검증",
                     format!(
-                        "파드 {target}에서 {} 요청과 결합됐습니다. {action}",
+                        "같은 {actor_ref}가 획득한 값을 파드 `{target}`로의 `{}` 요청에 제출하고 성공 응답을 받은 기록이 양쪽 Core와 Go 객체에서 연결됐습니다. {action}",
                         text_or(b, "target_request", "-")
                     ),
                     r.evidence_ids
@@ -1745,29 +961,8 @@ pub fn steps(r: &AttackMapping) -> Vec<Step> {
     out
 }
 
-fn template_requirements(id: &str) -> Vec<&'static str> {
-    let from_engine = attack::requirements(id);
-    if !from_engine.is_empty() {
-        return from_engine.iter().map(|&(code, _)| code).collect();
-    }
-    match id {
-        "T1611" => vec!["captured_task", "host_root_transition"],
-        "T1068" => vec!["captured_task", "kernel_credential_corruption"],
-        "T1499" => vec!["captured_task", "listener_request_drop"],
-        "T1190" => vec!["captured_task", "public_file_disclosure"],
-        "T1496.001" => vec!["captured_task", "accepted_mining_share"],
-        "T1496.002" => vec!["captured_task", "provided_bandwidth"],
-        "T1528" | "T1550" | "T1550.001" => vec!["captured_task", "bound_token_cross_pod"],
-        "T1110.004" => vec!["captured_task", "cross_service_credential_reuse"],
-        "T1110.001" | "T1110.003" => vec!["captured_task", "typed_password_history"],
-        "T1036.005" => vec!["captured_task", "process_identity_mismatch"],
-        "T1552.001" => vec!["captured_task", "open_credential_file"],
-        _ => Vec::new(),
-    }
-}
-
 pub fn template_formula(id: &str) -> DecisionFormula {
-    let reqs = template_requirements(id);
+    let reqs = attack::template_rules(id);
     if reqs.is_empty() {
         return DecisionFormula {
             expression: "—".into(),
@@ -1780,11 +975,13 @@ pub fn template_formula(id: &str) -> DecisionFormula {
     let terms: Vec<_> = reqs
         .into_iter()
         .enumerate()
-        .map(|(i, code)| FormulaTerm {
+        .map(|(i, (code, rule))| FormulaTerm {
             var: variable(i),
             title: condition_title(code).into(),
             condition: code,
-            rule: condition_rule(id, code, &Value::Null),
+            rule,
+            origin: None,
+            operands: vec![],
             actual: "현재 범위에서 이 조건을 충족한 관측값 없음".into(),
             met: false,
             source: "판정 기록 없음".into(),
@@ -1794,7 +991,8 @@ pub fn template_formula(id: &str) -> DecisionFormula {
         expression: expr_for(&terms),
         passed: false,
         analysis_summary:
-            "이 범위에는 판정 기록이 없습니다. 아래는 이 기법의 연산 기반 판정 공식입니다.".into(),
+            "이 범위에는 판정 기록이 없습니다. 아래 식은 이 기법을 판정하는 경로 중 하나입니다."
+                .into(),
         terms,
     }
 }
@@ -1845,8 +1043,11 @@ pub fn limitation(r: &AttackMapping) -> &'static str {
             Some("unlinked_log_fd") => {
                 return "열려 있는 로그에서 이름 연결이 사라진 상태입니다. 삭제한 계정이나 이유는 확인되지 않았습니다.";
             }
-            Some("cross_service_token_use") => {
-                return "같은 토큰이 두 서비스에서 이어집니다. 위임받은 사용인지 판단하려면 운영 기록이 필요합니다.";
+            Some("bound_token_cross_pod") => {
+                return "이 프로세스의 Core가 다른 파드 UID로 발급된 토큰으로 API 요청을 보낸 사실만 확인했습니다. 토큰을 처음 어떻게 얻었는지는 연결된 행동 묶음의 앞 단계와 함께 확인해야 합니다.";
+            }
+            Some("cross_service_token_use") | Some("cross_service_credential_reuse") => {
+                return "같은 실행 프로세스의 Core에 원본 응답과 대상 요청의 동일 자격·HTTP 원문이 남아 있으며, HTTP Date 헤더가 둘 다 있는 경우 시간 역전은 제외했습니다. 1초 미만 세밀한 선후 순서와 위임 승인 여부는 운영 기록이 필요합니다.";
             }
             _ => {}
         }

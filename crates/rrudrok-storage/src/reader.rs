@@ -1317,6 +1317,7 @@ impl AnalysisReader {
         );
         let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let caps = DbCapabilities::inspect(&conn)?;
+        crate::evidence::bind_reader(&conn, &caps)?;
         if require_complete && caps.has_table("pod_dossiers") {
             let state: Option<String> = conn.query_row(
                 "SELECT (SELECT value FROM storage_state WHERE key='view_state')",
@@ -1350,6 +1351,7 @@ impl AnalysisReader {
                         if sdb.exists() {
                             if let Ok(sc) = Connection::open_with_flags(&sdb, OpenFlags::SQLITE_OPEN_READ_ONLY) {
                                 if let Ok(scaps) = DbCapabilities::inspect(&sc) {
+                                    crate::evidence::bind_reader(&sc,&scaps)?;
                                     sub_nodes.push(SubNodeHandle {
                                         node_id: nid,
                                         node_name: nname,
@@ -6224,7 +6226,9 @@ impl AnalysisReader {
         // [05] Runtime decoded state (Go `go_value`, Rust `HashMap`/`dyn`/`Tokio`, C/C++)
         let obj_links = load_object_links_index(conn, caps);
         let mut runtime_roots = Vec::new();
-        for t in pod_tids.keys() {
+        let mut target_ids: Vec<_> = pod_tids.keys().collect();
+        target_ids.sort_unstable();
+        for t in target_ids {
             if let Some(rs) = obj_links.roots_by_target.get(t) {
                 runtime_roots.extend(rs.iter().cloned());
             }
@@ -6372,7 +6376,7 @@ impl AnalysisReader {
         }
 
         // [06] Network sockets, TIME_WAIT & horizontal relations
-        let sockets: Vec<SocketView> = sh
+        let mut sockets: Vec<SocketView> = sh
             .sockets
             .iter()
             .filter(|s| {
@@ -6382,6 +6386,7 @@ impl AnalysisReader {
             })
             .cloned()
             .collect();
+        sockets.sort_by(|a, b| a.sock_address.cmp(&b.sock_address));
         let timewait_sockets: Vec<TimewaitView> = sh
             .timewait_sockets
             .iter()

@@ -14,11 +14,12 @@ pub(crate) use operations::path_matches as operation_path;
 pub(crate) use web_response::public_ipv4;
 
 use crate::captured_file::CapturedFile;
+use crate::evidence::events::{self, Producer};
 use anyhow::Result;
 use rrudrok_kernel::{dcache::DcacheFileRecord, KernelAnalysisReport};
 use rusqlite::{params, Statement};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Debug)]
 pub(super) struct Finding {
@@ -52,98 +53,8 @@ pub(super) fn cron_execution(
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
-enum Producer {
-    Linux,
-    Kubernetes,
-}
-
-fn audit_writers(
-    report: &KernelAnalysisReport,
-) -> (BTreeSet<Producer>, BTreeMap<&str, BTreeSet<Producer>>) {
-    let mut writers = BTreeMap::new();
-    for p in &report.processes {
-        let Some(exe) = p.exe_path.as_deref() else {
-            continue;
-        };
-        if p.container_id.is_some() || p.pod_uid.is_some() {
-            continue;
-        }
-        let service = p
-            .cgroup_path
-            .as_deref()
-            .and_then(|path| path.rsplit('/').next())
-            .filter(|s| !s.is_empty());
-        let producer = match (service, exe.rsplit('/').next()) {
-            (Some("auditd.service"), Some("auditd"))
-                if matches!(exe, "/usr/sbin/auditd" | "/sbin/auditd") =>
-            {
-                Producer::Linux
-            }
-            (_, Some("auditd"))
-                if matches!(exe, "/usr/sbin/auditd" | "/sbin/auditd")
-                    && p.ppid == 1
-                    && p.comm == "auditd" =>
-            {
-                Producer::Linux
-            }
-            (Some("k3s.service"), Some("k3s")) if p.comm == "k3s-server" => Producer::Kubernetes,
-            (Some("kube-apiserver.service"), Some("kube-apiserver")) => Producer::Kubernetes,
-            _ => continue,
-        };
-        writers.insert(p.process_key.as_str(), producer);
-    }
-    let mut files: BTreeMap<&str, BTreeSet<Producer>> = BTreeMap::new();
-    let observed = writers.values().copied().collect();
-    let Some(flags) = report.kernel.isf.field_offset("file", "f_flags") else {
-        return (observed, files);
-    };
-    for fd in &report.fds {
-        let Some(producer) = writers.get(fd.process_key.as_str()) else {
-            continue;
-        };
-        if fd.kind != "file" {
-            continue;
-        }
-        let Some(file) = u64::from_str_radix(fd.file_address.trim_start_matches("0x"), 16)
-            .ok()
-            .and_then(|p| p.checked_add(flags))
-        else {
-            continue;
-        };
-        if !report
-            .kernel
-            .layer
-            .read_u32(file)
-            .is_ok_and(|f| matches!(f & 3, 1 | 2))
-        {
-            continue;
-        }
-        if let Some(inode) = fd.inode_address.as_deref() {
-            files.entry(inode).or_default().insert(*producer);
-        }
-    }
-    (observed, files)
-}
-
-// A known binary header can exclude a database. Missing bytes cannot exclude a log.
-fn known_binary(report: &KernelAnalysisReport, file: &DcacheFileRecord) -> bool {
-    file.extents
-        .iter()
-        .find(|e| e.file_offset == 0)
-        .and_then(|e| {
-            report
-                .kernel
-                .case
-                .read_physical(e.phys_addr, e.length.min(16) as usize)
-                .ok()
-        })
-        .is_some_and(|bytes| {
-            bytes.starts_with(b"SQLite format 3\0") || bytes.starts_with(b"\x7fELF")
-        })
-}
-
 pub(super) fn emit(
+    root: &std::path::Path,
     tx: &rusqlite::Transaction<'_>,
     report: &KernelAnalysisReport,
     node: &str,
@@ -152,36 +63,31 @@ pub(super) fn emit(
     seq: &mut usize,
 ) -> Result<()> {
     credential_files::collect(tx, report, node, &mut findings)?;
-    pool::collect(report, &mut findings);
+    pool::collect(tx, &events::messages(tx)?, &mut findings)?;
     link_pressure::collect(report, &mut findings);
     web_response::collect(report, &mut findings);
     image_operations::registry(report, &mut findings);
-    let (observed, writers) = audit_writers(report);
+    let writers = events::writer_counts(tx)?;
     let mut records = BTreeMap::<Producer, usize>::new();
     let mut configs = config::Schedules::default();
-    let mut seen = BTreeSet::new();
     for file in &report.dcache_files {
         if file.unlinked != 0 || file.extents.is_empty() {
             continue;
         }
-        if let Some(producers) = writers.get(file.inode_address.as_str()) {
-            if producers.len() == 1
-                && !seen.contains(&file.inode_address)
-                && !known_binary(report, file)
-            {
-                seen.insert(&file.inode_address);
-                if let Some(data) = CapturedFile::read(report, file) {
-                    if producers.contains(&Producer::Linux) {
-                        *records.entry(Producer::Linux).or_default() +=
-                            audit::linux(&data, file, node, &mut findings);
-                        image_operations::terminal(&data, file, node, &mut findings);
-                        network_audit::collect(&data, file, node, &mut findings);
-                    } else {
-                        *records.entry(Producer::Kubernetes).or_default() +=
-                            audit::kubernetes(&data, file, &mut findings);
-                    }
-                }
+        match events::file_producer(tx, &file.file_id)? {
+            Some(Producer::Linux) => {
+                let data = events::linux_bytes(tx, root, file)?;
+                *records.entry(Producer::Linux).or_default() +=
+                    audit::linux(&data, file, node, &mut findings);
+                image_operations::terminal(&data, file, node, &mut findings);
+                network_audit::collect(&data, file, node, &mut findings);
             }
+            Some(Producer::Kubernetes) => {
+                let rows = events::api_records(tx, &file.file_id)?;
+                *records.entry(Producer::Kubernetes).or_default() +=
+                    audit::kubernetes_records(rows, file, &mut findings);
+            }
+            None => {}
         }
         config::read(report, file, &mut configs, &mut findings);
     }
@@ -194,11 +100,8 @@ pub(super) fn emit(
         ),
     ] {
         let count = records.get(&producer).copied().unwrap_or(0);
-        let files = writers
-            .values()
-            .filter(|p| p.len() == 1 && p.contains(&producer))
-            .count();
-        let status = if !observed.contains(&producer) {
+        let (observed, files) = writers.get(&producer).copied().unwrap_or_default();
+        let status = if !observed {
             "verified host service writer unavailable"
         } else if files == 0 {
             "writer found, writable files unavailable"
@@ -209,7 +112,7 @@ pub(super) fn emit(
         };
         let message = format!("{node}: {name}: {status} ({count} records)");
         tx.execute("INSERT INTO diagnostics(engine_name,severity,code,message,detail_json) VALUES ('audit','info',?1,?2,?3)",
-            params![code,message,json!({"node":node,"verified_host_writer":observed.contains(&producer),"writable_files":files,"complete_records":count,"source_scope":"host_service"}).to_string()])?;
+            params![code,message,json!({"node":node,"verified_host_writer":observed,"writable_files":files,"complete_records":count,"source_scope":"host_service"}).to_string()])?;
     }
     image_operations::link_terminal(&mut findings);
     configs.attach(&mut findings);

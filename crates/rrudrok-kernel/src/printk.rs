@@ -1,9 +1,9 @@
 use crate::processes::is_kvaddr;
 use anyhow::Result;
 use rrudrok_core::linux::LinuxKernel;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrintkEventRecord {
     pub seq: String,
     pub ts_nsec: String,

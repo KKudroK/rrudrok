@@ -1,6 +1,6 @@
 use super::Finding;
 use anyhow::Result;
-use rrudrok_core::elf_core::{ElfCore, PodTarget};
+use rrudrok_core::elf_core::PodTarget;
 use rrudrok_kernel::KernelAnalysisReport;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -31,6 +31,7 @@ pub(crate) fn su_account(args: &[&str]) -> Option<String> {
     account
 }
 pub(crate) fn collect(
+    inputs: crate::observations::Inputs<'_>,
     targets: &[PodTarget],
     report: &KernelAnalysisReport,
     out: &mut Vec<Finding>,
@@ -46,7 +47,7 @@ pub(crate) fn collect(
         }) else {
             continue;
         };
-        let core = ElfCore::open_with_mappings(&t.core_path, &t.manifest_mappings)?;
+        let core = inputs.core(t)?;
         let args = rrudrok_runtime::native_rt::extract_initial_stack_argv(&core);
         let Some(user) = args
             .as_ref()

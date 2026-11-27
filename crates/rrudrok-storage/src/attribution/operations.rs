@@ -236,16 +236,15 @@ pub(super) fn operation(v: &Value) -> Option<Finding> {
         }
     }
     if sub == "exec" {
-        let cmds: Vec<String> = uri
-            .split_once('?')
-            .into_iter()
-            .flat_map(|(_, q)| q.split('&'))
-            .filter_map(|kv| {
-                let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
-                (decode_percent(key).as_deref() == Some("command")).then_some(value)
-            })
-            .map(decode_percent)
-            .collect::<Option<_>>()?;
+        let mut cmds = Vec::new();
+        if let Some((_, query)) = uri.split_once('?') {
+            for param in query.split('&') {
+                let (key, value) = param.split_once('=').unwrap_or((param, ""));
+                if decode_percent(key)? == "command" {
+                    cmds.push(decode_percent(value)?);
+                }
+            }
+        }
         basis["command_present"] = json!(cmds.first().is_some_and(|s| !s.is_empty()));
         if !cmds.is_empty() {
             basis["exec_command"] = json!(cmds);

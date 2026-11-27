@@ -7,11 +7,11 @@ use rrudrok_core::capture::RangeStatus;
 use rrudrok_core::elf_core::extract_pod_uid_from_cgroup;
 use rrudrok_core::linux::LinuxKernel;
 use rrudrok_core::tls_crypto::carve_tls_ciphertext_records;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlabDeadTaskRecord {
     pub task_address: String,
     pub host_pid: Option<i64>,
@@ -33,7 +33,7 @@ pub struct SlabDeadTaskRecord {
     pub fields_json: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlabNamespaceRecord {
     pub nsproxy_address: String,
     pub nodename: Option<String>,
@@ -42,7 +42,7 @@ pub struct SlabNamespaceRecord {
     pub status: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VfsResidualRecord {
     pub inode_address: String,
     pub fs_kind: String,
@@ -54,7 +54,7 @@ pub struct VfsResidualRecord {
     pub preview_text: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PodPathHint {
     pub pod_uid: String,
     pub pod_namespace: Option<String>,
@@ -64,7 +64,7 @@ pub struct PodPathHint {
     pub path: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResidualTlsSkbRecord {
     pub skb_address: String,
     pub src_ip: Option<String>,
@@ -75,7 +75,7 @@ pub struct ResidualTlsSkbRecord {
     pub raw_bytes: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SlabScanResult {
     pub dead_tasks: Vec<SlabDeadTaskRecord>,
     pub namespaces: Vec<SlabNamespaceRecord>,

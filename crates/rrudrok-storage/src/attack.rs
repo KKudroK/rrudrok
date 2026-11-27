@@ -8,6 +8,11 @@ use serde::Serialize;
 mod catalog;
 #[path = "attack_chains.rs"]
 mod chains;
+#[path = "attack_formula.rs"]
+mod formula;
+pub use formula::{
+    archived_check, template_rules, validate_retained_trace, Evaluation, EvaluationOrigin, Operand,
+};
 #[path = "attack_local.rs"]
 mod local;
 #[path = "attack_operations.rs"]
@@ -15,7 +20,10 @@ mod operations;
 #[path = "attack_patterns.rs"]
 mod patterns;
 pub use chains::{chains_from_records, AttackBehaviorChain, ChainPivot, ChainStage};
-pub use operations::{requirements as operation_requirements, stored_operation_matches};
+pub use formula::{account_checks, saved_chain_observation};
+pub use operations::{
+    requirements as operation_requirements, stored_operation_checks, stored_operation_matches,
+};
 pub use patterns::{local_requirement, requirements, Check};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -114,9 +122,6 @@ fn list_identity(
         b["response_address"].as_u64()?,
     ))
 }
-fn same_boot(value: &Value, boot: Option<&str>) -> bool {
-    field(value, "boot_id").is_some_and(|id| Some(id) == boot)
-}
 
 // A runtime digest can describe a manifest or an image configuration. Keep its role
 // and Pod identity when attaching an image match to a particular host build.
@@ -137,52 +142,93 @@ fn image_key<'a>(chain: &'a ChainView, image: &'a Value) -> Option<ImageKey<'a>>
     ))
 }
 
+struct DeployedTask {
+    basis: Value,
+    inputs: Value,
+}
+
 impl AnalysisReader {
-    fn matched_go_task(&self, node: &str, chain: &ChainView, b: &Value) -> Result<bool> {
-        let (conn, caps) = if self.sub_nodes.is_empty() {
-            (&self.conn, &self.caps)
-        } else {
-            let mut handles = self.sub_nodes.iter().filter(|h| h.node_name == node);
-            let Some(handle) = handles.next() else {
-                return Ok(false);
+    fn attack_boots(&self) -> Result<BTreeMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT node_name, min(boot_id) FROM capture_nodes GROUP BY node_name
+                      HAVING count(DISTINCT boot_id)=1 AND count(boot_id)=count(*) AND min(boot_id)<>''")?;
+        let boots = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        Ok(boots)
+    }
+    pub fn saved_task_check(&self, node: &str, boot: &str, key: &str) -> Result<Check> {
+        let (conn, _) = self
+            .evidence_node(node, Some(boot))?
+            .context("No unique capture for this process")?;
+        local::captured_check(conn, node, boot, key)
+    }
+    fn evidence_node(
+        &self,
+        node: &str,
+        boot: Option<&str>,
+    ) -> Result<Option<(&rusqlite::Connection, &crate::reader::DbCapabilities)>> {
+        if self.sub_nodes.is_empty() {
+            let matches_run: bool = self.conn.query_row(
+                "SELECT count(*)=1 AND count(CASE WHEN node_name=?1 AND boot_id IS ?2 THEN 1 END)=1 FROM analysis_runs",
+                params![node, boot],
+                |r| r.get(0),
+            )?;
+            let matches_capture_node = if !matches_run && self.caps.has_table("capture_nodes") {
+                self.conn.query_row(
+                    "SELECT count(*)=1 AND count(CASE WHEN boot_id IS ?2 THEN 1 END)=1 FROM capture_nodes WHERE node_name=?1",
+                    params![node, boot],
+                    |r| r.get(0),
+                )?
+            } else {
+                false
             };
-            if handles.next().is_some() {
-                return Ok(false);
-            }
-            (&handle.conn, &handle.caps)
+            return Ok((matches_run || matches_capture_node).then_some((&self.conn, &self.caps)));
+        }
+        let mut nodes = self.sub_nodes.iter().filter(|s| s.node_name == node);
+        let Some(handle) = nodes.next() else {
+            return Ok(None);
+        };
+        if nodes.next().is_some() {
+            return Ok(None);
+        }
+        let matches: bool = handle.conn.query_row(
+            "SELECT count(*)=1 AND count(CASE WHEN node_name=?1 AND boot_id=?2 THEN 1 END)=1 FROM analysis_runs",params![node,boot],|r|r.get(0))?;
+        Ok(matches.then_some((&handle.conn, &handle.caps)))
+    }
+    fn matched_go_task(&self, node: &str, chain: &ChainView, b: &Value) -> Result<bool> {
+        let Some((conn, caps)) = self.evidence_node(node, field(b, "boot_id"))? else {
+            return Ok(false);
         };
         if !caps.has_col("processes", "node_name") {
             return Ok(false);
         }
-        let found=conn.query_row("SELECT EXISTS(SELECT 1 FROM processes WHERE node_name=?1 AND (process_key=?2 OR process_key=?1||':'||?2) AND target_id=?3
-            AND pod_uid=?4 AND host_pid=?5 AND starttime_ticks>0 AND match_status='matched' AND (core_input_id='core:'||target_id OR core_input_id=?1||':core:'||target_id))",
+        let found=conn.query_row("SELECT count(*)=1 FROM processes WHERE node_name=?1 AND (process_key=?2 OR process_key=?1||':'||?2) AND target_id=?3
+            AND pod_uid=?4 AND host_pid=?5 AND starttime_ticks>0 AND match_status='matched' AND (core_input_id='core:'||target_id OR core_input_id=?1||':core:'||target_id)",
             params![node,field(b,"process_key"),field(b,"target_id"),chain.dst_pod_uid,chain.dst_pid],|r|r.get(0))?;
         Ok(found)
     }
 
-    fn deployed_task(&self, node: &str, uid: &str) -> Result<Option<Value>> {
-        let (conn, caps, merged) = if self.sub_nodes.is_empty() {
-            (&self.conn, &self.caps, false)
-        } else {
-            let mut handles = self.sub_nodes.iter().filter(|h| h.node_name == node);
-            let Some(handle) = handles.next() else {
-                return Ok(None);
-            };
-            if handles.next().is_some() {
-                return Ok(None);
-            }
-            (&handle.conn, &handle.caps, true)
+    fn deployed_task(
+        &self,
+        node: &str,
+        uid: &str,
+        boot: Option<&str>,
+    ) -> Result<Option<DeployedTask>> {
+        let Some((conn, caps)) = self.evidence_node(node, boot)? else {
+            return Ok(None);
         };
         if !caps.has_table("pod_inventory") || !caps.has_col("processes", "node_name") {
             return Ok(None);
         }
         let mut stmt = conn.prepare(
             "SELECT p.process_key,p.host_pid,p.starttime_ticks,p.container_id,p.core_input_id,p.comm,
-                    i.pod_name,i.pod_namespace,p.cgroup_path
+                    i.pod_name,i.pod_namespace,p.cgroup_path,i.pause_pid,p.match_status,p.target_id
              FROM processes p JOIN pod_inventory i ON i.node_name=p.node_name AND i.pod_uid=p.pod_uid
              WHERE p.node_name=?1 AND p.pod_uid=?2 AND i.pause_pid IS NOT NULL AND p.host_pid<>i.pause_pid
                AND p.host_pid>0 AND p.starttime_ticks>0 AND p.match_status='matched'
-               AND p.core_input_id<>'' AND p.container_id<>'' AND p.cgroup_path<>'' ORDER BY p.process_key"
+               AND (p.core_input_id='core:'||p.target_id OR p.core_input_id=p.node_name||':core:'||p.target_id OR (p.target_id IS NULL AND p.core_input_id='core:'||p.host_pid||':'||p.starttime_ticks)) AND p.container_id<>'' AND p.cgroup_path<>'' ORDER BY p.process_key"
         )?;
         let mut rows = stmt.query(params![node, uid])?;
         while let Some(row) = rows.next()? {
@@ -191,14 +237,22 @@ impl AnalysisReader {
             {
                 continue;
             }
-            let _ = merged;
-            return Ok(Some(serde_json::json!({
-                "process_key": row.get::<_,String>(0)?, "pid":row.get::<_,i64>(1)?,
-                "start_ticks":row.get::<_,i64>(2)?, "container_id":row.get::<_,String>(3)?,
-                "core":row.get::<_,String>(4)?, "comm":row.get::<_,Option<String>>(5)?,
-                "pod_name":row.get::<_,Option<String>>(6)?, "namespace":row.get::<_,Option<String>>(7)?,
-                "cgroup":cgroup,"pod_uid":uid
-            })));
+            let target = row.get::<_, Option<String>>(11)?;
+            let pid: i64 = row.get(1)?;
+            let start: i64 = row.get(2)?;
+            let key = target.unwrap_or_else(|| format!("{pid}:{start}"));
+            let inputs = serde_json::json!({"pause_pid":row.get::<_,i64>(9)?,"match_status":row.get::<_,String>(10)?,
+                "cgroup_pod_uid":rrudrok_core::elf_core::extract_pod_uid_from_cgroup(&cgroup),"expected_core":format!("core:{key}"),"expected_node_core":format!("{node}:core:{key}")});
+            return Ok(Some(DeployedTask {
+                inputs,
+                basis: serde_json::json!({
+                    "process_key": row.get::<_,String>(0)?, "pid":row.get::<_,i64>(1)?,
+                    "start_ticks":row.get::<_,i64>(2)?, "container_id":row.get::<_,String>(3)?,
+                    "core":row.get::<_,String>(4)?, "comm":row.get::<_,Option<String>>(5)?,
+                    "pod_name":row.get::<_,Option<String>>(6)?, "namespace":row.get::<_,Option<String>>(7)?,
+                    "cgroup":cgroup,"pod_uid":uid
+                }),
+            }));
         }
         Ok(None)
     }
@@ -208,17 +262,34 @@ impl AnalysisReader {
         audit_node: &str,
         boots: &BTreeMap<String, String>,
         uid: &str,
-    ) -> Result<Option<(String, Value)>> {
-        if let Some(task) = self.deployed_task(audit_node, uid)? {
-            return Ok(Some((audit_node.to_owned(), task)));
+    ) -> Result<Option<(String, DeployedTask)>> {
+        if !boots.contains_key(audit_node)
+            || self
+                .evidence_node(audit_node, boots.get(audit_node).map(String::as_str))?
+                .is_none()
+            || !self.caps.has_table("pod_inventory")
+        {
+            return Ok(None);
         }
-        let mut matches = Vec::new();
-        for candidate in boots.keys().filter(|n| n.as_str() != audit_node) {
-            if let Some(task) = self.deployed_task(candidate, uid)? {
-                matches.push((candidate.clone(), task));
-            }
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT node_name FROM pod_inventory WHERE pod_uid=?1
+             UNION SELECT node_name FROM processes WHERE pod_uid=?1",
+        )?;
+        let nodes = stmt
+            .query_map([uid], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let [node] = nodes.as_slice() else {
+            return Ok(None);
+        };
+        if !boots.contains_key(node) {
+            return Ok(None);
         }
-        Ok((matches.len() == 1).then(|| matches.into_iter().next().unwrap()))
+        Ok(self
+            .deployed_task(node, uid, boots.get(node).map(String::as_str))?
+            .map(|mut task| {
+                task.inputs["workload_node_count"] = nodes.len().into();
+                (node.clone(), task)
+            }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -226,6 +297,7 @@ impl AnalysisReader {
         &self,
         kind: &str,
         row_node: &str,
+        audit_node: &str,
         row_boot: Option<&str>,
         db_dst_pod_uid: Option<&str>,
         db_dst_pid: Option<i64>,
@@ -292,7 +364,10 @@ impl AnalysisReader {
             }
             "k8s_pod_created" => {
                 let task = match field(stored, "object_uid") {
-                    Some(uid) => self.deployed_task(row_node, uid)?,
+                    Some(uid) => self
+                        .deployed_task_in_cluster(audit_node, &self.attack_boots()?, uid)?
+                        .filter(|(node, _)| node == row_node)
+                        .map(|(_, task)| task),
                     None => None,
                 };
                 patterns::deployment(&chain, stored, task.as_ref(), row_boot)
@@ -378,13 +453,7 @@ impl AnalysisReader {
             .conn
             .query_row("SELECT run_id FROM analysis_runs LIMIT 1", [], |r| r.get(0))
             .context("Cannot identify the analysis run for ATT&CK evidence")?;
-        let mut stmt = self
-            .conn
-            .prepare("SELECT node_name, min(boot_id) FROM capture_nodes GROUP BY node_name
-                      HAVING count(DISTINCT boot_id)=1 AND count(boot_id)=count(*) AND min(boot_id)<>''")?;
-        let boots = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        let boots = self.attack_boots()?;
         let mut captures = BTreeMap::new();
         for sub in &self.sub_nodes {
             let run: String =
@@ -528,7 +597,7 @@ impl AnalysisReader {
                     };
                     let checks = patterns::deployment(chain, b, task.as_ref(), wboot);
                     if let Some(task) = task {
-                        if let Some(key) = field(&task, "process_key") {
+                        if let Some(key) = field(&task.basis, "process_key") {
                             evidence_ids.push(key.to_owned());
                         }
                         if wnode != node {
@@ -537,7 +606,7 @@ impl AnalysisReader {
                                 details["audit_boot_id"] = ab.into();
                             }
                         }
-                        details["workload_task"] = task;
+                        details["workload_task"] = task.basis;
                     }
                     target_node = wnode;
                     target_boot = wboot;
@@ -627,21 +696,12 @@ impl AnalysisReader {
             && self.caps.has_table("api_usage_records")
             && self.caps.has_table("session_buffers")
         {
-            let mut pod_nodes = BTreeMap::<String, String>::new();
-            if self.caps.has_table("pod_inventory") {
-                let mut inv = self
-                    .conn
-                    .prepare("SELECT pod_uid, node_name FROM pod_inventory WHERE pod_uid<>'' AND node_name<>''")?;
-                let mut irows = inv.query([])?;
-                while let Some(ir) = irows.next()? {
-                    pod_nodes.entry(ir.get(0)?).or_insert(ir.get(1)?);
-                }
-            }
-            if let Ok(chains) = self.account_chains(&QueryFilter {
+            let chains = self.account_chains(&QueryFilter {
                 all: true,
                 node: filter.node.clone(),
                 ..Default::default()
-            }) {
+            })?;
+            {
                 let t1136 = self::technique("T1136").expect("registered technique");
                 for ch in chains.into_iter().filter(|c| {
                     c.serviceaccount_creation == "named_request_with_201_response"
@@ -666,17 +726,12 @@ impl AnalysisReader {
                     if filter.pid.is_some_and(|p| p != ch.source_request.host_pid) {
                         continue;
                     }
-                    let node = pod_nodes
-                        .get(src_pod)
+                    let node = ch.source_request.node_name.clone();
+                    let Some(boot) = boots
+                        .get(&node)
+                        .filter(|b| **b == ch.source_request.boot_id)
                         .cloned()
-                        .or_else(|| {
-                            (boots.len() == 1).then(|| boots.keys().next().unwrap().clone())
-                        })
-                        .unwrap_or_default();
-                    if node.is_empty() {
-                        continue;
-                    }
-                    let Some(boot) = boots.get(&node).cloned() else {
+                    else {
                         continue;
                     };
                     let basis_val = serde_json::json!({
@@ -694,6 +749,10 @@ impl AnalysisReader {
                         "response_address": ch.source_request.response_address,
                         "pid": ch.source_request.host_pid,
                     });
+                    let conditions = formula::account_checks(&ch, &basis_val);
+                    if conditions.iter().any(|c| !c.met) {
+                        continue;
+                    }
                     results.push(AttackMapping {
                         technique: t1136,
                         status: Observed,
@@ -710,14 +769,7 @@ impl AnalysisReader {
                             ch.new_account_request.token_id,
                             ch.new_account_request.request_id,
                         ],
-                        conditions: operations::requirements("T1136")
-                            .iter()
-                            .map(|&(condition, label)| Check {
-                                condition,
-                                label,
-                                met: true,
-                            })
-                            .collect(),
+                        conditions,
                         basis: filter.detail.then_some(basis_val),
                     });
                 }

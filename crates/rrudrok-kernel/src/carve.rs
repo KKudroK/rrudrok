@@ -9,14 +9,14 @@ use rrudrok_core::capture::{DumpCase, RangeStatus};
 use rrudrok_core::elf_core::{extract_pod_uid_from_cgroup, ElfCore};
 use rrudrok_core::linux::LinuxKernel;
 use rrudrok_core::paging::PageTable;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CapturePolicySummary {
     pub profile: String,
     pub filter_flags: Vec<String>,
@@ -31,7 +31,7 @@ pub struct CapturePolicySummary {
     pub policy_note: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CarvedForensicArtifact {
     pub artifact_kind: String, // k8s_pod_json | k8s_event_json | overlayfs_mount | containerd_bundle | pod_log_path | oom_dmesg | loader_error | pod_uid_path
     pub source: String,        // daemon_core | resident_daemon_ram | kernel_dcache | kernel_printk

@@ -1,14 +1,13 @@
 //! Read original per-process observations in place, including results from older writers.
 use super::{technique, AnalysisReader, AttackMapping, Check, MappingStatus, QueryFilter};
+use crate::evidence::packs::Packs;
 use crate::reader::{matches_pod_filter, DbCapabilities};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-    path::{Component, Path},
+    path::Path,
 };
 
 #[path = "attack_auth.rs"]
@@ -36,7 +35,112 @@ struct Observation {
     korean: &'static str,
     kind: &'static str,
     basis: Value,
+    inputs: Value,
     refs: Vec<String>,
+}
+impl Observation {
+    fn bind_task(&mut self, t: &Task) -> Check {
+        self.basis["observed_behavior"] = self.korean.into();
+        self.basis["pattern"] = self.kind.into();
+        self.basis["process_key"] = t.key.clone().into();
+        self.basis["core"] = t.core.clone().into();
+        self.basis["pid"] = t.pid.into();
+        self.basis["start_ticks"] = t.start.into();
+        self.basis["pod_uid"] = t.uid.as_deref().map(Value::from).unwrap_or(Value::Null);
+        if !t.cid.is_empty() && self.basis["container_id"].is_null() {
+            self.basis["container_id"] = t.cid.clone().into();
+        }
+        super::formula::evaluate(
+            self.id,
+            self.kind,
+            (self.kind, self.korean),
+            &self.basis,
+            &self.inputs,
+        )
+    }
+}
+
+impl AnalysisReader {
+    /// These producers store their input in SQLite, including in stripped exports.
+    /// Run the original collector and match its evidence IDs and basis to the archived row.
+    pub fn replay_saved_local(
+        &self,
+        id: &str,
+        node: &str,
+        boot: &str,
+        basis: &Value,
+        refs: &[String],
+    ) -> Result<Option<Check>> {
+        use rusqlite::OptionalExtension;
+        let pattern = basis["pattern"].as_str().context("Missing local pattern")?;
+        if !matches!(
+            pattern,
+            "go_client_response"
+                | "bound_token_cross_pod"
+                | "unlinked_log_fd"
+                | "unlinked_active_executable"
+        ) {
+            return Ok(None);
+        }
+        let Some((conn, caps)) = self.evidence_node(node, Some(boot))? else {
+            return Ok(None);
+        };
+        let Some(run) = conn
+            .query_row(
+                "SELECT run_id FROM analysis_runs WHERE node_name=?1 AND boot_id=?2",
+                params![node, boot],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let key = basis["process_key"]
+            .as_str()
+            .context("Missing captured process")?;
+        let t=conn.query_row("SELECT process_key,target_id,pod_uid,pod_name,host_pid,starttime_ticks,core_input_id,container_id FROM processes WHERE node_name=?1 AND (process_key=?2 OR process_key=?1||':'||?2)",params![node,key],|r|Ok(Task{
+            key:r.get(0)?,target:r.get(1)?,uid:r.get::<_,Option<String>>(2)?.filter(|s|!s.is_empty()),name:r.get(3)?,pid:r.get(4)?,start:r.get(5)?,core:r.get(6)?,cid:r.get(7)?,node,boot,run:&run
+        }))?;
+        let mut observations = Vec::new();
+        if matches!(pattern, "go_client_response" | "bound_token_cross_pod") {
+            api(
+                conn,
+                &t,
+                &api_events(self, &self.attack_boots()?)?,
+                &mut observations,
+            )?;
+        } else {
+            unlinked(conn, caps, &t, &mut observations)?;
+        }
+        for mut obs in observations {
+            if obs.id != id || obs.kind != pattern {
+                continue;
+            }
+            obs.refs.push(t.key.clone());
+            let legacy_dup_unlinked = pattern == "unlinked_active_executable"
+                && refs.len() == 3
+                && obs.refs.len() == 2
+                && refs[0] == obs.refs[0]
+                && refs[1] == t.key
+                && refs[2] == t.key;
+            if obs.refs != refs && !legacy_dup_unlinked {
+                continue;
+            }
+            let check = obs.bind_task(&t);
+            if !self.sub_nodes.is_empty() {
+                obs.basis["origin_capture_id"] = run.clone().into();
+            }
+            // Older exports omit fields added later (for example container_id). All
+            // retained fields must agree with the row rebuilt from the original DB evidence.
+            let agrees = basis
+                .as_object()
+                .is_some_and(|fields| fields.iter().all(|(k, v)| obs.basis.get(k) == Some(v)));
+            if agrees {
+                return Ok(Some(check));
+            }
+        }
+        anyhow::bail!("Saved local observation differs from its database inputs: {id} / {pattern}")
+    }
 }
 fn selected(want: Option<&str>, ids: &[&str]) -> bool {
     want.is_none_or(|id| ids.contains(&id))
@@ -73,6 +177,75 @@ fn api_events(reader: &AnalysisReader, boots: &BTreeMap<String, String>) -> Resu
             .or_insert(Some((node, boot.clone(), r.get(0)?, b)));
     }
     Ok(events)
+}
+/// Evaluate both capture identity and process identity using independent database columns.
+pub(super) fn captured_check(
+    conn: &Connection,
+    node: &str,
+    boot: &str,
+    key: &str,
+) -> Result<Check> {
+    use rusqlite::OptionalExtension;
+    let db_boot = conn
+        .query_row(
+            "SELECT boot_id FROM analysis_runs WHERE node_name=?1 AND boot_id<>'' LIMIT 1",
+            [node],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .or_else(|| {
+            conn.query_row(
+                "SELECT min(boot_id) FROM capture_nodes WHERE node_name=?1 GROUP BY node_name HAVING count(DISTINCT boot_id)=1 AND count(boot_id)=count(*) AND min(boot_id)<>''",
+                [node],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+        });
+    let mut stmt=conn.prepare("SELECT p.target_id,p.pod_uid,p.cgroup_path,p.container_id,p.match_status,p.core_input_id,p.host_pid,p.starttime_ticks
+        FROM processes p
+        WHERE p.node_name=?1 AND (p.process_key=?2 OR p.process_key=?1||':'||?2)")?;
+    let mut rows = stmt.query(params![node, key])?;
+    let mut facts = Value::Null;
+    let mut route = "pod_task";
+    if let Some(r) = rows.next()? {
+        let uid = r.get::<_, Option<String>>(1)?.filter(|s| !s.is_empty());
+        let cg = r.get::<_, Option<String>>(2)?;
+        if uid.is_none() {
+            route = "container_task";
+        }
+        let mut target_id = r.get::<_, Option<String>>(0)?;
+        let mut core_input_id = r.get::<_, Option<String>>(5)?;
+        let node_prefix = format!("{node}:");
+        if let Some(t) = target_id.as_deref() {
+            if let Some(stripped) = t.strip_prefix(&node_prefix) {
+                target_id = Some(stripped.to_owned());
+            }
+        }
+        if let Some(c) = core_input_id.as_deref() {
+            if let Some(stripped) = c.strip_prefix(&node_prefix) {
+                if stripped.starts_with("core:") {
+                    core_input_id = Some(stripped.to_owned());
+                }
+            }
+        }
+        facts = json!({"target_id":target_id,"task.pod_uid":uid,
+            "cgroup_pod_uid":cg.as_deref().and_then(rrudrok_core::elf_core::extract_pod_uid_from_cgroup),
+            "cgroup_container_id":cg.as_deref().and_then(rrudrok_kernel::processes::extract_container_id_from_cgroup),
+            "container_id":r.get::<_,Option<String>>(3)?,"match_status":r.get::<_,String>(4)?,
+            "core_input_id":core_input_id,"host_pid":r.get::<_,i64>(6)?,
+            "starttime_ticks":r.get::<_,Option<i64>>(7)?,"boot_id":db_boot,"capture_boot":boot});
+        ensure!(
+            rows.next()?.is_none(),
+            "Ambiguous process capture for {node} / {key}"
+        );
+    }
+    Ok(super::formula::evaluate(
+        "",
+        route,
+        ("captured_task", super::patterns::CAPTURED_TASK),
+        &Value::Null,
+        &facts,
+    ))
 }
 fn read_node(
     conn: &Connection,
@@ -125,29 +298,17 @@ fn read_node(
             run,
         };
         let ns: Option<String> = r.get(4)?;
-        let cg: Option<String> = r.get(8)?;
-        let cg_ok = if let Some(uid) = &t.uid {
-            cg.as_deref()
-                .and_then(rrudrok_core::elf_core::extract_pod_uid_from_cgroup)
-                .as_deref()
-                == Some(uid.as_str())
-        } else {
-            t.target.starts_with("container:")
-                && !t.cid.is_empty()
-                && cg
-                    .as_deref()
-                    .and_then(rrudrok_kernel::processes::extract_container_id_from_cgroup)
-                    .as_deref()
-                    == Some(t.cid.as_str())
-        };
-        if !cg_ok
-            || f.pid.is_some_and(|pid| pid != t.pid)
+        if f.pid.is_some_and(|pid| pid != t.pid)
             || f.target_id.as_ref().is_some_and(|id| id != &t.target)
             || f.pod.as_ref().is_some_and(|p| {
                 t.uid.is_none()
                     || !matches_pod_filter(p, t.uid.as_deref(), t.name.as_deref(), ns.as_deref())
             })
         {
+            continue;
+        }
+        let task_check = captured_check(conn, node, boot, &t.key)?;
+        if !task_check.met {
             continue;
         }
         let mut found = Vec::new();
@@ -207,22 +368,15 @@ fn read_node(
             {
                 continue;
             }
-            a.basis["observed_behavior"] = a.korean.into();
-            a.basis["pattern"] = a.kind.into();
-            a.basis["process_key"] = t.key.clone().into();
-            a.basis["core"] = t.core.clone().into();
-            a.basis["pid"] = t.pid.into();
-            a.basis["start_ticks"] = t.start.into();
-            a.basis["pod_uid"] = t.uid.as_deref().map(Value::from).unwrap_or(Value::Null);
-            if !t.cid.is_empty() && a.basis["container_id"].is_null() {
-                a.basis["container_id"] = t.cid.clone().into();
+            let pattern_check = a.bind_task(&t);
+            if !pattern_check.met {
+                continue;
             }
             a.refs.push(t.key.clone());
             out.push(AttackMapping{technique:technique(a.id).expect("registered technique"),status:MappingStatus::Observed,behavior:a.english.into(),
                 limitation: if a.kind == "go_client_response" { "The client retained a completed response. Independent server confirmation and user intent are unknown." } else { "This evidence identifies the observed operation. It does not establish intent or identify a person." },run_id:run.into(),
                 node:node.into(),boot_id:Some(boot.into()),pod_uid:t.uid.clone(),pod_name:t.name.clone(),built_image_used_by_pod:None,
-                evidence_ids:a.refs,conditions:vec![Check{condition:"captured_task",label:crate::attack::patterns::CAPTURED_TASK,met:true},
-                    Check{condition:a.kind,label:a.korean,met:true}],basis:f.detail.then_some(a.basis)});
+                evidence_ids:a.refs,conditions:vec![task_check.clone(),pattern_check],basis:f.detail.then_some(a.basis)});
         }
     }
     Ok(())
@@ -434,7 +588,7 @@ fn unlinked(
 ) -> Result<()> {
     if caps.has_table("vfs_residual_files") && caps.has_col("kernel_fds", "unlinked") {
         let mut s = conn.prepare(
-            "SELECT f.fd,f.path,f.inode_address,f.inode_number,f.file_address,v.vfs_state
+            "SELECT f.fd,f.path,f.inode_address,f.inode_number,f.file_address,f.unlinked,f.process_key
         FROM kernel_fds f JOIN vfs_residual_files v ON v.node_name=?1 AND f.inode_address=v.inode_address
         AND (v.inode_number IS NULL OR f.inode_number=v.inode_number) AND f.path=v.path
         WHERE f.process_key=?2 AND f.host_pid=?3 AND f.unlinked=1 AND v.unlinked=1 AND (v.nlink=0 OR v.nlink IS NULL)
@@ -451,14 +605,14 @@ fn unlinked(
                 english: "A captured process retained an unlinked log or audit file.",
                 korean: crate::attack::patterns::UNLINKED_LOG_FD,
                 kind: "unlinked_log_fd",
-                basis: json!({"path":path,"fd":fd,"inode":inode,"inode_number":r.get::<_,String>(3)?,"file_address":r.get::<_,String>(4)?}),
+                inputs:json!({"unlinked":r.get::<_,bool>(5)?,"fd_process_key":r.get::<_,String>(6)?}),basis: json!({"path":path,"fd":fd,"inode":inode,"inode_number":r.get::<_,String>(3)?,"file_address":r.get::<_,String>(4)?}),
                 refs: vec![format!("{} fd {fd} inode {inode}", t.key)],
             });
         }
     }
     if caps.has_table("kernel_code_anomalies") {
         let mut s = conn.prepare(
-            "SELECT DISTINCT a.rowid, COALESCE(NULLIF(a.backing_path,''), '')
+            "SELECT DISTINCT a.rowid, COALESCE(NULLIF(a.backing_path,''), ''),a.kind,a.host_pid
              FROM kernel_code_anomalies a
              WHERE a.node_name=?1 AND a.process_key=?2 AND a.host_pid=?3
                AND IFNULL(a.pod_uid,'')=?4 AND a.kind='UNLINKED_EXEC_ACTIVE'",
@@ -481,8 +635,8 @@ fn unlinked(
                     "A captured process is executing from an unlinked or memfd executable image.",
                 korean: crate::attack::patterns::UNLINKED_ACTIVE_EXECUTABLE,
                 kind: "unlinked_active_executable",
-                basis: json!({"path":path,"anomaly_rowid":aid}),
-                refs: vec![format!("kernel_code_anomalies:{aid}"), t.key.clone()],
+                inputs:json!({"anomaly_kind":r.get::<_,String>(2)?,"anomaly_pid":r.get::<_,i64>(3)?}),basis: json!({"path":path,"anomaly_rowid":aid}),
+                refs: vec![format!("kernel_code_anomalies:{aid}")],
             });
         }
     }
@@ -605,34 +759,21 @@ fn api(
             if let Some(raw) = token {
                 let token: crate::api_usage::ApiTokenRecord = serde_json::from_str(&raw)?;
                 let subject = token.claims.subject.as_deref();
-                let bound = token
-                    .claims
-                    .bound_pod_uid
-                    .as_deref()
-                    .filter(|v| crate::attribution::audit_uuid(v) && *v != uid);
+                let bound = token.claims.bound_pod_uid.as_deref();
                 if let (Some(bound), Some(subject)) = (bound, subject) {
-                    if subject.starts_with("system:serviceaccount:")
-                        && event["authenticated_user"] == subject
-                        && event["bound_pod_uid"] == bound
-                        && event["response_code"] == 200
-                        && event["verb"] == target.operation
-                        && event["resource"] == resource
-                        && event["request_path"] == req_path
-                        && token.id == q.token_id
-                        && token.id.strip_prefix("api:token:") == Some(token.fingerprint.as_str())
-                        && token.fingerprint.len() == 64
-                        && token.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
-                        && token.request_ids.contains(&q.id)
-                        && token.locations.iter().any(|l| {
+                    let matching_locations = token
+                        .locations
+                        .iter()
+                        .filter(|l| {
                             l.scope == q.scope
                                 && l.process_key == q.holder.process_key
                                 && l.pod_uid.as_deref() == Some(uid)
                                 && l.request_ids.contains(&q.id)
                         })
-                    {
-                        for id in ["T1528", "T1550", "T1550.001"] {
-                            out.push(Observation{id,kind:"bound_token_cross_pod",english:"A captured client used another Pod's bound token in the request authenticated by the API server.",korean:crate::attack::patterns::BOUND_TOKEN_CROSS_POD,basis:json!({"bound_pod":bound,"service_account":subject,"audit_node":server,"audit_boot":server_boot,"url":a.url,"request_address":req,"response_address":res,"response_audit_id":audit_id,"source":event["source"]}),refs:vec![q.id.clone(),token.id.clone(),record.clone()]});
-                        }
+                        .count();
+                    let inputs = json!({"audit_bound_pod":event["bound_pod_uid"],"authenticated_user":event["authenticated_user"],"server_audit_id":event["audit_id"],"response_status":r.status,"audit_status":event["response_code"],"audit_operation":event["verb"],"client_operation":target.operation,"audit_resource":event["resource"],"client_resource":resource,"audit_path":event["request_path"],"client_path":req_path,"token_id":token.id,"request_token_id":q.token_id,"token_id_suffix":token.id.strip_prefix("api:token:"),"fingerprint":token.fingerprint,"request_listed_in_token":token.request_ids.contains(&q.id),"matching_token_locations":matching_locations});
+                    for id in ["T1528", "T1550", "T1550.001"] {
+                        out.push(Observation{id,kind:"bound_token_cross_pod",english:"A captured client used another Pod's bound token in the request authenticated by the API server.",korean:crate::attack::patterns::BOUND_TOKEN_CROSS_POD,inputs:inputs.clone(),basis:json!({"bound_pod":bound,"service_account":subject,"audit_node":server,"audit_boot":server_boot,"url":a.url,"request_address":req,"response_address":res,"response_audit_id":audit_id,"source":event["source"]}),refs:vec![q.id.clone(),token.id.clone(),record.clone()]});
                     }
                 }
             }
@@ -695,6 +836,7 @@ fn api(
             english,
             korean,
             kind: "go_client_response",
+            inputs:json!({"method":a.method,"group":group,"resource":resource,"operation":target.operation,"audit_matches_task":audit_corroborated_for_task.is_some(),"corroborated_actor":audit_corroborated_for_task.map(|(_,_,_,e)|&e["authenticated_user"])}),
             basis,
             refs,
         });
@@ -712,7 +854,7 @@ fn error_disclosure(
         return Ok(());
     };
     // The value must have been copied into an error object. A normal environment variable on its own carries no finding.
-    let mut stmt=conn.prepare("SELECT l.key_or_label,l.raw_value,r.record_id,r.path,r.byte_offset,r.byte_length,s.id
+    let mut stmt=conn.prepare("SELECT l.key_or_label,l.raw_value,r.record_id,r.path,r.byte_offset,r.byte_length,s.id,s.location_kind
         FROM secret_sightings s JOIN secret_lineage l USING(secret_id)
         JOIN secret_sightings h ON h.secret_id=s.secret_id AND h.node_name=s.node_name AND h.pod_uid=s.pod_uid AND h.host_pid=s.host_pid AND h.location_kind='go_runtime_object'
         JOIN runtime_objects o ON o.target_id=?1 AND o.input_id=?2 AND o.type_name='errors.errorString' AND o.status='observed' AND lower(substr(h.address_or_path,3))=lower(ltrim(hex(o.address),'0'))
@@ -735,7 +877,7 @@ fn error_disclosure(
         if v["type_name"] != "errors.errorString" || v["fields"]["s"] != format!("{label}={raw}") {
             continue;
         }
-        out.push(Observation{id:"T1552",kind:"credential_in_error",english:"A Go error retained an entire plaintext credential from the process environment.",korean:crate::attack::patterns::CREDENTIAL_IN_ERROR,basis:json!({"environment_key":label,"go_type":v["type_name"],"object_address":v["address"]}),refs:vec![row.get(2)?,format!("secret_sightings:{}",row.get::<_,i64>(6)?)]});
+        out.push(Observation{id:"T1552",kind:"credential_in_error",english:"A Go error retained an entire plaintext credential from the process environment.",korean:crate::attack::patterns::CREDENTIAL_IN_ERROR,inputs:json!({"sighting_location":row.get::<_,String>(7)?,"error_matches_environment_entry":v["fields"]["s"]==format!("{label}={raw}"),"credential_length":raw.chars().count()}),basis:json!({"environment_key":label,"go_type":v["type_name"],"object_address":v["address"]}),refs:vec![row.get(2)?,format!("secret_sightings:{}",row.get::<_,i64>(6)?)]});
     }
     Ok(())
 }
@@ -744,22 +886,26 @@ fn credential_files(conn: &Connection, t: &Task, out: &mut Vec<Observation>) -> 
     let mut rs = stmt.query(params![t.node, t.key])?;
     while let Some(r) = rs.next()? {
         let mut v: Value = serde_json::from_str(&r.get::<_, String>(1)?)?;
-        let scope_ok = if let Some(uid) = t.uid.as_deref() {
-            v["pod_uid"] == uid
-        } else {
-            v["pod_uid"].is_null() && !t.cid.is_empty() && v["container_id"] == t.cid
-        };
-        if v["boot_id"] != t.boot
-            || v["core"] != t.core
-            || !scope_ok
-            || v["pid"] != t.pid
-            || v["source"]["type"] != "kernel_file_cache"
-            || !v["source"]["offset"].is_u64()
-            || !v["source"]["file_id"].is_string()
-            || !v["fd"].is_i64()
-            || !v["core_address"].is_string()
-            || v["inode"] != v["source"]["inode_address"]
-            || !v["credential_id"].is_string()
+        let inputs = super::formula::task_scope(
+            &v,
+            t.boot,
+            t.pid,
+            &t.key,
+            t.uid.as_deref(),
+            &t.cid,
+            &t.core,
+        );
+        if !super::formula::evaluate(
+            "T1552",
+            "open_credential_file",
+            (
+                "open_credential_file",
+                super::patterns::OPEN_CREDENTIAL_FILE,
+            ),
+            &v,
+            &inputs,
+        )
+        .met
         {
             continue;
         }
@@ -798,6 +944,7 @@ fn credential_files(conn: &Connection, t: &Task, out: &mut Vec<Observation>) -> 
                     "The same credential was recovered from an open file and the process Core.",
                 korean: crate::attack::patterns::OPEN_CREDENTIAL_FILE,
                 kind: "open_credential_file",
+                inputs: inputs.clone(),
                 basis: v.clone(),
                 refs: refs.clone(),
             });
@@ -806,85 +953,49 @@ fn credential_files(conn: &Connection, t: &Task, out: &mut Vec<Observation>) -> 
     Ok(())
 }
 
-struct Packs {
-    root: std::path::PathBuf,
-    files: BTreeMap<String, (File, u64)>,
-}
-impl Packs {
-    fn new(dir: &Path) -> Result<Self> {
-        Ok(Self {
-            root: dir.canonicalize()?,
-            files: BTreeMap::new(),
-        })
-    }
-    fn record(&mut self, path: &str, offset: u64, len: u64) -> Result<Value> {
-        use std::collections::btree_map::Entry;
-        ensure!(
-            Path::new(path)
-                .components()
-                .all(|c| matches!(c, Component::Normal(_))),
-            "Invalid evidence pack path"
-        );
-        let (file, size) = match self.files.entry(path.to_owned()) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => {
-                let full = self
-                    .root
-                    .join(path)
-                    .canonicalize()
-                    .with_context(|| format!("Missing evidence pack {path}"))?;
-                ensure!(
-                    full.starts_with(&self.root),
-                    "Evidence pack outside analysis directory"
-                );
-                let file = File::open(full)?;
-                let size = file.metadata()?.len();
-                e.insert((file, size))
-            }
-        };
-        ensure!(
-            len > 0 && offset.checked_add(len).is_some_and(|end| end <= *size),
-            "Invalid record range in {path}"
-        );
-        file.seek(SeekFrom::Start(offset))?;
-        // Buffer the bounded record. Parsing from an unbuffered File would issue a syscall per byte.
-        let mut bytes = Vec::new();
-        file.take(len).read_to_end(&mut bytes)?;
-        serde_json::from_slice(&bytes)
-            .with_context(|| format!("Invalid record in {path} at {offset}"))
-    }
-}
-
 fn captured_operations(conn: &Connection, t: &Task, out: &mut Vec<Observation>) -> Result<()> {
     let mut s=conn.prepare("SELECT chain_id,chain_kind,basis_json FROM cross_layer_chains WHERE src_node=?1 AND chain_kind IN ('web_file_disclosure','accepted_mining_share') AND json_extract(basis_json,'$.process_key')=?2")?;
     let mut rows = s.query(params![t.node, t.key])?;
     while let Some(r) = rows.next()? {
         let b: Value = serde_json::from_str(r.get_ref(2)?.as_str()?)?;
         let kind_name = r.get_ref(1)?.as_str()?;
-        let scope_ok = if let Some(uid) = t.uid.as_deref() {
-            b["pod_uid"] == uid
-        } else {
-            kind_name == "accepted_mining_share"
-                && b["pod_uid"].is_null()
-                && !t.cid.is_empty()
-                && b["container_id"] == t.cid
-        };
-        if !scope_ok || b["boot_id"] != t.boot || b["pid"] != t.pid {
+        if t.uid.is_none() && kind_name == "web_file_disclosure" {
             continue;
         }
-        let (ids,kind,en,ko):(&[&'static str],_,_,_)=match kind_name{
-            "web_file_disclosure" if b["status"]==200 && b["source"]["type"]=="modsecurity_transaction" && b["source"]["offset"].is_u64() && b["fd"].is_i64() && b["inode"].is_string() && b["sock_address"].is_string() && b["response_length"].as_u64().is_some_and(|n|n>=32)=>
-                (&["T1190"],"public_file_disclosure","A public client received bytes matching a protected file held by the web server.",crate::attack::patterns::PUBLIC_FILE_DISCLOSURE),
-            "accepted_mining_share" if b["source"]=="kernel_socket_queues" && b["fd"].is_i64() && b["request_id"].is_u64() && ["job_skb","submit_skb","reply_skb","sock_address"].iter().all(|k|b[*k].is_string())=>
-                (&["T1496","T1496.001"],"accepted_mining_share","A process submitted a share for a pool job and the pool accepted it.",crate::attack::patterns::ACCEPTED_MINING_SHARE),
-            _=>continue
+        let inputs = super::formula::task_scope(
+            &b,
+            t.boot,
+            t.pid,
+            &t.key,
+            t.uid.as_deref(),
+            &t.cid,
+            &t.core,
+        );
+        let (ids, kind, en, ko): (&[&'static str], _, _, _) = match kind_name {
+            "web_file_disclosure" => (
+                &["T1190"],
+                "public_file_disclosure",
+                "A public client received bytes matching a protected file held by the web server.",
+                crate::attack::patterns::PUBLIC_FILE_DISCLOSURE,
+            ),
+            "accepted_mining_share" => (
+                &["T1496", "T1496.001"],
+                "accepted_mining_share",
+                "A process submitted a share for a pool job and the pool accepted it.",
+                crate::attack::patterns::ACCEPTED_MINING_SHARE,
+            ),
+            _ => continue,
         };
         for id in ids {
+            if !super::formula::evaluate(id, kind, (kind, ko), &b, &inputs).met {
+                continue;
+            }
             out.push(Observation {
                 id,
                 kind,
                 english: en,
                 korean: ko,
+                inputs: inputs.clone(),
                 basis: b.clone(),
                 refs: vec![r.get(0)?],
             });

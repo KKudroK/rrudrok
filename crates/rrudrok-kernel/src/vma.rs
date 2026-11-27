@@ -1,7 +1,7 @@
 use crate::processes::{is_kvaddr, resolve_dentry_path};
 use rrudrok_core::linux::LinuxKernel;
 use rrudrok_core::paging::PageTable;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -13,7 +13,7 @@ const VM_SHARED: u64 = 0x8;
 const PAGE_MAPPING_ANON: u64 = 0x1;
 const MAX_VMAS_PER_MM: usize = 4096;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelVmaEntry {
     pub process_key: String,
     pub host_pid: i64,
@@ -32,7 +32,7 @@ pub struct KernelVmaEntry {
     pub is_unlinked_exec: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelCodeAnomalyRecord {
     pub process_key: String,
     pub host_pid: i64,

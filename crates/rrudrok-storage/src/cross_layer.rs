@@ -21,11 +21,10 @@ use rrudrok_kernel::KernelAnalysisReport;
 use rrudrok_runtime::core_scan::extract_correlation_ids;
 use rrudrok_runtime::tls_carve::RuntimeTlsMaterial;
 use rrudrok_runtime::TargetAnalysisResult;
-use rusqlite::{params, Connection, OpenFlags, Statement, Transaction};
+use rusqlite::{params, Connection, Statement, Transaction};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 
 use crate::net::{
     is_loopback_or_unspecified, is_pseudo_fs_path, norm_hex, normalize_container_id, normalize_ip,
@@ -4077,14 +4076,15 @@ fn order_aead_keys_for_scope<'a>(
 }
 
 pub(crate) fn populate_symmetric_aead_decryption_with_targets(
+    inputs: crate::observations::Inputs<'_>,
     tx: &Transaction,
     node_name: &str,
-    kernel_report: &rrudrok_kernel::KernelAnalysisReport,
-    pod_targets: &[PodTarget],
-    runtime_results: &[TargetAnalysisResult],
+    p: &crate::writer::WriteParams<'_>,
     mut blob_pack: Option<&mut BinPackWriter>,
     skip_aead_core_scan: bool,
 ) -> Result<()> {
+    let (kernel_report, pod_targets, runtime_results) =
+        (p.kernel_report, p.pod_targets, p.runtime_results);
     let mut pod_by_uid: HashMap<String, PodInfo> = HashMap::new();
     let mut ip_to_pod: HashMap<String, String> = HashMap::new();
     {
@@ -4592,7 +4592,14 @@ pub(crate) fn populate_symmetric_aead_decryption_with_targets(
             let mut s = tx.prepare(
                 "SELECT drift_id, pod_uid, host_pid, path, file_id, size_bytes, backing_source, basis_json
                  FROM container_drift_files
-                 WHERE is_executable = 0 AND decrypted_status IS NULL",
+                 WHERE is_executable = 0 AND decrypted_status IS NULL
+                 ORDER BY CASE
+                     WHEN backing_source LIKE '%open_fd%' THEN 0
+                     WHEN backing_source LIKE '%dcache%' THEN 1
+                     ELSE 2
+                 END,
+                 COALESCE(size_bytes, 999999999) ASC,
+                 drift_id ASC",
             )?;
             let mut rows = s.query([])?;
             while let Some(r) = rows.next()? {
@@ -4648,10 +4655,16 @@ pub(crate) fn populate_symmetric_aead_decryption_with_targets(
             src_target_id: String,
             src_vaddr: u64,
         }
-        let mut pass2_memo: HashMap<
-            (Option<i64>, Option<String>, usize),
-            Option<CoreCipherOwnedHit>,
-        > = HashMap::new();
+        const MAX_PASS2_SINGLE_EVAL_BYTES: u64 = 128 * 1024 * 1024;
+        const MAX_PASS2_TOTAL_EVAL_BYTES: u64 = 512 * 1024 * 1024;
+        #[derive(Clone)]
+        enum Pass2MemoEntry {
+            Hit(Option<CoreCipherOwnedHit>),
+            BudgetExceeded(u64),
+        }
+        let mut pass2_memo: HashMap<(Option<i64>, Option<String>, usize), Pass2MemoEntry> =
+            HashMap::new();
+        let mut pass2_eval_bytes_used: u64 = 0;
 
         let extract_nonzero_writable_chunks = |core: &ElfCore| -> Vec<(u64, Vec<u8>)> {
             let mut chunks = Vec::new();
@@ -4869,16 +4882,10 @@ pub(crate) fn populate_symmetric_aead_decryption_with_targets(
                 for &(_, idx) in &target_indices {
                     core_cache.entry(idx).or_insert_with(|| {
                         let t = &pod_targets[idx];
-                        if t.core_path.is_file() {
-                            ElfCore::open_with_mappings(&t.core_path, &t.manifest_mappings)
-                                .ok()
-                                .map(|core| {
-                                    let chunks = extract_nonzero_writable_chunks(&core);
-                                    (core, chunks)
-                                })
-                        } else {
-                            None
-                        }
+                        inputs.core(t).ok().map(|core| {
+                            let chunks = extract_nonzero_writable_chunks(&core);
+                            (core, chunks)
+                        })
                     });
                 }
 
@@ -4935,13 +4942,17 @@ pub(crate) fn populate_symmetric_aead_decryption_with_targets(
                 let skip_residual_cache = prev_backing == "vfs_residual"
                     && (path.contains("/gocache/")
                         || path.contains("/go-build")
+                        || path.contains("/__pycache__/")
+                        || path.ends_with(".pyc")
                         || path.starts_with("/usr/lib/")
+                        || path.starts_with("/usr/local/lib/")
                         || path.starts_with("/lib/")
                         || path.contains("/secrets/kubernetes.io/serviceaccount/"));
                 let skipped_by_option = skip_aead_core_scan
                     && verified_by_sha.is_empty()
                     && exp_sz <= 65_536
                     && !skip_residual_cache;
+                let mut budget_exceeded_est: Option<u64> = None;
                 let chosen_hit: Option<CoreCipherOwnedHit> = if verified_by_sha.len() == 1 {
                     verified_by_sha.into_values().next()
                 } else if verified_by_sha.is_empty() && exp_sz <= 65_536 && !skip_aead_core_scan {
@@ -4950,157 +4961,209 @@ pub(crate) fn populate_symmetric_aead_decryption_with_targets(
                         None
                     } else {
                         let memo_key = (hpid, puid.clone(), exp_sz);
-                        if let Some(cached) = pass2_memo.get(&memo_key) {
-                            cached.clone()
-                        } else {
-                            let prepared_list: Vec<Option<&AesGcmPreparedKey>> = scoped_keys
-                                .iter()
-                                .map(|kc| prepared_gcm_by_key.get(&kc.key).and_then(|o| o.as_ref()))
-                                .collect();
-                            let chacha_flags: Vec<bool> =
-                                scoped_keys.iter().map(|kc| is_chacha_key(kc)).collect();
-                            let stride = if exp_sz <= 4096 { 8usize } else { 64usize };
-                            let has_tier0 = target_indices.iter().any(|&(tier, _)| tier == 0);
-                            let mut scan_map: HashMap<String, CoreCipherOwnedHit> = HashMap::new();
-                            for &(tier, idx) in &target_indices {
-                                if has_tier0 && tier > 0 && !scan_map.is_empty() {
-                                    break;
-                                }
-                                let t = &pod_targets[idx];
-                                let Some((_core, chunks)) =
-                                    core_cache.get(&idx).and_then(|o| o.as_ref())
-                                else {
-                                    continue;
-                                };
-                                let chunk_hits: Vec<Vec<CoreCipherOwnedHit>> = chunks
-                                    .par_iter()
-                                    .map(|(base_vaddr, seg_bytes)| {
-                                        let mut local = Vec::new();
-                                        let mut local_shas: HashSet<String> = HashSet::new();
-                                        let mut off = 0usize;
-                                        while off + exp_sz <= seg_bytes.len() {
-                                            let window = &seg_bytes[off..off + exp_sz];
-                                            let tail0 = u64::from_le_bytes(
-                                                window[exp_sz - 16..exp_sz - 8]
-                                                    .try_into()
-                                                    .unwrap(),
-                                            );
-                                            let tail1 = u64::from_le_bytes(
-                                                window[exp_sz - 8..].try_into().unwrap(),
-                                            );
-                                            if tail0 != 0 || tail1 != 0 {
-                                                let head0 = u64::from_le_bytes(
-                                                    window[..8].try_into().unwrap(),
-                                                );
-                                                let head1 = u64::from_le_bytes(
-                                                    window[8..16].try_into().unwrap(),
-                                                );
-                                                if head0 != 0 || head1 != 0 {
-                                                    let u32_be = u32::from_be_bytes([
-                                                        window[0], window[1], window[2], window[3],
-                                                    ])
-                                                        as usize;
-                                                    let u32_le = u32::from_le_bytes([
-                                                        window[0], window[1], window[2], window[3],
-                                                    ])
-                                                        as usize;
-                                                    let len_prefix = u32_be + 4 == exp_sz
-                                                        || u32_le + 4 == exp_sz;
-                                                    let mut matched = None;
-                                                    for (ki, &kc) in scoped_keys.iter().enumerate() {
-                                                        let gcm_hit = prepared_list[ki]
-                                                            .is_some_and(|g| {
-                                                                g.verify_tag_nonce12(window)
-                                                            });
-                                                        if gcm_hit || len_prefix {
-                                                            let hits =
-                                                                try_aead_decrypt_blob_any_cipher(
-                                                                    &kc.key, window,
-                                                                );
-                                                            if !hits.is_empty()
-                                                                && hits.iter().all(|h| {
-                                                                    !h.layout.starts_with("hdr")
-                                                                })
-                                                            {
-                                                                matched = Some((hits, ki));
-                                                                break;
-                                                            }
-                                                        } else if chacha_flags[ki] {
-                                                            let k32: &[u8; 32] =
-                                                                kc.key.as_slice().try_into().unwrap();
-                                                            let n12: [u8; 12] =
-                                                                window[..12].try_into().unwrap();
-                                                            if let Some(pt) =
-                                                                chacha20_poly1305_open(
-                                                                    k32,
-                                                                    &n12,
-                                                                    &[],
-                                                                    &window[12..],
-                                                                )
-                                                            {
-                                                                matched = Some((
-                                                                    vec![VerifiedSymmetricPlaintext {
-                                                                        cipher: "ChaCha20-Poly1305"
-                                                                            .to_string(),
-                                                                        layout: "nonce12_ct_tag16"
-                                                                            .to_string(),
-                                                                        nonce: n12,
-                                                                        plaintext: pt,
-                                                                        tag_verified: true,
-                                                                    }],
-                                                                    ki,
-                                                                ));
-                                                                break;
-                                                            }
-                                                        }
-                                                    }
-                                                    if let Some((hits, ki)) = matched {
-                                                        let sha =
-                                                            hex::encode(Sha256::digest(window));
-                                                        if local_shas.insert(sha.clone()) {
-                                                            let kc = scoped_keys[ki];
-                                                            local.push(CoreCipherOwnedHit {
-                                                                ct_sha: sha,
-                                                                raw_ct: window.to_vec(),
-                                                                hits,
-                                                                key_bytes: kc.key.clone(),
-                                                                key_label: kc.label.clone(),
-                                                                key_pod_uid: kc.pod_uid.clone(),
-                                                                src_target_id: t.target_id.clone(),
-                                                                src_vaddr: base_vaddr
-                                                                    .saturating_add(off as u64),
-                                                            });
-                                                            if local_shas.len() > 1 {
-                                                                break;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            off += stride;
-                                        }
-                                        local
+                        match pass2_memo.get(&memo_key) {
+                            Some(Pass2MemoEntry::Hit(cached)) => cached.clone(),
+                            Some(Pass2MemoEntry::BudgetExceeded(est)) => {
+                                budget_exceeded_est = Some(*est);
+                                None
+                            }
+                            None => {
+                                let stride = if exp_sz <= 4096 { 8usize } else { 64usize };
+                                let total_chunk_bytes: u64 = target_indices
+                                    .iter()
+                                    .filter_map(|&(_, idx)| {
+                                        core_cache.get(&idx).and_then(|o| o.as_ref())
                                     })
-                                    .collect();
-                                for vec in chunk_hits {
-                                    for hit in vec {
-                                        scan_map.entry(hit.ct_sha.clone()).or_insert(hit);
+                                    .flat_map(|(_, chunks)| {
+                                        chunks.iter().map(|(_, b)| b.len() as u64)
+                                    })
+                                    .sum();
+                                let windows = total_chunk_bytes / (stride as u64);
+                                let est_eval_bytes = windows
+                                    .saturating_mul(exp_sz as u64)
+                                    .saturating_mul(scoped_keys.len() as u64);
+                                if est_eval_bytes > MAX_PASS2_SINGLE_EVAL_BYTES
+                                    || pass2_eval_bytes_used.saturating_add(est_eval_bytes)
+                                        > MAX_PASS2_TOTAL_EVAL_BYTES
+                                {
+                                    budget_exceeded_est = Some(est_eval_bytes);
+                                    pass2_memo.insert(
+                                        memo_key,
+                                        Pass2MemoEntry::BudgetExceeded(est_eval_bytes),
+                                    );
+                                    None
+                                } else {
+                                    pass2_eval_bytes_used =
+                                        pass2_eval_bytes_used.saturating_add(est_eval_bytes);
+                                    let prepared_list: Vec<Option<&AesGcmPreparedKey>> =
+                                        scoped_keys
+                                            .iter()
+                                            .map(|kc| {
+                                                prepared_gcm_by_key
+                                                    .get(&kc.key)
+                                                    .and_then(|o| o.as_ref())
+                                            })
+                                            .collect();
+                                    let chacha_flags: Vec<bool> =
+                                        scoped_keys.iter().map(|kc| is_chacha_key(kc)).collect();
+                                    let has_tier0 =
+                                        target_indices.iter().any(|&(tier, _)| tier == 0);
+                                    let mut scan_map: HashMap<String, CoreCipherOwnedHit> =
+                                        HashMap::new();
+                                    for &(tier, idx) in &target_indices {
+                                        if has_tier0 && tier > 0 && !scan_map.is_empty() {
+                                            break;
+                                        }
+                                        let t = &pod_targets[idx];
+                                        let Some((_core, chunks)) =
+                                            core_cache.get(&idx).and_then(|o| o.as_ref())
+                                        else {
+                                            continue;
+                                        };
+                                        let chunk_hits: Vec<Vec<CoreCipherOwnedHit>> = chunks
+                                            .par_iter()
+                                            .map(|(base_vaddr, seg_bytes)| {
+                                                let mut local = Vec::new();
+                                                let mut local_shas: HashSet<String> =
+                                                    HashSet::new();
+                                                let mut off = 0usize;
+                                                while off + exp_sz <= seg_bytes.len() {
+                                                    let window = &seg_bytes[off..off + exp_sz];
+                                                    let tail0 = u64::from_le_bytes(
+                                                        window[exp_sz - 16..exp_sz - 8]
+                                                            .try_into()
+                                                            .unwrap(),
+                                                    );
+                                                    let tail1 = u64::from_le_bytes(
+                                                        window[exp_sz - 8..].try_into().unwrap(),
+                                                    );
+                                                    if tail0 != 0 || tail1 != 0 {
+                                                        let head0 = u64::from_le_bytes(
+                                                            window[..8].try_into().unwrap(),
+                                                        );
+                                                        let head1 = u64::from_le_bytes(
+                                                            window[8..16].try_into().unwrap(),
+                                                        );
+                                                        if head0 != 0 || head1 != 0 {
+                                                            let u32_be = u32::from_be_bytes([
+                                                                window[0], window[1], window[2],
+                                                                window[3],
+                                                            ])
+                                                                as usize;
+                                                            let u32_le = u32::from_le_bytes([
+                                                                window[0], window[1], window[2],
+                                                                window[3],
+                                                            ])
+                                                                as usize;
+                                                            let len_prefix = u32_be + 4 == exp_sz
+                                                                || u32_le + 4 == exp_sz;
+                                                            let mut matched = None;
+                                                            for (ki, &kc) in
+                                                                scoped_keys.iter().enumerate()
+                                                            {
+                                                                let gcm_hit = prepared_list[ki]
+                                                                    .is_some_and(|g| {
+                                                                        g.verify_tag_nonce12(window)
+                                                                    });
+                                                                if gcm_hit || len_prefix {
+                                                                    let hits =
+                                                                        try_aead_decrypt_blob_any_cipher(
+                                                                            &kc.key, window,
+                                                                        );
+                                                                    if !hits.is_empty()
+                                                                        && hits.iter().all(|h| {
+                                                                            !h.layout
+                                                                                .starts_with("hdr")
+                                                                        })
+                                                                    {
+                                                                        matched = Some((hits, ki));
+                                                                        break;
+                                                                    }
+                                                                } else if chacha_flags[ki] {
+                                                                    let k32: &[u8; 32] =
+                                                                        kc.key.as_slice().try_into().unwrap();
+                                                                    let n12: [u8; 12] =
+                                                                        window[..12].try_into().unwrap();
+                                                                    if let Some(pt) =
+                                                                        chacha20_poly1305_open(
+                                                                            k32,
+                                                                            &n12,
+                                                                            &[],
+                                                                            &window[12..],
+                                                                        )
+                                                                    {
+                                                                        matched = Some((
+                                                                            vec![VerifiedSymmetricPlaintext {
+                                                                                cipher: "ChaCha20-Poly1305"
+                                                                                    .to_string(),
+                                                                                layout: "nonce12_ct_tag16"
+                                                                                    .to_string(),
+                                                                                nonce: n12,
+                                                                                plaintext: pt,
+                                                                                tag_verified: true,
+                                                                            }],
+                                                                            ki,
+                                                                        ));
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            }
+                                                            if let Some((hits, ki)) = matched {
+                                                                let sha = hex::encode(
+                                                                    Sha256::digest(window),
+                                                                );
+                                                                if local_shas.insert(sha.clone()) {
+                                                                    let kc = scoped_keys[ki];
+                                                                    local.push(CoreCipherOwnedHit {
+                                                                        ct_sha: sha,
+                                                                        raw_ct: window.to_vec(),
+                                                                        hits,
+                                                                        key_bytes: kc.key.clone(),
+                                                                        key_label: kc.label.clone(),
+                                                                        key_pod_uid: kc
+                                                                            .pod_uid
+                                                                            .clone(),
+                                                                        src_target_id: t
+                                                                            .target_id
+                                                                            .clone(),
+                                                                        src_vaddr: base_vaddr
+                                                                            .saturating_add(
+                                                                                off as u64,
+                                                                            ),
+                                                                    });
+                                                                    if local_shas.len() > 1 {
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    off += stride;
+                                                }
+                                                local
+                                            })
+                                            .collect();
+                                        for vec in chunk_hits {
+                                            for hit in vec {
+                                                scan_map.entry(hit.ct_sha.clone()).or_insert(hit);
+                                            }
+                                            if scan_map.len() > 1 {
+                                                break;
+                                            }
+                                        }
+                                        if scan_map.len() > 1 {
+                                            break;
+                                        }
                                     }
-                                    if scan_map.len() > 1 {
-                                        break;
-                                    }
-                                }
-                                if scan_map.len() > 1 {
-                                    break;
+                                    let res = if scan_map.len() == 1 {
+                                        scan_map.into_values().next()
+                                    } else {
+                                        None
+                                    };
+                                    pass2_memo.insert(memo_key, Pass2MemoEntry::Hit(res.clone()));
+                                    res
                                 }
                             }
-                            let res = if scan_map.len() == 1 {
-                                scan_map.into_values().next()
-                            } else {
-                                None
-                            };
-                            pass2_memo.insert(memo_key, res.clone());
-                            res
                         }
                     }
                 } else {
@@ -5219,6 +5282,22 @@ pub(crate) fn populate_symmetric_aead_decryption_with_targets(
                             "reason": "aead_core_scan_disabled",
                             "source": "pod_core",
                             "expected_size": exp_sz,
+                        })
+                        .to_string(),
+                    ])?;
+                } else if let Some(est_bytes) = budget_exceeded_est {
+                    stmt_upd_drift.execute(params![
+                        drift_id,
+                        "not_attempted_policy",
+                        Option::<String>::None,
+                        Option::<String>::None,
+                        json!({
+                            "reason": "aead_core_scan_budget_exceeded",
+                            "source": "pod_core",
+                            "expected_size": exp_sz,
+                            "estimated_eval_bytes": est_bytes,
+                            "max_single_eval_bytes": MAX_PASS2_SINGLE_EVAL_BYTES,
+                            "max_total_eval_bytes": MAX_PASS2_TOTAL_EVAL_BYTES,
                         })
                         .to_string(),
                     ])?;
@@ -6129,7 +6208,9 @@ pub(crate) fn populate_cross_layer_chains_with_runtime(
 }
 
 /// Populate scenario-agnostic common forensic correlation chains (F01-F03) during `analyze`.
-pub(crate) fn populate_common_forensic_chains(
+pub(crate) fn populate_common_forensic_chains_with_inputs(
+    root: &std::path::Path,
+    inputs: crate::observations::Inputs<'_>,
     tx: &Transaction,
     node_name: &str,
     pod_targets: &[PodTarget],
@@ -6375,8 +6456,14 @@ pub(crate) fn populate_common_forensic_chains(
         &mut seq,
     )?;
     let mut events = crate::host_journal::local_events(kernel_report);
-    crate::attribution::local_accounts::collect(pod_targets, kernel_report, &mut events.actions)?;
+    crate::attribution::local_accounts::collect(
+        inputs,
+        pod_targets,
+        kernel_report,
+        &mut events.actions,
+    )?;
     crate::attribution::emit(
+        root,
         tx,
         kernel_report,
         node_name,
@@ -10684,7 +10771,7 @@ pub(crate) fn populate_credential_mismatch_chains_from_db(
 /// and cluster-wide + multi-hop `cross_layer_chains`.
 pub(crate) fn populate_cluster_cross_layer(
     tx: &Transaction,
-    node_dirs: &[(String, PathBuf)],
+    node_dirs: &[crate::cluster::NodeProjection],
 ) -> Result<()> {
     #[derive(Clone)]
     struct ClusterPod {
@@ -10742,12 +10829,10 @@ pub(crate) fn populate_cluster_cross_layer(
     let mut procs_by_pod_pid: HashMap<(String, i64), String> = HashMap::new();
     let mut first_proc_by_pod: HashMap<String, (i64, String)> = HashMap::new();
 
-    for (slug, dir) in node_dirs {
-        let Ok(ndb) =
-            Connection::open_with_flags(dir.join("analysis.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
-        else {
-            continue;
-        };
+    for crate::cluster::NodeProjection {
+        slug, rows: ndb, ..
+    } in node_dirs
+    {
         let has_table = |name: &str| -> bool {
             ndb.query_row(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
@@ -10813,7 +10898,7 @@ pub(crate) fn populate_cluster_cross_layer(
             }
             for (uid, pks) in &pks_by_uid {
                 let tids = tids_by_uid.get(uid).map(|v| v.as_slice()).unwrap_or(&[]);
-                if let Some(act) = summarize_runtime_actors_from_db(&ndb, tids, pks) {
+                if let Some(act) = summarize_runtime_actors_from_db(ndb, tids, pks) {
                     actors_by_pod.insert(uid.clone(), act);
                 }
             }
@@ -11481,7 +11566,7 @@ pub(crate) fn populate_cluster_cross_layer(
 
 fn populate_cluster_peer_aead_decryption(
     tx: &Transaction,
-    node_dirs: &[(String, PathBuf)],
+    node_dirs: &[crate::cluster::NodeProjection],
     pod_meta_by_uid: &HashMap<String, (Option<String>, Option<String>)>,
     workload_adj: &HashMap<String, HashSet<String>>,
 ) -> Result<()> {
@@ -11535,13 +11620,12 @@ fn populate_cluster_peer_aead_decryption(
     }
     let mut frame_cands: Vec<ClusterFrameCand> = Vec::new();
 
-    for (slug, node_dir) in node_dirs {
-        let Ok(ndb) = Connection::open_with_flags(
-            node_dir.join("analysis.db"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
-        ) else {
-            continue;
-        };
+    for crate::cluster::NodeProjection {
+        slug,
+        dir: node_dir,
+        rows: ndb,
+    } in node_dirs
+    {
         let node_name: String = ndb
             .query_row("SELECT node_name FROM capture_nodes LIMIT 1", [], |r| {
                 r.get(0)

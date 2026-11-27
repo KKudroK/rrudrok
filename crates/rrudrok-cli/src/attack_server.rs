@@ -49,12 +49,8 @@ fn route<'a>(
     local: SocketAddr,
     payload: &'a ServerPayload,
 ) -> (&'static str, &'static str, &'a [u8], bool) {
-    let bad = (
-        "400 Bad Request",
-        "text/plain",
-        &b"Bad request\n"[..],
-        false,
-    );
+    let head = raw.starts_with(b"HEAD ");
+    let bad = ("400 Bad Request", "text/plain", &b"Bad request\n"[..], head);
     let Ok(request) = std::str::from_utf8(raw) else {
         return bad;
     };
@@ -87,16 +83,15 @@ fn route<'a>(
         }
         if name.eq_ignore_ascii_case("Host") {
             let host = value.trim();
-            let bare_ip = host
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .unwrap_or(host);
+            let default_host = match local.ip() {
+                std::net::IpAddr::V4(ip) => ip.to_string(),
+                std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+            };
             if host_seen
                 || !(host == local.to_string()
                     || host.eq_ignore_ascii_case("localhost")
                     || host.eq_ignore_ascii_case(&format!("localhost:{}", local.port()))
-                    || (local.port() == 80
-                        && bare_ip.parse::<std::net::IpAddr>().ok() == Some(local.ip())))
+                    || (local.port() == 80 && host == default_host))
             {
                 return bad;
             }
@@ -170,7 +165,7 @@ fn handle_client(mut stream: TcpStream, payload: &ServerPayload) -> Result<()> {
                 "431 Request Header Fields Too Large",
                 "text/plain",
                 b"Header limit exceeded\n",
-                false,
+                raw.starts_with(b"HEAD "),
             );
         }
     }
@@ -188,6 +183,24 @@ pub fn bind_loopback(bind_addr: &str) -> Result<TcpListener> {
     TcpListener::bind(addr).with_context(|| format!("Failed to bind dashboard server on {addr}"))
 }
 
+fn next_client(rx: &Mutex<mpsc::Receiver<TcpStream>>) -> Result<TcpStream, mpsc::RecvError> {
+    rx.lock().unwrap_or_else(|e| e.into_inner()).recv()
+}
+
+fn dispatch(tx: &mpsc::SyncSender<TcpStream>, stream: TcpStream) -> Result<()> {
+    match tx.try_send(stream) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(mut busy)) => {
+            let _ = busy.set_write_timeout(Some(Duration::from_millis(200)));
+            let _ = busy.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => bail!("Dashboard workers stopped"),
+    }
+    Ok(())
+}
+
 pub fn serve_listener(listener: TcpListener, payload: Arc<ServerPayload>) -> Result<()> {
     let local = listener.local_addr()?;
     let (tx, rx) = mpsc::sync_channel::<TcpStream>(16);
@@ -196,7 +209,7 @@ pub fn serve_listener(listener: TcpListener, payload: Arc<ServerPayload>) -> Res
         let rx = rx.clone();
         let payload = payload.clone();
         std::thread::Builder::new().spawn(move || loop {
-            let stream = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            let stream = next_client(&rx);
             let Ok(stream) = stream else { break };
             let _ = handle_client(stream, &payload);
         })?;
@@ -204,7 +217,14 @@ pub fn serve_listener(listener: TcpListener, payload: Arc<ServerPayload>) -> Res
     println!(
         "Serving Containers Matrix dashboard at http://{local}/ (read-only; press Ctrl+C to stop)"
     );
-    for incoming in listener.incoming() {
+    accept_clients(listener.incoming(), &tx)
+}
+
+fn accept_clients(
+    incoming: impl Iterator<Item = std::io::Result<TcpStream>>,
+    tx: &mpsc::SyncSender<TcpStream>,
+) -> Result<()> {
+    for incoming in incoming {
         let stream = match incoming {
             Ok(stream) => stream,
             Err(e)
@@ -221,16 +241,7 @@ pub fn serve_listener(listener: TcpListener, payload: Arc<ServerPayload>) -> Res
             }
             Err(e) => return Err(e.into()),
         };
-        match tx.try_send(stream) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(mut busy)) => {
-                let _ = busy.set_write_timeout(Some(Duration::from_millis(200)));
-                let _ = busy.write_all(
-                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nServer busy\n",
-                );
-            }
-            Err(mpsc::TrySendError::Disconnected(_)) => bail!("Dashboard workers stopped"),
-        }
+        dispatch(tx, stream)?;
     }
     Ok(())
 }
@@ -238,6 +249,43 @@ pub fn serve_listener(listener: TcpListener, payload: Arc<ServerPayload>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transient_accept_and_poisoned_receiver_preserve_the_next_client() {
+        let listener = bind_loopback("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let rx = Arc::new(Mutex::new(rx));
+        let worker = Arc::clone(&rx);
+        let interrupted = std::thread::spawn(move || {
+            let _guard = worker.lock().unwrap();
+            panic!("test worker exit")
+        });
+        assert!(interrupted.join().is_err());
+        let connections = [
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted)),
+            Ok(accepted),
+        ];
+        accept_clients(connections.into_iter(), &tx).unwrap();
+        assert_eq!(
+            next_client(&rx).unwrap().peer_addr().unwrap(),
+            client.local_addr().unwrap()
+        );
+    }
+    #[test]
+    fn full_queue_returns_a_complete_empty_response() {
+        use std::io::Read;
+        let listener = bind_loopback("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let (tx, _rx) = mpsc::sync_channel(0);
+        dispatch(&tx, socket).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 503 "));
+        assert!(response.contains("Content-Length: 0\r\n"));
+        assert!(response.ends_with("\r\n\r\n"));
+    }
     #[test]
     fn routes_require_a_complete_local_request() {
         let payload = ServerPayload {

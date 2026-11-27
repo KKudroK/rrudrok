@@ -2,11 +2,11 @@ use crate::processes::{is_kvaddr, KernelFdRecord, ProcessRecord};
 use crate::slab::SlabDeadTaskRecord;
 use rrudrok_core::capture::RangeStatus;
 use rrudrok_core::linux::LinuxKernel;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelTtyBufferRecord {
     pub tty_address: String,
     pub link_address: Option<String>,

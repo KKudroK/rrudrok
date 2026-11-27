@@ -12,10 +12,10 @@ rayon.workspace = true
 rrudrok-core = { path = "../rrudrok-core" }
 rrudrok-kernel = { path = "../rrudrok-kernel" }
 rrudrok-runtime = { path = "../rrudrok-runtime" }
-rusqlite = { workspace = true, features = ["collation"] }
+rusqlite = { workspace = true, features = ["backup", "collation", "functions"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
-[dev-dependencies]
+memmap2.workspace = true
 tempfile.workspace = true

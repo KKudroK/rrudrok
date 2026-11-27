@@ -2423,7 +2423,7 @@ mod tests {
         add(18, "net.IP", KIND_SLICE, 0, vec![]);
         add(19, "*net.TCPAddr", KIND_PTR, 17, vec![]);
         let cat = TypeCatalog {
-            types,
+            types: types.into_iter().collect(),
             itabs: HashMap::from([(0x15000, (8, 10)), (0x15020, (8, 19))]),
             secs: ModuleSections {
                 data_start: 0,
@@ -2663,7 +2663,7 @@ mod tests {
         );
 
         let cat = TypeCatalog {
-            types,
+            types: types.into_iter().collect(),
             itabs: HashMap::from([(0x15100, (5, 16)), (0x15110, (5, 14)), (0x15120, (6, 9))]),
             secs: ModuleSections {
                 data_start: 0,
@@ -2959,7 +2959,7 @@ mod tests {
         );
 
         let cat = TypeCatalog {
-            types,
+            types: types.into_iter().collect(),
             itabs: HashMap::from([(0x15110, (5, 13)), (0x15120, (7, 21))]),
             secs: ModuleSections {
                 data_start: 0,

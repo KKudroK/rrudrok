@@ -1,54 +1,34 @@
 //! A captured Stratum share, the matching pool job and a successful reply on one socket.
 use super::Finding;
-use rrudrok_kernel::KernelAnalysisReport;
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-pub(super) fn collect(report: &KernelAnalysisReport, out: &mut Vec<Finding>) {
+pub(super) fn collect(
+    db: &Connection,
+    frames: &[crate::evidence::events::Message],
+    out: &mut Vec<Finding>,
+) -> Result<()> {
     let mut sockets = BTreeMap::<&str, Vec<(&str, &str, usize, Value)>>::new();
-    for pkt in &report.network.socket_payloads {
-        let Some(bytes) = pkt.payload_hex.as_ref().and_then(|v| hex::decode(v).ok()) else {
-            continue;
-        };
-        if bytes.len() as i64 != pkt.bytes_len
-            || !matches!(pkt.direction.as_str(), "write" | "receive")
-        {
-            continue;
-        }
-        let mut offset = 0;
-        for line in bytes.split_inclusive(|b| *b == b'\n') {
-            if line.last() == Some(&b'\n') {
-                if let Ok(msg) = serde_json::from_slice::<Value>(line) {
-                    sockets.entry(&pkt.sock_address).or_default().push((
-                        &pkt.direction,
-                        &pkt.skb_address,
-                        offset,
-                        msg,
-                    ));
-                }
-            }
-            offset += line.len();
-        }
+    for frame in frames {
+        sockets.entry(&frame.socket).or_default().push((
+            &frame.direction,
+            &frame.skb,
+            frame.offset,
+            frame.value.clone(),
+        ));
     }
     for (sk, frames) in sockets {
-        let Some(socket) = report.network.sockets.iter().find(|s| s.sock_address == sk) else {
-            continue;
-        };
-        let [pid] = socket.owner_pids.as_slice() else {
-            continue;
-        };
-        let Some(p) = report
-            .processes
-            .iter()
-            .find(|p| p.host_pid == *pid && (p.pod_uid.is_some() || p.container_id.is_some()))
-        else {
-            continue;
-        };
-        let Some(fd) = report
-            .fds
-            .iter()
-            .find(|f| f.process_key == p.process_key && f.sk_address.as_deref() == Some(sk))
-        else {
+        let owner=db.query_row("WITH socket AS (SELECT id,owner_pids_json FROM kernel_sockets WHERE sock_address=? LIMIT 1)
+            SELECT tf.natural_key,t.pod_uid,t.container_id,t.pid,d.fd,s.remote_addr,s.remote_port
+            FROM socket k JOIN current_fact sf ON sf.kind='socket' AND sf.natural_key=CAST(k.id AS TEXT)
+            JOIN socket_obs s ON s.fact_id=sf.fact_id JOIN task_obs t ON t.pid=json_extract(k.owner_pids_json,'$[0]')
+            JOIN current_fact tf ON tf.fact_id=t.fact_id JOIN fd_obs d ON d.process_ref=tf.natural_key AND d.socket_addr=s.socket_addr
+            WHERE json_array_length(k.owner_pids_json)=1 AND (t.pod_uid IS NOT NULL OR t.container_id IS NOT NULL)
+            ORDER BY t.fact_id,d.fact_id LIMIT 1",[sk],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,
+                r.get::<_,Option<String>>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,Option<i64>>(6)?))).optional()?;
+        let Some((process_key, pod_uid, container_id, pid, fd, endpoint, port)) = owner else {
             continue;
         };
         for (direction, submit, off, msg) in &frames {
@@ -97,8 +77,9 @@ pub(super) fn collect(report: &KernelAnalysisReport, out: &mut Vec<Finding>) {
             if replies.next().is_some() || v["result"] != true || !v["error"].is_null() {
                 continue;
             }
-            out.push(Finding{kind:"accepted_mining_share",actor:p.process_key.clone(),subject:sk.into(),summary:"A pool accepted a share for a matching mining job.".into(),basis:json!({"source":"kernel_socket_queues","pod_uid":p.pod_uid,"container_id":p.container_id,"pid":pid,"process_key":p.process_key,"fd":fd.fd,"sock_address":sk,"endpoint":socket.dst_ip,"port":socket.dst_port,"request_id":id,"job":job,
+            out.push(Finding{kind:"accepted_mining_share",actor:process_key.clone(),subject:sk.into(),summary:"A pool accepted a share for a matching mining job.".into(),basis:json!({"source":"kernel_socket_queues","pod_uid":pod_uid,"container_id":container_id,"pid":pid,"process_key":process_key,"fd":fd,"sock_address":sk,"endpoint":endpoint,"port":port,"request_id":id,"job":job,
                 "job_skb":announcement,"job_offset":job_off,"submit_skb":submit,"submit_offset":off,"reply_skb":reply,"reply_offset":reply_off})});
         }
     }
+    Ok(())
 }

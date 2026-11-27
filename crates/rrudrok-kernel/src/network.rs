@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KernelSocketRecord {
     pub sock_address: String,
     pub file_address: Option<String>,
@@ -25,7 +25,7 @@ pub struct KernelSocketRecord {
     pub owner_pids: Vec<i64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelSocketStateRecord {
     pub sock_address: String,
     pub file_address: Option<String>,
@@ -48,7 +48,7 @@ pub struct KernelSocketStateRecord {
     pub packets_out: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelTimewaitRecord {
     pub sk_address: String,
     pub family: String,
@@ -64,7 +64,7 @@ pub struct KernelTimewaitRecord {
     pub tw_snd_nxt: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConntrackRecord {
     pub ct_address: String,
     pub protocol: String,
@@ -83,7 +83,7 @@ pub struct ConntrackRecord {
     pub translated: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SocketQueuePayloadRecord {
     pub sock_address: String,
     pub direction: String,
@@ -105,7 +105,7 @@ pub struct SocketQueuePayloadRecord {
     pub payload_hex: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelArpRecord {
     pub neighbour_address: String,
     pub ip_address: String,
@@ -123,7 +123,7 @@ pub struct KernelTlsSocketState {
     pub tx_state: Option<TlsHalfConnState>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NetworkScanResult {
     pub sockets: Vec<KernelSocketRecord>,
     pub socket_states: Vec<KernelSocketStateRecord>,
@@ -256,6 +256,8 @@ pub fn scan_network(kernel: &LinuxKernel, fds: &[KernelFdRecord]) -> Result<Netw
     let listen_sockets = scan_tcp_listening(kernel).unwrap_or_default();
 
     let mut all_sk_addrs: Vec<u64> = sock_owners.keys().copied().collect();
+    // Socket IDs and the first witness for a shared endpoint must be repeatable.
+    all_sk_addrs.sort_unstable();
     let mut seen_sk: HashSet<u64> = all_sk_addrs.iter().copied().collect();
     for sk in ehash_sockets.into_iter().chain(listen_sockets) {
         if seen_sk.insert(sk) {

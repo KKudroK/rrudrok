@@ -2,11 +2,33 @@
 
 `rrudrok`은 Rust로 작성한 **쿠버네티스(Kubernetes) 메모리 포렌식 분석기**입니다. 커널 메모리 덤프(`KernelDump`의 `LiME`·`ISF`)와 파드 프로세스 메모리 덤프(`PodDump`의 `ELF Core`·`manifest.json`)를 함께 읽어, **파드·노드·컨테이너 경계에 연결된 포렌식 결과**만 제공합니다.
 
-커널의 열린 파일·소켓·스레드 목록이나 프로그램의 함수 역어셈블리·고루틴·힙 객체 목록처럼 커널이나 런타임 하나만 따로 훑는 조회 기능은 제공하지 않습니다. 내부 분석 엔진이 커널 상태와 Go·Rust·C·C++ 런타임 상태를 복원한 뒤, 파드 레플리카 차이·파드 간 통신·교차 계층 증거 체인·ServiceAccount 토큰 오용·복호화 세션·컨테이너 드리프트·CRI 제어 소켓·호스트 격리 공유 경로처럼 쿠버네티스 환경에 특화된 결과만 출력합니다.
+기본 조회는 파드 경계를 중심으로 레플리카 차이, 파드 간 통신, 자격 증명, 세션, 변경된 파일, 컨테이너 제어 소켓과 호스트 자원 접근을 보여 줍니다. 근거가 되는 커널 구조체는 노드·자료형·주소로 따로 열 수 있습니다.
 
 - [쿠버네티스 메모리 분석 로직 상세 설명](docs/analysis_logic.md)
 - [CLI 설계 기준, 명령어 명세와 지원 범위](docs/cli_design_and_reference.md)
 - [파일 복구와 결과 읽기 안내](docs/recovery_and_views.md)
+
+## 저장한 값과 근거 읽기
+
+`analyze`는 3단계 구조로 동작하며 먼저 노드마다 `observations.db`를 만듭니다.
+
+1. **1단계 · 원시 관측 추출 (`observations/node.rs`, `observations/memory.rs`, `sql/observations.sql`)**: 해석한 커널·런타임 기록, `dcache` 파일 캐시 물리 바이트, 프로세스 ELF Core `PT_LOAD` 구간, 소켓 바이트, 커널 구조체(`task_struct`, `file`, `inode`, `sock`, `linux_banner`) 가상-물리 페이지 번역표를 저장합니다. 값이 0인 구간과 수집 중 빠진 구간은 구별합니다. [1단계 DB 스키마](crates/rrudrok-storage/sql/observations.sql)
+2. **2단계 · 관계 분석과 재계산 (`writer.rs`, `evidence/`, `attribution/`, `cross_layer.rs`, `recovery.rs`, `cluster.rs`)**: `replay`는 노드별 `observations.db`만 읽어 봉인 해시를 검증한 뒤, 파일 복구, 복호화 검증, 웹·설정 분석, Go 객체-FD-소켓 관계, 다중 노드 간 교차 관계를 다시 계산해 `analysis.db`와 상세 근거 파일을 생성합니다.
+3. **3단계 · 구조적 불변량·ATT&CK 판정 (`attack_formula.rs`, `attack_*.rs`)**: `show attack`은 시나리오 경로·이름을 고정하지 않은 일반화된 구조 조건식(`rule`, `operands`, `origin`)으로 기법별 완료 조건을 판정합니다.
+
+한 노드를 다시 계산할 때는 첫 번째 명령을, 두 노드를 함께 계산할 때는 두 번째 명령을 사용합니다. 각 명령의 출력 경로에는 새 폴더 이름을 지정합니다.
+
+```bash
+rrudrok replay --observations result/observations.db -o replayed
+rrudrok replay --observations result/nodes/node-a/observations.db --observations result/nodes/node-b/observations.db -o replayed_cluster
+rrudrok show -o replayed_cluster attack --chains --detail --json
+```
+
+재계산할 입력은 해당 노드들의 `observations.db`입니다. 보존된 범위 안에서 규칙과 연결 방법을 바꿔 다시 계산할 수 있습니다. 새로운 해석에 DB에 담지 않은 주소가 필요하면 `observations/memory.rs`에 보존 대상을 추가하고 원본 덤프로 `analyze`를 다시 실행합니다. 이전 버전의 `analysis.db`만 있는 결과는 당시의 `show` 조회에 사용할 수 있습니다.
+
+구조체는 커널이 관련 값을 모아 둔 자료입니다. `show structure <자료형> <주소> --field <필드> --json`으로 실제 바이트와 원본 LiME의 위치를 확인합니다. 수집본이 여러 노드를 담으면 `--node <노드>`를 함께 지정합니다. 현재 주소로 열 수 있는 자료형은 프로세스(`task_struct`), 열린 파일(`file`), 파일 식별 정보(`inode`), 소켓(`sock`)입니다. 읽지 못한 바이트를 포함한 필드에는 `read_error`가 표시됩니다. 이전 v9 결과의 기존 명령도 계속 사용할 수 있습니다.
+
+기존 DB에 있는 자료를 새 관측 종류로 옮길 때는 [관측 종류 목록](crates/rrudrok-storage/src/evidence/domains.rs) 한 곳에 원래 표·고유 키·저장 필드를 등록합니다. 관계 연결은 [관계 계산](crates/rrudrok-storage/src/evidence/relations.rs)과 [다중 노드 상관](crates/rrudrok-storage/src/cluster.rs)에서, 기법 조건식은 [ATT&CK 조건](crates/rrudrok-storage/src/attack_formula.rs)에서 관리합니다.
 
 ## 빠른 시작
 
@@ -72,6 +94,8 @@ rrudrok show timeline
 `rrudrok show -o result attack`은 수집본에 이미 저장된 사실을 읽어 어떤 행동을 확인할 수 있는지 보여 줍니다. 기본 목록과 Matrix는 아래 조건을 모두 충족한 행동만 표시합니다. 정상적인 배포와 관리 작업도 같은 행동을 남깁니다. 승인 여부와 공격 의도는 운영 기록으로 판단합니다.
 
 Containers Matrix의 48개 기법마다 메모리에서 확인할 수 있는 구체적인 행동을 정의했습니다. 기법을 열면 이번 수집본에서 충족한 조건과 원본 위치가 나옵니다. 한 기법에 속하는 다른 수법은 다른 흔적을 남길 수 있습니다.
+
+각 조건의 `evaluation`에는 분석기가 사용한 비교식(`rule`), 비교에 넣은 변수 이름과 값(`operands`), 값의 출처(`origin`)가 들어 있습니다. 예를 들어 `cgroup_pod_uid == task.pod_uid`이면 화면에서 두 UID를 각각 확인할 수 있습니다. 현재 입력으로 다시 계산한 조건은 `evaluated`입니다. 원본 근거가 빠져 저장 당시의 판정을 표시하는 조건은 `archived`입니다. 그때 보관하지 않은 값에는 ‘기록 없음’이 표시됩니다.
 
 | 행동 | 선택한 결과에서 따라갈 수 있는 근거 |
 |---|---|
@@ -156,7 +180,7 @@ Core 경로는 명세 파일의 폴더를 기준으로 해석합니다. 노드�
 
 `show` 명령에서는 `--node`, `--pod`, `--target-id`, `--pid`, `--limit`, `--offset`, `--all`, `--detail`로 범위를 조절할 수 있습니다. 모든 명령은 `--json`, `--quiet`, `--color <auto|always|never>`, `--width <40..500>`을 지원합니다.
 
-`show -o <OUT_DIR> attack --serve [127.0.0.1:8787]`을 실행하면 Matrix 중심의 읽기 전용 로컬 웹 대시보드를 띄워 기법별 판정 공식, 변수 실제값, 메모리 근거와 체인을 확인할 수 있습니다. `--from-saved`는 분석 DB와 함께 보관한 `attack.json`·`chains.json`을 엽니다. 분석 번호, 노드, 조건과 연결 대상을 검사하고 현재 규칙으로 기록 사이의 연결을 다시 계산합니다. 원본을 다시 판정하거나 내보낸 파일의 작성자를 인증하지는 않습니다. 저장 파일은 각각 64 MiB, 한 번에 여는 판정은 512건까지입니다.
+`show -o <OUT_DIR> attack --serve [127.0.0.1:8787]`을 실행하면 Matrix 중심의 읽기 전용 로컬 웹 대시보드를 띄워 기법별 판정 공식, 변수 실제값, 메모리 근거와 체인을 확인할 수 있습니다. `--from-saved`는 `attack.json`과 `chains.json`을 읽습니다. 전체 분석 자료가 있으면 현재 코드에서 판정과 체인을 다시 계산해 두 파일의 내용과 대조합니다. 원본 근거 파일이 빠진 번들이나 이전 버전의 저장본은 `--saved-digests <ATTACK_SHA256>,<CHAINS_SHA256>`로 배포자가 별도로 확인한 두 SHA-256 값을 전달합니다. 이 경우 두 파일의 바이트를 검증하고 DB에 남은 근거를 대조한 뒤 현재 규칙으로 체인을 계산합니다. 검사하려는 파일에서 방금 계산한 해시는 그 파일이 처음 배포된 상태인지 알려주지 못합니다. 파일당 상한은 64 MiB이며 판정 기록은 512건까지입니다.
 
 예를 들어 `rrudrok show pod default/web-app-0`으로 파드 상태를 보고, `rrudrok show pod default/web-app-0 --section secrets --limit 1 --detail`로 첫 시크릿의 원문과 발견 위치를 확인합니다. 전체 시크릿은 같은 섹션에서 `--all`로 열 수 있습니다.
 

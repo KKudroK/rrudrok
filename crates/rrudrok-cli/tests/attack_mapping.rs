@@ -598,6 +598,13 @@ fn saved_mode_rejects_forged_evidence_and_deployment_links_cross_node_workers() 
     assert_eq!(rows[0]["node"], "node-b");
     assert_eq!(rows[0]["basis"]["audit_node"], "node-a");
 
+    db.execute_batch("SAVEPOINT ambiguous").unwrap();
+    db.execute("INSERT INTO pod_inventory(node_name,pod_uid,pod_name,pod_namespace,state,pause_pid,confidence,basis_json) VALUES('node-a',?1,'other','demo','target',2,'HIGH','{}')",[worker_uid]).unwrap();
+    let ambiguous = query(dir.path(), &["--technique", "T1610", "--all", "--detail"]);
+    assert_eq!(ambiguous[0]["status"], "insufficient_evidence");
+    db.execute_batch("ROLLBACK TO ambiguous; RELEASE ambiguous")
+        .unwrap();
+
     // Flipping node-b -> node-a without matching task on node-a must fail --from-saved validation.
     let mut forged = serde_json::to_value(&rows).unwrap();
     forged[0]["node"] = json!("node-a");
@@ -721,4 +728,110 @@ fn saved_mode_rejects_forged_evidence_and_deployment_links_cross_node_workers() 
         .output()
         .unwrap();
     assert!(!bad_list.status.success());
+
+    let mut forged_extra_ref = serde_json::to_value(&list_rows).unwrap();
+    forged_extra_ref[0]["evidence_ids"] = json!(["list-1", "forged-extra"]);
+    std::fs::write(
+        list_dir.path().join("attack.json"),
+        forged_extra_ref.to_string(),
+    )
+    .unwrap();
+    let bad_extra_ref = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["show", "-o"])
+        .arg(list_dir.path())
+        .args(["attack", "--from-saved", "--matrix"])
+        .arg(list_dir.path().join("bad_extra_ref.html"))
+        .output()
+        .unwrap();
+    assert!(!bad_extra_ref.status.success());
+}
+
+#[test]
+fn unlinked_active_executable_avoids_duplicate_key_and_supports_saved_digests() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path());
+    let uid = "3b6689a4-c862-46d7-8f4a-a614a0411812";
+    db.execute(
+        "INSERT INTO processes(process_key,target_id,node_name,host_pid,starttime_ticks,pod_uid,pod_name,container_id,core_input_id,cgroup_path,match_status,detail_file,json_pointer)
+         VALUES('88:123','88:123','node-a',88,123,?1,'worker-1','cid-1','core:88:123',?2,'matched','','')",
+        params![uid, format!("/kubepods/pod{uid}/worker")],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO kernel_code_anomalies(node_name,process_key,host_pid,comm,pod_uid,kind,vma_start,vma_end,perms,backing_path)
+         VALUES('node-a','88:123',88,'worker',?1,'UNLINKED_EXEC_ACTIVE','0x400000','0x401000','r-xp','/memfd:worker (deleted)')",
+        [uid],
+    )
+    .unwrap();
+    let rows = query(dir.path(), &["--technique", "T1070", "--detail", "--all"]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0]["evidence_ids"],
+        json!(["kernel_code_anomalies:1", "88:123"])
+    );
+
+    let saved_dir = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        dir.path().join("analysis.db"),
+        saved_dir.path().join("analysis.db"),
+    )
+    .unwrap();
+    let attack_bytes = serde_json::to_vec(&rows).unwrap();
+    let chains_bytes = b"[]";
+    std::fs::write(saved_dir.path().join("attack.json"), &attack_bytes).unwrap();
+    std::fs::write(saved_dir.path().join("chains.json"), chains_bytes).unwrap();
+    let digests = format!(
+        "{},{}",
+        hex::encode(Sha256::digest(&attack_bytes)),
+        hex::encode(Sha256::digest(chains_bytes))
+    );
+    let ok = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["show", "-o"])
+        .arg(saved_dir.path())
+        .args([
+            "attack",
+            "--from-saved",
+            "--saved-digests",
+            &digests,
+            "--matrix",
+        ])
+        .arg(saved_dir.path().join("ok.html"))
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    // Historical exports with the duplicated trailing key remain accepted when supplied with valid digests.
+    let mut legacy = serde_json::to_value(&rows).unwrap();
+    legacy[0]["evidence_ids"] = json!(["kernel_code_anomalies:1", "88:123", "88:123"]);
+    let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+    std::fs::write(saved_dir.path().join("attack.json"), &legacy_bytes).unwrap();
+    let legacy_digests = format!(
+        "{},{}",
+        hex::encode(Sha256::digest(&legacy_bytes)),
+        hex::encode(Sha256::digest(chains_bytes))
+    );
+    let legacy_ok = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["show", "-o"])
+        .arg(saved_dir.path())
+        .args([
+            "attack",
+            "--from-saved",
+            "--saved-digests",
+            &legacy_digests,
+            "--matrix",
+        ])
+        .arg(saved_dir.path().join("legacy_ok.html"))
+        .output()
+        .unwrap();
+    assert!(
+        legacy_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&legacy_ok.stderr)
+    );
 }

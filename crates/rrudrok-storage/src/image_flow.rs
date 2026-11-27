@@ -38,21 +38,18 @@ pub struct ImageFlowView {
 }
 
 fn event_marker(text: &str) -> Option<String> {
-    for prefix in ["event=", "LAB_EVENT="] {
-        let Some(start) = text.find(prefix) else {
-            continue;
-        };
-        let rest = &text[start + prefix.len()..];
-        let marker: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            .take(128)
-            .collect();
-        if marker.len() >= 8 {
-            return Some(marker);
+    // Only complete event fields can correlate two independently recovered buffers.
+    text.match_indices("event=").find_map(|(start, prefix)| {
+        if start > 0 && text.as_bytes()[start - 1].is_ascii_alphanumeric()
+            || start > 0 && text.as_bytes()[start - 1] == b'_'
+        {
+            return None;
         }
-    }
-    None
+        let marker = text[start + prefix.len()..]
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+            .next()?;
+        (8..=128).contains(&marker.len()).then(|| marker.to_owned())
+    })
 }
 
 fn digest(text: &str) -> Option<String> {
@@ -217,7 +214,7 @@ impl AnalysisReader {
                     row.get::<_, String>(2)?,
                 ));
             }
-            let mut stmt = self.conn.prepare("SELECT id,node_name,detail_json FROM carved_artifacts WHERE kind IN ('k8s_pod_json','cached_pod_status')")?;
+            let mut stmt = self.conn.prepare("SELECT CAST(id AS TEXT),node_name,detail_json FROM carved_artifacts WHERE kind IN ('k8s_pod_json','cached_pod_status')")?;
             let mut rows = stmt.query(params![])?;
             while let Some(row) = rows.next()? {
                 let (id, node, detail): (String, String, Option<String>) =
@@ -307,10 +304,12 @@ mod tests {
     #[test]
     fn extracts_exact_marker_and_digest_only() {
         assert_eq!(
-            event_marker("LAB_EVENT=case-123456 receiver_ack=true").as_deref(),
+            event_marker("event=case-123456 receiver_ack=true").as_deref(),
             Some("case-123456")
         );
         assert_eq!(event_marker("event=short"), None);
+        assert_eq!(event_marker("other_event=case-123456"), None);
+        assert_eq!(event_marker(&format!("event={}", "a".repeat(129))), None);
         assert_eq!(
             digest(&format!("image@sha256:{}", "a".repeat(64))),
             Some(format!("sha256:{}", "a".repeat(64)))

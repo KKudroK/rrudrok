@@ -24,9 +24,8 @@ use crate::net::{
     slugify_node,
 };
 use crate::writer::{
-    new_run_id, resolve_isf_for_kernel, write_analysis_outputs_with_progress_options,
-    SingleNodeWriteSummary, WriteParams, SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
-    SCHEMA_V7, SCHEMA_V8, SCHEMA_V9,
+    new_run_id, resolve_isf_for_kernel, SingleNodeWriteSummary, WriteParams, SCHEMA_V1, SCHEMA_V2,
+    SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8, SCHEMA_V9,
 };
 
 /// Explicit analysis input specification for one cluster node.
@@ -171,7 +170,7 @@ pub fn analyze_single_node_with_progress(
     run_id: Option<&str>,
     progress: &Reporter,
 ) -> Result<SingleNodeWriteSummary> {
-    analyze_single_node_inner(spec, out_dir, run_id, None, progress)
+    analyze_single_node_inner(spec, out_dir, run_id, None, progress).map(|(summary, _)| summary)
 }
 
 fn analyze_single_node_inner(
@@ -180,7 +179,7 @@ fn analyze_single_node_inner(
     run_id: Option<&str>,
     preloaded_isf: Option<(PathBuf, Arc<Isf>)>,
     progress: &Reporter,
-) -> Result<SingleNodeWriteSummary> {
+) -> Result<(SingleNodeWriteSummary, Connection)> {
     let started_at = Utc::now().to_rfc3339();
     let rid = run_id.map(str::to_string).unwrap_or_else(new_run_id);
 
@@ -309,8 +308,11 @@ fn analyze_single_node_inner(
         finished_at: &finished_at,
     };
     let stage = progress.start("storage", "write node results / correlate evidence");
-    let result =
-        write_analysis_outputs_with_progress_options(&wp, &progress, spec.skip_aead_core_scan)?;
+    let observations = crate::observations::extract(&wp, spec.skip_aead_core_scan)?;
+
+    drop(kernel_report);
+    drop(runtime_results);
+    let result = crate::observations::project(&observations, out_dir, &progress)?;
     stage.finish("complete");
     Ok(result)
 }
@@ -398,28 +400,27 @@ pub fn analyze_and_write_cluster_with_progress(
     }
 
     // Run each node in parallel with rayon!
-    let node_results: Vec<(String, SingleNodeWriteSummary)> = node_plans
+    let node_results: Vec<NodeProjection> = node_plans
         .par_iter()
         .zip(preloaded_isfs.par_iter())
         .map(|((slug, sub_dir, spec), isf_opt)| {
-            let summary = analyze_single_node_inner(
+            let (_, rows) = analyze_single_node_inner(
                 spec,
                 sub_dir,
                 Some(&cluster_run_id),
                 isf_opt.clone(),
                 &progress.for_node(slug),
             )?;
-            Ok((slug.clone(), summary))
+            Ok(NodeProjection {
+                slug: slug.clone(),
+                dir: sub_dir.clone(),
+                rows,
+            })
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let sub_dirs: Vec<(String, PathBuf)> = node_results
-        .iter()
-        .map(|(slug, sum)| (slug.clone(), sum.out_dir.clone()))
-        .collect();
-
     let stage = progress.start("cluster", "merge nodes / cross-node evidence chains");
-    let result = merge_and_correlate_node_dirs(out_dir, &cluster_run_id, &started_at, &sub_dirs)?;
+    let result = merge_projections(out_dir, &cluster_run_id, &started_at, &node_results)?;
     stage.finish("complete");
     Ok(result)
 }
@@ -431,7 +432,16 @@ pub fn correlate_existing_node_dirs(
 ) -> Result<ClusterWriteSummary> {
     let started_at = Utc::now().to_rfc3339();
     let run_id = new_run_id();
-    merge_and_correlate_node_dirs(out_dir, &run_id, &started_at, node_dirs)
+    let sources: Vec<_> = node_dirs
+        .iter()
+        .map(|(_, dir)| dir.join(crate::observations::DATABASE))
+        .collect();
+    if sources.len() > 1 && sources.iter().all(|p| p.is_file()) && !out_dir.exists() {
+        return crate::observations::rebuild(&sources, out_dir, &Reporter::default())?
+            .context("Missing replayed cluster");
+    }
+    let projections = open_legacy_catalogs(node_dirs)?;
+    merge_projections(out_dir, &run_id, &started_at, &projections)
 }
 
 fn ndb_has_table(conn: &Connection, table: &str) -> bool {
@@ -522,9 +532,11 @@ fn read_json_record_slice(base_dir: &Path, rel: &str, off: i64, len: i64) -> Opt
     serde_json::from_slice(&buf).ok()
 }
 
-fn load_node_network_evidence(node_id: &str, db_path: &Path) -> Result<NodeNetworkEvidence> {
-    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let node_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+fn load_node_network_evidence(
+    node_id: &str,
+    node_dir: &Path,
+    conn: &Connection,
+) -> Result<NodeNetworkEvidence> {
     let (node_name, cap_start): (String, Option<String>) = conn
         .query_row(
             "SELECT node_name, capture_started_utc FROM capture_nodes LIMIT 1",
@@ -536,7 +548,7 @@ fn load_node_network_evidence(node_id: &str, db_path: &Path) -> Result<NodeNetwo
     let mut pid_to_uid: HashMap<i64, String> = HashMap::new();
     let mut target_to_uid: HashMap<String, String> = HashMap::new();
     let mut pkey_to_uid: HashMap<String, String> = HashMap::new();
-    if ndb_has_table(&conn, "processes") {
+    if ndb_has_table(conn, "processes") {
         let mut stmt = conn.prepare(
             "SELECT process_key, host_pid, target_id, pod_uid FROM processes WHERE pod_uid IS NOT NULL",
         )?;
@@ -562,7 +574,7 @@ fn load_node_network_evidence(node_id: &str, db_path: &Path) -> Result<NodeNetwo
         extract_ram_tokens(txt, &mut entry.0, &mut entry.1);
     };
 
-    if ndb_has_table(&conn, "kernel_syscall_buffers") {
+    if ndb_has_table(conn, "kernel_syscall_buffers") {
         let mut stmt = conn.prepare(
             "SELECT process_key, preview_utf8 FROM kernel_syscall_buffers WHERE preview_utf8 IS NOT NULL",
         )?;
@@ -576,7 +588,7 @@ fn load_node_network_evidence(node_id: &str, db_path: &Path) -> Result<NodeNetwo
         }
     }
 
-    if ndb_has_table(&conn, "kernel_tty_buffers") {
+    if ndb_has_table(conn, "kernel_tty_buffers") {
         let mut stmt = conn.prepare(
             "SELECT pod_uid, COALESCE(read_buf_utf8, '') || ' ' || COALESCE(echo_buf_utf8, '') || ' ' || COALESCE(flip_active_utf8, '') || ' ' || COALESCE(flip_free_residual_utf8, '') FROM kernel_tty_buffers WHERE pod_uid IS NOT NULL",
         )?;
@@ -588,7 +600,7 @@ fn load_node_network_evidence(node_id: &str, db_path: &Path) -> Result<NodeNetwo
         }
     }
 
-    if ndb_has_table(&conn, "runtime_objects") && ndb_has_table(&conn, "record_refs") {
+    if ndb_has_table(conn, "runtime_objects") && ndb_has_table(conn, "record_refs") {
         let mut stmt = conn.prepare(
             "SELECT ro.target_id, ro.object_kind, ro.type_name, rr.path, rr.byte_offset, rr.byte_length
              FROM runtime_objects ro
@@ -614,7 +626,7 @@ fn load_node_network_evidence(node_id: &str, db_path: &Path) -> Result<NodeNetwo
 
     let mut sockets = Vec::new();
     {
-        let has_states = ndb_has_table(&conn, "kernel_socket_states");
+        let has_states = ndb_has_table(conn, "kernel_socket_states");
         let sql = if has_states {
             "SELECT COALESCE(s.protocol, 'TCP'), COALESCE(s.state, ''), s.src_ip, COALESCE(s.src_port, 0),
                     s.dst_ip, COALESCE(s.dst_port, 0), s.owner_pids_json, s.netns_inum,
@@ -1460,16 +1472,48 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
     relations
 }
 
-fn merge_and_correlate_node_dirs(
+pub(crate) fn open_legacy_catalogs(dirs: &[(String, PathBuf)]) -> Result<Vec<NodeProjection>> {
+    dirs.iter()
+        .map(|(slug, dir)| {
+            Ok(NodeProjection {
+                slug: slug.clone(),
+                dir: dir.clone(),
+                rows: Connection::open_with_flags(
+                    dir.join("analysis.db"),
+                    OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?,
+            })
+        })
+        .collect()
+}
+
+pub(crate) struct NodeProjection {
+    pub slug: String,
+    pub dir: PathBuf,
+    pub rows: Connection,
+}
+
+pub(crate) fn merge_projections(
     out_dir: &Path,
     cluster_run_id: &str,
     started_at: &str,
-    node_dirs: &[(String, PathBuf)],
+    node_dirs: &[NodeProjection],
+) -> Result<ClusterWriteSummary> {
+    merge_projections_with_finish(out_dir, cluster_run_id, started_at, None, node_dirs)
+}
+
+pub(crate) fn merge_projections_with_finish(
+    out_dir: &Path,
+    cluster_run_id: &str,
+    started_at: &str,
+    fixed_finished_at: Option<&str>,
+    node_dirs: &[NodeProjection],
 ) -> Result<ClusterWriteSummary> {
     let mut evidences = Vec::with_capacity(node_dirs.len());
-    for (slug, dir) in node_dirs {
-        let db_path = dir.join("analysis.db");
-        evidences.push(load_node_network_evidence(slug, &db_path)?);
+    for node in node_dirs {
+        evidences.push(load_node_network_evidence(
+            &node.slug, &node.dir, &node.rows,
+        )?);
     }
 
     let cross_relations = correlate_nodes(&evidences);
@@ -1499,7 +1543,9 @@ fn merge_and_correlate_node_dirs(
     conn.execute_batch(SCHEMA_V8)?;
     conn.execute_batch(SCHEMA_V9)?;
 
-    let finished_at = Utc::now().to_rfc3339();
+    let finished_at = fixed_finished_at
+        .map(str::to_string)
+        .unwrap_or_else(|| Utc::now().to_rfc3339());
     let tx = conn.transaction()?;
 
     tx.execute(
@@ -1528,12 +1574,12 @@ fn merge_and_correlate_node_dirs(
     let mut all_nodes_hash_verified = !node_dirs.is_empty();
     let mut engine_totals: HashMap<String, (i64, i64)> = HashMap::new();
 
-    for (slug, node_dir) in node_dirs {
+    for NodeProjection {
+        slug, rows: ndb, ..
+    } in node_dirs
+    {
         let sub_rel = format!("nodes/{slug}");
-        let ndb = Connection::open_with_flags(
-            node_dir.join("analysis.db"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
+
         let node_hash_ok: i64 = ndb
             .query_row(
                 "SELECT COALESCE(post_analysis_hash_verified, 0) FROM analysis_runs LIMIT 1",
@@ -1559,7 +1605,7 @@ fn merge_and_correlate_node_dirs(
             }
         }
 
-        crate::control_socket::merge_control_tables(&tx, &ndb, &sub_rel)?;
+        crate::control_socket::merge_control_tables(&tx, ndb, &sub_rel)?;
 
         // Read node metadata
         type NodeMetaRow = (
@@ -1578,7 +1624,7 @@ fn merge_and_correlate_node_dirs(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )?;
         let policy_summary_json: Option<String> =
-            if ndb_has_col(&ndb, "capture_nodes", "policy_summary_json") {
+            if ndb_has_col(ndb, "capture_nodes", "policy_summary_json") {
                 ndb.query_row(
                     "SELECT policy_summary_json FROM capture_nodes LIMIT 1",
                     [],
@@ -1645,8 +1691,8 @@ fn merge_and_correlate_node_dirs(
             }
         }
 
-        crate::isolation::merge_isolation_tables(&tx, &ndb, &sub_rel)?;
-        crate::api_usage::merge_api_usage(&tx, &ndb, slug)?;
+        crate::isolation::merge_isolation_tables(&tx, ndb, &sub_rel)?;
+        crate::api_usage::merge_api_usage(&tx, ndb, slug)?;
 
         // Copy `processes`
         {
@@ -1850,7 +1896,7 @@ fn merge_and_correlate_node_dirs(
         }
 
         {
-            let completeness = if ndb_has_col(&ndb, "capabilities", "completeness") {
+            let completeness = if ndb_has_col(ndb, "capabilities", "completeness") {
                 "completeness"
             } else {
                 "NULL"
@@ -1898,7 +1944,7 @@ fn merge_and_correlate_node_dirs(
         }
 
         {
-            let has_flow_cat = ndb_has_col(&ndb, "horizontal_relations", "flow_category");
+            let has_flow_cat = ndb_has_col(ndb, "horizontal_relations", "flow_category");
             let sql = if has_flow_cat {
                 "SELECT relation_id, relation_kind, tier, src_node, src_pod_uid, src_pod_name, src_pid, src_endpoint,
                         dst_node, dst_pod_uid, dst_pod_name, dst_pid, dst_endpoint, service_vip,
@@ -1947,7 +1993,7 @@ fn merge_and_correlate_node_dirs(
         }
 
         // Copy `slab_dead_tasks`, `slab_namespaces`, `vfs_residual_files`, `kernel_code_anomalies`, `kernel_tty_buffers`, `carved_artifacts`
-        if ndb_has_table(&ndb, "slab_dead_tasks") {
+        if ndb_has_table(ndb, "slab_dead_tasks") {
             let mut s = ndb.prepare(
                 "SELECT node_name, task_address, host_pid, host_tgid, comm, state, exit_code, start_boottime_ns,
                         parent_comm, pod_uid, pod_name, container_id, cgroup_path, spoofed_kthread, fields_json
@@ -1980,7 +2026,7 @@ fn merge_and_correlate_node_dirs(
                 )?;
             }
         }
-        if ndb_has_table(&ndb, "slab_namespaces") {
+        if ndb_has_table(ndb, "slab_namespaces") {
             let mut s = ndb.prepare(
                 "SELECT node_name, nsproxy_address, nodename, netns_inum, mntns_inum, status, live_owners_json
                  FROM slab_namespaces",
@@ -2002,7 +2048,7 @@ fn merge_and_correlate_node_dirs(
                 )?;
             }
         }
-        if ndb_has_table(&ndb, "vfs_residual_files") {
+        if ndb_has_table(ndb, "vfs_residual_files") {
             let mut s = ndb.prepare(
                 "SELECT node_name, inode_address, inode_number, fs_kind, path, nlink, unlinked, size_bytes, cached_pages, is_elf, vfs_state, preview
                  FROM vfs_residual_files",
@@ -2029,7 +2075,7 @@ fn merge_and_correlate_node_dirs(
                 )?;
             }
         }
-        if ndb_has_table(&ndb, "kernel_code_anomalies") {
+        if ndb_has_table(ndb, "kernel_code_anomalies") {
             let mut s = ndb.prepare(
                 "SELECT node_name, process_key, host_pid, comm, pod_uid, kind, vma_start, vma_end, perms, backing_path, modified_pages, preview_hex, detail_json
                  FROM kernel_code_anomalies",
@@ -2058,7 +2104,7 @@ fn merge_and_correlate_node_dirs(
                 )?;
             }
         }
-        if ndb_has_table(&ndb, "kernel_tty_buffers") {
+        if ndb_has_table(ndb, "kernel_tty_buffers") {
             let mut s = ndb.prepare(
                 "SELECT node_name, tty_address, tty_name, driver_name, index_num, pgrp_pid, session_pid, owner_pids_json, pod_uid, source, read_buf_utf8, echo_buf_utf8, flip_active_utf8, flip_free_residual_utf8, recovered_bytes
                  FROM kernel_tty_buffers",
@@ -2088,7 +2134,7 @@ fn merge_and_correlate_node_dirs(
                 )?;
             }
         }
-        if ndb_has_table(&ndb, "carved_artifacts") {
+        if ndb_has_table(ndb, "carved_artifacts") {
             let mut s = ndb.prepare(
                 "SELECT node_name, kind, source, pod_uid, pod_name, pod_namespace, container_id, host_pid, address_or_path, text_preview, detail_json
                  FROM carved_artifacts",

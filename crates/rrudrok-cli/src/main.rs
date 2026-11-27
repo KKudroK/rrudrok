@@ -70,6 +70,13 @@ enum Commands {
     Use { path: PathBuf },
     /// Analyze one node or multiple nodes (>=2 --kernel-dump triggers cluster mode)
     Analyze(AnalyzeCmd),
+    /// Recalculate a result from sealed node observation databases
+    Replay {
+        #[arg(long = "observations", required = true)]
+        observations: Vec<PathBuf>,
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+    },
     /// Inspect Kubernetes forensic findings across 3 investigation stages (Schema v9..v2)
     Show(ShowCmd),
 }
@@ -227,6 +234,13 @@ enum HostKind {
 
 #[derive(Subcommand)]
 enum ShowView {
+    /// Read retained fields of one kernel structure and their original LiME offsets
+    Structure {
+        type_name: String,
+        address: String,
+        #[arg(long)]
+        field: Option<String>,
+    },
     /// Run, node, capture window, and Kubernetes evidence count overview
     Summary,
     /// Per-node capture metadata, pod counts, and cross-node link status
@@ -322,6 +336,14 @@ enum ShowView {
         /// Render pre-exported attack.json and chains.json from the output directory (requires --matrix or --serve)
         #[arg(long)]
         from_saved: bool,
+        /// Independently trusted SHA-256 of attack.json and chains.json bytes, in that order (for archives without the original evidence pack)
+        #[arg(
+            long,
+            requires = "from_saved",
+            value_delimiter = ',',
+            value_name = "ATTACK_HASH,CHAINS_HASH"
+        )]
+        saved_digests: Vec<String>,
     },
     /// Cross-layer semantic evidence chains (runtime -> FD -> socket/conntrack -> peer / dead-pod RAM)
     #[command(visible_alias = "chain")]
@@ -561,6 +583,7 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer
         "Output already exists: {}; choose a new -o directory",
         cmd.out.display()
     );
+    let scope = workspace::case_scope(cluster.as_deref(), &specs)?;
     let outcome = (|| -> Result<()> {
         if specs.len() == 1 {
             let sum =
@@ -568,7 +591,7 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer
             let finalizing = progress
                 .reporter
                 .start("finalize", "save case / timing records");
-            workspace::save_case_scope(&cmd.out, cluster.as_deref(), &specs)?;
+            std::fs::write(cmd.out.join("case_scope.json"), &scope)?;
             finalizing.finish("complete");
             progress.save(&cmd.out, cmd.verify_hashes, "finished")?;
             progress.finish();
@@ -609,7 +632,7 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer
             let finalizing = progress
                 .reporter
                 .start("finalize", "save case / timing records");
-            workspace::save_case_scope(&cmd.out, cluster.as_deref(), &specs)?;
+            std::fs::write(cmd.out.join("case_scope.json"), &scope)?;
             finalizing.finish("complete");
             progress.save(&cmd.out, cmd.verify_hashes, "finished")?;
             progress.finish();
@@ -720,6 +743,21 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
     let view = cmd.view.as_ref().unwrap_or(&ShowView::Summary);
     anyhow::ensure!(cmd.target_id.is_none() || !matches!(view,ShowView::Summary | ShowView::Nodes | ShowView::Diff{..} | ShowView::Between | ShowView::Timeline{..}), "This view has no process-target attribution. Use show pods, chains, drift, sessions or requests with --target-id.");
     match view {
+        ShowView::Structure {
+            type_name,
+            address,
+            field,
+        } => {
+            anyhow::ensure!(
+                cmd.target_id.is_none() && cmd.pid.is_none() && cmd.pod.is_none(),
+                "Select a kernel address with --node, type and address"
+            );
+            let value = u64::from_str_radix(address.trim_start_matches("0x"), 16)
+                .context("Expected a hexadecimal kernel address")?;
+            let data =
+                reader.structure_fields(cmd.node.as_deref(), type_name, value, field.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&data)?);
+        }
         ShowView::ShareHost {
             kind: Some(HostKind::Sharing),
         } => {
@@ -860,6 +898,7 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
             serve,
             malicious_image,
             from_saved,
+            saved_digests,
         } => {
             if *from_saved {
                 anyhow::ensure!(
@@ -885,13 +924,13 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                     ..base_filter.clone()
                 };
                 let diagnostics = reader.diagnostics(&f)?;
-                let run_id = reader
-                    .conn
-                    .query_row("SELECT run_id FROM analysis_runs LIMIT 1", [], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .unwrap_or_default();
-                let nodes: Vec<String> = if reader.caps.has_table("capture_nodes") {
+                let run_id =
+                    reader
+                        .conn
+                        .query_row("SELECT run_id FROM analysis_runs LIMIT 1", [], |r| {
+                            r.get::<_, String>(0)
+                        })?;
+                let mut nodes: Vec<String> = if reader.caps.has_table("capture_nodes") {
                     reader
                         .conn
                         .prepare("SELECT DISTINCT node_name FROM capture_nodes ORDER BY node_name")?
@@ -900,8 +939,14 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 } else {
                     Vec::new()
                 };
+                if let Some(query) = &f.node {
+                    nodes.retain(|name| name.to_lowercase().contains(&query.to_lowercase()));
+                }
+                if f.pod.is_some() || f.pid.is_some() || f.target_id.is_some() {
+                    nodes.clear();
+                }
                 if *from_saved {
-                    let (data, chain_rows) = attack_report::load_saved(&reader)?;
+                    let (data, chain_rows) = attack_report::load_saved(&reader, saved_digests)?;
                     Ok((data, chain_rows, diagnostics, run_id, nodes))
                 } else {
                     let data = reader.attack_mappings_with_images(&f, None, malicious_image)?;
@@ -1165,6 +1210,22 @@ fn main() -> Result<()> {
             let out = workspace::select_output(path)?;
             if !cli.quiet {
                 println!("{}", serde_json::to_string(&json!({"out": out}))?);
+            }
+            Ok(())
+        }
+        Commands::Replay { observations, out } => {
+            rrudrok_storage::observations::replay(observations, out, &Default::default())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({"output":out,"nodes":observations.len()})
+                );
+            } else if !cli.quiet {
+                println!(
+                    "Replayed {} node(s) into {}",
+                    observations.len(),
+                    out.display()
+                );
             }
             Ok(())
         }

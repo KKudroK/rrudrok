@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use memmap2::{Mmap, MmapOptions};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RangeStatus {
     Selected,
     PolicyExcluded,
@@ -77,6 +77,8 @@ pub struct DumpCase {
     pub image_size: u64,
     pub ranges: Vec<PhysRange>,
     pub map: Mmap,
+    /// Compact offsets of the retained physical ranges in a detached observation store.
+    pub observed_offsets: Option<Vec<u64>>,
     pub ram_ranges: Vec<(u64, u64)>,
     pub selected_bytes: u64,
     pub policy_excluded_bytes: u64,
@@ -254,6 +256,7 @@ impl DumpCase {
             image_size,
             ranges,
             map,
+            observed_offsets: None,
             ram_ranges,
             selected_bytes,
             policy_excluded_bytes: 0,
@@ -423,6 +426,7 @@ impl DumpCase {
             image_size,
             ranges,
             map,
+            observed_offsets: None,
             ram_ranges,
             selected_bytes,
             policy_excluded_bytes,
@@ -555,13 +559,22 @@ impl DumpCase {
         None
     }
 
+    fn map_offset(&self, range: &PhysRange) -> Option<u64> {
+        match &self.observed_offsets {
+            None => range.payload_offset,
+            Some(offsets) => offsets
+                .get(self.ranges.partition_point(|r| r.start < range.start))
+                .copied(),
+        }
+    }
+
     /// Fast single-range slice without allocation when physical range is contiguous & selected.
     #[inline]
     pub fn slice_physical(&self, addr: u64, size: usize) -> Option<&[u8]> {
         let end = addr.checked_add(size as u64)?;
         let r = self.find_range(addr)?;
         if r.status == RangeStatus::Selected && end <= r.end {
-            let base = r.payload_offset?;
+            let base = self.map_offset(r)?;
             let off = (base + (addr - r.start)) as usize;
             return self.map.get(off..off + size);
         }
@@ -590,7 +603,7 @@ impl DumpCase {
                     );
                 }
                 let stop = end.min(r.end);
-                let base = r.payload_offset.context("Missing payload offset")?;
+                let base = self.map_offset(r).context("Missing payload offset")?;
                 let off = (base + (addr - r.start)) as usize;
                 let len = (stop - addr) as usize;
                 let slice = self.map.get(off..off + len).context("Truncated LiME")?;

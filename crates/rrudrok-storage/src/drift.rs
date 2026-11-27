@@ -359,6 +359,7 @@ fn sum_file_ranges(ranges: &[FileByteRange]) -> u64 {
 
 #[allow(clippy::too_many_arguments)]
 fn assemble_hybrid_drift_bytes(
+    inputs: crate::observations::Inputs<'_>,
     kernel_report: &KernelAnalysisReport,
     pod_targets: &[PodTarget],
     core_cache: &mut HashMap<usize, Option<ElfCore>>,
@@ -454,11 +455,7 @@ fn assemble_hybrid_drift_bytes(
         for idx in candidate_indices {
             let core_opt = core_cache.entry(idx).or_insert_with(|| {
                 let t = &pod_targets[idx];
-                if t.core_path.is_file() {
-                    ElfCore::open_with_mappings(&t.core_path, &t.manifest_mappings).ok()
-                } else {
-                    None
-                }
+                inputs.core(t).ok()
             });
             let Some(core) = core_opt.as_ref() else {
                 continue;
@@ -573,6 +570,7 @@ pub(crate) fn populate_container_drift(
     inserted_records: &mut HashSet<String>,
 ) -> Result<()> {
     populate_container_drift_with_targets(
+        crate::observations::Inputs::Capture,
         tx,
         node_name,
         kernel_report,
@@ -615,6 +613,7 @@ fn upgrade_dcache_rec<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn populate_container_drift_with_targets(
+    inputs: crate::observations::Inputs<'_>,
     tx: &Transaction,
     node_name: &str,
     kernel_report: &KernelAnalysisReport,
@@ -966,6 +965,7 @@ pub(crate) fn populate_container_drift_with_targets(
         let comm = owner.map(|o| o.comm.clone());
 
         let assembled = assemble_hybrid_drift_bytes(
+            inputs,
             kernel_report,
             pod_targets,
             &mut core_cache,

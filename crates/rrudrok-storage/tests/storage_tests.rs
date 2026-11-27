@@ -1956,6 +1956,37 @@ fn go_bss_global_key_pipe_binding_and_overlayfs_aead_decryption() {
         .expect("symmetric_key in secret_lineage");
     assert_eq!(sym.raw_value.as_deref(), Some(key_hex.as_str()));
 
+    // Recovery may add ELF symbols after the initial kernel and runtime index was written.
+    // The public reader must include the entire final index, including late record bounds.
+    for table in ["code_units", "runtime_objects", "record_refs"] {
+        let (public, stored): (i64, i64) = reader
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT (SELECT count(*) FROM {table}), (SELECT count(*) FROM main.{table})"
+                ),
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(public, stored, "{table}");
+    }
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(out_dir.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["evidence_format"], 1);
+    let packs = manifest["packs"].as_array().unwrap();
+    for name in [
+        "blobs/kernel_structures.bin",
+        "blobs/audit_runs.bin",
+        "blobs/socket_messages.bin",
+    ] {
+        use sha2::{Digest, Sha256};
+        let entry = packs.iter().find(|v| v["path"] == name).expect(name);
+        let bytes = fs::read(out_dir.join(name)).unwrap();
+        assert_eq!(entry["size_bytes"].as_u64(), Some(bytes.len() as u64));
+        assert_eq!(entry["sha256"], hex::encode(Sha256::digest(&bytes)));
+    }
+
     let objs = reader
         .objects(&QueryFilter {
             all: true,
@@ -2924,6 +2955,40 @@ fn pod_core_verified_ciphertext_recovers_locked_file_when_dcache_extents_empty()
     assert_eq!(locked.sha256.as_deref(), Some(expected_sha.as_str()));
     assert_eq!(locked.backing_source, "open_fd+pod_core_verified_buffer");
     assert_eq!(locked.decrypted_status.as_deref(), Some("tag_verified"));
+    // Only this sealed extraction is handed to the replayer, including the original Core address ranges.
+    let source = td.path.join("detached.db");
+    fs::copy(
+        out_dir.join(rrudrok_storage::observations::DATABASE),
+        &source,
+    )
+    .unwrap();
+    let replayed = td.path.join("replayed");
+    rrudrok_storage::observations::replay(
+        std::slice::from_ref(&source),
+        &replayed,
+        &Default::default(),
+    )
+    .unwrap();
+    let rebuilt = AnalysisReader::open(&replayed)
+        .unwrap()
+        .drift(&QueryFilter::default())
+        .unwrap();
+    let same = rebuilt
+        .iter()
+        .find(|d| d.drift_id == locked.drift_id)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(same).unwrap(),
+        serde_json::to_value(locked).unwrap()
+    );
+    let damaged = td.path.join("damaged-output");
+    let db = Connection::open(&source).unwrap();
+    assert!(db.execute("DELETE FROM core_span WHERE (target,file_offset)=(SELECT target,file_offset FROM core_span LIMIT 1)",[]).unwrap()>0);
+    drop(db);
+    assert!(
+        rrudrok_storage::observations::replay(&[source], &damaged, &Default::default()).is_err()
+    );
+    assert!(!damaged.exists());
     let full_result: serde_json::Value =
         serde_json::from_slice(&fs::read(out_dir.join("details/result.json")).unwrap()).unwrap();
     assert_eq!(full_result["aead_core_scan"], json!("enabled"));
@@ -2936,6 +3001,352 @@ fn pod_core_verified_ciphertext_recovers_locked_file_when_dcache_extents_empty()
         locked.basis.as_ref().unwrap()["core_vma_supplement_blobs"][0]["length"],
         json!(97)
     );
+}
+
+#[allow(clippy::arc_with_non_send_sync)]
+#[test]
+fn pass2_aead_core_scan_enforces_work_budget_for_large_blobs_and_decrypts_small_files() {
+    use rrudrok_core::capture::DumpCase;
+    use rrudrok_core::control_socket::ControlTrace;
+    use rrudrok_core::elf_core::{PodManifestLoaded, PodTarget};
+    use rrudrok_core::isf::Isf;
+    use rrudrok_core::isolation::IsolationSnapshot;
+    use rrudrok_core::linux::LinuxKernel;
+    use rrudrok_core::paging::PageTable;
+    use rrudrok_core::tls_crypto::seal_aes_gcm;
+    use rrudrok_kernel::carve::CapturePolicySummary;
+    use rrudrok_kernel::dcache::DcacheFileRecord;
+    use rrudrok_kernel::network::NetworkScanResult;
+    use rrudrok_kernel::processes::{KernelFdRecord, ProcessRecord};
+    use rrudrok_kernel::slab::SlabScanResult;
+    use rrudrok_kernel::KernelAnalysisReport;
+    use rrudrok_runtime::{EvidenceRecordItem, RuntimeObjectRecord, TargetAnalysisResult};
+    use rrudrok_storage::{write_analysis_outputs, WriteParams};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let td = TestDir::new("pass2_aead_budget");
+    let kdump_dir = td.path.join("kdump");
+    let out_dir = td.path.join("out");
+    fs::create_dir_all(&kdump_dir).unwrap();
+
+    let phys_ram = vec![0u8; 4096];
+    let mut lime = vec![0u8; 32];
+    lime[0..4].copy_from_slice(&0x4c69_4d45u32.to_le_bytes());
+    lime.extend_from_slice(&phys_ram);
+    fs::write(kdump_dir.join("memory.lime"), &lime).unwrap();
+    let ram_len = phys_ram.len() as u64;
+    fs::write(
+        kdump_dir.join("ranges.jsonl"),
+        format!("{{\"physical_start\":0,\"bytes\":{ram_len},\"status\":\"selected\",\"file_offset\":0}}\n"),
+    )
+    .unwrap();
+    fs::write(
+        kdump_dir.join("manifest.json"),
+        serde_json::to_vec(&json!({
+            "schema": 2,
+            "tool": "kerneldump",
+            "artifact": "memory.lime",
+            "ram_ranges": [[0u64, ram_len]],
+            "source": {
+                "node": "node-budget",
+                "boot_id": "boot-budget",
+                "kernel_release": "6.8.0-test",
+                "page_offset_base": 0xffff_8880_0000_0000u64
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let isf_path = td.path.join("isf.json");
+    fs::write(
+        &isf_path,
+        r#"{"symbols":{},"user_types":{},"base_types":{},"enums":{}}"#,
+    )
+    .unwrap();
+    let case = Arc::new(DumpCase::open(&kdump_dir, false).unwrap());
+    let isf = Arc::new(Isf::load(&isf_path).unwrap());
+    let kernel = Arc::new(LinuxKernel {
+        case: Arc::clone(&case),
+        isf,
+        layer: PageTable::new(case, 0),
+        relocation: 0,
+        root_pgt_physical: 0,
+        banner_physical: 0,
+        direct_base: 0xffff_8880_0000_0000,
+        vmemmap_base: 0xffff_ea00_0000_0000,
+    });
+
+    let key: [u8; 32] = *b"rrudrok-t2-aes256-canary-key-01!";
+    let decoy_key: [u8; 32] = *b"rrudrok-decoy-aes256-key-0000002";
+    let nonce: [u8; 12] = *b"nonce-012345";
+    let plain = b"RRUDROK_CANARY_V1\nDisposable PVC-backed report for the forensic lab.\n";
+    let ct_tag = seal_aes_gcm(&key, &nonce, &[], plain).unwrap();
+    let mut sealed = nonce.to_vec();
+    sealed.extend_from_slice(&ct_tag);
+    assert_eq!(sealed.len(), 97);
+
+    // 512 KiB non-zero writable core segment with 2 keys:
+    // - 97-byte file (stride 8) -> ~12.1 MiB est work <= 128 MiB -> decrypted
+    // - 16384-byte file (stride 64) -> 256 MiB est work > 128 MiB -> skipped under budget
+    let mut seg_data = vec![0xAAu8; 512 * 1024];
+    seg_data[0x200..0x200 + sealed.len()].copy_from_slice(&sealed);
+    let seg_off = 128u64;
+    let mut core_bytes = vec![0u8; seg_off as usize + seg_data.len()];
+    core_bytes[0..4].copy_from_slice(b"\x7fELF");
+    core_bytes[4] = 2;
+    core_bytes[5] = 1;
+    core_bytes[6] = 1;
+    core_bytes[16..18].copy_from_slice(&4u16.to_le_bytes());
+    core_bytes[18..20].copy_from_slice(&62u16.to_le_bytes());
+    core_bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+    core_bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
+    core_bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
+    core_bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+    core_bytes[56..58].copy_from_slice(&1u16.to_le_bytes());
+    core_bytes[64..68].copy_from_slice(&1u32.to_le_bytes());
+    core_bytes[68..72].copy_from_slice(&6u32.to_le_bytes());
+    core_bytes[72..80].copy_from_slice(&seg_off.to_le_bytes());
+    core_bytes[80..88].copy_from_slice(&0x100_000u64.to_le_bytes());
+    core_bytes[88..96].copy_from_slice(&0u64.to_le_bytes());
+    core_bytes[96..104].copy_from_slice(&(seg_data.len() as u64).to_le_bytes());
+    core_bytes[104..112].copy_from_slice(&(seg_data.len() as u64).to_le_bytes());
+    core_bytes[112..120].copy_from_slice(&4096u64.to_le_bytes());
+    core_bytes[seg_off as usize..].copy_from_slice(&seg_data);
+
+    let core_path = td.path.join("100_10.core");
+    fs::write(&core_path, &core_bytes).unwrap();
+    let manifest_path = td.path.join("pod_manifest.json");
+    fs::write(&manifest_path, b"{}").unwrap();
+
+    let pod_uid = "35f45153-efea-4f5f-9643-09f20499bd30".to_string();
+    let pod_target = PodTarget {
+        target_id: "100:10".into(),
+        host_pid: 100,
+        starttime_ticks: 10,
+        pod_uid: Some(pod_uid.clone()),
+        pod_name: Some("report-api".into()),
+        pod_namespace: Some("forensics-lab".into()),
+        container_id: Some("cid-target".into()),
+        container_name: Some("report-api".into()),
+        cgroup: None,
+        executable: Some("/usr/local/bin/app".into()),
+        args: vec!["/usr/local/bin/app".into()],
+        capture_status: "complete".into(),
+        core_sha256: Some("0000".into()),
+        begin_ns: None,
+        end_ns: None,
+        core_path,
+        manifest_path: manifest_path.clone(),
+        manifest_mappings: vec![],
+    };
+    let manifest = PodManifestLoaded {
+        manifest_path,
+        manifest_sha256: "0000".into(),
+        schema: Some(2),
+        node: Some("node-budget".into()),
+        boot_id: Some("boot-budget".into()),
+        pod_uid: Some(pod_uid.clone()),
+        pod_name: Some("report-api".into()),
+        pod_namespace: Some("forensics-lab".into()),
+        begin_ns: None,
+        end_ns: None,
+        status: Some("complete".into()),
+        targets: vec![pod_target.clone()],
+        warnings: vec![],
+    };
+
+    let mut rt = TargetAnalysisResult {
+        target_id: "100:10".into(),
+        engine: "runtime".into(),
+        runtime: "go".into(),
+        status: "complete".into(),
+        ..Default::default()
+    };
+    for (idx, k) in [key, decoy_key].iter().enumerate() {
+        let rid = format!("runtime:core:100:10:object:carved_crypto:{idx}");
+        rt.records.push(EvidenceRecordItem {
+            record_id: rid.clone(),
+            target_id: "100:10".into(),
+            input_id: "core:100:10".into(),
+            kind: "carved_crypto_material".into(),
+            detail_file: None,
+            json_pointer: None,
+            payload: json!({
+                "kind": "carved_crypto_material",
+                "category": "crypto",
+                "type_name": "crypto.key_schedule.AES-256",
+                "key_hex": hex::encode(k),
+            }),
+        });
+        rt.runtime_objects.push(RuntimeObjectRecord {
+            object_id: rid,
+            target_id: "100:10".into(),
+            input_id: "core:100:10".into(),
+            address: None,
+            type_name: "crypto.key_schedule.AES-256".into(),
+            object_kind: "carved_crypto_material".into(),
+            status: "observed".into(),
+        });
+    }
+
+    let locked_path = "/tmp/report.txt.locked";
+    let large_path = "/tmp/large_uncached.dat";
+    let kp = ProcessRecord {
+        process_key: "100:10".into(),
+        task_address: "0xffff888000010000".into(),
+        host_pid: 100,
+        host_tgid: 100,
+        ppid: 1,
+        comm: "app".into(),
+        starttime_ticks: 10,
+        cgroup_path: Some(format!("/kubepods/pod{pod_uid}/cid-target")),
+        pod_uid: Some(pod_uid),
+        container_id: Some("cid-target".into()),
+        mm_address: 0xffff_8880_0002_0000,
+        mm_pgd_phys: None,
+        exe_path: Some("/usr/local/bin/app".into()),
+        exe_inode_addr: None,
+        exe_unlinked: false,
+        spoofed_comm: false,
+        argv: vec!["/usr/local/bin/app".into()],
+        environ: vec![],
+        uts_nodename: Some("report-api".into()),
+        netns_inum: Some(4000),
+        mntns_inum: Some(4001),
+        parent_comm: None,
+        is_shim_exec_child: false,
+        delta_ticks_after_sandbox: None,
+        host_mounts: vec![],
+    };
+    let kernel_report = KernelAnalysisReport {
+        kernel,
+        node_name: "node-budget".into(),
+        boot_id: "boot-budget".into(),
+        kernel_release: "6.8.0-test".into(),
+        capture_policy: "kernel-focused".into(),
+        policy_summary: CapturePolicySummary::default(),
+        root_pgt_physical: 0,
+        kaslr_slide: 0,
+        processes: vec![kp],
+        fds: vec![
+            KernelFdRecord {
+                process_key: "100:10".into(),
+                host_pid: 100,
+                fd: 5,
+                file_address: "0xffff888000030000".into(),
+                kind: "file".into(),
+                path: locked_path.into(),
+                inode_address: Some("0xffff888000040000".into()),
+                inode_number: Some("592317".into()),
+                sk_address: None,
+                filesystem_magic: None,
+                unlinked: Some(0),
+                superblock_address: None,
+                mapping_address: None,
+            },
+            KernelFdRecord {
+                process_key: "100:10".into(),
+                host_pid: 100,
+                fd: 6,
+                file_address: "0xffff888000031000".into(),
+                kind: "file".into(),
+                path: large_path.into(),
+                inode_address: Some("0xffff888000041000".into()),
+                inode_number: Some("592318".into()),
+                sk_address: None,
+                filesystem_magic: None,
+                unlinked: Some(0),
+                superblock_address: None,
+                mapping_address: None,
+            },
+        ],
+        threads: vec![],
+        thread_activities: vec![],
+        syscall_buffers: vec![],
+        vmas: vec![],
+        code_anomalies: vec![],
+        dcache_files: vec![
+            DcacheFileRecord {
+                file_id: "6608".into(),
+                path: locked_path.into(),
+                inode_address: "0xffff888000040000".into(),
+                inode_number: "592317".into(),
+                size_bytes: 97,
+                cached_pages: 0,
+                cached_bytes: 0,
+                unlinked: 0,
+                status: "cache_unavailable".into(),
+                fs_type: "ext4".into(),
+                issues: vec!["payload_not_captured".into()],
+                extents: vec![],
+            },
+            DcacheFileRecord {
+                file_id: "6609".into(),
+                path: large_path.into(),
+                inode_address: "0xffff888000041000".into(),
+                inode_number: "592318".into(),
+                size_bytes: 16_384,
+                cached_pages: 0,
+                cached_bytes: 0,
+                unlinked: 0,
+                status: "cache_unavailable".into(),
+                fs_type: "ext4".into(),
+                issues: vec!["payload_not_captured".into()],
+                extents: vec![],
+            },
+        ],
+        network: NetworkScanResult::default(),
+        control_trace: ControlTrace::default(),
+        slab: SlabScanResult::default(),
+        tty_buffers: vec![],
+        printk_events: vec![],
+        carved_artifacts: vec![],
+        isolation: IsolationSnapshot::default(),
+        scan_warnings: vec![],
+    };
+
+    let t0 = Instant::now();
+    write_analysis_outputs(&WriteParams {
+        out_dir: &out_dir,
+        run_id: "run-budget",
+        kernel_report: &kernel_report,
+        isf_path: &isf_path,
+        pod_manifests: &[manifest],
+        pod_targets: &[pod_target],
+        pod_core_dirs: &[],
+        runtime_results: &[rt],
+        verify_hashes: false,
+        started_at: "2026-11-19T00:00:00Z",
+        finished_at: "2026-11-19T00:00:05Z",
+    })
+    .unwrap();
+    assert!(
+        t0.elapsed().as_secs_f64() < 15.0,
+        "Pass 2 work budget check should complete quickly, took {:?}",
+        t0.elapsed()
+    );
+
+    let reader = AnalysisReader::open(&out_dir).unwrap();
+    let drifts = reader.drift(&QueryFilter::default()).unwrap();
+    let locked = drifts
+        .iter()
+        .find(|d| d.path == locked_path)
+        .expect("small locked file");
+    assert_eq!(locked.decrypted_status.as_deref(), Some("tag_verified"));
+    let large = drifts
+        .iter()
+        .find(|d| d.path == large_path)
+        .expect("large uncached file");
+    assert_eq!(
+        large.decrypted_status.as_deref(),
+        Some("not_attempted_policy")
+    );
+    let basis_val = large
+        .decrypted_basis
+        .as_ref()
+        .expect("large decrypted_basis json");
+    assert_eq!(basis_val["reason"], json!("aead_core_scan_budget_exceeded"));
 }
 
 #[test]

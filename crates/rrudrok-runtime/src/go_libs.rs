@@ -1417,7 +1417,7 @@ mod tests {
         let core = ElfCore::open(file.path()).unwrap();
 
         let cat = TypeCatalog {
-            types,
+            types: types.into_iter().collect(),
             itabs: HashMap::from([(0x20000, (7, 12))]),
             secs: ModuleSections {
                 data_start: 0,

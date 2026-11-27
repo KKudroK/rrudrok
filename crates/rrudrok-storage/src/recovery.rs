@@ -553,14 +553,39 @@ pub fn save_file_with_limit(
             end: size_bytes as u64,
         }];
     } else if !used_saved_blobs && !extents.is_empty() {
-        let kdump_dir = resolve_kernel_dump_dir(&conn, out_dir, &file_id, kernel_dump_override)?;
-        let case = DumpCase::open(&kdump_dir, false)?;
+        let local_dir = if let Some((slug, _)) = file_id
+            .split_once(':')
+            .filter(|(slug, _)| detail_file.starts_with(&format!("nodes/{slug}/")))
+        {
+            out_dir.join("nodes").join(slug)
+        } else {
+            out_dir.to_owned()
+        };
+        let observations = local_dir.join(crate::observations::DATABASE);
+        let saved = if kernel_dump_override.is_none() && observations.is_file() {
+            Some(crate::observations::open(&observations)?)
+        } else {
+            None
+        };
+        let case = if saved.is_none() {
+            Some(DumpCase::open(
+                &resolve_kernel_dump_dir(&conn, out_dir, &file_id, kernel_dump_override)?,
+                false,
+            )?)
+        } else {
+            None
+        };
 
         let selected = select_file_chunks(
             &extents,
             size_bytes.max(0) as u64,
             max_bytes,
             |phys, len| {
+                if let Some(db) = &saved {
+                    return crate::observations::read_file_extent(db, phys, len)
+                        .map_err(|e| format!("payload_not_available: {e}"));
+                }
+                let case = case.as_ref().expect("raw source selected");
                 case.read_physical(phys, len).map_err(|e| {
                     let status = case
                         .find_range(phys)
@@ -591,7 +616,13 @@ pub fn save_file_with_limit(
                 end: g.file_offset.saturating_add(g.length),
             })
             .collect();
-        kdump_source_label = Some(kdump_dir.to_string_lossy().to_string());
+        kdump_source_label = Some(
+            case.as_ref()
+                .map(|c| &c.directory)
+                .unwrap_or(&observations)
+                .display()
+                .to_string(),
+        );
     }
 
     if let (Some(supps), Ok(mut pack_file)) = (
