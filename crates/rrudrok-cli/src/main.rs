@@ -2,6 +2,7 @@
 
 mod analysis_progress;
 mod api_render;
+mod memory_show;
 mod pod_show;
 mod progress_view;
 mod render;
@@ -263,6 +264,11 @@ enum ShowView {
             help = "Comma-separated case sections to show (01..10 or boundary,containers,between,chains,secrets,sessions,drift,control,share-host,gaps)"
         )]
         sections: Vec<String>,
+    },
+    /// Search recovered Pod process memory objects by address or retained text
+    Memory {
+        /// Address, object ID, or text to find in recovered runtime objects
+        query: String,
     },
     /// Credential lineage with SA request/response relations under --detail
     #[command(visible_alias = "lineage")]
@@ -818,6 +824,9 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 json_out,
                 col,
             )?;
+        }
+        ShowView::Memory { query } => {
+            memory_show::show(&reader, cmd, query, json_out)?;
         }
         ShowView::Between => {
             let data = reader.between(&base_filter)?;
