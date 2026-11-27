@@ -12223,7 +12223,18 @@ fn emit_library_resource_chains(
             let src_pname: Option<String> = r.get(6)?;
             let src_pid: Option<i64> = r.get(7)?;
             let src_comm: Option<String> = r.get(8)?;
-            let child_proc = child_pid.and_then(|pid| proc_by_pid.get(&pid));
+            // os/exec child_pid may be a PID in the caller's namespace, while
+            // proc_by_pid is keyed by host PID. A numeric collision alone must
+            // not turn an unrelated host task into a high-confidence child.
+            let expected_comm = path.as_deref().and_then(|p| p.rsplit('/').next());
+            let child_proc = child_pid
+                .and_then(|pid| proc_by_pid.get(&pid))
+                .filter(|proc| {
+                    src_puid
+                        .as_deref()
+                        .is_some_and(|uid| proc.pod_uid.as_deref() == Some(uid))
+                        && expected_comm.is_some_and(|name| proc.comm == name)
+                });
             *chain_seq += 1;
             stmt_chain.execute(params![
                 format!("chain:node:{chain_seq}"),
