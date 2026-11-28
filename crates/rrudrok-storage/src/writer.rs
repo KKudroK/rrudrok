@@ -1,4 +1,4 @@
-//! Single-node SQLite Schema v4 writer for kernel + runtime forensic artifacts.
+//! Single-node SQLite writer for kernel and runtime evidence, relationships and completed analyses.
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -23,6 +23,7 @@ use crate::pod_inventory::{derive_intra_node_relations, populate_pod_inventory_a
 
 pub const SCHEMA_V1: &str = include_str!("../sql/schema.sql");
 pub const SCHEMA_V2: &str = include_str!("../sql/schema_v2.sql");
+pub const SCHEMA_V10: &str = include_str!("../sql/schema_v10.sql");
 pub const SCHEMA_V9: &str = include_str!("../sql/schema_v9.sql");
 pub const SCHEMA_V8: &str = include_str!("../sql/schema_v8.sql");
 pub const SCHEMA_V7: &str = include_str!("../sql/schema_v7.sql");
@@ -218,7 +219,7 @@ fn ticks_match(a: Option<i64>, b: i64) -> bool {
     (a - b).abs() <= 2
 }
 
-/// Write a complete Schema v4 analysis bundle (`analysis.db`, JSONL record packs, binary blobs, and manifests).
+/// Write a complete analysis bundle (`analysis.db`, JSONL record packs, binary blobs, and manifests).
 pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSummary> {
     write_analysis_outputs_with_progress(p, &rrudrok_core::progress::Reporter::default())
 }
@@ -235,8 +236,41 @@ pub fn write_analysis_outputs_with_progress_options(
     progress: &rrudrok_core::progress::Reporter,
     skip_aead_core_scan: bool,
 ) -> Result<SingleNodeWriteSummary> {
-    let path = crate::observations::extract_with_progress(p, skip_aead_core_scan, progress)?;
-    crate::observations::project(&path, p.out_dir, progress).map(|(summary, _)| summary)
+    project(
+        p,
+        progress,
+        skip_aead_core_scan,
+        crate::observations::Inputs::Capture,
+        p.out_dir,
+        &[],
+    )
+    .map(|(summary, _)| summary)
+}
+
+pub(crate) fn create_catalog(dir: &Path, include_node_evidence: bool) -> Result<Connection> {
+    let path = dir.join("analysis.db");
+    // Reserve the output before creating any record packs. Concurrent writers must not share it.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .with_context(|| format!("Cannot create a new catalog at {}", path.display()))?;
+    let mut conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
+    )?;
+    if include_node_evidence {
+        crate::evidence::install(&conn)?;
+    }
+    let tx = conn.transaction()?;
+    for schema in [
+        SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8, SCHEMA_V9,
+        SCHEMA_V10,
+    ] {
+        tx.execute_batch(schema)?;
+    }
+    tx.commit()?;
+    Ok(conn)
 }
 
 pub(crate) fn project(
@@ -245,6 +279,7 @@ pub(crate) fn project(
     skip_aead_core_scan: bool,
     inputs: crate::observations::Inputs<'_>,
     published_dir: &Path,
+    malicious_images: &[String],
 ) -> Result<(SingleNodeWriteSummary, Connection)> {
     let stage = progress.start("storage", "input fingerprints / evidence records");
     fs::create_dir_all(p.out_dir)?;
@@ -252,19 +287,7 @@ pub(crate) fn project(
     fs::create_dir_all(p.out_dir.join("records"))?;
     fs::create_dir_all(p.out_dir.join("blobs"))?;
 
-    let db_path = p.out_dir.join("analysis.db");
-    // Stage two starts with an empty private SQL workspace. Its on-disk catalog is an export for show.
-    let mut conn = Connection::open_in_memory()?;
-    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-    crate::evidence::install(&conn)?;
-    conn.execute_batch(SCHEMA_V1)?;
-    conn.execute_batch(SCHEMA_V2)?;
-    conn.execute_batch(SCHEMA_V4)?;
-    conn.execute_batch(SCHEMA_V5)?;
-    conn.execute_batch(SCHEMA_V6)?;
-    conn.execute_batch(SCHEMA_V7)?;
-    conn.execute_batch(SCHEMA_V8)?;
-    conn.execute_batch(SCHEMA_V9)?;
+    let mut conn = create_catalog(p.out_dir, true)?;
 
     let case = &p.kernel_report.kernel.case;
     let node_name = if p.kernel_report.node_name.is_empty() {
@@ -1631,6 +1654,7 @@ pub(crate) fn project(
                 format!("/{}", idx),
             ])?;
             stmt_frec.execute(params![fid, rec_id])?;
+            crate::result_store::save_extents(&tx, case, &fid, &f.extents)?;
         }
     }
 
@@ -2588,7 +2612,7 @@ pub(crate) fn project(
     }
     drop(evidence_packs);
     let manifest_val = json!({
-        "storage_version": 9,
+        "storage_version": 10,
         "evidence_format": 1,
         "packs": packs,
         "record_count": record_count,
@@ -2637,16 +2661,12 @@ pub(crate) fn project(
         }))?],
     )?;
 
+    crate::indicators::materialize(&tx)?;
+    crate::result_store::save_packs(&tx, p.out_dir, "", true)?;
     tx.commit()?;
-    anyhow::ensure!(
-        !db_path.exists(),
-        "Catalog already exists: {}",
-        db_path.display()
-    );
-    conn.backup(rusqlite::DatabaseName::Main, &db_path, None)?;
-    let mut catalog = Connection::open(&db_path)?;
-    crate::reader::materialize_schema_v9_views(p.out_dir, &mut catalog)?;
-    catalog.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
+    crate::reader::materialize_schema_v9_views(p.out_dir, &mut conn)?;
+    crate::attack::materialize_attack_results(p.out_dir, &mut conn, malicious_images)?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
     stage.finish("complete");
 
     Ok((

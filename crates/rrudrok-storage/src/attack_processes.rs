@@ -69,7 +69,7 @@ pub(super) fn load(
             }
         }
     }
-    let mut packs = Packs::new(dir)?;
+    let mut packs = Packs::new(conn, dir);
     if caps.has_table("process_sections") && caps.has_table("record_refs") {
         let mut s=conn.prepare("SELECT p.host_pid,p.process_key,r.record_id,r.path,r.byte_offset,r.byte_length,IFNULL(p.pod_uid,''),p.starttime_ticks,p.container_id
             FROM processes p JOIN process_sections s ON s.process_key=p.process_key JOIN record_refs r ON s.record_id=r.record_id

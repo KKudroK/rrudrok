@@ -4,6 +4,8 @@
 
 ---
 
+분석과 판정은 `analyze`에서 끝납니다. `show`는 저장된 결과를 선택하고 정렬해 출력합니다. 오래된 결과에 필요한 분석값이 없으면 새 출력 폴더에서 `analyze`를 실행합니다.
+
 ## 1. CLI 설계 기준
 
 ### 1.1 포함 대상과 제외 대상
@@ -79,7 +81,7 @@
 | `show chains [QUERY]` | 런타임 핸들/고루틴 → 커널 FD → 소켓/CRI → 상대/종료 파드 연결, `cri_exec_chain` 자손 계보 및 3단계 파일 피해 귀속(별칭 `chain`) | `--kind <KIND>`, `--scope <single_node\|intra_node\|cross_node\|cluster>` |
 | `show requests [QUERY]` | 타입이 확인된 Go HTTP/1·HTTP/2·gRPC 요청 객체와 활성 고루틴 스택, 커널 소켓 FD, 상대 파드 연결 | `--protocol <http1\|http2\|grpc>` |
 | `show sessions [QUERY]` | 평문 HTTP, 128비트 인증 태그 검증 TLS 복호화 세션(Go `crypto/tls`·OpenSSL 3·`rustls`·`kTLS`), 대칭 AEAD 태그 검증 세션(`aead`), CRI gRPC/HTTP2 세션 조각 | `--protocol <http\|tls\|aead\|cri_grpc\|http2>`, `--source <SOURCE>` |
-| `show drift [SELECTOR]` | 파일리스 실행(`memfd_fileless`), `shim` 정체성 불일치(`identity_mismatch`), 호스트 런타임 소켓 마운트(`host_socket_mount`), 실행 메모리 이상(`modified_exec_vma`), 하이브리드 ELF 복원·무패딩 파일 추출(`--save-to`) 및 메모리 회수 키 기반 암호화 파일 복호화 | `--kind <KIND>`, `--file-id <ID>`, `--save-to <DIR>`, `--max-bytes <N>`, `--kernel-dump <DIR>` |
+| `show drift [SELECTOR]` | 파일리스 실행(`memfd_fileless`), `shim` 정체성 불일치(`identity_mismatch`), 호스트 런타임 소켓 마운트(`host_socket_mount`), 실행 메모리 이상(`modified_exec_vma`), 하이브리드 ELF 복원·무패딩 파일 추출(`--save-to`) 및 메모리 회수 키 기반 암호화 파일 복호화 | `--kind <KIND>`, `--file-id <ID>`, `--save-to <DIR>`, `--max-bytes <N>` |
 | `show timeline [QUERY]` | 노드 부팅 기준 시각(`KERN_BOOT_NS`), 수집 시각(`CAPTURE_UTC`), 시각 미상 잔존물(`UNKNOWN_TIME`)을 분리한 시간순 이벤트 표 | `--kind <sandbox\|process\|shim_exec\|exited\|printk\|capture\|residual>` |
 
 관계 조회는 기록 번호와 양쪽 대상을 먼저 보여 줍니다. `show chains <ID> --detail`에서 연결 근거를 확인합니다. 파일 조회는 종류별 예시를 먼저 보여 줍니다. 같은 노드에서 같은 SSH 공개키 조각을 여러 번 찾으면 한 줄로 묶습니다. `--detail`로 발견 주소와 기록 번호를 볼 수 있고, `--json`으로 개별 기록을 읽을 수 있습니다. 임시 압축 파일만 볼 때는 `show drift --kind temporary_archive`를 사용합니다.

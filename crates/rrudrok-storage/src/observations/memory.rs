@@ -1,130 +1,25 @@
-use super::records::{copy_verified_payload, insert_payload, payload_digest, unpack};
+use super::records::{copy_verified_payload, unpack};
+#[cfg(test)]
+use super::records::{insert_payload, payload_digest};
 use anyhow::{ensure, Context, Result};
 use memmap2::{Mmap, MmapMut};
+#[cfg(test)]
 use rayon::prelude::*;
 use rrudrok_core::{
-    capture::{DumpCase, PhysRange, RangeStatus},
+    capture::{PhysRange, RangeStatus},
     elf_core::{
         ElfCore, FileByteRange, MappedFileEntry, MappingInfo, PodTarget, PrPsInfo, PrStatus,
         PtLoadSegment,
     },
 };
-use rrudrok_kernel::KernelAnalysisReport;
-use rusqlite::{params, Connection};
+
+#[cfg(test)]
+use rusqlite::params;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-const PAGE: u64 = 4096;
 const CHUNK: u64 = 256 * 1024;
-
-pub(super) fn save_kernel(db: &Connection, report: &KernelAnalysisReport) -> Result<()> {
-    let k = &report.kernel;
-    let mut pages = BTreeSet::new();
-    let mut translations = BTreeMap::new();
-    let mut retain_virtual = |start: u64, len: u64| -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let end = start
-            .checked_add(len - 1)
-            .context("Virtual observation range overflow")?;
-        for page in (start / PAGE)..=(end / PAGE) {
-            let va = page * PAGE;
-            if let Ok(pa) = k.layer.translate(va) {
-                translations.insert(va, pa);
-                pages.insert(pa / PAGE);
-            }
-        }
-        Ok(())
-    };
-    let mut root = |kind: &str, address: &str| -> Result<()> {
-        if let (Some(layout), Ok(va)) = (
-            k.isf.user_types.get(kind),
-            u64::from_str_radix(address.trim_start_matches("0x"), 16),
-        ) {
-            if va != 0 {
-                retain_virtual(va, layout.size)?;
-            }
-        }
-        Ok(())
-    };
-    for p in &report.processes {
-        root("task_struct", &p.task_address)?
-    }
-    for fd in &report.fds {
-        root("file", &fd.file_address)?
-    }
-    for file in &report.dcache_files {
-        root("inode", &file.inode_address)?
-    }
-    for sock in &report.network.sockets {
-        root("sock", &sock.sock_address)?
-    }
-    if let Some(va) = k.symbol_va("linux_banner") {
-        retain_virtual(va, 256)?
-    }
-    for (va, pa) in translations {
-        db.prepare_cached("INSERT INTO translated_page VALUES(?,?)")?
-            .execute(params![va.to_be_bytes(), pa])?;
-    }
-    // File extents are the observed page-cache ranges, including files that have no finding.
-    for e in report.dcache_files.iter().flat_map(|f| &f.extents) {
-        if e.length != 0 {
-            let end = e
-                .phys_addr
-                .checked_add(e.length - 1)
-                .context("Physical extent overflow")?;
-            pages.extend((e.phys_addr / PAGE)..=(end / PAGE));
-        }
-    }
-    let mut pages = pages.into_iter().peekable();
-    let mut pending: Vec<(u64, u64, &[u8])> = Vec::new();
-    while let Some(first) = pages.next() {
-        let start = first * PAGE;
-        let mut end = start.checked_add(PAGE).context("Invalid physical page")?;
-        while end - start < CHUNK && pages.next_if(|p| *p == end / PAGE).is_some() {
-            end += PAGE;
-        }
-        let mut pos = start;
-        let mut index = k.case.ranges.partition_point(|r| r.end <= pos);
-        while pos < end {
-            let Some(range) = k.case.ranges.get(index) else {
-                break;
-            };
-            if range.start >= end {
-                break;
-            }
-            pos = pos.max(range.start);
-            let stop = end.min(range.end);
-            if range.status == RangeStatus::Selected {
-                let off = range
-                    .payload_offset
-                    .context("Selected page has no source offset")?
-                    + (pos - range.start);
-                let data = k
-                    .case
-                    .slice_physical(pos, (stop - pos) as usize)
-                    .context("Truncated physical observation")?;
-                pending.push((pos, off, data));
-            }
-            pos = stop;
-            index += 1;
-        }
-    }
-    let hashed: Vec<_> = pending
-        .par_iter()
-        .map(|(_, _, data)| payload_digest(data))
-        .collect();
-    let mut insert = db.prepare_cached("INSERT INTO physical_span VALUES(?,?,?)")?;
-    for ((pos, off, data), (digest, non_zero)) in pending.into_iter().zip(hashed) {
-        insert.execute(params![
-            pos,
-            off,
-            insert_payload(db, digest, data, non_zero)?
-        ])?;
-    }
-    Ok(())
-}
 
 pub(super) struct PhysicalMemory {
     pub map: Mmap,
@@ -193,6 +88,7 @@ struct CoreLayout {
     covered_file_ranges: Vec<FileByteRange>,
 }
 
+#[cfg(test)]
 pub(super) fn save_core(db: &Connection, t: &PodTarget) -> Result<()> {
     let core = match ElfCore::open_with_mappings(&t.core_path, &t.manifest_mappings) {
         Ok(c) => c,
@@ -253,25 +149,6 @@ pub(super) fn save_core(db: &Connection, t: &PodTarget) -> Result<()> {
         ])?;
     }
     Ok(())
-}
-
-pub(super) fn restricted_case(db: &Connection, template: &DumpCase) -> Result<DumpCase> {
-    let physical = load_physical(db)?;
-    Ok(DumpCase {
-        directory: template.directory.clone(),
-        image_path: template.image_path.clone(),
-        ledger_path: template.ledger_path.clone(),
-        manifest: template.manifest.clone(),
-        capture_record: template.capture_record.clone(),
-        manifest_sha256: template.manifest_sha256.clone(),
-        image_size: template.image_size,
-        ram_ranges: template.ram_ranges.clone(),
-        selected_bytes: template.selected_bytes,
-        policy_excluded_bytes: template.policy_excluded_bytes,
-        ranges: physical.ranges,
-        map: physical.map,
-        observed_offsets: Some(physical.offsets),
-    })
 }
 
 pub(super) fn load_core(db: &Connection, t: &PodTarget) -> Result<ElfCore> {

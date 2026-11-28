@@ -7,14 +7,15 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct ChainStage {
     pub step_index: usize,
     pub boot_id: Option<String>,
     pub run_id: String,
     pub technique_id: String,
     pub technique_name: String,
-    pub tactic: &'static str,
+    #[serde(deserialize_with = "super::storage::read_label")]
+    pub tactic: super::storage::RuleLabel,
     pub node: String,
     pub pod_uid: Option<String>,
     pub pod_name: Option<String>,
@@ -24,9 +25,10 @@ pub struct ChainStage {
     pub evidence_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct ChainPivot {
-    pub kind: &'static str,
+    #[serde(deserialize_with = "super::storage::read_label")]
+    pub kind: super::storage::RuleLabel,
     pub from_stage: usize,
     pub to_stage: usize,
     pub summary: String,
@@ -34,17 +36,19 @@ pub struct ChainPivot {
     pub time_ordered: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct AttackBehaviorChain {
     pub chain_id: String,
     pub nodes: Vec<String>,
     pub pod_uids: Vec<String>,
     pub tactics: Vec<String>,
     pub technique_ids: Vec<String>,
-    pub order_status: &'static str,
+    #[serde(deserialize_with = "super::storage::read_label")]
+    pub order_status: super::storage::RuleLabel,
     pub stages: Vec<ChainStage>,
     pub pivots: Vec<ChainPivot>,
-    pub limitation: &'static str,
+    #[serde(deserialize_with = "super::storage::read_label")]
+    pub limitation: super::storage::RuleLabel,
 }
 
 pub(crate) fn primary_tactic(id: &str) -> (u8, &'static str) {
@@ -772,59 +776,6 @@ pub fn chains_from_records(
         &load_supply_context(reader)?,
         &captured_pod_locations(reader)?,
     ))
-}
-
-pub(super) fn build(
-    reader: &AnalysisReader,
-    filter: &QueryFilter,
-    malicious_images: &[String],
-) -> Result<Vec<AttackBehaviorChain>> {
-    let full = QueryFilter {
-        all: true,
-        detail: true,
-        offset: 0,
-        ..Default::default()
-    };
-    let mappings = reader.attack_mappings_with_images(&full, None, malicious_images)?;
-    let mut chains = chains_from_records(reader, &mappings)?;
-
-    if filter.node.is_some()
-        || filter.pod.is_some()
-        || filter.pid.is_some()
-        || filter.target_id.is_some()
-    {
-        let scoped = reader.attack_mappings_with_images(
-            &QueryFilter {
-                all: true,
-                detail: true,
-                offset: 0,
-                query: None,
-                ..filter.clone()
-            },
-            None,
-            malicious_images,
-        )?;
-        let selected: BTreeSet<_> = scoped
-            .iter()
-            .map(|r| (r.node.as_str(), r.technique.id, &r.evidence_ids))
-            .collect();
-        chains.retain(|c| {
-            c.stages.iter().any(|s| {
-                selected.contains(&(s.node.as_str(), s.technique_id.as_str(), &s.evidence_ids))
-            })
-        });
-    }
-    if let Some(q) = &filter.query {
-        chains.retain(|c| {
-            c.chain_id.eq_ignore_ascii_case(q)
-                || c.technique_ids.iter().any(|t| t.eq_ignore_ascii_case(q))
-        });
-    }
-    Ok(chains
-        .into_iter()
-        .skip(filter.offset)
-        .take(filter.effective_limit())
-        .collect())
 }
 
 #[cfg(test)]

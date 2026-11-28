@@ -1,18 +1,15 @@
+//! Read-only import for sealed archives created by older releases.
 mod memory;
 mod node;
 mod records;
 mod seal;
-use crate::{
-    cluster,
-    net::slugify_node,
-    writer::{self, WriteParams},
-};
+use crate::{cluster, net::slugify_node, writer};
 use anyhow::{ensure, Context, Result};
 use rrudrok_core::{
     elf_core::{ElfCore, PodTarget},
     progress::Reporter,
 };
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap},
@@ -115,70 +112,6 @@ impl<'a> Inputs<'a> {
         }
     }
 }
-fn save_identities(db: &Connection, p: &WriteParams<'_>) -> Result<()> {
-    let c = &p.kernel_report.kernel.case;
-    let add = |path: &Path, verify: bool, known: Option<&str>| -> Result<()> {
-        let (sha, len) = writer::input_fingerprint(path, verify, known)?;
-        db.execute(
-            "INSERT INTO input_identity VALUES(?,?,?) ON CONFLICT(path) DO NOTHING",
-            params![path.to_string_lossy(), sha, len],
-        )?;
-        Ok(())
-    };
-    add(&c.image_path, p.verify_hashes, None)?;
-    let manifest = c.directory.join("manifest.json");
-    if manifest.is_file() {
-        add(&manifest, p.verify_hashes, Some(&c.manifest_sha256))?;
-    }
-    if c.ledger_path != c.image_path && c.ledger_path.is_file() {
-        add(&c.ledger_path, p.verify_hashes, None)?;
-    }
-    add(p.isf_path, p.verify_hashes, None)?;
-    for m in p.pod_manifests {
-        add(&m.manifest_path, false, Some(&m.manifest_sha256))?;
-    }
-    for t in p.pod_targets {
-        if t.target_id.starts_with("container:") {
-            add(&t.manifest_path, true, None)?;
-        }
-        if t.core_path.is_file() {
-            add(
-                &t.core_path,
-                p.verify_hashes,
-                if p.verify_hashes {
-                    t.core_sha256.as_deref()
-                } else {
-                    None
-                },
-            )?;
-        } else {
-            db.execute(
-                "INSERT INTO input_identity VALUES(?,?,0) ON CONFLICT(path) DO NOTHING",
-                params![
-                    t.core_path.to_string_lossy(),
-                    t.core_sha256.as_deref().unwrap_or("")
-                ],
-            )?;
-        }
-    }
-    for r in p
-        .runtime_results
-        .iter()
-        .flat_map(|t| &t.records)
-        .filter(|r| r.kind == "host_daemon_provenance")
-    {
-        if let Some(path) = r
-            .payload
-            .get("core_path")
-            .and_then(|s| s.as_str())
-            .map(Path::new)
-            .filter(|p| p.is_file())
-        {
-            add(path, p.verify_hashes, None)?;
-        }
-    }
-    Ok(())
-}
 pub(crate) fn open(path: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("Open observation database {}", path.display()))?;
@@ -191,73 +124,6 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
         path.display()
     );
     Ok(db)
-}
-pub(crate) fn extract_with_progress(
-    p: &WriteParams<'_>,
-    skip: bool,
-    progress: &Reporter,
-) -> Result<PathBuf> {
-    let stage = progress.start("storage", "seal node observations");
-    fs::create_dir_all(p.out_dir)?;
-    let path = p.out_dir.join(DATABASE);
-    let file = tempfile::NamedTempFile::new_in(p.out_dir)?;
-    {
-        let mut db = Connection::open(file.path())?;
-        db.execute_batch(
-            "PRAGMA page_size = 32768;
-             PRAGMA journal_mode = OFF;
-             PRAGMA synchronous = OFF;
-             PRAGMA locking_mode = EXCLUSIVE;
-             PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -65536;
-             PRAGMA foreign_keys = ON;",
-        )?;
-        let tx = db.transaction()?;
-        tx.execute_batch(include_str!("../../sql/observations.sql"))?;
-        node::save(&tx, p, skip)?;
-        tx.execute(
-            "INSERT INTO observation_seal VALUES(1,?)",
-            [seal::digest(&tx)?],
-        )?;
-        tx.commit()?;
-    }
-    file.as_file().sync_all()?;
-    file.persist_noclobber(&path)
-        .with_context(|| format!("Publish observation database {}", path.display()))?;
-    stage.finish("complete");
-    Ok(path)
-}
-pub(crate) fn open_restricted_kernel(
-    path: &Path,
-    original: &rrudrok_core::linux::LinuxKernel,
-) -> Result<rrudrok_core::linux::LinuxKernel> {
-    let db = open(path)?;
-    node::restricted_kernel(&db, original)
-}
-pub(crate) fn project_in_memory(
-    path: &Path,
-    p: &WriteParams<'_>,
-    progress: &Reporter,
-    skip: bool,
-) -> Result<(writer::SingleNodeWriteSummary, Connection)> {
-    let db = open(path)?;
-    let cores = RefCell::new(HashMap::new());
-    writer::project(
-        p,
-        progress,
-        skip,
-        Inputs::observations(&db, &cores),
-        p.out_dir,
-    )
-    .context("Project sealed node observations")
-}
-pub(crate) fn project(
-    path: &Path,
-    out: &Path,
-    progress: &Reporter,
-) -> Result<(writer::SingleNodeWriteSummary, Connection)> {
-    let db = open(path)?;
-    node::project(&db, &node::header(&db)?, out, out, progress)
 }
 pub(crate) use memory::read_file_extent;
 
@@ -295,12 +161,21 @@ pub fn inspect_replay_nodes(paths: &[PathBuf]) -> Result<Vec<(String, bool)>> {
 
 /// Replay needs only independently sealed node extractions. Nothing in the source directory is used implicitly.
 pub fn replay(paths: &[PathBuf], out: &Path, progress: &Reporter) -> Result<()> {
-    rebuild(paths, out, progress).map(|_| ())
+    rebuild_with_indicators(paths, out, progress, &[]).map(|_| ())
 }
-pub(crate) fn rebuild(
+pub fn replay_with_indicators(
     paths: &[PathBuf],
     out: &Path,
     progress: &Reporter,
+    malicious_images: &[String],
+) -> Result<()> {
+    rebuild_with_indicators(paths, out, progress, malicious_images).map(|_| ())
+}
+fn rebuild_with_indicators(
+    paths: &[PathBuf],
+    out: &Path,
+    progress: &Reporter,
+    malicious_images: &[String],
 ) -> Result<Option<cluster::ClusterWriteSummary>> {
     ensure!(
         !paths.is_empty(),
@@ -369,18 +244,18 @@ pub(crate) fn rebuild(
             staging.path().join("nodes").join(&name)
         };
         fs::create_dir_all(&dir)?;
-        fs::copy(path, dir.join(DATABASE))?;
         let published_dir = out.join(dir.strip_prefix(staging.path())?);
-        let copied = open(&dir.join(DATABASE))?;
+        let source = open(path)?;
         in_stage.finish("complete");
         nprog.start("kernel", "kernel analysis").finish("complete");
         let st = nprog.start("storage", "write node results / correlate evidence");
         let (_, rows) = node::project(
-            &copied,
-            &node::header(&copied)?,
+            &source,
+            &node::header(&source)?,
             &dir,
             &published_dir,
             &nprog,
+            malicious_images,
         )?;
         st.finish("complete");
         nodes.push(cluster::NodeProjection {
@@ -403,6 +278,7 @@ pub(crate) fn rebuild(
             &started.unwrap(),
             finished.as_deref(),
             &nodes,
+            malicious_images,
         )?;
         summary.out_dir = out.clone();
         cs.finish("complete");

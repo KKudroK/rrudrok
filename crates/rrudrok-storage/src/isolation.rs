@@ -188,7 +188,7 @@ fn rows<T: DeserializeOwned>(
         stmt.query_map(params![filter.node], decode)?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    let mut packs = crate::evidence::packs::Packs::new(&reader.out_dir)?;
+    let mut packs = crate::evidence::packs::Packs::new(&reader.conn, &reader.out_dir);
     refs.into_iter()
         .map(|(path, offset, len)| {
             anyhow::ensure!(len <= 64 << 20, "isolation metadata record exceeds budget");
@@ -375,20 +375,51 @@ impl AnalysisReader {
                 ..Default::default()
             });
         }
-        let pod = self.isolation_pod_uid(filter)?;
-        let mut accesses: Vec<HostAccessRecord> =
-            rows(self, "host_accesses", filter, pod.as_deref())?;
-        let tasks: BTreeSet<_> = isolation.tasks.iter().map(|t| t.id.as_str()).collect();
-        accesses.retain(|a| {
-            tasks.contains(a.task_id.as_str())
-                && isolation.scopes.iter().any(|s| s.scope == a.scope)
-        });
-        let total_matched = accesses.len();
-        accesses = accesses
-            .into_iter()
-            .skip(filter.offset)
-            .take(filter.effective_limit())
+        // Task IDs and capture scope are indexed metadata. Decode only the requested
+        // page; a single capture can contain hundreds of MB of access details.
+        let tasks: BTreeSet<_> = isolation
+            .tasks
+            .iter()
+            .filter(|t| isolation.scopes.iter().any(|s| s.scope == t.scope))
+            .map(|t| {
+                (
+                    t.id.as_str(),
+                    t.scope.node_name.as_str(),
+                    t.scope.capture_id.as_str(),
+                    t.scope.boot_id.as_str(),
+                )
+            })
             .collect();
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id,node_name,capture_id,boot_id,detail_file,byte_offset,byte_length
+            FROM host_accesses WHERE task_id IS NOT NULL AND (?1 IS NULL OR node_name=?1)
+            AND (?2 IS NULL OR host_tid=?2 OR host_tgid=?2) ORDER BY id",
+        )?;
+        let mut rows = stmt.query(params![filter.node, filter.pid])?;
+        let mut packs = crate::evidence::packs::Packs::new(&self.conn, &self.out_dir);
+        let mut total_matched = 0;
+        let mut accesses: Vec<HostAccessRecord> = Vec::new();
+        while let Some(r) = rows.next()? {
+            if !tasks.contains(&(
+                r.get_ref(0)?.as_str()?,
+                r.get_ref(1)?.as_str()?,
+                r.get_ref(2)?.as_str()?,
+                r.get_ref(3)?.as_str()?,
+            )) {
+                continue;
+            }
+            total_matched += 1;
+            if total_matched <= filter.offset || accesses.len() >= filter.effective_limit() {
+                continue;
+            }
+            let len: u64 = r.get(6)?;
+            anyhow::ensure!(len <= 64 << 20, "isolation metadata record exceeds budget");
+            accesses.push(serde_json::from_value(packs.record(
+                r.get_ref(4)?.as_str()?,
+                r.get(5)?,
+                len,
+            )?)?);
+        }
         let task_ids: BTreeSet<_> = accesses.iter().map(|a| a.task_id.as_str()).collect();
         isolation.tasks.retain(|t| task_ids.contains(t.id.as_str()));
         let mut feature_status = status(&isolation.scopes, true);
@@ -429,7 +460,8 @@ impl AnalysisReader {
                 )
                 .optional()?;
             if let Some((p, o, l)) = result {
-                return crate::evidence::packs::Packs::new(&self.out_dir)?.record(&p, o, l);
+                return crate::evidence::packs::Packs::new(&self.conn, &self.out_dir)
+                    .record(&p, o, l);
             }
         }
         anyhow::bail!("No isolation record matching '{id}'")

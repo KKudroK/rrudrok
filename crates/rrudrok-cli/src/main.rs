@@ -23,8 +23,8 @@ use rrudrok_core::capture::DumpCase;
 use rrudrok_core::elf_core::load_pod_manifest_detailed;
 use rrudrok_storage::diff::DiffOptions;
 use rrudrok_storage::{
-    analyze_and_write_cluster_with_progress, analyze_single_node_with_progress,
-    save_file_with_limit, AnalysisReader, NodeInputSpec, QueryFilter,
+    analyze_cluster_with_indicators, analyze_single_node_with_indicators, save_file_with_limit,
+    AnalysisReader, NodeInputSpec, QueryFilter,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -35,7 +35,7 @@ use std::time::Instant;
     name = "rrudrok",
     version,
     about = "Kubernetes memory forensics",
-    after_help = "Start: rrudrok init case.json\nAnalyze: rrudrok analyze --case case.json -o result\nReplay: rrudrok replay --observations result/observations.db -o replayed\nBrowse: rrudrok use result && rrudrok show summary"
+    after_help = "Start: rrudrok init case.json\nAnalyze: rrudrok analyze --case case.json -o result\nBrowse: rrudrok use result && rrudrok show summary"
 )]
 struct Cli {
     #[arg(long, global = true, help = "Emit machine-readable JSON")]
@@ -76,9 +76,13 @@ enum Commands {
         #[arg(
             long = "observations",
             required = true,
-            help = "Sealed per-node observations.db path (repeatable)"
+            help = "Legacy sealed database from an older rrudrok release (repeatable)"
         )]
         observations: Vec<PathBuf>,
+        /// Confirmed malicious OCI manifest digest to include in the saved ATT&CK evaluation (repeatable)
+        #[arg(long, value_name="SHA256_DIGEST", value_parser=parse_image_digest)]
+        malicious_image: Vec<String>,
+
         #[arg(
             long,
             short = 'o',
@@ -86,12 +90,16 @@ enum Commands {
         )]
         out: PathBuf,
     },
-    /// Inspect Kubernetes forensic findings across 3 investigation stages (Schema v9..v2)
+    /// Inspect Kubernetes forensic findings across 3 investigation stages (Schema v10..v2)
     Show(ShowCmd),
 }
 
 #[derive(Args)]
 struct AnalyzeCmd {
+    /// Confirmed malicious OCI manifest digest to include in the saved ATT&CK evaluation (repeatable)
+    #[arg(long, value_name="SHA256_DIGEST", value_parser=parse_image_digest)]
+    malicious_image: Vec<String>,
+
     #[arg(long = "case", conflicts_with_all = ["kernel_dumps", "isf", "pod_manifests", "pod_core_dirs", "container_core_manifests", "daemon_cores"], help = "JSON bundle with explicit node-to-input mapping; paths relative to this file")]
     case_file: Option<PathBuf>,
 
@@ -227,7 +235,7 @@ struct ShowCmd {
     #[arg(
         long = "detail",
         global = true,
-        help = "Load detailed JSONL record payloads where available"
+        help = "Load stored evidence details where available"
     )]
     detail: bool,
 
@@ -328,7 +336,7 @@ enum ShowView {
     /// Cross-node and intra-node pod communication relations
     #[command(visible_alias = "relations")]
     Between,
-    /// Map recorded behavior to MITRE ATT&CK and show its evidence
+    /// Read MITRE ATT&CK findings and their evidence
     Attack {
         #[arg(
             long,
@@ -415,7 +423,7 @@ enum ShowView {
         save_to: Option<PathBuf>,
         #[arg(
             long = "kernel-dump",
-            help = "Optional override path to original KernelDump directory"
+            help = "Deprecated: supply the kernel dump to analyze; export reads the saved bytes"
         )]
         kernel_dump: Option<PathBuf>,
         #[arg(
@@ -544,6 +552,12 @@ fn distribute_manifests_to_nodes(cmd: &AnalyzeCmd) -> Result<Vec<NodeInputSpec>>
     Ok(specs)
 }
 
+fn parse_image_digest(value: &str) -> std::result::Result<String, String> {
+    rrudrok_storage::attack::validate_image_digest(value)
+        .map(str::to_owned)
+        .ok_or_else(|| "Expected sha256: followed by 64 lowercase hexadecimal digits".to_owned())
+}
+
 fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer) -> Result<()> {
     let t0 = Instant::now();
     let mut progress = analysis_progress::AnalysisProgress::new(
@@ -600,8 +614,13 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer
     let scope = workspace::case_scope(cluster.as_deref(), &specs)?;
     let outcome = (|| -> Result<()> {
         if specs.len() == 1 {
-            let sum =
-                analyze_single_node_with_progress(&specs[0], &cmd.out, None, &progress.reporter)?;
+            let sum = analyze_single_node_with_indicators(
+                &specs[0],
+                &cmd.out,
+                None,
+                &progress.reporter,
+                &cmd.malicious_image,
+            )?;
             let finalizing = progress
                 .reporter
                 .start("finalize", "save case / timing records");
@@ -641,8 +660,12 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer
                 render_single_analyze(&sum, elapsed_ms, col);
             }
         } else {
-            let sum =
-                analyze_and_write_cluster_with_progress(&specs, &cmd.out, &progress.reporter)?;
+            let sum = analyze_cluster_with_indicators(
+                &specs,
+                &cmd.out,
+                &progress.reporter,
+                &cmd.malicious_image,
+            )?;
             let finalizing = progress
                 .reporter
                 .start("finalize", "save case / timing records");
@@ -737,12 +760,20 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
             .or(selector.as_deref())
             .context("--save-to requires <DRIFT_OR_FILE_ID_OR_PATH> or --file-id <ID>")?;
         let reader = AnalysisReader::open(out_dir)?;
+        anyhow::ensure!(reader.caps.has_table("cached_file_extents") && kernel_dump.is_none(), "File export reads retained bytes from analysis.db. Run analyze with the kernel dump in a new output directory.");
         let (target_out_dir, raw_fid) = reader.resolve_export_target(fid, file_id.is_some())?;
+        if let Some((node, _)) = raw_fid.split_once(':') {
+            let legacy:bool=reader.conn.query_row("SELECT EXISTS(SELECT 1 FROM node_reader_tables WHERE node_id=? AND source_schema_version<10)",[node],|r|r.get(0))?;
+            anyhow::ensure!(
+                !legacy,
+                "No stored extents for this node. Run analyze in a new output directory."
+            );
+        }
         let res = save_file_with_limit(
             &target_out_dir,
             &raw_fid,
             save_dir,
-            kernel_dump.as_deref(),
+            None,
             max_bytes.unwrap_or(u64::MAX),
         )?;
         if json_out {
@@ -755,6 +786,20 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
 
     let reader = AnalysisReader::open(out_dir)?;
     let view = cmd.view.as_ref().unwrap_or(&ShowView::Summary);
+    let required = match view {
+        ShowView::Diff { .. } => Some("pod_comparisons"),
+        ShowView::Memory { .. } | ShowView::Pod { .. } => Some("pod_dossiers"),
+        ShowView::Timeline { .. } => Some("timeline_events"),
+        ShowView::AccountChains { .. } => Some("service_account_chains"),
+        ShowView::ImageFlows => Some("workload_image_flows"),
+        _ => None,
+    };
+    if let Some(table) = required {
+        anyhow::ensure!(
+            reader.caps.has_table(table),
+            "This result has no saved {table}. Run analyze in a new output directory."
+        );
+    }
     anyhow::ensure!(cmd.target_id.is_none() || !matches!(view,ShowView::Summary | ShowView::Nodes | ShowView::Diff{..} | ShowView::Between | ShowView::Timeline{..}), "This view has no process-target attribution. Use show pods, chains, drift, sessions or requests with --target-id.");
     match view {
         ShowView::Structure {
@@ -943,6 +988,11 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                     "--from-saved renders pre-exported attack.json/chains.json and cannot combine with --malicious-image or scope/pagination filters"
                 );
             }
+            let record_source = if *from_saved {
+                "saved_export"
+            } else {
+                "analysis_db"
+            };
             let load_dashboard = || -> Result<_> {
                 let f = QueryFilter {
                     all: true,
@@ -1000,7 +1050,7 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                     &data,
                     &chain_rows,
                     base_filter.pod.as_deref(),
-                    *from_saved,
+                    record_source,
                     &diagnostics,
                     &fallback_run,
                     &fallback_nodes,
@@ -1009,7 +1059,7 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                     &data,
                     &chain_rows,
                     base_filter.pod.as_deref(),
-                    *from_saved,
+                    record_source,
                     &diagnostics,
                     &fallback_run,
                     &fallback_nodes,
@@ -1027,7 +1077,7 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                     &data,
                     &chain_rows,
                     base_filter.pod.as_deref(),
-                    *from_saved,
+                    record_source,
                     &diagnostics,
                     &fallback_run,
                     &fallback_nodes,
@@ -1240,7 +1290,11 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Replay { observations, out } => {
+        Commands::Replay {
+            observations,
+            out,
+            malicious_image,
+        } => {
             let t0 = Instant::now();
             let mut progress = analysis_progress::AnalysisProgress::new(
                 !cli.quiet && !cli.json,
@@ -1256,7 +1310,12 @@ fn main() -> Result<()> {
                 verify_hashes = nodes.iter().any(|(_, v)| *v);
                 progress.configure_replay(&nodes);
                 stage.finish("complete");
-                rrudrok_storage::observations::replay(observations, out, &progress.reporter)?;
+                rrudrok_storage::observations::replay_with_indicators(
+                    observations,
+                    out,
+                    &progress.reporter,
+                    malicious_image,
+                )?;
                 let fin = progress.reporter.start("finalize", "save timing records");
                 fin.finish("complete");
                 Ok(())

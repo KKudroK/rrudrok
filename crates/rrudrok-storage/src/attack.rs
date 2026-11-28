@@ -1,9 +1,12 @@
-//! Read-only mappings from recorded behavior to Enterprise ATT&CK techniques.
+//! Evaluate recorded behavior during analysis and read the persisted ATT&CK findings.
 use crate::image_identity::manifest_digest;
 use crate::{AnalysisReader, ChainView, QueryFilter};
 use anyhow::{ensure, Context, Result};
 use rusqlite::params;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+#[path = "attack_storage.rs"]
+mod storage;
+pub use storage::materialize_attack_results;
 #[path = "attack_catalog.rs"]
 mod catalog;
 #[path = "attack_chains.rs"]
@@ -28,12 +31,16 @@ pub use patterns::{local_requirement, requirements, Check};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Technique {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub definition_version: &'static str,
-    pub url: &'static str,
+    #[serde(deserialize_with = "storage::read_label")]
+    pub id: storage::RuleLabel,
+    #[serde(deserialize_with = "storage::read_label")]
+    pub name: storage::RuleLabel,
+    #[serde(deserialize_with = "storage::read_label")]
+    pub definition_version: storage::RuleLabel,
+    #[serde(deserialize_with = "storage::read_label")]
+    pub url: storage::RuleLabel,
 }
 
 const DISCOVERY: Technique = Technique {
@@ -68,19 +75,20 @@ const DEPLOY: Technique = Technique {
     url: "https://attack.mitre.org/versions/v20/techniques/T1610/",
 };
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MappingStatus {
     Observed,
     InsufficientEvidence,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct AttackMapping {
     pub technique: Technique,
     pub status: MappingStatus,
     pub behavior: String,
-    pub limitation: &'static str,
+    #[serde(deserialize_with = "storage::read_label")]
+    pub limitation: storage::RuleLabel,
     pub run_id: String,
     pub node: String,
     pub boot_id: Option<String>,
@@ -98,6 +106,9 @@ pub struct AttackMapping {
 pub const SUPPORTED: &[Technique] = catalog::ALL;
 pub fn technique(id: &str) -> Option<Technique> {
     SUPPORTED.iter().find(|t| t.id == id).copied()
+}
+pub fn validate_image_digest(value: &str) -> Option<&str> {
+    manifest_digest(value)
 }
 pub fn native_rule(id: &str) -> bool {
     !requirements(id).is_empty()
@@ -381,7 +392,11 @@ impl AnalysisReader {
         filter: &QueryFilter,
         malicious_images: &[String],
     ) -> Result<Vec<AttackBehaviorChain>> {
-        chains::build(self, filter, malicious_images)
+        anyhow::ensure!(
+            self.caps.has_table("attack_behavior_chains"),
+            "No saved ATT&CK chains. Run analyze in a new output directory."
+        );
+        storage::read_chains(self, filter, malicious_images)
     }
 
     pub fn attack_mappings(
@@ -391,12 +406,26 @@ impl AnalysisReader {
     ) -> Result<Vec<AttackMapping>> {
         self.attack_mappings_with_images(filter, technique, &[])
     }
-    /// Match confirmed malicious manifest digests supplied by the analyst at query time only.
+    /// Version 10 bundles retain the reporting-time evidence and the exact evaluation.
     pub fn attack_mappings_with_images(
         &self,
         filter: &QueryFilter,
         technique: Option<&str>,
         malicious_images: &[String],
+    ) -> Result<Vec<AttackMapping>> {
+        anyhow::ensure!(
+            self.caps.has_table("attack_findings"),
+            "No saved ATT&CK findings. Run analyze in a new output directory."
+        );
+        storage::read_findings(self, filter, technique, malicious_images)
+    }
+
+    fn evaluate_attack_mappings(
+        &self,
+        filter: &QueryFilter,
+        technique: Option<&str>,
+        malicious_images: &[String],
+        include_insufficient: bool,
     ) -> Result<Vec<AttackMapping>> {
         fn require_pack(
             dir: &std::path::Path,
@@ -410,7 +439,7 @@ impl AnalysisReader {
                     |r| r.get::<_, bool>(0),
                 )?
             {
-                std::fs::File::open(dir.join("records/details.jsonl"))
+                crate::result_store::read_range(conn, dir, "records/details.jsonl", 0, 1)
                     .context("Missing required evidence pack records/details.jsonl")?;
             }
             Ok(())
@@ -631,7 +660,9 @@ impl AnalysisReader {
             } else {
                 InsufficientEvidence
             };
-            if status == InsufficientEvidence && !(selected.is_some() && filter.detail) {
+            if status == InsufficientEvidence
+                && !(include_insufficient || selected.is_some() && filter.detail)
+            {
                 continue;
             }
             // A build is node-scoped until this exact image is linked to its consuming Pod.

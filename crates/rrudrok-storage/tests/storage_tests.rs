@@ -51,6 +51,20 @@ fn open_initialized_v4_db(path: &std::path::Path) -> Connection {
     conn
 }
 
+fn store_fixture_views(dir: &std::path::Path, comparisons: bool) {
+    use rrudrok_storage::writer::{SCHEMA_V10, SCHEMA_V9};
+    let mut db = Connection::open(dir.join("analysis.db")).unwrap();
+    db.execute_batch(SCHEMA_V9).unwrap();
+    if comparisons {
+        db.execute_batch(SCHEMA_V10).unwrap();
+        db.execute_batch("INSERT INTO analysis_runs(run_id,started_at,overall_status) SELECT 'fixture','0','complete' WHERE NOT EXISTS(SELECT 1 FROM analysis_runs)").unwrap();
+    }
+    rrudrok_storage::materialize_schema_v9_views(dir, &mut db).unwrap();
+    if comparisons {
+        rrudrok_storage::attack::materialize_attack_results(dir, &mut db, &[]).unwrap();
+    }
+}
+
 #[test]
 fn code_query_loads_primary_rust_source_without_changing_native_or_go_details() {
     let td = TestDir::new("rust_source_query");
@@ -146,6 +160,7 @@ fn timeline_preserves_numeric_times_and_keeps_dead_task_addresses_undated() {
         INSERT INTO slab_dead_tasks(node_name,task_address,host_pid,comm,state,exit_code,pod_uid,pod_name)
         VALUES ('node-a','0xffff888000123000',20,'exited','dead',0,'uid-gone','gone');").unwrap();
     drop(conn);
+    store_fixture_views(&td.path, false);
     let reader = AnalysisReader::open(&td.path).unwrap();
     let counts = reader.summary().unwrap().counts;
     assert_eq!(
@@ -170,8 +185,14 @@ fn timeline_preserves_numeric_times_and_keeps_dead_task_addresses_undated() {
     assert_eq!(dead.clock_domain, "UNKNOWN_TIME");
     assert!(dead.timestamp_raw.is_empty());
     assert!(dead.summary.contains("0xffff888000123000"));
-    let conn = Connection::open(td.path.join("analysis.db")).unwrap();
+    let mut conn = Connection::open(td.path.join("analysis.db")).unwrap();
     conn.execute("INSERT INTO pod_inventory(node_name,pod_uid,state,confidence,basis_json) VALUES ('node-a','path-only-pod','dead','LOW','{}')", []).unwrap();
+    let residual_filter = QueryFilter {
+        query: Some("pod_residual".into()),
+        ..Default::default()
+    };
+    assert!(reader.timeline(&residual_filter).unwrap().is_empty());
+    rrudrok_storage::materialize_schema_v9_views(&td.path, &mut conn).unwrap();
     let residuals = reader
         .timeline(&QueryFilter {
             query: Some("pod_residual".into()),
@@ -208,6 +229,7 @@ fn timeline_preserves_numeric_times_and_keeps_dead_task_addresses_undated() {
                 ('node-a','0xffff888000202000',3186,3174,'memfd:stage2','dead',0,10610000000,'pod-t','tampered');",
     )
     .unwrap();
+    rrudrok_storage::materialize_schema_v9_views(&td.path, &mut conn).unwrap();
     let exited_rows = reader
         .timeline(&QueryFilter {
             kind: Some("exited".into()),
@@ -663,6 +685,7 @@ fn pod_inventory_four_state_and_pod_case_dossier_roundtrip() {
     .unwrap();
     tx.commit().unwrap();
 
+    store_fixture_views(&td.path, false);
     let reader = AnalysisReader::open(&td.path).unwrap();
     let pods = reader
         .pods(&QueryFilter {
@@ -996,6 +1019,7 @@ fn schema_v4_semantic_views_and_schema_v2_compatibility() {
             [],
         ).unwrap();
     }
+    store_fixture_views(&td_v4.path, false);
     let r4 = AnalysisReader::open(&td_v4.path).unwrap();
     let sum4 = r4.summary().unwrap();
     assert_eq!(sum4.counts.cross_layer_chains, 1);
@@ -1457,6 +1481,7 @@ fn query_filters_and_pod_replica_diff_work_end_to_end() {
     fs::write(&rec_path, &rec_bytes).unwrap();
     tx.commit().unwrap();
 
+    store_fixture_views(&td.path, true);
     let reader = AnalysisReader::open(&td.path).unwrap();
 
     let tls_objs = reader
@@ -2955,40 +2980,31 @@ fn pod_core_verified_ciphertext_recovers_locked_file_when_dcache_extents_empty()
     assert_eq!(locked.sha256.as_deref(), Some(expected_sha.as_str()));
     assert_eq!(locked.backing_source, "open_fd+pod_core_verified_buffer");
     assert_eq!(locked.decrypted_status.as_deref(), Some("tag_verified"));
-    // Only this sealed extraction is handed to the replayer, including the original Core address ranges.
-    let source = td.path.join("detached.db");
-    fs::copy(
-        out_dir.join(rrudrok_storage::observations::DATABASE),
-        &source,
-    )
-    .unwrap();
-    let replayed = td.path.join("replayed");
-    rrudrok_storage::observations::replay(
-        std::slice::from_ref(&source),
-        &replayed,
-        &Default::default(),
-    )
-    .unwrap();
-    let rebuilt = AnalysisReader::open(&replayed)
-        .unwrap()
+    assert!(!out_dir.join("observations.db").exists());
+    let detached = td.path.join("detached");
+    fs::create_dir(&detached).unwrap();
+    fs::copy(out_dir.join("analysis.db"), detached.join("analysis.db")).unwrap();
+    let stored = AnalysisReader::open(&detached).unwrap();
+    let same = stored
         .drift(&QueryFilter::default())
-        .unwrap();
-    let same = rebuilt
-        .iter()
+        .unwrap()
+        .into_iter()
         .find(|d| d.drift_id == locked.drift_id)
         .unwrap();
     assert_eq!(
         serde_json::to_value(same).unwrap(),
         serde_json::to_value(locked).unwrap()
     );
-    let damaged = td.path.join("damaged-output");
-    let db = Connection::open(&source).unwrap();
-    assert!(db.execute("DELETE FROM core_span WHERE (target,file_offset)=(SELECT target,file_offset FROM core_span LIMIT 1)",[]).unwrap()>0);
-    drop(db);
-    assert!(
-        rrudrok_storage::observations::replay(&[source], &damaged, &Default::default()).is_err()
+    assert_eq!(
+        stored
+            .attack_mappings(&QueryFilter::default(), None)
+            .unwrap()
+            .len(),
+        reader
+            .attack_mappings(&QueryFilter::default(), None)
+            .unwrap()
+            .len()
     );
-    assert!(!damaged.exists());
     let full_result: serde_json::Value =
         serde_json::from_slice(&fs::read(out_dir.join("details/result.json")).unwrap()).unwrap();
     assert_eq!(full_result["aead_core_scan"], json!("enabled"));
@@ -3504,6 +3520,7 @@ fn replica_diff_matches_own_pod_paths_and_flags_cross_pod_exe_paths() {
     fs::write(td.path.join("records/details.jsonl"), bytes).unwrap();
     drop(conn);
 
+    store_fixture_views(&td.path, true);
     let reader = AnalysisReader::open(&td.path).unwrap();
     let result = reader
         .diff(&DiffOptions {
@@ -3778,4 +3795,62 @@ fn target_scope_exact_chain_ids_and_historical_pids_use_stored_evidence() {
         .unwrap();
     assert_eq!(historical.len(), 1);
     assert!(historical[0].src_pid.is_none());
+}
+
+#[test]
+fn saved_attack_results_are_visible_only_after_publication() {
+    let dir = TestDir::new("saved_attack");
+    let path = dir.path.join("analysis.db");
+    std::fs::File::create_new(&path).unwrap();
+    assert!(AnalysisReader::open(&path).is_err());
+    let db = open_initialized_v4_db(&path);
+    db.execute_batch(rrudrok_storage::writer::SCHEMA_V10)
+        .unwrap();
+    db.execute_batch("INSERT INTO analysis_runs(run_id,started_at,overall_status,boot_id,node_name) VALUES('r','start','complete','boot','node-a');
+        INSERT INTO attack_evaluations VALUES('r','v20',printf('%064d',0),'[]','building',NULL);
+        INSERT INTO attack_techniques VALUES('T1613','Stored technique','1.1','https://attack.mitre.org/');
+        INSERT INTO attack_findings(finding_id,analysis_run_id,technique_id,verdict,node_name,behavior,interpretation_limit)
+        VALUES(1,'r','T1613','observed','node-a','Stored behavior','Stored limit'),
+              (2,'r','T1613','insufficient_evidence','node-b','Unmet condition','Stored limit');
+        INSERT INTO attack_finding_evidence VALUES(1,1,'second'),(1,0,'first');
+        INSERT INTO attack_condition_checks VALUES(1,0,'uid','Compare Pod UID',1,'uid == recorded','evaluated','[]');").unwrap();
+    assert!(AnalysisReader::open(&path).is_err());
+    db.execute(
+        "UPDATE attack_evaluations SET evaluation_status='complete'",
+        [],
+    )
+    .unwrap();
+    let reader = AnalysisReader::open(&path).unwrap();
+    let findings = reader
+        .attack_mappings(&QueryFilter::default(), None)
+        .unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].behavior, "Stored behavior");
+    assert_eq!(findings[0].evidence_ids, ["first", "second"]);
+    let historical_name: &'static str = findings[0].technique.name;
+    assert_eq!(historical_name, "Stored technique");
+    let details = QueryFilter {
+        detail: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        reader
+            .attack_mappings(&details, Some("t1613"))
+            .unwrap()
+            .len(),
+        2
+    );
+    let registry_digest = format!("sha256:{}", "a".repeat(64));
+    assert!(reader
+        .attack_mappings_with_images(&details, None, &[registry_digest])
+        .is_err());
+    assert!(reader.attack_chains(&details, &[]).unwrap().is_empty());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        0
+    );
 }

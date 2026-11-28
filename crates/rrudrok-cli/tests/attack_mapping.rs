@@ -22,7 +22,29 @@ fn insert(db: &Connection, id: &str, node: &str, kind: &str, basis: Value) {
         VALUES (?1,'intra_node',?2,?3,?3,'pod-1','HIGH',?4)", params![id,kind,node,basis.to_string()]).unwrap();
 }
 
+// These fixtures deliberately change evidence between scenarios. Publish a fresh
+// analysis snapshot explicitly before running the same read-only CLI as a user.
+fn analyze_fixture(dir: &Path, images: &[String]) {
+    let mut db = Connection::open(dir.join("analysis.db")).unwrap();
+    let version: i64 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    if version < 10 {
+        db.execute_batch(rrudrok_storage::writer::SCHEMA_V10)
+            .unwrap();
+    } else {
+        db.execute_batch("DELETE FROM attack_chain_stages; DELETE FROM attack_behavior_chains; DELETE FROM attack_condition_checks; DELETE FROM attack_finding_evidence; DELETE FROM attack_findings; DELETE FROM attack_techniques; DELETE FROM attack_evaluations;").unwrap();
+    }
+    rrudrok_storage::attack::materialize_attack_results(dir, &mut db, images).unwrap();
+}
+
 fn query(dir: &Path, args: &[&str]) -> Vec<Value> {
+    let images = args
+        .windows(2)
+        .filter(|a| a[0] == "--malicious-image")
+        .map(|a| a[1].to_owned())
+        .collect::<Vec<_>>();
+    analyze_fixture(dir, &images);
     let result = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
         .args(["show", "-o"])
         .arg(dir)
@@ -129,6 +151,7 @@ fn matrix_shows_only_clean_board_and_embeds_escaped_formula_payload() {
     );
     let path = dir.path().join("matrix.html");
     let report = || {
+        analyze_fixture(dir.path(), &[]);
         Command::new(env!("CARGO_BIN_EXE_rrudrok"))
             .args(["show", "-o"])
             .arg(dir.path())
@@ -186,6 +209,7 @@ fn attack_serve_rejects_non_loopback_and_serves_read_only_dashboard() {
         "offset_and_realtime_usec":[[8,100]],"user":"daemon","command":"/bin/true"}),
     );
 
+    analyze_fixture(dir.path(), &[]);
     let bad = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
         .args(["show", "-o"])
         .arg(dir.path())
@@ -256,6 +280,7 @@ fn attack_from_saved_renders_and_serves_preexported_bundle() {
         "offset_and_realtime_usec":[[8,100]],"user":"daemon","command":"/bin/true"}),
     );
 
+    analyze_fixture(live_dir.path(), &[]);
     let attack_out = Command::new(env!("CARGO_BIN_EXE_rrudrok"))
         .args(["show", "-o"])
         .arg(live_dir.path())
@@ -598,12 +623,15 @@ fn saved_mode_rejects_forged_evidence_and_deployment_links_cross_node_workers() 
     assert_eq!(rows[0]["node"], "node-b");
     assert_eq!(rows[0]["basis"]["audit_node"], "node-a");
 
-    db.execute_batch("SAVEPOINT ambiguous").unwrap();
     db.execute("INSERT INTO pod_inventory(node_name,pod_uid,pod_name,pod_namespace,state,pause_pid,confidence,basis_json) VALUES('node-a',?1,'other','demo','target',2,'HIGH','{}')",[worker_uid]).unwrap();
     let ambiguous = query(dir.path(), &["--technique", "T1610", "--all", "--detail"]);
     assert_eq!(ambiguous[0]["status"], "insufficient_evidence");
-    db.execute_batch("ROLLBACK TO ambiguous; RELEASE ambiguous")
-        .unwrap();
+    db.execute(
+        "DELETE FROM pod_inventory WHERE node_name='node-a' AND pod_uid=?",
+        [worker_uid],
+    )
+    .unwrap();
+    analyze_fixture(dir.path(), &[]);
 
     // Flipping node-b -> node-a without matching task on node-a must fail --from-saved validation.
     let mut forged = serde_json::to_value(&rows).unwrap();

@@ -134,7 +134,7 @@ impl Exchanges {
                 FROM processes p JOIN pod_inventory i ON i.node_name=p.node_name AND i.pod_uid=p.pod_uid WHERE p.node_name=?1 AND p.match_status='matched'
                 AND p.core_input_id='core:'||p.target_id AND p.starttime_ticks>0 AND p.host_pid>0 AND p.container_id<>'' AND i.pod_ip<>''")?;
             let mut rs = stmt.query([node])?;
-            let mut packs = super::Packs::new(dir)?;
+            let mut packs = super::Packs::new(conn, dir);
             let mut refs = conn.prepare("SELECT record_id,kind,path,byte_offset,byte_length FROM record_refs WHERE target_id=?1 AND input_id=?2
                 AND (kind='go_api_request' OR (kind='runtime_artifact' AND record_id IN (SELECT record_id FROM runtime_artifacts WHERE target_id=?1 AND artifact_kind='session_http')))
                 ORDER BY path,byte_offset")?;

@@ -7044,7 +7044,7 @@ fn emit_rbac_binding_chains(
     }
     let mut seen = HashSet::new();
     let mut bindings = tx.prepare(
-        "SELECT detail_json FROM carved_artifacts WHERE kind='k8s_rbac_json' ORDER BY rowid",
+        "SELECT detail_json FROM carved_artifacts WHERE kind='k8s_rbac_json' ORDER BY id",
     )?;
     let mut rows = bindings.query([])?;
     while let Some(row) = rows.next()? {
@@ -12223,6 +12223,7 @@ fn populate_cluster_peer_aead_decryption(
                         let boff: i64 = r.get(3)?;
                         let blen: i64 = r.get(4)?;
                         let Some(val) = crate::reader::read_record_at(
+                            ndb,
                             node_dir,
                             &rel_path,
                             Some(boff),

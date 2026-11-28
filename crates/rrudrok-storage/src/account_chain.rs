@@ -6,11 +6,11 @@ use crate::{
 };
 use anyhow::Result;
 use rusqlite::params;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AccountRequestEvidence {
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     pub capture_id: String,
     pub request_id: String,
     pub node_name: String,
@@ -26,7 +26,7 @@ pub struct AccountRequestEvidence {
     pub response_address: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AccountReferenceEvidence {
     pub session_id: String,
     pub pod_uid: String,
@@ -34,7 +34,7 @@ pub struct AccountReferenceEvidence {
     pub source_kind: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AccountChainView {
     pub namespace: String,
     pub source_account: String,
@@ -322,6 +322,26 @@ fn derive(
 
 impl AnalysisReader {
     pub fn account_chains(&self, filter: &QueryFilter) -> Result<Vec<AccountChainView>> {
+        let mut stmt=self.conn.prepare("SELECT record_json,capture_id FROM service_account_chains WHERE (?1 IS NULL OR lower(node_name)=lower(?1)) AND (?2 IS NULL OR account_namespace||'/'||service_account=?2) ORDER BY chain_index LIMIT ?3 OFFSET ?4")?;
+        let mut rows = stmt.query(params![
+            filter.node,
+            filter.service_account,
+            i64::try_from(filter.effective_limit()).unwrap_or(i64::MAX),
+            filter.offset
+        ])?;
+        let mut result = Vec::new();
+        while let Some(r) = rows.next()? {
+            let mut item: AccountChainView = serde_json::from_str(r.get_ref(0)?.as_str()?)?;
+            item.source_request.capture_id = r.get(1)?;
+            item.new_account_request.capture_id = item.source_request.capture_id.clone();
+            result.push(item);
+        }
+        Ok(result)
+    }
+    pub(crate) fn derive_account_chains(
+        &self,
+        filter: &QueryFilter,
+    ) -> Result<Vec<AccountChainView>> {
         if !self.caps.has_table("api_usage_records") || !self.caps.has_table("session_buffers") {
             return Ok(Vec::new());
         }

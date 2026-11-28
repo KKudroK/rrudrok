@@ -1,25 +1,8 @@
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 
-pub(super) fn store<T: Serialize>(db: &Connection, family: &str, records: &[T]) -> Result<()> {
-    db.execute(
-        "INSERT INTO record_family VALUES(?,?)",
-        params![family, records.len()],
-    )?;
-    let mut insert = db.prepare_cached("INSERT INTO observed_record VALUES(?,?,?,?)")?;
-    for (ordinal, row) in records.iter().enumerate() {
-        let data = serde_json::to_string(row)?;
-        insert.execute(params![
-            family,
-            ordinal,
-            data,
-            &Sha256::digest(data.as_bytes())[..]
-        ])?;
-    }
-    Ok(())
-}
 pub(super) fn load<T: DeserializeOwned>(db: &Connection, family: &str) -> Result<Vec<T>> {
     let count: usize = db.query_row(
         "SELECT count FROM record_family WHERE family=?",
@@ -43,9 +26,11 @@ pub(super) fn load<T: DeserializeOwned>(db: &Connection, family: &str) -> Result
     ensure!(result.len() == count, "Missing observations in {family}");
     Ok(result)
 }
+#[cfg(test)]
 pub(super) fn payload_digest(bytes: &[u8]) -> ([u8; 32], bool) {
     (Sha256::digest(bytes).into(), bytes.iter().any(|&b| b != 0))
 }
+#[cfg(test)]
 pub(super) fn insert_payload(
     db: &Connection,
     digest: [u8; 32],
@@ -56,10 +41,6 @@ pub(super) fn insert_payload(
     db.prepare_cached("INSERT INTO payload VALUES(?,?,?) ON CONFLICT(digest) DO NOTHING")?
         .execute(params![digest, bytes.len(), value])?;
     Ok(digest)
-}
-pub(super) fn payload(db: &Connection, bytes: &[u8]) -> Result<[u8; 32]> {
-    let (digest, non_zero) = payload_digest(bytes);
-    insert_payload(db, digest, bytes, non_zero)
 }
 pub(super) fn unpack(digest: [u8; 32], length: usize, bytes: Option<&[u8]>) -> Result<Vec<u8>> {
     let data = match bytes {
@@ -82,19 +63,6 @@ pub(super) fn copy_verified_payload(
     if let Some(b) = bytes {
         ensure!(b.len() == length, "Observation payload digest mismatch");
         dst.copy_from_slice(b);
-    }
-    Ok(())
-}
-pub(super) fn store_bytes(
-    db: &Connection,
-    family: &str,
-    ordinal: usize,
-    part: usize,
-    bytes: &[u8],
-) -> Result<()> {
-    if !bytes.is_empty() {
-        db.prepare_cached("INSERT INTO record_bytes VALUES(?,?,?,?)")?
-            .execute(params![family, ordinal, part, payload(db, bytes)?])?;
     }
     Ok(())
 }

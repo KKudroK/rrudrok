@@ -19,3 +19,6 @@ sha2.workspace = true
 
 memmap2.workspace = true
 tempfile.workspace = true
+
+[build-dependencies]
+sha2.workspace = true

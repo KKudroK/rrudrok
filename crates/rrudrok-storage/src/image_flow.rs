@@ -2,11 +2,11 @@
 use crate::reader::{AnalysisReader, QueryFilter, SessionBufferView};
 use anyhow::Result;
 use rusqlite::params;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FlowSession {
     pub session_id: String,
     pub pod_uid: Option<String>,
@@ -17,14 +17,14 @@ pub struct FlowSession {
     pub path: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ImageIdentity {
     pub digest: String,
     pub artifact_id: String,
     pub source_kind: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ImageFlowView {
     pub node_name: String,
     pub event_marker: String,
@@ -192,6 +192,20 @@ fn derive(
 
 impl AnalysisReader {
     pub fn image_flows(&self, filter: &QueryFilter) -> Result<Vec<ImageFlowView>> {
+        let mut stmt=self.conn.prepare("SELECT record_json FROM workload_image_flows WHERE (?1 IS NULL OR instr(lower(node_name),lower(?1))>0) AND (?2 IS NULL OR pod_uid=?2 OR instr(pod_name,?2)>0) ORDER BY flow_index LIMIT ?3 OFFSET ?4")?;
+        let mut rows = stmt.query(params![
+            filter.node,
+            filter.pod,
+            i64::try_from(filter.effective_limit()).unwrap_or(i64::MAX),
+            filter.offset
+        ])?;
+        let mut result = Vec::new();
+        while let Some(r) = rows.next()? {
+            result.push(serde_json::from_str(r.get_ref(0)?.as_str()?)?);
+        }
+        Ok(result)
+    }
+    pub(crate) fn derive_image_flows(&self, filter: &QueryFilter) -> Result<Vec<ImageFlowView>> {
         if !self.caps.has_table("session_buffers") {
             return Ok(Vec::new());
         }

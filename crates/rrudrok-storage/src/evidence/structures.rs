@@ -1,6 +1,6 @@
 use super::{coverage, fact};
 use crate::writer::{BinPackWriter, WriteParams};
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use rusqlite::{params, Connection};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -55,6 +55,7 @@ pub(super) fn collect(db: &Connection, p: &WriteParams<'_>) -> Result<()> {
             db.execute("UPDATE read_coverage SET state='unsupported',reason='ISF type absent' WHERE coverage_id=?",[cov])?;
             continue;
         };
+        ensure!(ty.size <= 16 * 1024 * 1024, "Invalid kernel structure size");
         let mut members = BTreeMap::new();
         for (member, f) in &ty.fields {
             let bits = kernel.isf.bitfield_info(name, member);
@@ -85,6 +86,9 @@ pub(super) fn collect(db: &Connection, p: &WriteParams<'_>) -> Result<()> {
                 "INSERT INTO structure_obs VALUES(?,'structure',1,?,'kernel_virtual','kernel',?)",
                 params![id, layout, &address.to_be_bytes()[..]],
             )?;
+            let mut bytes = vec![0u8; ty.size as usize];
+            let mut present = vec![false; ty.size as usize];
+            let mut fragments = Vec::new();
             let mut pos = 0;
             let mut got = 0;
             while pos < ty.size {
@@ -119,11 +123,52 @@ pub(super) fn collect(db: &Connection, p: &WriteParams<'_>) -> Result<()> {
                         )?;
                         proven.execute(params![id, sid, pos])?;
                         payload.execute(params![id, pos, &hash[..]])?;
+                        bytes[pos as usize..(pos + n) as usize].copy_from_slice(data);
+                        present[pos as usize..(pos + n) as usize].fill(true);
+                        fragments.push(json!({"instance_offset":pos,"length":n,"lime_offset":off}));
                         got += n;
                     }
                 }
                 pos += n;
             }
+            let mut values = serde_json::Map::new();
+            for (&member, &(offset, width, _)) in &members {
+                let width =
+                    width.filter(|w| offset.checked_add(*w).is_some_and(|n| n <= ty.size * 8));
+                let value = match width {
+                    None => json!({"status":"unknown_width"}),
+                    Some(bits) => {
+                        let range = (offset / 8) as usize..((offset + bits).div_ceil(8)) as usize;
+                        if present[range.clone()].iter().all(|&v| v) {
+                            let raw = &bytes[range];
+                            let mut field =
+                                json!({"status":"available","storage_hex":hex::encode(raw)});
+                            if (1..=64).contains(&bits) {
+                                let word = raw
+                                    .iter()
+                                    .enumerate()
+                                    .fold(0u128, |v, (i, &b)| v | (u128::from(b) << (8 * i)));
+                                field["unsigned_bits"] = json!(((word >> (offset % 8))
+                                    & ((1u128 << bits) - 1))
+                                    .to_string());
+                            }
+                            field
+                        } else {
+                            json!({"status":"read_error"})
+                        }
+                    }
+                };
+                values.insert(member.clone(), value);
+            }
+            db.execute(
+                "INSERT INTO decoded_structure_fields VALUES(?,?,?,?)",
+                params![
+                    id,
+                    got,
+                    serde_json::to_string(&fragments)?,
+                    serde_json::to_string(&values)?
+                ],
+            )?;
             if got == ty.size {
                 recovered += 1;
             } else {

@@ -263,9 +263,7 @@ fn resolve_blobs_pack_path(conn: &Connection, out_dir: &Path, file_id: &str) -> 
         ) {
             if let Some(rel) = sub_rel.filter(|s| !s.is_empty()) {
                 let cand = out_dir.join(rel).join("blobs").join("captured.bin");
-                if cand.exists() {
-                    return cand;
-                }
+                return cand;
             }
         }
         let cand = out_dir
@@ -280,7 +278,12 @@ fn resolve_blobs_pack_path(conn: &Connection, out_dir: &Path, file_id: &str) -> 
     out_dir.join("blobs").join("captured.bin")
 }
 
-fn read_packed_drift_blob(pack_file: &mut File, item: &Value) -> Option<(u64, u64, Vec<u8>)> {
+struct DriftPack<'a> {
+    db: &'a Connection,
+    directory: &'a Path,
+    path: &'a str,
+}
+fn read_packed_drift_blob(pack: &DriftPack<'_>, item: &Value) -> Option<(u64, u64, Vec<u8>)> {
     let file_off = item.get("file_offset").and_then(parse_u64_json)?;
     let length = item.get("length").and_then(parse_u64_json)?;
     let pack_off = item.get("pack_offset").and_then(parse_u64_json)?;
@@ -288,9 +291,14 @@ fn read_packed_drift_blob(pack_file: &mut File, item: &Value) -> Option<(u64, u6
     if length == 0 || pack_len < length || pack_len > 32 * 1024 * 1024 {
         return None;
     }
-    pack_file.seek(SeekFrom::Start(pack_off)).ok()?;
-    let mut raw = vec![0u8; pack_len as usize];
-    pack_file.read_exact(&mut raw).ok()?;
+    let raw = crate::result_store::read_range(
+        pack.db,
+        pack.directory,
+        pack.path,
+        pack_off,
+        pack_len as usize,
+    )
+    .ok()?;
     if let Some(expected_sha) = item.get("sha256").and_then(|v| v.as_str()) {
         if hex::encode(Sha256::digest(&raw)) != expected_sha {
             return None;
@@ -301,7 +309,7 @@ fn read_packed_drift_blob(pack_file: &mut File, item: &Value) -> Option<(u64, u6
 
 #[allow(clippy::too_many_arguments)] // Page-cache and VMA reads share the same export budget and output ranges.
 fn fill_from_packed_blob_list(
-    pack_file: &mut File,
+    pack_file: &DriftPack<'_>,
     items: &[Value],
     existing_ranges: &mut Vec<FileByteRange>,
     merged_chunks: &mut Vec<(u64, Vec<u8>)>,
@@ -449,31 +457,60 @@ pub fn save_file_with_limit(
         .split_once(':')
         .filter(|(node, _)| detail_file.starts_with(&format!("nodes/{node}/")))
         .map_or(file_id.as_str(), |(_, local)| local);
-    let record = read_jsonl_record(&pack_path, byte_offset, byte_length, line_number, record_id)?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let source_version = if version >= 10 && record_id != file_id {
+        conn.query_row("SELECT coalesce(min(source_schema_version),10) FROM node_reader_tables WHERE node_id=?",
+            [file_id.split_once(':').unwrap().0],|r|r.get(0))?
+    } else {
+        version
+    };
+    let mut extents = Vec::new();
+    if source_version >= 10 {
+        let mut stmt=conn.prepare("SELECT file_offset,physical_address,byte_length FROM cached_file_extents WHERE file_id=? ORDER BY file_offset")?;
+        extents = stmt
+            .query_map([&file_id], |r| {
+                Ok(ExtentRaw {
+                    file_offset: r.get(0)?,
+                    phys_addr: r.get(1)?,
+                    length: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+    } else {
+        let record = match crate::reader::read_record_at(
+            &conn,
+            out_dir,
+            &detail_file,
+            byte_offset,
+            byte_length,
+        ) {
+            Some(record) if record["file_id"].as_str() == Some(record_id) => record,
+            _ => read_jsonl_record(&pack_path, byte_offset, byte_length, line_number, record_id)?,
+        };
 
-    let mut extents: Vec<ExtentRaw> = Vec::new();
-    if let Some(arr) = record.get("extents").and_then(|x| x.as_array()) {
-        for item in arr {
-            let foff = item
-                .get("file_offset")
-                .and_then(parse_u64_json)
-                .context("Extent is missing file_offset")?;
-            let phys = item
-                .get("phys_u64")
-                .and_then(parse_u64_json)
-                .or_else(|| item.get("phys_addr").and_then(parse_u64_json))
-                .or_else(|| item.get("physical_address").and_then(parse_u64_json))
-                .context("Extent is missing physical address")?;
-            let len = item
-                .get("length")
-                .and_then(parse_u64_json)
-                .context("Extent is missing length")?;
-            if len > 0 {
-                extents.push(ExtentRaw {
-                    file_offset: foff,
-                    phys_addr: phys,
-                    length: len,
-                });
+        if let Some(arr) = record.get("extents").and_then(|x| x.as_array()) {
+            for item in arr {
+                let foff = item
+                    .get("file_offset")
+                    .and_then(parse_u64_json)
+                    .context("Extent is missing file_offset")?;
+                let phys = item
+                    .get("phys_u64")
+                    .and_then(parse_u64_json)
+                    .or_else(|| item.get("phys_addr").and_then(parse_u64_json))
+                    .or_else(|| item.get("physical_address").and_then(parse_u64_json))
+                    .context("Extent is missing physical address")?;
+                let len = item
+                    .get("length")
+                    .and_then(parse_u64_json)
+                    .context("Extent is missing length")?;
+                if len > 0 {
+                    extents.push(ExtentRaw {
+                        file_offset: foff,
+                        phys_addr: phys,
+                        length: len,
+                    });
+                }
             }
         }
     }
@@ -481,6 +518,15 @@ pub fn save_file_with_limit(
 
     let drift_basis = load_drift_basis_for_file(&conn, &file_id);
     let blobs_path = resolve_blobs_pack_path(&conn, out_dir, &file_id);
+    let pack_rel = blobs_path
+        .strip_prefix(out_dir)?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let pack = DriftPack {
+        db: &conn,
+        directory: out_dir,
+        path: &pack_rel,
+    };
     let budget_limit = max_bytes;
     let mut merged_chunks: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut existing_ranges: Vec<FileByteRange> = Vec::new();
@@ -493,17 +539,17 @@ pub fn save_file_with_limit(
     let mut kdump_source_label: Option<String> = None;
 
     let mut used_saved_blobs = false;
-    if kernel_dump_override.is_none() {
+    if source_version < 10 && kernel_dump_override.is_none() {
         if let Some(pc_blobs) = drift_basis
             .as_ref()
             .and_then(|v| v.get("page_cache_extent_blobs"))
             .and_then(|v| v.as_array())
             .filter(|a| !a.is_empty())
         {
-            if let Ok(mut pack_file) = File::open(&blobs_path) {
+            {
                 let mut pc_filled: Vec<FileByteRange> = Vec::new();
                 fill_from_packed_blob_list(
-                    &mut pack_file,
+                    &pack,
                     pc_blobs,
                     &mut existing_ranges,
                     &mut merged_chunks,
@@ -562,12 +608,13 @@ pub fn save_file_with_limit(
             out_dir.to_owned()
         };
         let observations = local_dir.join(crate::observations::DATABASE);
-        let saved = if kernel_dump_override.is_none() && observations.is_file() {
-            Some(crate::observations::open(&observations)?)
-        } else {
-            None
-        };
-        let case = if saved.is_none() {
+        let saved =
+            if source_version < 10 && kernel_dump_override.is_none() && observations.is_file() {
+                Some(crate::observations::open(&observations)?)
+            } else {
+                None
+            };
+        let case = if saved.is_none() && (source_version < 10 || kernel_dump_override.is_some()) {
             Some(DumpCase::open(
                 &resolve_kernel_dump_dir(&conn, out_dir, &file_id, kernel_dump_override)?,
                 false,
@@ -583,6 +630,10 @@ pub fn save_file_with_limit(
             |phys, len| {
                 if let Some(db) = &saved {
                     return crate::observations::read_file_extent(db, phys, len)
+                        .map_err(|e| format!("payload_not_available: {e}"));
+                }
+                if source_version >= 10 && case.is_none() {
+                    return crate::result_store::read_extent(&conn, &file_id, phys, len)
                         .map_err(|e| format!("payload_not_available: {e}"));
                 }
                 let case = case.as_ref().expect("raw source selected");
@@ -619,21 +670,23 @@ pub fn save_file_with_limit(
         kdump_source_label = Some(
             case.as_ref()
                 .map(|c| &c.directory)
-                .unwrap_or(&observations)
+                .unwrap_or(if source_version >= 10 {
+                    &db_path
+                } else {
+                    &observations
+                })
                 .display()
                 .to_string(),
         );
     }
 
-    if let (Some(supps), Ok(mut pack_file)) = (
-        drift_basis
-            .as_ref()
-            .and_then(|v| v.get("core_vma_supplement_blobs"))
-            .and_then(|v| v.as_array()),
-        File::open(&blobs_path),
-    ) {
+    if let Some(supps) = drift_basis
+        .as_ref()
+        .and_then(|v| v.get("core_vma_supplement_blobs"))
+        .and_then(|v| v.as_array())
+    {
         core_vma_supplement_bytes += fill_from_packed_blob_list(
-            &mut pack_file,
+            &pack,
             supps,
             &mut existing_ranges,
             &mut merged_chunks,
