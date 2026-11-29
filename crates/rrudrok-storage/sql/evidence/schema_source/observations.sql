@@ -233,6 +233,13 @@ CREATE TABLE structure_obs (
     FOREIGN KEY(capture_id,layout_id) REFERENCES type_layout(capture_id,layout_id)
 ) STRICT;
 -- A repeated member has a separate path per array element. Missing bytes carry a reason.
+CREATE TABLE decoded_structure_fields (
+    fact_id INTEGER PRIMARY KEY REFERENCES structure_obs(fact_id),
+    available_bytes INTEGER NOT NULL CHECK(available_bytes>=0),
+    source_fragments_json TEXT NOT NULL CHECK(json_type(source_fragments_json)='array'),
+    field_values_json TEXT NOT NULL CHECK(json_type(field_values_json)='object')
+) STRICT;
+
 CREATE TABLE member_value (
     fact_id INTEGER NOT NULL, capture_id INTEGER NOT NULL, layout_id INTEGER NOT NULL,
     member_key TEXT NOT NULL, element_path TEXT NOT NULL DEFAULT '',

@@ -318,6 +318,13 @@ CREATE TABLE structure_obs (
     FOREIGN KEY(capture_id,layout_id) REFERENCES type_layout(capture_id,layout_id)
 ) STRICT;
 -- A repeated member has a separate path per array element. Missing bytes carry a reason.
+CREATE TABLE decoded_structure_fields (
+    fact_id INTEGER PRIMARY KEY REFERENCES structure_obs(fact_id),
+    available_bytes INTEGER NOT NULL CHECK(available_bytes>=0),
+    source_fragments_json TEXT NOT NULL CHECK(json_type(source_fragments_json)='array'),
+    field_values_json TEXT NOT NULL CHECK(json_type(field_values_json)='object')
+) STRICT;
+
 CREATE TABLE member_value (
     fact_id INTEGER NOT NULL, capture_id INTEGER NOT NULL, layout_id INTEGER NOT NULL,
     member_key TEXT NOT NULL, element_path TEXT NOT NULL DEFAULT '',
@@ -398,137 +405,15 @@ CREATE TABLE relation_member (
 ) STRICT;
 CREATE INDEX relation_reverse ON relation_member(fact_set_id,fact_id,relation_id);
 
-CREATE TABLE eval_set (
-    eval_id INTEGER PRIMARY KEY, relation_set_id INTEGER NOT NULL, fact_set_id INTEGER NOT NULL,
-    catalog_version TEXT NOT NULL, rule_digest TEXT NOT NULL, parameter_digest TEXT NOT NULL, scope_digest TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('building','ready','failed')),
-    failure_reason TEXT,
-    CHECK ((state='failed')=(failure_reason IS NOT NULL) AND (failure_reason IS NULL OR length(trim(failure_reason))>0)),
-    UNIQUE (eval_id,relation_set_id,fact_set_id),
-    FOREIGN KEY (relation_set_id,fact_set_id) REFERENCES relation_set(relation_set_id,fact_set_id)
-) STRICT;
-CREATE UNIQUE INDEX eval_live_key ON eval_set(relation_set_id,catalog_version,rule_digest,parameter_digest,scope_digest)
-WHERE state<>'failed';
-CREATE TABLE external_value (
-    eval_id INTEGER NOT NULL REFERENCES eval_set, name TEXT NOT NULL, value_key TEXT NOT NULL, provenance TEXT NOT NULL,
-    PRIMARY KEY (eval_id,name,value_key)
-) STRICT;
--- The engine registers the full route before evaluating any subjects.
-CREATE TABLE rule_route (
-    eval_id INTEGER NOT NULL REFERENCES eval_set, technique_id TEXT NOT NULL, route TEXT NOT NULL,
-    PRIMARY KEY(eval_id,technique_id,route)
-) STRICT;
-CREATE TABLE required_condition (
-    eval_id INTEGER NOT NULL, technique_id TEXT NOT NULL, route TEXT NOT NULL,
-    condition_key TEXT NOT NULL, expression TEXT NOT NULL,
-    PRIMARY KEY(eval_id,technique_id,route,condition_key),
-    FOREIGN KEY(eval_id,technique_id,route) REFERENCES rule_route
-) STRICT;
-CREATE TABLE decision (
-    decision_id INTEGER PRIMARY KEY, eval_id INTEGER NOT NULL REFERENCES eval_set,
-    technique_id TEXT NOT NULL, route TEXT NOT NULL, subject_key TEXT NOT NULL, occurrence_key TEXT NOT NULL,
-    verdict TEXT NOT NULL CHECK (verdict IN ('matched','not_matched','insufficient')),
-    UNIQUE (eval_id,technique_id,route,subject_key,occurrence_key), UNIQUE (eval_id,decision_id),
-    FOREIGN KEY(eval_id,technique_id,route) REFERENCES rule_route
-) STRICT;
-CREATE TABLE rule_check (
-    check_id INTEGER PRIMARY KEY, eval_id INTEGER NOT NULL, decision_id INTEGER NOT NULL,
-    condition_key TEXT NOT NULL, expression TEXT NOT NULL, result TEXT NOT NULL CHECK (result IN ('true','false','unknown')),
-    UNIQUE (decision_id,condition_key), UNIQUE (eval_id,check_id),
-    FOREIGN KEY (eval_id,decision_id) REFERENCES decision(eval_id,decision_id)
-) STRICT;
-CREATE TABLE operand (
-    operand_id INTEGER PRIMARY KEY, eval_id INTEGER NOT NULL, check_id INTEGER NOT NULL, name TEXT NOT NULL,
-    value_json TEXT CHECK (json_valid(value_json)), missing_reason TEXT,
-    CHECK ((value_json IS NULL) != (missing_reason IS NULL)),
-    UNIQUE (check_id,name), UNIQUE (eval_id,operand_id),
-    FOREIGN KEY (eval_id,check_id) REFERENCES rule_check(eval_id,check_id)
-) STRICT;
--- One operand may have several source rows, e.g. a count across failed logins.
-CREATE TABLE operand_source (
-    eval_id INTEGER NOT NULL, operand_id INTEGER NOT NULL, ordinal INTEGER NOT NULL CHECK (ordinal>=0),
-    relation_set_id INTEGER NOT NULL, fact_set_id INTEGER NOT NULL,
-    fact_id INTEGER, relation_id INTEGER, ext_name TEXT, ext_key TEXT, source_field TEXT NOT NULL,
-    coverage_capture INTEGER, coverage_id INTEGER,
-    CHECK ((fact_id IS NOT NULL)+(relation_id IS NOT NULL)+(ext_key IS NOT NULL)+(coverage_id IS NOT NULL)=1),
-    CHECK ((ext_key IS NULL)=(ext_name IS NULL)),
-    CHECK ((coverage_capture IS NULL)=(coverage_id IS NULL)),
-    PRIMARY KEY (operand_id,ordinal),
-    FOREIGN KEY (eval_id,operand_id) REFERENCES operand(eval_id,operand_id),
-    FOREIGN KEY (eval_id,relation_set_id,fact_set_id) REFERENCES eval_set(eval_id,relation_set_id,fact_set_id),
-    FOREIGN KEY (fact_set_id,fact_id) REFERENCES fact(fact_set_id,fact_id),
-    FOREIGN KEY (relation_set_id,relation_id) REFERENCES relation(relation_set_id,relation_id),
-    FOREIGN KEY (eval_id,ext_name,ext_key) REFERENCES external_value,
-    FOREIGN KEY (fact_set_id,coverage_capture,coverage_id) REFERENCES read_coverage(fact_set_id,capture_id,coverage_id)
-) STRICT;
-
--- A saved chain is an interpretation of several matched occurrences in this evaluation.
-CREATE TABLE behavior_chain (
-    chain_id INTEGER PRIMARY KEY, eval_id INTEGER NOT NULL REFERENCES eval_set,
-    pattern_key TEXT NOT NULL, occurrence_key TEXT NOT NULL,
-    UNIQUE(eval_id,pattern_key,occurrence_key), UNIQUE(eval_id,chain_id)
-) STRICT;
-CREATE TABLE chain_step (
-    eval_id INTEGER NOT NULL, chain_id INTEGER NOT NULL, step_no INTEGER NOT NULL CHECK(step_no>=0),
-    decision_id INTEGER NOT NULL, role TEXT NOT NULL,
-    PRIMARY KEY(chain_id,step_no), UNIQUE(chain_id,decision_id), UNIQUE(eval_id,chain_id,step_no),
-    FOREIGN KEY(eval_id,chain_id) REFERENCES behavior_chain(eval_id,chain_id),
-    FOREIGN KEY(eval_id,decision_id) REFERENCES decision(eval_id,decision_id)
-) STRICT;
-CREATE TABLE chain_edge (
-    eval_id INTEGER NOT NULL, chain_id INTEGER NOT NULL, from_step INTEGER NOT NULL, to_step INTEGER NOT NULL,
-    relation_set_id INTEGER NOT NULL, fact_set_id INTEGER NOT NULL, fact_id INTEGER, relation_id INTEGER,
-    pivot TEXT NOT NULL, time_order TEXT NOT NULL CHECK(time_order IN ('ordered','unordered','unknown')),
-    CHECK(from_step<to_step), CHECK((fact_id IS NOT NULL)+(relation_id IS NOT NULL)=1),
-    PRIMARY KEY(chain_id,from_step,to_step,pivot),
-    FOREIGN KEY(eval_id,chain_id,from_step) REFERENCES chain_step(eval_id,chain_id,step_no),
-    FOREIGN KEY(eval_id,chain_id,to_step) REFERENCES chain_step(eval_id,chain_id,step_no),
-    FOREIGN KEY(eval_id,relation_set_id,fact_set_id) REFERENCES eval_set(eval_id,relation_set_id,fact_set_id),
-    FOREIGN KEY(fact_set_id,fact_id) REFERENCES fact(fact_set_id,fact_id),
-    FOREIGN KEY(relation_set_id,relation_id) REFERENCES relation(relation_set_id,relation_id)
-) STRICT;
-
--- One atomic selector. Both downstream stages are optional.
+-- One atomic selector. Select the active observations and their relationships.
 CREATE TABLE published (
-    slot INTEGER PRIMARY KEY CHECK (slot=1), relation_set_id INTEGER, fact_set_id INTEGER NOT NULL REFERENCES fact_set, eval_id INTEGER,
-    CHECK(eval_id IS NULL OR relation_set_id IS NOT NULL),
-    FOREIGN KEY (relation_set_id,fact_set_id) REFERENCES relation_set(relation_set_id,fact_set_id),
-    FOREIGN KEY (eval_id,relation_set_id,fact_set_id) REFERENCES eval_set(eval_id,relation_set_id,fact_set_id)
+    slot INTEGER PRIMARY KEY CHECK (slot=1), relation_set_id INTEGER, fact_set_id INTEGER NOT NULL REFERENCES fact_set,
+    FOREIGN KEY (relation_set_id,fact_set_id) REFERENCES relation_set(relation_set_id,fact_set_id)
 ) STRICT;
 CREATE VIEW current_fact AS
 SELECT f.* FROM fact f JOIN published p ON p.fact_set_id=f.fact_set_id;
 CREATE VIEW current_relation AS
 SELECT r.* FROM relation r JOIN published p ON p.relation_set_id=r.relation_set_id;
-CREATE VIEW current_decision AS
-SELECT d.* FROM decision d JOIN published p ON p.eval_id=d.eval_id;
-CREATE VIEW current_chain AS
-SELECT c.* FROM behavior_chain c JOIN published p ON p.eval_id=c.eval_id;
-CREATE VIEW decision_fact AS
-SELECT c.decision_id,s.fact_id FROM rule_check c JOIN operand o USING(check_id)
-JOIN operand_source s USING(operand_id) WHERE s.fact_id IS NOT NULL
-UNION
-SELECT c.decision_id,m.fact_id FROM rule_check c JOIN operand o USING(check_id)
-JOIN operand_source s USING(operand_id) JOIN relation_member m USING(relation_id);
-CREATE VIEW chain_issue AS
-SELECT c.eval_id,c.chain_id,'too_few_steps' AS issue FROM behavior_chain c
-LEFT JOIN chain_step s USING(chain_id) GROUP BY c.chain_id HAVING count(s.step_no)<2
-UNION ALL
-SELECT s.eval_id,s.chain_id,'unmatched_step' FROM chain_step s JOIN decision d USING(decision_id)
-WHERE d.verdict<>'matched'
-UNION ALL
-SELECT s.eval_id,s.chain_id,'disconnected_step' FROM chain_step s
-WHERE s.step_no<>(SELECT min(first.step_no) FROM chain_step first WHERE first.chain_id=s.chain_id)
-AND NOT EXISTS (SELECT 1 FROM chain_edge e WHERE e.chain_id=s.chain_id AND e.to_step=s.step_no)
-UNION ALL
-SELECT e.eval_id,e.chain_id,'unverified_pivot' FROM chain_edge e
-LEFT JOIN fact f USING(fact_id) LEFT JOIN relation r USING(relation_id)
-WHERE f.certainty<>'observed' OR r.status<>'confirmed'
-UNION ALL
-SELECT e.eval_id,e.chain_id,'pivot_missing_from_step' FROM chain_edge e
-JOIN chain_step s ON s.chain_id=e.chain_id AND s.step_no IN (e.from_step,e.to_step)
-WHERE NOT EXISTS (SELECT 1 FROM decision_fact d WHERE d.decision_id=s.decision_id AND
- (d.fact_id=e.fact_id OR EXISTS (SELECT 1 FROM relation_member m WHERE m.relation_id=e.relation_id AND m.fact_id=d.fact_id)));
--- All origins (including the symbol layout) must belong to this generation's declared inputs.
 CREATE VIEW fact_origin AS
 SELECT f.fact_set_id,f.capture_id,f.fact_id,s.input_id FROM fact f JOIN source_span s ON s.span_id=f.primary_span
 UNION ALL
@@ -583,42 +468,6 @@ UNION ALL
 SELECT m.relation_set_id,m.relation_id,'mixed_capture' FROM relation_member m
 JOIN relation_type t USING(relation_set_id,name) JOIN fact f ON f.fact_id=m.fact_id
 WHERE t.scope_policy='one_capture' GROUP BY m.relation_id HAVING count(DISTINCT f.capture_id)>1;
-CREATE VIEW evaluation_issue AS
-SELECT d.eval_id,d.decision_id,'missing_required_condition' AS issue FROM decision d
-JOIN required_condition a USING(eval_id,technique_id,route)
-WHERE NOT EXISTS (SELECT 1 FROM rule_check c WHERE c.decision_id=d.decision_id
-                  AND c.condition_key=a.condition_key AND c.expression=a.expression)
-UNION ALL
-SELECT c.eval_id,c.decision_id,'undeclared_condition' FROM rule_check c JOIN decision d USING(decision_id)
-WHERE NOT EXISTS (SELECT 1 FROM required_condition a WHERE a.eval_id=d.eval_id AND a.technique_id=d.technique_id
-    AND a.route=d.route AND a.condition_key=c.condition_key AND a.expression=c.expression)
-UNION ALL
-SELECT DISTINCT d.eval_id,d.decision_id,'unverified_positive_input' FROM decision d JOIN rule_check c USING(decision_id)
-JOIN operand o USING(check_id) JOIN operand_source s USING(operand_id)
-LEFT JOIN fact f ON f.fact_id=s.fact_id LEFT JOIN relation r ON r.relation_id=s.relation_id
-WHERE d.verdict='matched' AND (f.certainty<>'observed' OR r.status<>'confirmed')
-UNION ALL
-SELECT d.eval_id,d.decision_id,'missing_check' AS issue FROM decision d
-WHERE NOT EXISTS (SELECT 1 FROM rule_check c WHERE c.decision_id=d.decision_id)
-UNION ALL
-SELECT d.eval_id,d.decision_id,'verdict_disagrees' FROM decision d
-WHERE d.verdict<>CASE
- WHEN EXISTS (SELECT 1 FROM rule_check c WHERE c.decision_id=d.decision_id AND c.result='false') THEN 'not_matched'
- WHEN EXISTS (SELECT 1 FROM rule_check c WHERE c.decision_id=d.decision_id AND c.result='unknown') THEN 'insufficient'
- ELSE 'matched' END
-UNION ALL
-SELECT c.eval_id,c.decision_id,'missing_operand' FROM rule_check c
-WHERE NOT EXISTS (SELECT 1 FROM operand o WHERE o.check_id=c.check_id)
-UNION ALL
-SELECT c.eval_id,c.decision_id,'missing_operand_source' FROM rule_check c JOIN operand o USING(check_id)
-WHERE NOT EXISTS (SELECT 1 FROM operand_source s WHERE s.operand_id=o.operand_id)
-UNION ALL
-SELECT d.eval_id,d.decision_id,'no_observed_basis' FROM decision d
-WHERE d.verdict='matched' AND NOT EXISTS (
-    SELECT 1 FROM rule_check c JOIN operand o USING(check_id) JOIN operand_source s USING(operand_id)
-    LEFT JOIN fact f ON f.fact_id=s.fact_id LEFT JOIN relation r ON r.relation_id=s.relation_id
-    WHERE c.decision_id=d.decision_id AND (f.certainty='observed' OR r.status='confirmed')
-);
 CREATE TRIGGER start_fact_set BEFORE INSERT ON fact_set WHEN NEW.state<>'building'
 BEGIN SELECT RAISE(ABORT,'new generation must start building'); END;
 CREATE TRIGGER finish_fact_set BEFORE UPDATE ON fact_set WHEN OLD.state<>'building'
@@ -626,10 +475,6 @@ BEGIN SELECT RAISE(ABORT,'generation already closed'); END;
 CREATE TRIGGER start_relation_set BEFORE INSERT ON relation_set WHEN NEW.state<>'building'
 BEGIN SELECT RAISE(ABORT,'new generation must start building'); END;
 CREATE TRIGGER finish_relation_set BEFORE UPDATE ON relation_set WHEN OLD.state<>'building'
-BEGIN SELECT RAISE(ABORT,'generation already closed'); END;
-CREATE TRIGGER start_eval_set BEFORE INSERT ON eval_set WHEN NEW.state<>'building'
-BEGIN SELECT RAISE(ABORT,'new generation must start building'); END;
-CREATE TRIGGER finish_eval_set BEFORE UPDATE ON eval_set WHEN OLD.state<>'building'
 BEGIN SELECT RAISE(ABORT,'generation already closed'); END;
 CREATE TRIGGER fact_seal BEFORE UPDATE OF state ON fact_set WHEN NEW.state='ready'
 BEGIN
@@ -646,27 +491,16 @@ BEGIN
  OR EXISTS (SELECT 1 FROM relation_issue WHERE relation_set_id=NEW.relation_set_id)
  THEN RAISE(ABORT,'unready relation set') END;
 END;
-CREATE TRIGGER eval_seal BEFORE UPDATE OF state ON eval_set WHEN NEW.state='ready'
-BEGIN
- SELECT CASE WHEN (SELECT state FROM relation_set WHERE relation_set_id=NEW.relation_set_id)<>'ready'
- OR EXISTS (SELECT 1 FROM rule_route rt WHERE rt.eval_id=NEW.eval_id AND NOT EXISTS
-            (SELECT 1 FROM required_condition c WHERE c.eval_id=rt.eval_id AND c.technique_id=rt.technique_id AND c.route=rt.route))
- OR EXISTS (SELECT 1 FROM evaluation_issue WHERE eval_id=NEW.eval_id)
- OR EXISTS (SELECT 1 FROM chain_issue WHERE eval_id=NEW.eval_id)
- THEN RAISE(ABORT,'unready evaluation') END;
-END;
 CREATE TRIGGER publish_insert BEFORE INSERT ON published
 BEGIN
  SELECT CASE WHEN (SELECT state FROM fact_set WHERE fact_set_id=NEW.fact_set_id)<>'ready'
  OR (NEW.relation_set_id IS NOT NULL AND (SELECT state FROM relation_set WHERE relation_set_id=NEW.relation_set_id)<>'ready')
- OR (NEW.eval_id IS NOT NULL AND (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'ready')
  THEN RAISE(ABORT,'unready publication') END;
 END;
 CREATE TRIGGER publish_update BEFORE UPDATE ON published
 BEGIN
  SELECT CASE WHEN (SELECT state FROM fact_set WHERE fact_set_id=NEW.fact_set_id)<>'ready'
  OR (NEW.relation_set_id IS NOT NULL AND (SELECT state FROM relation_set WHERE relation_set_id=NEW.relation_set_id)<>'ready')
- OR (NEW.eval_id IS NOT NULL AND (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'ready')
  THEN RAISE(ABORT,'unready publication') END;
 END;
 
@@ -741,18 +575,6 @@ CREATE TRIGGER guard_auth_obs_delete BEFORE DELETE ON auth_obs
 WHEN (SELECT g.state FROM fact f JOIN fact_set g USING(fact_set_id) WHERE f.fact_id=OLD.fact_id)<>'building'
 BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
 
-CREATE TRIGGER guard_behavior_chain_insert BEFORE INSERT ON behavior_chain
-WHEN (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_behavior_chain_update BEFORE UPDATE ON behavior_chain
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building' OR (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_behavior_chain_delete BEFORE DELETE ON behavior_chain
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
 CREATE TRIGGER guard_byte_extent_obs_insert BEFORE INSERT ON byte_extent_obs
 WHEN (SELECT g.state FROM fact f JOIN fact_set g USING(fact_set_id) WHERE f.fact_id=NEW.fact_id)<>'building'
 BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
@@ -780,30 +602,6 @@ BEGIN SELECT RAISE(ABORT,'immutable evidence or catalog'); END;
 CREATE TRIGGER guard_case_info_delete BEFORE DELETE ON case_info
 WHEN 1
 BEGIN SELECT RAISE(ABORT,'immutable evidence or catalog'); END;
-
-CREATE TRIGGER guard_chain_edge_insert BEFORE INSERT ON chain_edge
-WHEN (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_chain_edge_update BEFORE UPDATE ON chain_edge
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building' OR (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_chain_edge_delete BEFORE DELETE ON chain_edge
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_chain_step_insert BEFORE INSERT ON chain_step
-WHEN (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_chain_step_update BEFORE UPDATE ON chain_step
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building' OR (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_chain_step_delete BEFORE DELETE ON chain_step
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
 
 CREATE TRIGGER guard_code_unit_obs_insert BEFORE INSERT ON code_unit_obs
 WHEN (SELECT g.state FROM fact f JOIN fact_set g USING(fact_set_id) WHERE f.fact_id=NEW.fact_id)<>'building'
@@ -841,36 +639,16 @@ CREATE TRIGGER guard_core_task_obs_delete BEFORE DELETE ON core_task_obs
 WHEN (SELECT g.state FROM fact f JOIN fact_set g USING(fact_set_id) WHERE f.fact_id=OLD.fact_id)<>'building'
 BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
 
-CREATE TRIGGER guard_decision_insert BEFORE INSERT ON decision
-WHEN (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
+CREATE TRIGGER guard_decoded_structure_fields_insert BEFORE INSERT ON decoded_structure_fields
+WHEN (SELECT g.state FROM fact f JOIN fact_set g USING(fact_set_id) WHERE f.fact_id=NEW.fact_id)<>'building'
 BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
 
-CREATE TRIGGER guard_decision_update BEFORE UPDATE ON decision
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building' OR (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
+CREATE TRIGGER guard_decoded_structure_fields_update BEFORE UPDATE ON decoded_structure_fields
+WHEN (SELECT g.state FROM fact f JOIN fact_set g USING(fact_set_id) WHERE f.fact_id=OLD.fact_id)<>'building' OR (SELECT g.state FROM fact f JOIN fact_set g USING(fact_set_id) WHERE f.fact_id=NEW.fact_id)<>'building'
 BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
 
-CREATE TRIGGER guard_decision_delete BEFORE DELETE ON decision
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_eval_set_update BEFORE UPDATE ON eval_set
-WHEN NEW.catalog_version IS NOT OLD.catalog_version OR NEW.eval_id IS NOT OLD.eval_id OR NEW.fact_set_id IS NOT OLD.fact_set_id OR NEW.parameter_digest IS NOT OLD.parameter_digest OR NEW.relation_set_id IS NOT OLD.relation_set_id OR NEW.rule_digest IS NOT OLD.rule_digest OR NEW.scope_digest IS NOT OLD.scope_digest
-BEGIN SELECT RAISE(ABORT,'generation identity is immutable'); END;
-
-CREATE TRIGGER guard_eval_set_delete BEFORE DELETE ON eval_set
-WHEN OLD.state<>'building'
-BEGIN SELECT RAISE(ABORT,'generation already closed'); END;
-
-CREATE TRIGGER guard_external_value_insert BEFORE INSERT ON external_value
-WHEN (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_external_value_update BEFORE UPDATE ON external_value
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building' OR (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_external_value_delete BEFORE DELETE ON external_value
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building'
+CREATE TRIGGER guard_decoded_structure_fields_delete BEFORE DELETE ON decoded_structure_fields
+WHEN (SELECT g.state FROM fact f JOIN fact_set g USING(fact_set_id) WHERE f.fact_id=OLD.fact_id)<>'building'
 BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
 
 CREATE TRIGGER guard_fact_insert BEFORE INSERT ON fact
@@ -1074,30 +852,6 @@ CREATE TRIGGER guard_object_obs_delete BEFORE DELETE ON object_obs
 WHEN (SELECT g.state FROM fact f JOIN fact_set g USING(fact_set_id) WHERE f.fact_id=OLD.fact_id)<>'building'
 BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
 
-CREATE TRIGGER guard_operand_insert BEFORE INSERT ON operand
-WHEN (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_operand_update BEFORE UPDATE ON operand
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building' OR (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_operand_delete BEFORE DELETE ON operand
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_operand_source_insert BEFORE INSERT ON operand_source
-WHEN (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_operand_source_update BEFORE UPDATE ON operand_source
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building' OR (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_operand_source_delete BEFORE DELETE ON operand_source
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
 CREATE TRIGGER guard_pod_obs_insert BEFORE INSERT ON pod_obs
 WHEN (SELECT g.state FROM fact f JOIN fact_set g USING(fact_set_id) WHERE f.fact_id=NEW.fact_id)<>'building'
 BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
@@ -1200,42 +954,6 @@ BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
 
 CREATE TRIGGER guard_relation_type_delete BEFORE DELETE ON relation_type
 WHEN (SELECT state FROM relation_set WHERE relation_set_id=OLD.relation_set_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_required_condition_insert BEFORE INSERT ON required_condition
-WHEN (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_required_condition_update BEFORE UPDATE ON required_condition
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building' OR (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_required_condition_delete BEFORE DELETE ON required_condition
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_rule_check_insert BEFORE INSERT ON rule_check
-WHEN (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_rule_check_update BEFORE UPDATE ON rule_check
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building' OR (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_rule_check_delete BEFORE DELETE ON rule_check
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_rule_route_insert BEFORE INSERT ON rule_route
-WHEN (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_rule_route_update BEFORE UPDATE ON rule_route
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building' OR (SELECT state FROM eval_set WHERE eval_id=NEW.eval_id)<>'building'
-BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
-
-CREATE TRIGGER guard_rule_route_delete BEFORE DELETE ON rule_route
-WHEN (SELECT state FROM eval_set WHERE eval_id=OLD.eval_id)<>'building'
 BEGIN SELECT RAISE(ABORT,'generation data already closed'); END;
 
 CREATE TRIGGER guard_runtime_unit_obs_insert BEFORE INSERT ON runtime_unit_obs

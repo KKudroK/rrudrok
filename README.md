@@ -8,27 +8,31 @@
 - [CLI 설계 기준, 명령어 명세와 지원 범위](docs/cli_design_and_reference.md)
 - [파일 복구와 결과 읽기 안내](docs/recovery_and_views.md)
 
-## 저장한 값과 근거 읽기
+## rrudrok 아키텍처
 
-`analyze`는 3단계 구조로 동작하며 먼저 노드마다 `observations.db`를 만듭니다.
+![덤프 수집부터 분석, ATT&CK 판정 저장, 대시보드·MCP 조회까지 이어지는 rrudrok 아키텍처](docs/rrudrok_architecture.svg)
 
-1. **1단계 · 원시 관측 추출 (`observations/node.rs`, `observations/memory.rs`, `sql/observations.sql`)**: 해석한 커널·런타임 기록, `dcache` 파일 캐시 물리 바이트, 프로세스 ELF Core `PT_LOAD` 구간, 소켓 바이트, 커널 구조체(`task_struct`, `file`, `inode`, `sock`, `linux_banner`) 가상-물리 페이지 번역표를 저장합니다. 값이 0인 구간과 수집 중 빠진 구간은 구별합니다. [1단계 DB 스키마](crates/rrudrok-storage/sql/observations.sql)
-2. **2단계 · 관계 분석과 재계산 (`writer.rs`, `evidence/`, `attribution/`, `cross_layer.rs`, `recovery.rs`, `cluster.rs`)**: `replay`는 노드별 `observations.db`만 읽어 봉인 해시를 검증한 뒤, 파일 복구, 복호화 검증, 웹·설정 분석, Go 객체-FD-소켓 관계, 다중 노드 간 교차 관계를 다시 계산해 `analysis.db`와 상세 근거 파일을 생성합니다.
-3. **3단계 · 구조적 불변량·ATT&CK 판정 (`attack_formula.rs`, `attack_*.rs`)**: `show attack`은 시나리오 경로·이름을 고정하지 않은 일반화된 구조 조건식(`rule`, `operands`, `origin`)으로 기법별 완료 조건을 판정합니다.
+`analyze`는 덤프에서 값을 읽고, 같은 노드와 부팅에서 얻은 근거를 연결한 뒤, ATT&CK 조건을 검사해 `analysis.db`에 저장합니다. 대시보드와 MCP는 기존처럼 `AnalysisReader`에 결과 경로를 넘깁니다. 여러 노드를 분석했을 때도 결과 폴더의 `analysis.db` 하나로 노드별 상세 내용과 노드 사이의 관계를 조회할 수 있습니다.
 
-한 노드를 다시 계산할 때는 첫 번째 명령을, 두 노드를 함께 계산할 때는 두 번째 명령을 사용합니다. 각 명령의 출력 경로에는 새 폴더 이름을 지정합니다.
+| 화면에서 보고 싶은 내용 | `analysis.db`에 담기는 값 |
+|---|---|
+| 파드에서 실행된 프로세스 | `pod_inventory`의 노드·Pod UID, `processes`의 컨테이너 ID·PID·시작 시각·연결 상태. 커널에서만 발견한 프로세스도 남습니다. |
+| 함수의 실행 경로와 복원 코드 | `code_units`의 함수, `code_representations`의 표현 종류·복원 상태, `record_refs`가 가리키는 상세 바이트. `AnalysisReader::code()`가 해당 함수의 결과를 읽습니다. |
+| 네트워크와 요청 | `kernel_sockets`의 주소·포트, `socket_owners`의 소유 PID, `session_buffers`의 요청 경로·상대 파드, `horizontal_relations`의 통신 근거. |
+| ATT&CK 기법과 근거 | `attack_findings`에 기법·노드·판정, `attack_condition_checks`에 조건별 실제 값과 출처, `attack_finding_evidence`에 근거 ID가 있습니다. `attack_chain_stages.finding_id`로 각 단계의 판정을 다시 열 수 있습니다. |
+| IP·도메인·URL·파일 해시 | `AnalysisReader::indicator_candidates()`와 SQL 뷰 `indicator_candidates`가 소켓·세션·파일 중 어느 기록에서 값을 얻었는지 보여 줍니다. 파일 해시에는 복구한 바이트 수와 범위를 함께 표시합니다. 외부 서비스의 평판과 조회 작업 상태는 대시보드가 관리합니다. |
 
-```bash
-rrudrok replay --observations result/observations.db -o replayed
-rrudrok replay --observations result/nodes/node-a/observations.db --observations result/nodes/node-b/observations.db -o replayed_cluster
-rrudrok show -o replayed_cluster attack --chains --detail --json
-```
+`show diff`는 `pod_comparisons`에서 두 파드의 비교 결과를 읽습니다. 파드를 어느 순서로 지정해도 읽을 수 있도록 분석할 때 모든 방향의 쌍을 저장합니다. 파드 수가 늘면 비교 쌍의 수는 그 제곱만큼 늘어납니다. `show account-chains`와 `show image-flows`는 각각 `service_account_chains`, `workload_image_flows`를 조회합니다. `show structure`의 커널 필드 값과 읽기 실패 여부도 분석할 때 `decoded_structure_fields`에 기록합니다.
 
-재계산할 입력은 해당 노드들의 `observations.db`입니다. 보존된 범위 안에서 규칙과 연결 방법을 바꿔 다시 계산할 수 있습니다. 새로운 해석에 DB에 담지 않은 주소가 필요하면 `observations/memory.rs`에 보존 대상을 추가하고 원본 덤프로 `analyze`를 다시 실행합니다. 이전 버전의 `analysis.db`만 있는 결과는 당시의 `show` 조회에 사용할 수 있습니다.
+`show attack`과 `show attack --chains`는 분석 때 저장한 결과를 읽습니다. `attack_evaluations`에는 분석 실행 ID, 규칙의 SHA-256, 사용한 악성 이미지 해시와 완료 상태가 남습니다. 판정이 0건이어도 분석이 끝났는지 구분할 수 있습니다. 규칙이나 입력 해시를 바꿔 다시 검사하려면 원본 수집본으로 새 결과 폴더에 `analyze`를 실행합니다.
 
-구조체는 커널이 관련 값을 모아 둔 자료입니다. `show structure <자료형> <주소> --field <필드> --json`으로 실제 바이트와 원본 LiME의 위치를 확인합니다. 수집본이 여러 노드를 담으면 `--node <노드>`를 함께 지정합니다. 현재 주소로 열 수 있는 자료형은 프로세스(`task_struct`), 열린 파일(`file`), 파일 식별 정보(`inode`), 소켓(`sock`)입니다. 읽지 못한 바이트를 포함한 필드에는 `read_error`가 표시됩니다. 이전 v9 결과의 기존 명령도 계속 사용할 수 있습니다.
+`evidence_pack_chunks`에는 함수의 상세 JSON과 구조체 등의 근거 바이트가 들어갑니다. `cached_file_extents`는 복구할 파일의 위치, 원본 메모리 주소, 길이, 읽기 오류를 담습니다. 읽은 구간은 `content_sha256`으로 `recovered_content`의 바이트와 연결됩니다. `show structure`는 원본 LiME 위치까지, 파일 복구는 실제 읽은 범위까지 확인할 수 있습니다.
 
-기존 DB에 있는 자료를 새 관측 종류로 옮길 때는 [관측 종류 목록](crates/rrudrok-storage/src/evidence/domains.rs) 한 곳에 원래 표·고유 키·저장 필드를 등록합니다. 관계 연결은 [관계 계산](crates/rrudrok-storage/src/evidence/relations.rs)과 [다중 노드 상관](crates/rrudrok-storage/src/cluster.rs)에서, 기법 조건식은 [ATT&CK 조건](crates/rrudrok-storage/src/attack_formula.rs)에서 관리합니다.
+다중 노드 결과에는 `node_reader_tables`와 `node_local_*` 표가 있습니다. 노드마다 같은 PID나 주소가 나올 수 있으므로 Reader는 먼저 노드를 정하고 그 노드에서 얻은 행을 읽습니다. 기존 버전의 Reader를 포함한 대시보드에는 지금처럼 분석 결과 폴더를 그대로 제공합니다. 예전 Reader가 내부에서 열던 노드별 파일과 JSONL도 같은 위치에 생성됩니다. 새 Reader는 같은 호출로 DB 안의 값을 읽습니다. 예전 Reader를 프로그램에 내장한 경우 ATT&CK 조회 방식도 당시 코드에 따릅니다. rrudrok CLI를 호출하는 프로그램은 새 실행 파일을 사용하면 저장된 판정을 읽습니다. 예전 결과에서 이미 저장한 값은 계속 조회할 수 있습니다. 새 판정·비교표가 필요한 화면에는 다시 분석할 방법이 표시되며, 예전에 만든 `observations.db`는 `replay`로 새 형식에 가져올 수 있습니다.
+
+실제 RS01 수집본에서 `processes`에는 노드 `k3s-falco`, PID `3540`, 프로세스 이름 `real_workload`, 파드 `rs01-hildegard/api-gateway`, 런타임 `go1.26.8`이 한 행에 저장됐습니다. 같은 파드의 `attack_findings`에서 기법 `T1036`의 판정은 `observed`였습니다. 이 판정에 연결된 `attack_condition_checks`에서 프로세스를 메모리에서 찾았는지(`captured_task`)와 프로세스 신원 정보가 서로 다른지(`process_identity_mismatch`)가 모두 `1`이었습니다. 이 값은 해당 수집본에서 확인한 행동을 뜻합니다.
+
+[조회용 스키마와 필드 정의](crates/rrudrok-storage/sql/schema_v10.sql)
 
 ## 빠른 시작
 
@@ -95,7 +99,7 @@ rrudrok show timeline
 
 Containers Matrix의 48개 기법마다 메모리에서 확인할 수 있는 구체적인 행동을 정의했습니다. 기법을 열면 이번 수집본에서 충족한 조건과 원본 위치가 나옵니다. 한 기법에 속하는 다른 수법은 다른 흔적을 남길 수 있습니다.
 
-각 조건의 `evaluation`에는 분석기가 사용한 비교식(`rule`), 비교에 넣은 변수 이름과 값(`operands`), 값의 출처(`origin`)가 들어 있습니다. 예를 들어 `cgroup_pod_uid == task.pod_uid`이면 화면에서 두 UID를 각각 확인할 수 있습니다. 현재 입력으로 다시 계산한 조건은 `evaluated`입니다. 원본 근거가 빠져 저장 당시의 판정을 표시하는 조건은 `archived`입니다. 그때 보관하지 않은 값에는 ‘기록 없음’이 표시됩니다.
+각 조건의 `evaluation`에는 분석기가 사용한 비교식(`rule`), 비교에 넣은 변수 이름과 값(`operands`), 값의 출처(`origin`)가 들어 있습니다. 예를 들어 `cgroup_pod_uid == task.pod_uid`이면 화면에서 두 UID를 각각 확인할 수 있습니다. 분석 때 실제 값을 검사한 조건은 `evaluated`입니다. 원본 근거가 빠져 저장 당시의 판정을 표시하는 조건은 `archived`입니다. 그때 보관하지 않은 값에는 ‘기록 없음’이 표시됩니다.
 
 | 행동 | 선택한 결과에서 따라갈 수 있는 근거 |
 |---|---|
@@ -103,7 +107,7 @@ Containers Matrix의 48개 기법마다 메모리에서 확인할 수 있는 구
 | 계정 사용 또는 반복 인증 | 같은 파드·프로세스의 인증 기록과 계정·세션, 또는 호스트 인증 기록. 서로 다른 서비스에서 자격 값을 재사용한 경우 양쪽 요청·응답을 비교합니다. |
 | 예약 작업·서비스 등록 | API 서버가 반환한 일정·컨테이너 정의 또는 실제 파드와 상위 작업의 고유 번호. 등록과 실행은 각각 표시합니다. |
 | 자격 정보 노출 | 열려 있던 파일과 프로세스 메모리에서 같은 값 확인, 또는 환경변수 전체가 같은 프로세스의 Go 오류 메시지에 복사된 위치. |
-| 이미지 실행·등록 | 터미널 입력과 Podman 시작 기록 또는 내부 레지스트리의 업로드 응답과 저장된 이미지 명세. 악성 이미지 판정에는 독립적으로 확인한 SHA-256 값을 조회할 때 `--malicious-image sha256:…`로 함께 지정합니다. |
+| 이미지 실행·등록 | 터미널 입력과 Podman 시작 기록 또는 내부 레지스트리의 업로드 응답과 저장된 이미지 명세. 악성 이미지 판정에는 독립적으로 확인한 SHA-256 값을 분석할 때 `--malicious-image sha256:…`로 함께 지정합니다. |
 | 호스트에서 이미지 빌드 | 현재 부팅의 Podman 빌드 완료 항목과 결과 이미지 식별값. 파드의 실제 사용 여부는 별도 근거로 연결합니다. |
 
 호스트 cron(`T1053.003`)은 Containers Matrix 밖에서 조회합니다. 같은 부팅의 저널에 명령 전달 기록이 있거나, 커널에서 cron과 직접 자식 프로세스가 함께 확인돼야 합니다.
@@ -180,7 +184,7 @@ Core 경로는 명세 파일의 폴더를 기준으로 해석합니다. 노드�
 
 `show` 명령에서는 `--node`, `--pod`, `--target-id`, `--pid`, `--limit`, `--offset`, `--all`, `--detail`로 범위를 조절할 수 있습니다. 모든 명령은 `--json`, `--quiet`, `--color <auto|always|never>`, `--width <40..500>`을 지원합니다.
 
-`show -o <OUT_DIR> attack --serve [127.0.0.1:8787]`을 실행하면 Matrix 중심의 읽기 전용 로컬 웹 대시보드를 띄워 기법별 판정 공식, 변수 실제값, 메모리 근거와 체인을 확인할 수 있습니다. `--from-saved`는 `attack.json`과 `chains.json`을 읽습니다. 전체 분석 자료가 있으면 현재 코드에서 판정과 체인을 다시 계산해 두 파일의 내용과 대조합니다. 원본 근거 파일이 빠진 번들이나 이전 버전의 저장본은 `--saved-digests <ATTACK_SHA256>,<CHAINS_SHA256>`로 배포자가 별도로 확인한 두 SHA-256 값을 전달합니다. 이 경우 두 파일의 바이트를 검증하고 DB에 남은 근거를 대조한 뒤 현재 규칙으로 체인을 계산합니다. 검사하려는 파일에서 방금 계산한 해시는 그 파일이 처음 배포된 상태인지 알려주지 못합니다. 파일당 상한은 64 MiB이며 판정 기록은 512건까지입니다.
+`show -o <OUT_DIR> attack --serve [127.0.0.1:8787]`을 실행하면 Matrix 중심의 읽기 전용 로컬 웹 대시보드를 띄워 기법별 판정 공식, 변수 실제값, 메모리 근거와 체인을 확인할 수 있습니다. `--from-saved`는 `attack.json`과 `chains.json`을 읽습니다. v10 결과에서는 DB에 저장된 판정과 체인을 두 파일의 내용과 대조합니다. 원본 근거 파일이 빠진 번들이나 이전 버전의 저장본은 `--saved-digests <ATTACK_SHA256>,<CHAINS_SHA256>`로 배포자가 별도로 확인한 두 SHA-256 값을 전달합니다. 이때는 두 파일의 해시, 수집본 식별자, 저장된 단계의 근거 연결을 확인한 뒤 파일에 기록된 결과를 표시합니다. 검사하려는 파일에서 방금 계산한 해시는 그 파일이 처음 배포된 상태인지 알려주지 못합니다. 파일당 상한은 64 MiB이며 판정 기록은 512건까지입니다.
 
 예를 들어 `rrudrok show pod default/web-app-0`으로 파드 상태를 보고, `rrudrok show pod default/web-app-0 --section secrets --limit 1 --detail`로 첫 시크릿의 원문과 발견 위치를 확인합니다. 전체 시크릿은 같은 섹션에서 `--all`로 열 수 있습니다.
 
@@ -191,7 +195,7 @@ Core 경로는 명세 파일의 폴더를 기준으로 해석합니다. 노드�
 | `crates/rrudrok-core` | `LiME`, ELF 코어, `manifest`, DWARF `.debug_line`, Pod UID 검증, TLS/AEAD 및 대칭 파일 암호 복호화 |
 | `crates/rrudrok-kernel` | 커널 ISF 해석과 소켓, `conntrack`, TCP 시퀀스, 페이지 캐시, PTY/TTY, SLAB, VFS, 제어 소켓, 격리 복원 |
 | `crates/rrudrok-runtime` | Go(`1.26`/`1.27`), Rust, C, C++의 런타임 객체·고루틴·루트·자식 FD 승격·키/IV 카빙 내부 추출 |
-| `crates/rrudrok-storage` | `Schema v9` SQLite/JSONL 저장 및 이전 결과 호환 조회, 클러스터 병합, 교차 계층 증거 연결, 파일·세션 복호화, 하이브리드 파일 추출(`--save-to`) |
+| `crates/rrudrok-storage` | `Schema v10` SQLite 저장 및 이전 결과 호환 조회, 클러스터 병합, 교차 계층 증거 연결, 파일·세션 복호화, 하이브리드 파일 추출(`--save-to`) |
 | `crates/rrudrok-cli` | `init`, `analyze`, `use`, `show` 명령과 K8s 특화 터미널/JSON 출력 |
 
 ## 빌드와 테스트

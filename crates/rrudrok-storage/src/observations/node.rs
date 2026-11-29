@@ -12,7 +12,7 @@ use rrudrok_core::{
 };
 use rrudrok_kernel::{network::NetworkScanResult, slab::SlabScanResult, KernelAnalysisReport};
 use rrudrok_runtime::TargetAnalysisResult;
-use rusqlite::{params, Connection};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -53,117 +53,6 @@ pub(super) struct Header {
     direct_base: u64,
     vmemmap_base: u64,
 }
-pub(super) fn save(db: &Connection, p: &WriteParams<'_>, skip_aead_core_scan: bool) -> Result<()> {
-    let r = p.kernel_report;
-    let k = &r.kernel;
-    let c = &k.case;
-    let header = Header {
-        run_id: p.run_id.into(),
-        node_name: r.node_name.clone(),
-        started_at: p.started_at.into(),
-        finished_at: p.finished_at.into(),
-        verify_hashes: p.verify_hashes,
-        skip_aead_core_scan,
-        isf_path: p.isf_path.to_owned(),
-        pod_core_dirs: p.pod_core_dirs.to_vec(),
-        directory: c.directory.clone(),
-        image_path: c.image_path.clone(),
-        ledger_path: c.ledger_path.clone(),
-        manifest: c.manifest.clone(),
-        capture_record: c.capture_record.clone(),
-        manifest_sha256: c.manifest_sha256.clone(),
-        image_size: c.image_size,
-        ram_ranges: c.ram_ranges.clone(),
-        selected_bytes: c.selected_bytes,
-        policy_excluded_bytes: c.policy_excluded_bytes,
-        boot_id: r.boot_id.clone(),
-        kernel_release: r.kernel_release.clone(),
-        capture_policy: r.capture_policy.clone(),
-        kaslr_slide: r.kaslr_slide,
-        root_pgt_physical: k.root_pgt_physical,
-        relocation: k.relocation,
-        banner_physical: k.banner_physical,
-        direct_base: k.direct_base,
-        vmemmap_base: k.vmemmap_base,
-    };
-    let json = serde_json::to_string(&header)?;
-    db.execute(
-        "INSERT INTO extraction VALUES(1,?,?)",
-        params![json, &Sha256::digest(json.as_bytes())[..]],
-    )?;
-    store(db, "isf", std::slice::from_ref(k.isf.as_ref()))?;
-    store(db, "policy", std::slice::from_ref(&r.policy_summary))?;
-    store(db, "isolation", std::slice::from_ref(&r.isolation))?;
-    store(
-        db,
-        "control_scope",
-        std::slice::from_ref(&r.control_trace.scope),
-    )?;
-    store(db, "manifest", p.pod_manifests)?;
-    store(db, "target", p.pod_targets)?;
-    store(db, "runtime", p.runtime_results)?;
-    store(db, "processes", &r.processes)?;
-    store(db, "fds", &r.fds)?;
-    store(db, "threads", &r.threads)?;
-    store(db, "thread_activities", &r.thread_activities)?;
-    store(db, "syscall_buffers", &r.syscall_buffers)?;
-    store(db, "vmas", &r.vmas)?;
-    store(db, "code_anomalies", &r.code_anomalies)?;
-    store(db, "dcache_files", &r.dcache_files)?;
-    store(db, "printk_events", &r.printk_events)?;
-    store(db, "tty_buffers", &r.tty_buffers)?;
-    store(db, "carved_artifacts", &r.carved_artifacts)?;
-    store(db, "scan_warnings", &r.scan_warnings)?;
-    store(db, "network.sockets", &r.network.sockets)?;
-    store(db, "network.socket_states", &r.network.socket_states)?;
-    store(db, "network.timewait_sockets", &r.network.timewait_sockets)?;
-    store(db, "network.conntrack", &r.network.conntrack)?;
-    store(db, "network.socket_payloads", &r.network.socket_payloads)?;
-    store(db, "network.arp_neighbors", &r.network.arp_neighbors)?;
-    store(db, "network.ktls_sessions", &r.network.ktls_sessions)?;
-    store(
-        db,
-        "network.residual_tls_skbs",
-        &r.network.residual_tls_skbs,
-    )?;
-    store(db, "slab.dead_tasks", &r.slab.dead_tasks)?;
-    store(db, "slab.namespaces", &r.slab.namespaces)?;
-    store(db, "slab.vfs_residuals", &r.slab.vfs_residuals)?;
-    store(db, "slab.pod_hints", &r.slab.pod_hints)?;
-    store(db, "slab.residual_tls_skbs", &r.slab.residual_tls_skbs)?;
-    store(
-        db,
-        "control_trace.connections",
-        &r.control_trace.connections,
-    )?;
-    store(db, "control_trace.evidence", &r.control_trace.evidence)?;
-    store(db, "control_trace.calls", &r.control_trace.calls)?;
-    store(
-        db,
-        "control_trace.diagnostics",
-        &r.control_trace.diagnostics,
-    )?;
-    for (i, s) in r.network.socket_payloads.iter().enumerate() {
-        store_bytes(db, "network.socket_payloads", i, 0, &s.raw_bytes)?;
-    }
-    for (i, s) in r.network.residual_tls_skbs.iter().enumerate() {
-        store_bytes(db, "network.residual_tls_skbs", i, 0, &s.raw_bytes)?;
-    }
-    for (i, s) in r.slab.residual_tls_skbs.iter().enumerate() {
-        store_bytes(db, "slab.residual_tls_skbs", i, 0, &s.raw_bytes)?;
-    }
-    for (i, s) in r.control_trace.evidence.iter().enumerate() {
-        for (j, span) in s.spans.iter().enumerate() {
-            store_bytes(db, "control_trace.evidence", i, j, &span.bytes)?;
-        }
-    }
-    memory::save_kernel(db, r)?;
-    for t in p.pod_targets {
-        memory::save_core(db, t)?;
-    }
-    super::save_identities(db, p)?;
-    Ok(())
-}
 fn one<T: serde::de::DeserializeOwned>(db: &Connection, family: &str) -> Result<T> {
     let mut items = load(db, family)?;
     ensure!(items.len() == 1, "Expected one {family} record");
@@ -200,31 +89,13 @@ fn case(db: &Connection, h: &Header) -> Result<DumpCase> {
     })
 }
 
-pub(super) fn restricted_kernel(db: &Connection, original: &LinuxKernel) -> Result<LinuxKernel> {
-    let case = Arc::new(memory::restricted_case(db, &original.case)?);
-    let layer = PageTable::from_observations(
-        Arc::clone(&case),
-        original.root_pgt_physical,
-        memory::translations(db)?,
-    );
-    Ok(LinuxKernel {
-        case,
-        isf: Arc::clone(&original.isf),
-        layer,
-        relocation: original.relocation,
-        root_pgt_physical: original.root_pgt_physical,
-        banner_physical: original.banner_physical,
-        direct_base: original.direct_base,
-        vmemmap_base: original.vmemmap_base,
-    })
-}
-
 pub(super) fn project(
     db: &Connection,
     h: &Header,
     out: &Path,
     published_dir: &Path,
     progress: &Reporter,
+    malicious_images: &[String],
 ) -> Result<(SingleNodeWriteSummary, Connection)> {
     super::seal::verify(db)?;
     let case = Arc::new(case(db, h)?);
@@ -329,6 +200,7 @@ pub(super) fn project(
         h.skip_aead_core_scan,
         Inputs::observations(db, &cores),
         published_dir,
+        malicious_images,
     )
     .context("Project stored node observations")
 }

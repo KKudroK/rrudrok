@@ -23,10 +23,7 @@ use crate::net::{
     format_capture_timestamp, is_loopback_or_unspecified, normalize_ip, normalize_tcp_state,
     slugify_node,
 };
-use crate::writer::{
-    new_run_id, resolve_isf_for_kernel, SingleNodeWriteSummary, WriteParams, SCHEMA_V1, SCHEMA_V2,
-    SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8, SCHEMA_V9,
-};
+use crate::writer::{new_run_id, resolve_isf_for_kernel, SingleNodeWriteSummary, WriteParams};
 
 /// Explicit analysis input specification for one cluster node.
 #[derive(Debug, Clone, Default)]
@@ -170,7 +167,17 @@ pub fn analyze_single_node_with_progress(
     run_id: Option<&str>,
     progress: &Reporter,
 ) -> Result<SingleNodeWriteSummary> {
-    analyze_single_node_inner(spec, out_dir, run_id, None, progress).map(|(summary, _)| summary)
+    analyze_single_node_with_indicators(spec, out_dir, run_id, progress, &[])
+}
+pub fn analyze_single_node_with_indicators(
+    spec: &NodeInputSpec,
+    out_dir: &Path,
+    run_id: Option<&str>,
+    progress: &Reporter,
+    malicious_images: &[String],
+) -> Result<SingleNodeWriteSummary> {
+    analyze_single_node_inner(spec, out_dir, run_id, None, progress, malicious_images)
+        .map(|(summary, _)| summary)
 }
 
 fn analyze_single_node_inner(
@@ -179,6 +186,7 @@ fn analyze_single_node_inner(
     run_id: Option<&str>,
     preloaded_isf: Option<(PathBuf, Arc<Isf>)>,
     progress: &Reporter,
+    malicious_images: &[String],
 ) -> Result<(SingleNodeWriteSummary, Connection)> {
     let started_at = Utc::now().to_rfc3339();
     let rid = run_id.map(str::to_string).unwrap_or_else(new_run_id);
@@ -246,7 +254,7 @@ fn analyze_single_node_inner(
     let target_pids: HashSet<i64> = pod_targets.iter().map(|t| t.host_pid).collect();
 
     let kernel_stage = progress.start("kernel", "kernel analysis");
-    let mut kernel_report = rrudrok_kernel::analyze_kernel_with_isolation_options_and_progress(
+    let kernel_report = rrudrok_kernel::analyze_kernel_with_isolation_options_and_progress(
         Arc::clone(&case),
         isf,
         &target_pids,
@@ -308,31 +316,13 @@ fn analyze_single_node_inner(
         finished_at: &finished_at,
     };
     let stage = progress.start("storage", "write node results / correlate evidence");
-    let obs_path =
-        crate::observations::extract_with_progress(&wp, spec.skip_aead_core_scan, &progress)?;
-    let restricted = crate::observations::open_restricted_kernel(&obs_path, &kernel_report.kernel)?;
-    #[allow(clippy::arc_with_non_send_sync)]
-    {
-        kernel_report.kernel = Arc::new(restricted);
-    }
-    let wp_projected = WriteParams {
-        out_dir,
-        run_id: &rid,
-        kernel_report: &kernel_report,
-        isf_path: &isf_path,
-        pod_manifests: &manifests,
-        pod_targets: &pod_targets,
-        pod_core_dirs: &spec.pod_core_dirs,
-        runtime_results: &runtime_results,
-        verify_hashes: spec.verify_hashes,
-        started_at: &started_at,
-        finished_at: &finished_at,
-    };
-    let result = crate::observations::project_in_memory(
-        &obs_path,
-        &wp_projected,
+    let result = crate::writer::project(
+        &wp,
         &progress,
         spec.skip_aead_core_scan,
+        crate::observations::Inputs::Capture,
+        out_dir,
+        malicious_images,
     )?;
     drop(kernel_report);
     drop(runtime_results);
@@ -352,6 +342,14 @@ pub fn analyze_and_write_cluster_with_progress(
     node_specs: &[NodeInputSpec],
     out_dir: &Path,
     progress: &Reporter,
+) -> Result<ClusterWriteSummary> {
+    analyze_cluster_with_indicators(node_specs, out_dir, progress, &[])
+}
+pub fn analyze_cluster_with_indicators(
+    node_specs: &[NodeInputSpec],
+    out_dir: &Path,
+    progress: &Reporter,
+    malicious_images: &[String],
 ) -> Result<ClusterWriteSummary> {
     anyhow::ensure!(
         !node_specs.is_empty(),
@@ -433,6 +431,7 @@ pub fn analyze_and_write_cluster_with_progress(
                 Some(&cluster_run_id),
                 isf_opt.clone(),
                 &progress.for_node(slug),
+                malicious_images,
             )?;
             Ok(NodeProjection {
                 slug: slug.clone(),
@@ -443,7 +442,14 @@ pub fn analyze_and_write_cluster_with_progress(
         .collect::<Result<Vec<_>>>()?;
 
     let stage = progress.start("cluster", "merge nodes / cross-node evidence chains");
-    let result = merge_projections(out_dir, &cluster_run_id, &started_at, &node_results)?;
+    let result = merge_projections_with_finish(
+        out_dir,
+        &cluster_run_id,
+        &started_at,
+        None,
+        &node_results,
+        malicious_images,
+    )?;
     stage.finish("complete");
     Ok(result)
 }
@@ -455,14 +461,6 @@ pub fn correlate_existing_node_dirs(
 ) -> Result<ClusterWriteSummary> {
     let started_at = Utc::now().to_rfc3339();
     let run_id = new_run_id();
-    let sources: Vec<_> = node_dirs
-        .iter()
-        .map(|(_, dir)| dir.join(crate::observations::DATABASE))
-        .collect();
-    if sources.len() > 1 && sources.iter().all(|p| p.is_file()) && !out_dir.exists() {
-        return crate::observations::rebuild(&sources, out_dir, &Reporter::default())?
-            .context("Missing replayed cluster");
-    }
     let projections = open_legacy_catalogs(node_dirs)?;
     merge_projections(out_dir, &run_id, &started_at, &projections)
 }
@@ -1522,7 +1520,7 @@ pub(crate) fn merge_projections(
     started_at: &str,
     node_dirs: &[NodeProjection],
 ) -> Result<ClusterWriteSummary> {
-    merge_projections_with_finish(out_dir, cluster_run_id, started_at, None, node_dirs)
+    merge_projections_with_finish(out_dir, cluster_run_id, started_at, None, node_dirs, &[])
 }
 
 pub(crate) fn merge_projections_with_finish(
@@ -1531,6 +1529,7 @@ pub(crate) fn merge_projections_with_finish(
     started_at: &str,
     fixed_finished_at: Option<&str>,
     node_dirs: &[NodeProjection],
+    malicious_images: &[String],
 ) -> Result<ClusterWriteSummary> {
     let mut evidences = Vec::with_capacity(node_dirs.len());
     for node in node_dirs {
@@ -1550,21 +1549,7 @@ pub(crate) fn merge_projections_with_finish(
         }
     }
 
-    let db_path = out_dir.join("analysis.db");
-    let mut conn = Connection::open(&db_path)?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;",
-    )?;
-    conn.execute_batch(SCHEMA_V1)?;
-    conn.execute_batch(SCHEMA_V2)?;
-    conn.execute_batch(SCHEMA_V4)?;
-    conn.execute_batch(SCHEMA_V5)?;
-    conn.execute_batch(SCHEMA_V6)?;
-    conn.execute_batch(SCHEMA_V7)?;
-    conn.execute_batch(SCHEMA_V8)?;
-    conn.execute_batch(SCHEMA_V9)?;
+    let mut conn = crate::writer::create_catalog(out_dir, false)?;
 
     let finished_at = fixed_finished_at
         .map(str::to_string)
@@ -2293,7 +2278,7 @@ pub(crate) fn merge_projections_with_finish(
     )?;
 
     let manifest_bytes = serde_json::to_vec_pretty(&json!({
-        "storage_version": 9,
+        "storage_version": 10,
         "cluster": true,
         "node_count": node_summaries.len(),
         "packs": [],
@@ -2327,8 +2312,13 @@ pub(crate) fn merge_projections_with_finish(
         )?;
     }
     crate::api_usage::finalize_cluster_api_usage(&tx)?;
+    crate::indicators::materialize(&tx)?;
     tx.commit()?;
+    for node in node_dirs {
+        crate::result_store::merge_node(&mut conn, &node.slug, &node.dir)?;
+    }
     crate::reader::materialize_schema_v9_views(out_dir, &mut conn)?;
+    crate::attack::materialize_attack_results(out_dir, &mut conn, malicious_images)?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
 
     Ok(ClusterWriteSummary {

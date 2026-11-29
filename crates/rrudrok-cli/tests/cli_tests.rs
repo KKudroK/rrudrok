@@ -688,6 +688,15 @@ fn show_diff_and_orthogonal_filters_work_end_to_end() {
     )
     .unwrap();
     fs::write(&rec_path, &rec_bytes).unwrap();
+    for schema in [
+        rrudrok_storage::writer::SCHEMA_V9,
+        rrudrok_storage::writer::SCHEMA_V10,
+    ] {
+        conn.execute_batch(schema).unwrap();
+    }
+    let mut conn = conn;
+    rrudrok_storage::materialize_schema_v9_views(&out_dir, &mut conn).unwrap();
+    rrudrok_storage::attack::materialize_attack_results(&out_dir, &mut conn, &[]).unwrap();
     drop(conn);
 
     let run = |args: &[&str]| {
@@ -1383,6 +1392,10 @@ fn v100_k8s_views_render_aead_drift_sessions_and_pod_dossier() {
     .unwrap();
 
     fs::write(&rec_path, &rec_bytes).unwrap();
+    conn.execute_batch(rrudrok_storage::writer::SCHEMA_V9)
+        .unwrap();
+    let mut conn = conn;
+    rrudrok_storage::materialize_schema_v9_views(&out_dir, &mut conn).unwrap();
     drop(conn);
 
     let run = |args: &[&str]| -> String {

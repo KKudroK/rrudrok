@@ -2,10 +2,12 @@
 use super::{field, image_key, ChainView, Value};
 use serde::Serialize;
 use std::collections::BTreeSet;
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct Check {
-    pub condition: &'static str,
-    pub label: &'static str,
+    #[serde(deserialize_with = "super::storage::read_label")]
+    pub condition: super::storage::RuleLabel,
+    #[serde(deserialize_with = "super::storage::read_label")]
+    pub label: super::storage::RuleLabel,
     pub met: bool,
     pub evaluation: super::Evaluation,
 }

@@ -7,12 +7,7 @@ use rrudrok_core::control_socket::*;
 use rusqlite::{params, Connection, Transaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    collections::BTreeSet,
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-    path::Path,
-};
+use std::{collections::BTreeSet, path::Path};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ControlSocketView {
@@ -177,12 +172,9 @@ pub(crate) fn persist_control_trace(
     }
     Ok(summary)
 }
-fn read_value(base: &Path, path: &str, offset: u64, len: u64) -> Result<Value> {
+fn read_value(db: &Connection, base: &Path, path: &str, offset: u64, len: u64) -> Result<Value> {
     anyhow::ensure!(len <= 16 << 20, "Control metadata record exceeds budget");
-    let mut f = File::open(base.join(path))?;
-    f.seek(SeekFrom::Start(offset))?;
-    let mut b = vec![0; len as usize];
-    f.read_exact(&mut b)?;
+    let b = crate::result_store::read_range(db, base, path, offset, len as usize)?;
     let mut value: Value = serde_json::from_slice(&b)?;
     // Merged records still belong to their original node bundle.
     if let Some(prefix) = path.strip_suffix("records/details.jsonl") {
@@ -212,6 +204,7 @@ fn read_rows<T: DeserializeOwned>(reader: &AnalysisReader, table: &str) -> Resul
     rows.map(|r| {
         let (p, o, l) = r?;
         Ok(serde_json::from_value(read_value(
+            &reader.conn,
             &reader.out_dir,
             &p,
             o,
@@ -332,7 +325,7 @@ impl AnalysisReader {
                     r.get::<_, u64>(2)?,
                 ))
             }) {
-                return read_value(&self.out_dir, &p, o, l);
+                return read_value(&self.conn, &self.out_dir, &p, o, l);
             }
         }
         anyhow::bail!("No control record matching '{id}'")

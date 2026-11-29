@@ -528,7 +528,7 @@ fn read_objects(
         WHERE o.target_id=?1 AND o.input_id=?2 AND o.status='observed' AND o.object_kind='go_value' AND r.kind='go_object'
         ORDER BY r.path,r.byte_offset")?;
     let mut rows = s.query(params![t.target, t.core])?;
-    let mut packs = Packs::new(dir)?;
+    let mut packs = Packs::new(conn, dir);
     while let Some(row) = rows.next()? {
         let mut v = packs.record(row.get_ref(1)?.as_str()?, row.get(2)?, row.get(3)?)?;
         let addr: String = row.get(5)?;
@@ -612,7 +612,7 @@ fn unlinked(
     }
     if caps.has_table("kernel_code_anomalies") {
         let mut s = conn.prepare(
-            "SELECT DISTINCT a.rowid, COALESCE(NULLIF(a.backing_path,''), ''),a.kind,a.host_pid
+            "SELECT DISTINCT a.id, COALESCE(NULLIF(a.backing_path,''), ''),a.kind,a.host_pid
              FROM kernel_code_anomalies a
              WHERE a.node_name=?1 AND a.process_key=?2 AND a.host_pid=?3
                AND IFNULL(a.pod_uid,'')=?4 AND a.kind='UNLINKED_EXEC_ACTIVE'",
@@ -862,7 +862,7 @@ fn error_disclosure(
         WHERE s.node_name=?3 AND s.pod_uid=?4 AND s.host_pid=?5 AND s.location_kind='core_environ' AND s.address_or_path=l.key_or_label
         AND length(l.raw_value)>=8 AND l.jwt_service_account IS NULL ORDER BY r.record_id")?;
     let mut rows = stmt.query(params![t.target, t.core, t.node, uid, t.pid])?;
-    let mut packs = Packs::new(dir)?;
+    let mut packs = Packs::new(conn, dir);
     while let Some(row) = rows.next()? {
         let label = row.get_ref(0)?.as_str()?;
         let raw = row.get_ref(1)?.as_str()?;

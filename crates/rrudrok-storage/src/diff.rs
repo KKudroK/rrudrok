@@ -122,6 +122,15 @@ pub fn compute_diff(reader: &AnalysisReader, opts: &DiffOptions) -> Result<DiffV
     if reader.caps.has_table("pod_diff_profiles") {
         let profiles =
             reader.read_pod_diff_profiles(opts.namespace.as_deref(), opts.node.as_deref())?;
+        if reader.caps.has_table("pod_comparisons") {
+            return select_comparisons(profiles, opts, |stem, left, right| {
+                let raw:String=reader.conn.query_row("SELECT comparison_json FROM pod_comparisons WHERE baseline_node=? AND baseline_pod_uid=? AND target_node=? AND target_pod_uid=?",
+                    rusqlite::params![left.pod_ref.node_name,left.pod_ref.pod_uid,right.pod_ref.node_name,right.pod_ref.pod_uid],|row| row.get(0))?;
+                let mut pair: PodDiffPair = serde_json::from_str(&raw)?;
+                pair.workload_stem = stem.to_owned();
+                Ok(pair)
+            });
+        }
         return diff_from_profiles(profiles, opts);
     }
     synthesize_diff(reader, opts)
@@ -371,7 +380,38 @@ fn diff_two_profiles(stem: &str, left: &PodDiffProfile, right: &PodDiffProfile) 
     }
 }
 
+pub(crate) fn store_comparisons(
+    db: &rusqlite::Connection,
+    profiles: &[PodDiffProfile],
+) -> Result<()> {
+    db.execute("DELETE FROM pod_comparisons", [])?;
+    let mut insert = db.prepare("INSERT INTO pod_comparisons VALUES(?,?,?,?,?)")?;
+    for left in profiles {
+        for right in profiles {
+            let pair = diff_two_profiles("", left, right);
+            insert.execute(rusqlite::params![
+                left.pod_ref.node_name,
+                left.pod_ref.pod_uid,
+                right.pod_ref.node_name,
+                right.pod_ref.pod_uid,
+                serde_json::to_string(&pair)?
+            ])?;
+        }
+    }
+    Ok(())
+}
+
 pub fn diff_from_profiles(profiles: Vec<PodDiffProfile>, opts: &DiffOptions) -> Result<DiffView> {
+    select_comparisons(profiles, opts, |stem, left, right| {
+        Ok(diff_two_profiles(stem, left, right))
+    })
+}
+
+fn select_comparisons(
+    profiles: Vec<PodDiffProfile>,
+    opts: &DiffOptions,
+    mut get_pair: impl FnMut(&str, &PodDiffProfile, &PodDiffProfile) -> Result<PodDiffPair>,
+) -> Result<DiffView> {
     match (&opts.left, &opts.right) {
         (Some(l_sel), Some(r_sel)) => {
             let left = resolve_profile_selector(&profiles, l_sel)?;
@@ -380,7 +420,7 @@ pub fn diff_from_profiles(profiles: Vec<PodDiffProfile>, opts: &DiffOptions) -> 
                 .workload_stem
                 .clone()
                 .unwrap_or_else(|| "explicit_pair".to_string());
-            let pair = diff_two_profiles(&stem, left, right);
+            let pair = get_pair(&stem, left, right)?;
             Ok(DiffView {
                 mode: "explicit".to_string(),
                 pairs: vec![pair],
@@ -430,11 +470,7 @@ pub fn diff_from_profiles(profiles: Vec<PodDiffProfile>, opts: &DiffOptions) -> 
                 });
                 let baseline = group.remove(0);
                 for target in group {
-                    pairs.push(diff_two_profiles(
-                        &format!("{ns}/{stem}"),
-                        &baseline,
-                        &target,
-                    ));
+                    pairs.push(get_pair(&format!("{ns}/{stem}"), &baseline, &target)?);
                 }
             }
             Ok(DiffView {

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use crate::net::{format_capture_timestamp, normalize_ip, normalize_pod_uid};
@@ -63,7 +63,7 @@ impl DbCapabilities {
         let mut columns = HashMap::new();
         {
             let mut stmt =
-                conn.prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")?;
+                conn.prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT GLOB 'node_local_*'")?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
                 let name: String = r.get(0)?;
@@ -1086,30 +1086,21 @@ fn decode_be_u64_blob(blob: Option<Vec<u8>>) -> Option<String> {
 }
 
 pub(crate) fn read_record_at(
+    conn: &Connection,
     base_dir: &Path,
     path: &str,
     byte_offset: Option<i64>,
     byte_length: Option<i64>,
 ) -> Option<Value> {
-    let full = base_dir.join(path.trim_start_matches('/'));
-    if !full.exists() {
-        return None;
-    }
-    if let (Some(off), Some(len)) = (byte_offset, byte_length) {
-        if off >= 0 && len > 0 {
-            if let Ok(mut f) = File::open(&full) {
-                if f.seek(SeekFrom::Start(off as u64)).is_ok() {
-                    let mut buf = vec![0u8; len as usize];
-                    if f.read_exact(&mut buf).is_ok() {
-                        if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
-                            return Some(v);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
+    let bytes = crate::result_store::read_range(
+        conn,
+        base_dir,
+        path,
+        byte_offset?.try_into().ok()?,
+        byte_length?.try_into().ok()?,
+    )
+    .ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn slice_vec<T>(mut v: Vec<T>, filter: &QueryFilter) -> Vec<T> {
@@ -1305,10 +1296,16 @@ fn load_object_links_index(conn: &Connection, caps: &DbCapabilities) -> ObjectLi
 
 impl AnalysisReader {
     pub fn open(out_dir: &Path) -> Result<Self> {
-        Self::open_catalog(out_dir, true)
+        let directory =
+            if out_dir.file_name().is_some_and(|n| n == "analysis.db") && out_dir.is_file() {
+                out_dir.parent().unwrap_or_else(|| Path::new("."))
+            } else {
+                out_dir
+            };
+        Self::open_catalog(directory, true)
     }
 
-    fn open_catalog(out_dir: &Path, require_complete: bool) -> Result<Self> {
+    pub(crate) fn open_catalog(out_dir: &Path, require_complete: bool) -> Result<Self> {
         let db_path = out_dir.join("analysis.db");
         anyhow::ensure!(
             db_path.exists(),
@@ -1317,6 +1314,12 @@ impl AnalysisReader {
         );
         let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let caps = DbCapabilities::inspect(&conn)?;
+        anyhow::ensure!(
+            // Old catalogs can advertise a format version without storing optional tables.
+            (!caps.tables.is_empty() || (2..10).contains(&caps.user_version))
+                && (!caps.has_table("case_info") || caps.has_table("analysis_runs")),
+            "Analysis incomplete: catalog initialization in progress"
+        );
         crate::evidence::bind_reader(&conn, &caps)?;
         if require_complete && caps.has_table("pod_dossiers") {
             let state: Option<String> = conn.query_row(
@@ -1336,6 +1339,13 @@ impl AnalysisReader {
             anyhow::ensure!(ready, "Analysis incomplete: stored views are not ready");
         }
 
+        if require_complete && caps.user_version >= 10 {
+            let complete:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM attack_evaluations WHERE evaluation_status='complete')",[],|r|r.get(0))?;
+            anyhow::ensure!(
+                complete,
+                "Analysis incomplete: ATT&CK evaluation is not ready"
+            );
+        }
         let mut sub_nodes = Vec::new();
         if caps.has_table("capture_nodes") && caps.has_col("capture_nodes", "sub_output_dir") {
             if let Ok(mut stmt) = conn.prepare(
@@ -1347,6 +1357,10 @@ impl AnalysisReader {
                         let nname: String = r.get(1).unwrap_or_default();
                         let sub: String = r.get(2).unwrap_or_default();
                         let sdir = out_dir.join(&sub);
+                        if caps.has_table("node_reader_tables") {
+                            sub_nodes.push(crate::result_store::node_handle(&db_path,&sdir,nid,nname)?);
+                            continue;
+                        }
                         let sdb = sdir.join("analysis.db");
                         if sdb.exists() {
                             if let Ok(sc) = Connection::open_with_flags(&sdb, OpenFlags::SQLITE_OPEN_READ_ONLY) {
@@ -2216,7 +2230,7 @@ impl AnalysisReader {
                     params![rid],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
                 ) {
-                    let mut val = read_record_at(dir, &path, Some(off), Some(len))?;
+                    let mut val = read_record_at(conn,dir, &path, Some(off), Some(len))?;
                     if caps.has_table("process_sections") {
                         if let Ok(prov_rid) = conn.query_row(
                             "SELECT record_id FROM process_sections WHERE process_key = ?1 AND section = 'daemon_runtime' LIMIT 1",
@@ -2228,7 +2242,7 @@ impl AnalysisReader {
                                 params![prov_rid],
                                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
                             ) {
-                                if let Some(prov) = read_record_at(dir, &pp, Some(poff), Some(plen)) {
+                                if let Some(prov) = read_record_at(conn,dir, &pp, Some(poff), Some(plen)) {
                                     if let Some(obj) = val.as_object_mut() {
                                         obj.insert("host_daemon_provenance".to_string(), prov);
                                     }
@@ -3083,7 +3097,9 @@ impl AnalysisReader {
                             let Ok(fl) = fr.get::<_, i64>(4) else {
                                 continue;
                             };
-                            if let Some(val) = read_record_at(base_dir, &fp, Some(fo), Some(fl)) {
+                            if let Some(val) =
+                                read_record_at(conn, base_dir, &fp, Some(fo), Some(fl))
+                            {
                                 if let Some(vgoid) = val.get("goid").and_then(|v| {
                                     v.as_str()
                                         .map(str::to_string)
@@ -3261,10 +3277,11 @@ impl AnalysisReader {
                 let rsql = if join_rec {
                     "SELECT cr.unit_id, cr.kind, cr.status, rr.path, rr.byte_offset, rr.byte_length
                      FROM code_representations cr
-                     LEFT JOIN record_refs rr ON rr.record_id = cr.record_id"
+                     LEFT JOIN record_refs rr ON rr.record_id = cr.record_id
+                     ORDER BY cr.unit_id,rr.byte_offset,cr.representation_id"
                 } else {
                     "SELECT cr.unit_id, cr.kind, cr.status, NULL, NULL, NULL
-                     FROM code_representations cr"
+                     FROM code_representations cr ORDER BY cr.unit_id,cr.representation_id"
                 };
                 if let Ok(mut rs) = conn.prepare(rsql) {
                     if let Ok(mut rrows) = rs.query([]) {
@@ -3351,7 +3368,9 @@ impl AnalysisReader {
                                     < filter.effective_limit())
                         {
                             if let Some((p, o, l)) = loc {
-                                if let Some(val) = read_record_at(base_dir, p, Some(*o), Some(*l)) {
+                                if let Some(val) =
+                                    read_record_at(conn, base_dir, p, Some(*o), Some(*l))
+                                {
                                     det_map.insert(rk.clone(), val);
                                 }
                             }
@@ -3470,7 +3489,7 @@ impl AnalysisReader {
                         r.get::<_, Option<i64>>(7),
                         r.get::<_, Option<i64>>(8),
                     ) {
-                        read_record_at(base_dir, &p, Some(o), Some(l))
+                        read_record_at(conn, base_dir, &p, Some(o), Some(l))
                     } else {
                         None
                     }
@@ -4767,7 +4786,7 @@ impl AnalysisReader {
             ids.join(", ")
         );
         let fid = &ids[0];
-        if self.is_cluster() {
+        if self.caps.user_version < 10 && self.is_cluster() {
             if let Some(sub) = self
                 .sub_nodes
                 .iter()
@@ -5374,8 +5393,7 @@ impl AnalysisReader {
             }
             return Ok(filter_sort_timeline_rows(stored, filter));
         }
-        let rows = self.compute_timeline_rows()?;
-        Ok(filter_sort_timeline_rows(rows, filter))
+        anyhow::bail!("No saved timeline. Run analyze in a new output directory.")
     }
 
     pub fn diagnostics(&self, filter: &QueryFilter) -> Result<Vec<DiagnosticView>> {
@@ -5510,6 +5528,10 @@ impl AnalysisReader {
     }
 
     pub fn diff(&self, opts: &crate::diff::DiffOptions) -> Result<crate::diff::DiffView> {
+        anyhow::ensure!(
+            self.caps.has_table("pod_comparisons"),
+            "No saved Pod comparisons. Run analyze in a new output directory."
+        );
         crate::diff::compute_diff(self, opts)
     }
 
@@ -5579,7 +5601,7 @@ impl AnalysisReader {
                     params![selector],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
                 ) {
-                    if let Some(val) = read_record_at(base_dir, &p, Some(o), Some(l)) {
+                    if let Some(val) = read_record_at(conn,base_dir, &p, Some(o), Some(l)) {
                         return Ok(val);
                     }
                 }
@@ -5590,23 +5612,9 @@ impl AnalysisReader {
                     params![selector],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)),
                 ) {
-                    let bpath = base_dir.join(&p);
-                    if let Ok(mut f) = File::open(&bpath) {
-                        if f.seek(SeekFrom::Start(o as u64)).is_ok() {
-                            let take_len = (l as usize).min(4096);
-                            let mut buf = vec![0u8; take_len];
-                            if f.read_exact(&mut buf).is_ok() {
-                                return Ok(json!({
-                                    "blob_id": selector,
-                                    "path": p,
-                                    "byte_offset": o,
-                                    "byte_length": l,
-                                    "sha256": sha,
-                                    "preview_hex": hex::encode(&buf),
-                                    "preview_text": safe_text(&String::from_utf8_lossy(&buf)),
-                                }));
-                            }
-                        }
+                    if let Ok(buf)=crate::result_store::read_range(conn,base_dir,&p,o.try_into()?,usize::try_from(l)?.min(4096)){
+                        return Ok(json!({"blob_id":selector,"path":p,"byte_offset":o,"byte_length":l,"sha256":sha,
+                            "preview_hex":hex::encode(&buf),"preview_text":safe_text(&String::from_utf8_lossy(&buf))}));
                     }
                 }
             }
@@ -5702,7 +5710,7 @@ impl AnalysisReader {
                 params![target],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?)),
             ) {
-                if let Some(v) = read_record_at(&self.out_dir, &df, off, len) {
+                if let Some(v) = read_record_at(&self.conn,&self.out_dir, &df, off, len) {
                     return Ok(v);
                 }
                 if let Some(line_no) = ln {
@@ -5807,7 +5815,7 @@ impl AnalysisReader {
         if self.caps.has_table("pod_dossiers") {
             return self.stored_pod_case(&pod);
         }
-        self.build_pod_case(pod, None)
+        anyhow::bail!("No saved Pod dossier. Run analyze in a new output directory.")
     }
 
     fn stored_pod_case(&self, pod: &PodView) -> Result<PodCaseView> {
@@ -5825,10 +5833,7 @@ impl AnalysisReader {
         if self.caps.has_table("pod_dossiers") {
             return pods.iter().map(|p| self.stored_pod_case(p)).collect();
         }
-        let shared = PodCaseShared::load(self)?;
-        pods.into_iter()
-            .map(|p| self.build_pod_case(p, Some(&shared)))
-            .collect()
+        anyhow::bail!("No saved Pod dossiers. Run analyze in a new output directory.")
     }
 
     fn scope_for_node<'a>(
@@ -5869,8 +5874,8 @@ impl AnalysisReader {
     }
 }
 
-/// Precompute and store Schema v9 read-only views (`pod_diff_profiles`, `timeline_events`,
-/// `pod_dossiers`) at the end of `analyze` so `show` never synthesizes or mutates analysis views.
+/// Store Pod dossiers, timelines and comparison profiles. Version 10 also stores each
+/// Pod comparison and the completed account and image correlations before publication.
 pub fn materialize_schema_v9_views(out_dir: &Path, conn: &mut Connection) -> Result<()> {
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
     let (diff_profiles, timeline_rows, dossiers) = {
@@ -5898,6 +5903,43 @@ pub fn materialize_schema_v9_views(out_dir: &Path, conn: &mut Connection) -> Res
     };
 
     let tx = conn.transaction()?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version >= 10 {
+        crate::diff::store_comparisons(&tx, &diff_profiles)?;
+        let reader = AnalysisReader::open_catalog(out_dir, false)?;
+        let filter = QueryFilter {
+            all: true,
+            detail: true,
+            ..Default::default()
+        };
+        tx.execute("DELETE FROM service_account_chains", [])?;
+        let mut accounts = tx.prepare("INSERT INTO service_account_chains VALUES(?,?,?,?,?,?)")?;
+        for (i, row) in reader
+            .derive_account_chains(&filter)?
+            .into_iter()
+            .enumerate()
+        {
+            accounts.execute(params![
+                i,
+                row.source_request.node_name,
+                row.namespace,
+                row.new_account_candidate,
+                row.source_request.capture_id,
+                serde_json::to_string(&row)?
+            ])?;
+        }
+        tx.execute("DELETE FROM workload_image_flows", [])?;
+        let mut images = tx.prepare("INSERT INTO workload_image_flows VALUES(?,?,?,?,?)")?;
+        for (i, row) in reader.derive_image_flows(&filter)?.into_iter().enumerate() {
+            images.execute(params![
+                i,
+                row.node_name,
+                row.workload.pod_uid,
+                row.workload.pod_name,
+                serde_json::to_string(&row)?
+            ])?;
+        }
+    }
     tx.execute("DELETE FROM pod_diff_profiles", [])?;
     {
         let mut stmt = tx.prepare(
@@ -5959,7 +6001,11 @@ pub fn materialize_schema_v9_views(out_dir: &Path, conn: &mut Connection) -> Res
         }
     }
 
-    tx.execute_batch("INSERT OR REPLACE INTO storage_state(key,value) VALUES ('view_state','complete'),('catalog_complete','1')")?;
+    // Consumers of v9 use these two flags. A v10 writer publishes them in the
+    // same transaction as its ATT&CK results, after all read views are ready.
+    if version < 10 {
+        tx.execute_batch("INSERT OR REPLACE INTO storage_state(key,value) VALUES ('view_state','complete'),('catalog_complete','1')")?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -6093,7 +6139,7 @@ impl AnalysisReader {
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
                 )
                 .ok()
-                .and_then(|(p, o, l)| read_record_at(base_dir, &p, Some(o), Some(l)))
+                .and_then(|(p, o, l)| read_record_at(conn,base_dir, &p, Some(o), Some(l)))
             } else {
                 None
             };
@@ -6295,7 +6341,7 @@ impl AnalysisReader {
                             r.get::<_, Option<i64>>(7),
                             r.get::<_, Option<i64>>(8),
                         ) {
-                            read_record_at(base_dir, &p, Some(o), Some(l))
+                            read_record_at(conn, base_dir, &p, Some(o), Some(l))
                         } else {
                             None
                         };

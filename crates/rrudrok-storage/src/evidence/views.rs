@@ -6,6 +6,9 @@ use rusqlite::Connection;
 // enriched (e.g. Pod attribution), legacy record IDs and exact address spellings stay in
 // their existing projections. All mapped fields come from the sealed typed observation.
 pub(crate) fn bind(db: &Connection, caps: &DbCapabilities) -> Result<()> {
+    bind_from(db, caps, false)
+}
+pub(crate) fn bind_from(db: &Connection, caps: &DbCapabilities, scoped: bool) -> Result<()> {
     if !caps.has_table("fact_set") {
         return Ok(());
     }
@@ -15,21 +18,32 @@ pub(crate) fn bind(db: &Connection, caps: &DbCapabilities) -> Result<()> {
         sealed,
         "Analysis incomplete: evidence generations are not ready"
     );
+    let raw = |name: &str| {
+        if scoped {
+            format!("reader_source_{name}")
+        } else {
+            format!("main.{name}")
+        }
+    };
+    let refs = raw("record_refs");
+    let master = if scoped { "" } else { "main." };
     // Every engine record (including Native/Rust, isolation, credentials and file
     // recovery) has an indexed byte range. Its public identifier and digest stay stable.
-    db.execute_batch("CREATE TEMP VIEW record_refs AS
+    db.execute_batch(&format!("CREATE TEMP VIEW record_refs AS
         SELECT r.record_id,r.kind,r.engine,r.target_id,r.input_id,i.relative_locator AS path,
                s.file_offset AS byte_offset,s.byte_length,r.sha256,r.source_file,r.source_pointer,r.schema_version
-        FROM main.record_refs r JOIN main.source_input i ON i.capture_id=1 AND i.input_key='pack:'||r.path
-        JOIN main.source_span s ON s.input_id=i.input_id AND s.span_key=r.record_id
-        JOIN main.fact_input fi ON fi.input_id=i.input_id AND fi.capture_id=i.capture_id
-        JOIN main.published g ON g.fact_set_id=fi.fact_set_id AND g.slot=1;")?;
+        FROM {refs} r JOIN {master}source_input i ON i.capture_id=1 AND i.input_key='pack:'||r.path
+        JOIN {master}source_span s ON s.input_id=i.input_id AND s.span_key=r.record_id
+        JOIN {master}fact_input fi ON fi.input_id=i.input_id AND fi.capture_id=i.capture_id
+        JOIN {master}published g ON g.fact_set_id=fi.fact_set_id AND g.slot=1;"))?;
     for source in super::domains::FAMILIES
         .iter()
         .filter(|s| !s.projection.is_empty())
     {
         let (table, key, kind, fields) = (source.table, source.key, source.kind, source.projection);
-        let mut get = db.prepare(&format!("PRAGMA main.table_info({table})"))?;
+        let original = raw(table);
+        let metadata = if scoped { original.as_str() } else { table };
+        let mut get = db.prepare(&format!("PRAGMA table_info({metadata})"))?;
         let cols = get
             .query_map([], |r| r.get::<_, String>(1))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -44,14 +58,19 @@ pub(crate) fn bind(db: &Connection, caps: &DbCapabilities) -> Result<()> {
             })
             .collect();
         db.execute_batch(&format!(
-            "CREATE TEMP VIEW {table} AS SELECT {} FROM main.{table} s
-            JOIN main.fact f ON f.natural_key=s.{key} AND f.kind='{kind}' AND f.capture_id=1
-            JOIN main.published g ON g.fact_set_id=f.fact_set_id AND g.slot=1
-            JOIN main.{kind}_obs o ON o.fact_id=f.fact_id",
+            "CREATE TEMP VIEW {table} AS SELECT {} FROM {original} s
+            JOIN {master}fact f ON f.natural_key=s.{key} AND f.kind='{kind}' AND f.capture_id=1
+            JOIN {master}published g ON g.fact_set_id=f.fact_set_id AND g.slot=1
+            JOIN {master}{kind}_obs o ON o.fact_id=f.fact_id",
             projection.join(",")
         ))?;
     }
-    let mut columns = db.prepare("PRAGMA main.table_info(cross_layer_chains)")?;
+    let chains = raw("cross_layer_chains");
+    let mut columns = db.prepare(if scoped {
+        "PRAGMA table_info(reader_source_cross_layer_chains)"
+    } else {
+        "PRAGMA main.table_info(cross_layer_chains)"
+    })?;
     let mut names = columns
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -63,10 +82,10 @@ pub(crate) fn bind(db: &Connection, caps: &DbCapabilities) -> Result<()> {
             format!("c.\"{column}\"")
         };
     }
-    db.execute_batch(&format!("CREATE TEMP VIEW cross_layer_chains AS SELECT {} FROM main.cross_layer_chains c
-        LEFT JOIN main.relation r ON r.relation_set_id=(SELECT relation_set_id FROM main.published WHERE slot=1)
+    db.execute_batch(&format!("CREATE TEMP VIEW cross_layer_chains AS SELECT {} FROM {chains} c
+        LEFT JOIN {master}relation r ON r.relation_set_id=(SELECT relation_set_id FROM {master}published WHERE slot=1)
                  AND r.name='finding_source_event' AND r.instance_key=c.chain_id
-        LEFT JOIN main.relation_member m ON m.relation_id=r.relation_id AND m.role='server_record' AND m.ordinal=0
-        LEFT JOIN main.api_obs a ON a.fact_id=m.fact_id",names.join(",")))?;
+        LEFT JOIN {master}relation_member m ON m.relation_id=r.relation_id AND m.role='server_record' AND m.ordinal=0
+        LEFT JOIN {master}api_obs a ON a.fact_id=m.fact_id",names.join(",")))?;
     Ok(())
 }

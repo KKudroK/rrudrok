@@ -6,7 +6,13 @@ mod relations;
 mod structure_view;
 mod structures;
 mod views;
-pub(super) use views::bind as bind_reader;
+pub(super) use views::{bind as bind_reader, bind_from};
+pub(super) fn reader_projection(name: &str) -> bool {
+    matches!(name, "record_refs" | "cross_layer_chains")
+        || domains::FAMILIES
+            .iter()
+            .any(|f| f.table == name && !f.projection.is_empty())
+}
 
 use crate::writer::WriteParams;
 use anyhow::{Context, Result};
@@ -16,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 pub(super) fn install(conn: &Connection) -> Result<()> {
     conn.execute_batch(include_str!("../../sql/evidence/schema.sql"))
-        .context("install observation, relation and evaluation schema")
+        .context("install analysis evidence and relation schema")
 }
 
 pub(super) fn collect(

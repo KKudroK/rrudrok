@@ -1,12 +1,12 @@
-"""Build the standalone SQLite schema. Only the five stage SQL sources are edited."""
+"""Build the standalone SQLite schema. Only the stage SQL sources are edited."""
 import argparse
 import sqlite3
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
-STAGES = ("evidence", "observations", "relations", "mappings", "publication")
-GENERATIONS = ("eval_set", "relation_set", "fact_set")
+STAGES = ("evidence", "observations", "relations", "publication")
+GENERATIONS = ("relation_set", "fact_set")
 APPEND_ONLY = {
     "case_info", "capture", "source_input", "source_span", "stored_blob",
     "span_piece", "type_layout", "layout_member", "fact_kind",
@@ -20,7 +20,7 @@ def block(table, operation, condition, message):
 
 def owner_state(columns, ref):
     for owner in GENERATIONS:
-        key = f"{owner}_id" if owner != "eval_set" else "eval_id"
+        key = f"{owner}_id"
         if key in columns:
             return f"(SELECT state FROM {owner} WHERE {key}={ref}.{key})"
     if "fact_id" in columns:
