@@ -287,6 +287,9 @@ pub struct ProcessDetailView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SocketView {
     pub node_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Catalog socket ID, matching indicator_candidates.socket_id when available.
+    pub socket_id: Option<i64>,
     pub sock_address: String,
     pub protocol: String,
     pub state: Option<String>,
@@ -500,6 +503,8 @@ pub struct UnsupportedTargetInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeUnitView {
     pub node_name: String,
+    #[serde(skip)]
+    pub source_node_id: Option<String>,
     pub unit_id: String,
     pub target_id: String,
     pub module_id: Option<String>,
@@ -1069,6 +1074,7 @@ pub struct AnalysisReader {
     pub conn: Connection,
     pub caps: DbCapabilities,
     pub sub_nodes: Vec<SubNodeHandle>,
+    require_attack_evaluation: bool,
 }
 
 fn decode_be_u64_blob(blob: Option<Vec<u8>>) -> Option<String> {
@@ -1296,16 +1302,34 @@ fn load_object_links_index(conn: &Connection, caps: &DbCapabilities) -> ObjectLi
 
 impl AnalysisReader {
     pub fn open(out_dir: &Path) -> Result<Self> {
+        Self::open_with_policy(out_dir, true)
+    }
+
+    /// Open a completed analysis for a read-only dashboard without requiring
+    /// the independent ATT&CK evaluation to have finished.
+    pub fn open_for_dashboard(out_dir: &Path) -> Result<Self> {
+        Self::open_with_policy(out_dir, false)
+    }
+
+    fn open_with_policy(out_dir: &Path, require_attack_evaluation: bool) -> Result<Self> {
         let directory =
             if out_dir.file_name().is_some_and(|n| n == "analysis.db") && out_dir.is_file() {
                 out_dir.parent().unwrap_or_else(|| Path::new("."))
             } else {
                 out_dir
             };
-        Self::open_catalog(directory, true)
+        Self::open_catalog_with_policy(directory, true, require_attack_evaluation)
     }
 
     pub(crate) fn open_catalog(out_dir: &Path, require_complete: bool) -> Result<Self> {
+        Self::open_catalog_with_policy(out_dir, require_complete, require_complete)
+    }
+
+    fn open_catalog_with_policy(
+        out_dir: &Path,
+        require_complete: bool,
+        require_attack_evaluation: bool,
+    ) -> Result<Self> {
         let db_path = out_dir.join("analysis.db");
         anyhow::ensure!(
             db_path.exists(),
@@ -1321,15 +1345,36 @@ impl AnalysisReader {
             "Analysis incomplete: catalog initialization in progress"
         );
         crate::evidence::bind_reader(&conn, &caps)?;
+        if require_complete && !require_attack_evaluation && caps.user_version >= 10 {
+            anyhow::ensure!(
+                caps.has_table("pod_dossiers"),
+                "Analysis incomplete: dashboard views are missing"
+            );
+        }
         if require_complete && caps.has_table("pod_dossiers") {
-            let state: Option<String> = conn.query_row(
-                "SELECT (SELECT value FROM storage_state WHERE key='view_state')",
-                [],
+            let state_key = if !require_attack_evaluation && caps.user_version >= 10 {
+                "dashboard_view_state"
+            } else {
+                "view_state"
+            };
+            let mut state: Option<String> = conn.query_row(
+                "SELECT (SELECT value FROM storage_state WHERE key=?1)",
+                [state_key],
                 |r| r.get(0),
             )?;
+            // Results published before the dashboard marker still use view_state.
+            if state.is_none() && state_key == "dashboard_view_state" {
+                state = conn.query_row(
+                    "SELECT (SELECT value FROM storage_state WHERE key='view_state')",
+                    [],
+                    |r| r.get(0),
+                )?;
+            }
             let ready = match state.as_deref() {
                 Some("complete") => true,
                 Some(_) => false,
+                // A version 10 catalog must have an explicit publication marker.
+                None if caps.user_version >= 10 => false,
                 // Older v9 results predate the atomic completion marker.
                 None => conn.query_row("SELECT (NOT EXISTS(SELECT 1 FROM pod_inventory)
                     OR (EXISTS(SELECT 1 FROM pod_diff_profiles) AND EXISTS(SELECT 1 FROM pod_dossiers)))
@@ -1339,7 +1384,7 @@ impl AnalysisReader {
             anyhow::ensure!(ready, "Analysis incomplete: stored views are not ready");
         }
 
-        if require_complete && caps.user_version >= 10 {
+        if require_attack_evaluation && caps.user_version >= 10 {
             let complete:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM attack_evaluations WHERE evaluation_status='complete')",[],|r|r.get(0))?;
             anyhow::ensure!(
                 complete,
@@ -1386,6 +1431,7 @@ impl AnalysisReader {
             conn,
             caps,
             sub_nodes,
+            require_attack_evaluation,
         })
     }
 
@@ -1779,10 +1825,12 @@ impl AnalysisReader {
                 .iter()
                 .find(|n| n.node_id == slug)
                 .context("Missing target source")?;
-            return Self::open(&source.dir)?.pods(&QueryFilter {
-                target_id: Some(raw.to_owned()),
-                ..filter.clone()
-            });
+            return Self::open_with_policy(&source.dir, self.require_attack_evaluation)?.pods(
+                &QueryFilter {
+                    target_id: Some(raw.to_owned()),
+                    ..filter.clone()
+                },
+            );
         }
         let mut out = Vec::new();
         if self.caps.has_table("pod_inventory") {
@@ -2394,6 +2442,25 @@ impl AnalysisReader {
 
     pub fn net(&self, filter: &QueryFilter) -> Result<NetView> {
         let mut sockets = Vec::new();
+        // Node tables keep local IDs, while indicator candidates reference
+        // the IDs assigned to the merged cluster catalog.
+        let mut catalog_socket_ids = HashMap::new();
+        if !self.sub_nodes.is_empty() && self.caps.has_table("kernel_sockets") {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, detail_file, json_pointer FROM kernel_sockets")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, path, pointer) = row?;
+                catalog_socket_ids.insert((path, pointer), id);
+            }
+        }
         let mut timewait_sockets = Vec::new();
         let mut conntrack = Vec::new();
         let mut arp_neighbors = Vec::new();
@@ -2439,16 +2506,27 @@ impl AnalysisReader {
         };
 
         let def_node = self.default_node_name();
-        let scopes: Vec<(&str, &Connection, &DbCapabilities)> = if self.sub_nodes.is_empty() {
-            vec![(def_node.as_str(), &self.conn, &self.caps)]
-        } else {
-            self.sub_nodes
-                .iter()
-                .map(|s| (s.node_name.as_str(), &s.conn, &s.caps))
-                .collect()
-        };
+        let scopes: Vec<(&str, Option<&Path>, &Connection, &DbCapabilities)> =
+            if self.sub_nodes.is_empty() {
+                vec![(def_node.as_str(), None, &self.conn, &self.caps)]
+            } else {
+                self.sub_nodes
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.node_name.as_str(),
+                            Some(s.dir.as_path()),
+                            &s.conn,
+                            &s.caps,
+                        )
+                    })
+                    .collect()
+            };
 
-        for (node_name, conn, caps) in scopes {
+        for (node_name, source_dir, conn, caps) in scopes {
+            let source_prefix = source_dir
+                .and_then(|dir| dir.strip_prefix(&self.out_dir).ok())
+                .map(|path| path.to_string_lossy().replace('\\', "/"));
             if let Some(ref nf) = filter.node {
                 if !node_name
                     .to_ascii_lowercase()
@@ -2478,7 +2556,7 @@ impl AnalysisReader {
 
             if caps.has_table("kernel_sockets") {
                 let mut s = conn.prepare(
-                    "SELECT sock_address, protocol, state, netns_inum, src_ip, src_port, dst_ip, dst_port, unix_path, owner_pids_json FROM kernel_sockets",
+                    "SELECT sock_address, protocol, state, netns_inum, src_ip, src_port, dst_ip, dst_port, unix_path, owner_pids_json, id, detail_file, json_pointer FROM kernel_sockets",
                 )?;
                 let mut rows = s.query([])?;
                 while let Some(r) = rows.next()? {
@@ -2507,8 +2585,23 @@ impl AnalysisReader {
                         .cloned()
                         .map(|(b, p)| (Some(b), p))
                         .unwrap_or((None, None));
+                    let socket_id = if self.sub_nodes.is_empty() {
+                        Some(r.get(10)?)
+                    } else {
+                        let detail_file: String = r.get(11)?;
+                        let pointer: String = r.get(12)?;
+                        source_prefix.as_ref().and_then(|prefix| {
+                            let path = format!(
+                                "{}/{}",
+                                prefix.trim_end_matches('/'),
+                                detail_file.trim_start_matches('/')
+                            );
+                            catalog_socket_ids.get(&(path, pointer)).copied()
+                        })
+                    };
                     sockets.push(SocketView {
                         node_name: node_name.to_string(),
+                        socket_id,
                         sock_address: saddr,
                         protocol,
                         state: r.get(2)?,
@@ -3244,6 +3337,43 @@ impl AnalysisReader {
     }
 
     pub fn code(&self, filter: &QueryFilter) -> Result<Vec<CodeUnitView>> {
+        self.code_with_selection(filter, None)
+    }
+
+    /// Load saved representations for one exact function on one capture node.
+    pub fn code_unit_detail(
+        &self,
+        node: &str,
+        unit: &str,
+        target: &str,
+    ) -> Result<Option<CodeUnitView>> {
+        self.code_unit_detail_in_source(node, None, unit, target)
+    }
+
+    /// Load the function from its exact capture source when node names are reused.
+    pub fn code_unit_detail_in_source(
+        &self,
+        node: &str,
+        source_node_id: Option<&str>,
+        unit: &str,
+        target: &str,
+    ) -> Result<Option<CodeUnitView>> {
+        let filter = QueryFilter {
+            detail: true,
+            limit: 1,
+            ..Default::default()
+        };
+        Ok(self
+            .code_with_selection(&filter, Some((node, source_node_id, unit, target)))?
+            .pop())
+    }
+
+    fn code_with_selection(
+        &self,
+        filter: &QueryFilter,
+        selection: Option<(&str, Option<&str>, &str, &str)>,
+    ) -> Result<Vec<CodeUnitView>> {
+        let exact_unit = selection.map(|(_, _, unit, _)| unit);
         let target = self.resolve_target_filter(filter)?;
         let target_pairs = self.target_filter_pairs(filter)?;
         let mut out = Vec::new();
@@ -3259,7 +3389,12 @@ impl AnalysisReader {
         };
 
         for (node_name, base_dir, conn, caps) in scopes {
-            if !caps.has_table("code_units") {
+            let source = self.sub_nodes.iter().find(|source| source.dir == base_dir);
+            let source_id = source.map(|source| source.node_id.as_str());
+            if selection.is_some_and(|(node, source, _, _)| {
+                node != node_name || source.is_some_and(|want| source_id != Some(want))
+            }) || !caps.has_table("code_units")
+            {
                 continue;
             }
             if let Some(ref nf) = filter.node {
@@ -3278,13 +3413,13 @@ impl AnalysisReader {
                     "SELECT cr.unit_id, cr.kind, cr.status, rr.path, rr.byte_offset, rr.byte_length
                      FROM code_representations cr
                      LEFT JOIN record_refs rr ON rr.record_id = cr.record_id
-                     ORDER BY cr.unit_id,rr.byte_offset,cr.representation_id"
+                     WHERE (?1 IS NULL OR cr.unit_id = ?1) ORDER BY cr.unit_id,rr.byte_offset,cr.representation_id"
                 } else {
                     "SELECT cr.unit_id, cr.kind, cr.status, NULL, NULL, NULL
-                     FROM code_representations cr ORDER BY cr.unit_id,cr.representation_id"
+                     FROM code_representations cr WHERE (?1 IS NULL OR cr.unit_id = ?1) ORDER BY cr.unit_id,cr.representation_id"
                 };
                 if let Ok(mut rs) = conn.prepare(rsql) {
-                    if let Ok(mut rrows) = rs.query([]) {
+                    if let Ok(mut rrows) = rs.query([exact_unit]) {
                         while let Ok(Some(rr)) = rrows.next() {
                             let ruid: String = rr.get(0).unwrap_or_default();
                             let rk: String = rr.get(1).unwrap_or_default();
@@ -3315,19 +3450,22 @@ impl AnalysisReader {
                         cu.source_file, cu.source_line, cu.dialect
                  FROM code_units cu
                  LEFT JOIN code_ranges cr ON cr.unit_id = cu.unit_id
-                 ORDER BY cu.target_id, cu.unit_id"
+                 WHERE (?1 IS NULL OR cu.unit_id = ?1) ORDER BY cu.target_id, cu.unit_id"
             } else {
                 "SELECT cu.unit_id, cu.target_id, cu.module_id, cu.name, cu.kind, cr.start_addr, cr.end_addr,
                         NULL, NULL, NULL
                  FROM code_units cu
                  LEFT JOIN code_ranges cr ON cr.unit_id = cu.unit_id
-                 ORDER BY cu.target_id, cu.unit_id"
+                 WHERE (?1 IS NULL OR cu.unit_id = ?1) ORDER BY cu.target_id, cu.unit_id"
             };
             let mut s = conn.prepare(cu_sql)?;
-            let mut rows = s.query([])?;
+            let mut rows = s.query([exact_unit])?;
             while let Some(r) = rows.next()? {
                 let uid: String = r.get(0)?;
                 let tid: String = r.get(1)?;
+                if selection.is_some_and(|(_, _, _, target)| target != tid) {
+                    continue;
+                }
                 let qualified_tid = self.source_target_id(base_dir, &tid);
                 if !self.matches_target_pair(target_pairs.as_deref(), node_name, &qualified_tid) {
                     continue;
@@ -3367,7 +3505,9 @@ impl AnalysisReader {
                                 && out.len().saturating_sub(filter.offset)
                                     < filter.effective_limit())
                         {
-                            if let Some((p, o, l)) = loc {
+                            if let Some((p, o, l)) = loc.as_ref().filter(|(_, _, length)| {
+                                selection.is_none() || *length <= 2 * 1024 * 1024
+                            }) {
                                 if let Some(val) =
                                     read_record_at(conn, base_dir, p, Some(*o), Some(*l))
                                 {
@@ -3383,6 +3523,7 @@ impl AnalysisReader {
 
                 out.push(CodeUnitView {
                     node_name: node_name.to_string(),
+                    source_node_id: source_id.map(str::to_owned),
                     unit_id: uid,
                     target_id: tid,
                     module_id: r.get(2)?,
@@ -6001,10 +6142,11 @@ pub fn materialize_schema_v9_views(out_dir: &Path, conn: &mut Connection) -> Res
         }
     }
 
-    // Consumers of v9 use these two flags. A v10 writer publishes them in the
-    // same transaction as its ATT&CK results, after all read views are ready.
+    // Publish dashboard views independently of the ATT&CK evaluation on v10.
     if version < 10 {
         tx.execute_batch("INSERT OR REPLACE INTO storage_state(key,value) VALUES ('view_state','complete'),('catalog_complete','1')")?;
+    } else {
+        tx.execute_batch("INSERT OR REPLACE INTO storage_state(key,value) VALUES ('dashboard_view_state','complete')")?;
     }
     tx.commit()?;
     Ok(())

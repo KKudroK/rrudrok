@@ -1558,6 +1558,15 @@ fn query_filters_and_pod_replica_diff_work_end_to_end() {
         .unwrap();
     assert_eq!(ext_net.sockets.len(), 1);
     assert_eq!(ext_net.sockets[0].dst_ip.as_deref(), Some("1.1.1.1"));
+    let stored_socket_id: i64 = reader
+        .conn
+        .query_row(
+            "SELECT id FROM kernel_sockets WHERE sock_address='0xsk3'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(ext_net.sockets[0].socket_id, Some(stored_socket_id));
 
     let auto_diff = reader.diff(&DiffOptions::default()).unwrap();
     assert_eq!(auto_diff.mode, "auto_replicas");
@@ -2175,6 +2184,25 @@ fn cluster_peer_key_cross_node_aead_decryption() {
 
     let reader = AnalysisReader::open(&cluster_dir).unwrap();
     let _ = reader.summary().unwrap();
+    let sockets = reader
+        .net(&QueryFilter {
+            all: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .sockets;
+    assert_eq!(sockets.len(), 2);
+    for socket in &sockets {
+        let catalog_id: i64 = reader
+            .conn
+            .query_row(
+                "SELECT id FROM kernel_sockets WHERE sock_address=?1",
+                [&socket.sock_address],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(socket.socket_id, Some(catalog_id));
+    }
     let sess = reader
         .sessions(&QueryFilter {
             protocol: Some("aead".into()),
@@ -3795,6 +3823,37 @@ fn target_scope_exact_chain_ids_and_historical_pids_use_stored_evidence() {
         .unwrap();
     assert_eq!(historical.len(), 1);
     assert!(historical[0].src_pid.is_none());
+}
+
+#[test]
+fn dashboard_reader_opens_published_views_before_attack_evaluation() {
+    use rrudrok_storage::writer::{SCHEMA_V10, SCHEMA_V9};
+    let dir = TestDir::new("dashboard_views");
+    let mut db = open_initialized_v4_db(&dir.path.join("analysis.db"));
+    db.execute_batch(SCHEMA_V9).unwrap();
+    db.execute_batch(SCHEMA_V10).unwrap();
+    db.execute_batch(
+        "INSERT INTO analysis_runs(run_id,started_at,overall_status,boot_id,node_name)
+        VALUES('run','0','complete','boot','node')",
+    )
+    .unwrap();
+    assert!(AnalysisReader::open_for_dashboard(&dir.path).is_err());
+    rrudrok_storage::materialize_schema_v9_views(&dir.path, &mut db).unwrap();
+    assert!(AnalysisReader::open_for_dashboard(&dir.path).is_ok());
+    assert!(AnalysisReader::open(&dir.path).is_err());
+    db.execute(
+        "UPDATE storage_state SET value='building' WHERE key='dashboard_view_state'",
+        [],
+    )
+    .unwrap();
+    assert!(AnalysisReader::open_for_dashboard(&dir.path).is_err());
+    db.execute(
+        "UPDATE storage_state SET value='complete' WHERE key='dashboard_view_state'",
+        [],
+    )
+    .unwrap();
+    rrudrok_storage::attack::materialize_attack_results(&dir.path, &mut db, &[]).unwrap();
+    assert!(AnalysisReader::open(&dir.path).is_ok());
 }
 
 #[test]

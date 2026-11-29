@@ -50,9 +50,12 @@ impl Colorizer {
     pub fn new(mode: &str) -> Self {
         use std::io::IsTerminal;
         let enabled = match mode {
-            "always" => true,
+            "always" => {
+                enable_windows_ansi();
+                true
+            }
             "never" => false,
-            _ => std::io::stdout().is_terminal(),
+            _ => std::io::stdout().is_terminal() && enable_windows_ansi(),
         };
         Self {
             enabled,
@@ -177,6 +180,27 @@ impl Colorizer {
             s.to_string()
         }
     }
+}
+
+#[cfg(windows)]
+fn enable_windows_ansi() -> bool {
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        STD_OUTPUT_HANDLE,
+    };
+    // A legacy Windows console needs this flag before ANSI colors are interpreted.
+    unsafe {
+        let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        let mut mode = 0;
+        GetConsoleMode(handle, &mut mode) != 0
+            && (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0
+                || SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0)
+    }
+}
+
+#[cfg(not(windows))]
+fn enable_windows_ansi() -> bool {
+    true
 }
 
 /// Strip ANSI CSI escape sequences so column alignment reflects visible glyph width.
@@ -2668,58 +2692,129 @@ pub fn render_requests(requests: &[SessionBufferView], col: &Colorizer) {
 
 pub fn render_controllers(items: &[rrudrok_storage::reader::ControllerView], col: &Colorizer) {
     println!(
-        "Recovered controller definitions ({} observations)",
+        "{} ({} observations)",
+        col.cyan("Recovered controller definitions"),
         items.len()
     );
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
+        println!();
+        println!("{}", col.dim(&"-".repeat(crate::terminal::width().min(80))));
         println!(
-            "  #{}  {}  {}",
-            item.id,
-            safe_text(&item.node_name),
-            brief(&safe_text(&item.summary), 90)
+            "{}",
+            col.cyan(&format!(
+                "Controller {} / {}  [#{}]",
+                index + 1,
+                items.len(),
+                item.id
+            ))
         );
-        if col.detail {
-            println!(
-                "    Evidence  {}  PID {}",
-                safe_text(&item.source),
-                item.host_pid
-                    .map(|pid| pid.to_string())
-                    .unwrap_or_else(|| "-".into())
-            );
-            if let Some(obj) = &item.definition {
-                render_controller_definition(obj);
+        if !col.detail {
+            controller_field(2, "Summary", &item.summary, col);
+        } else if let Some(definition) = item.definition.as_ref() {
+            let kind = definition
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("Controller");
+            let name = definition.pointer("/metadata/name").and_then(Value::as_str);
+            let namespace = definition
+                .pointer("/metadata/namespace")
+                .and_then(Value::as_str);
+            controller_field(2, "Kind", kind, col);
+            if let Some(name) = name {
+                let qualified =
+                    namespace.map_or_else(|| name.to_owned(), |ns| format!("{ns}/{name}"));
+                controller_field(2, "Name", &qualified, col);
             } else {
-                println!("    Definition unavailable");
+                controller_field(2, "Summary", &item.summary, col);
+            }
+            if let Some(schedule) = definition.pointer("/spec/schedule").and_then(Value::as_str) {
+                controller_field(2, "Schedule", schedule, col);
+            }
+        } else {
+            controller_field(2, "Summary", &item.summary, col);
+        }
+        controller_field(2, "Node", &item.node_name, col);
+        if col.detail {
+            let pid = item
+                .host_pid
+                .map_or_else(|| "-".to_owned(), |pid| pid.to_string());
+            controller_field(2, "Evidence", &format!("{}  PID {pid}", item.source), col);
+            if let Some(obj) = &item.definition {
+                render_controller_definition(obj, col);
+            } else {
+                controller_field(2, "Definition", "unavailable", col);
             }
         }
     }
     if col.detail && !items.is_empty() {
-        println!("Use --json for the full recovered definition. Declared settings do not prove execution.");
+        println!();
+        println!("Use --json for the full recovered definition.");
+        println!(
+            "{}",
+            col.yellow("Declared settings do not prove execution.")
+        );
     }
 }
 
-fn render_controller_definition(definition: &Value) {
+fn controller_field(indent: usize, label: &str, value: &str, col: &Colorizer) {
+    let leading = " ".repeat(indent);
+    let padded_label = format!("{label:<14}");
+    let prefix_width = indent + padded_label.len() + 2;
+    let continuation = " ".repeat(prefix_width);
+    let available = crate::terminal::width().saturating_sub(prefix_width).max(2);
+    for (index, line) in crate::terminal::wrap(&safe_text(value), available)
+        .into_iter()
+        .enumerate()
+    {
+        let value = match label {
+            "Kind" | "Schedule" => col.yellow(&line),
+            "Name" | "Container" | "Init container" => col.bold(&line),
+            "Privileged" if value == "true" => col.yellow(&line),
+            _ => line,
+        };
+        if index == 0 {
+            println!("{leading}{}  {value}", col.cyan(&padded_label));
+        } else {
+            println!("{continuation}{value}");
+        }
+    }
+}
+
+fn controller_block(label: &str, value: &str, col: &Colorizer) {
+    println!("      {}", col.yellow(label));
+    for line in value.lines() {
+        let prefix = "        ";
+        for part in crate::terminal::wrap(
+            &safe_text(line),
+            crate::terminal::width().saturating_sub(prefix.len()),
+        ) {
+            println!("{prefix}{part}");
+        }
+    }
+}
+
+fn render_controller_definition(definition: &Value, col: &Colorizer) {
     let pod_spec = definition
         .pointer("/spec/template/spec")
         .or_else(|| definition.pointer("/spec/jobTemplate/spec/template/spec"));
     let Some(pod_spec) = pod_spec else {
-        println!("    Definition");
+        println!("    {}", col.cyan("Definition"));
         for line in serde_json::to_string_pretty(definition)
             .unwrap_or_else(|_| definition.to_string())
             .lines()
         {
-            println!("      {}", safe_text(line));
+            controller_block_line(line);
         }
         return;
     };
 
     if let Some(replicas) = definition.pointer("/spec/replicas").and_then(Value::as_u64) {
-        println!("    Replicas  {replicas}");
+        controller_field(2, "Replicas", &replicas.to_string(), col);
     }
     if let Some(selectors) = pod_spec.get("nodeSelector").and_then(Value::as_object) {
         for (key, value) in selectors {
             if let Some(value) = value.as_str() {
-                println!("    Node selector  {}={}", safe_text(key), safe_text(value));
+                controller_field(2, "Node selector", &format!("{key}={value}"), col);
             }
         }
     }
@@ -2733,18 +2828,19 @@ fn render_controller_definition(definition: &Value) {
         };
         for container in containers {
             let name = container.get("name").and_then(Value::as_str).unwrap_or("-");
-            println!("    {}  {}", label, safe_text(name));
+            println!();
+            controller_field(2, label, name, col);
             if let Some(image) = container.get("image").and_then(Value::as_str) {
-                println!("      Image       {}", safe_text(image));
+                controller_field(4, "Image", image, col);
             }
             if let Some(privileged) = container
                 .pointer("/securityContext/privileged")
                 .and_then(Value::as_bool)
             {
-                println!("      Privileged  {privileged}");
+                controller_field(4, "Privileged", &privileged.to_string(), col);
             }
-            render_controller_argv("Command", container.get("command"));
-            render_controller_argv("Args", container.get("args"));
+            render_controller_argv("Command", container.get("command"), col);
+            render_controller_argv("Args", container.get("args"), col);
             if let Some(mounts) = container.get("volumeMounts").and_then(Value::as_array) {
                 for mount in mounts {
                     let path = mount
@@ -2756,11 +2852,14 @@ fn render_controller_definition(definition: &Value) {
                         .get("readOnly")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    println!(
-                        "      Mount       {} <- {}{}",
-                        safe_text(path),
-                        safe_text(name),
-                        if read_only { " (read-only)" } else { "" }
+                    controller_field(
+                        4,
+                        "Mount",
+                        &format!(
+                            "{path} <- {name}{}",
+                            if read_only { " (read-only)" } else { "" }
+                        ),
+                        col,
                     );
                 }
             }
@@ -2774,18 +2873,18 @@ fn render_controller_definition(definition: &Value) {
                 .pointer("/persistentVolumeClaim/claimName")
                 .and_then(Value::as_str)
             {
-                println!("    Volume  {}  PVC {}", safe_text(name), safe_text(claim));
+                controller_field(2, "Volume", &format!("{name}  PVC {claim}"), col);
             } else if let Some(path) = volume.pointer("/hostPath/path").and_then(Value::as_str) {
-                println!("    Volume  {}  hostPath", safe_text(name));
-                println!("      Path  {}", safe_text(path));
+                controller_field(2, "Volume", &format!("{name}  hostPath"), col);
+                controller_field(4, "Path", path, col);
             } else {
-                println!("    Volume  {}  (other source)", safe_text(name));
+                controller_field(2, "Volume", &format!("{name}  (other source)"), col);
             }
         }
     }
 }
 
-fn render_controller_argv(label: &str, value: Option<&Value>) {
+fn render_controller_argv(label: &str, value: Option<&Value>, col: &Colorizer) {
     let Some(parts) = value.and_then(Value::as_array) else {
         return;
     };
@@ -2797,14 +2896,22 @@ fn render_controller_argv(label: &str, value: Option<&Value>) {
         .iter()
         .all(|part| !part.contains('\n') && !part.contains('\r'))
     {
-        println!("      {label:<11}{}", safe_text(&parts.join(" ")));
+        controller_field(4, label, &parts.join(" "), col);
     } else {
-        println!("      {label}");
         for part in parts {
-            for line in part.lines() {
-                println!("        {}", safe_text(line));
+            if part.contains('\n') {
+                controller_block("Script", part, col);
+            } else {
+                controller_field(4, label, part, col);
             }
         }
+    }
+}
+
+fn controller_block_line(line: &str) {
+    for part in crate::terminal::wrap(&safe_text(line), crate::terminal::width().saturating_sub(6))
+    {
+        println!("      {part}");
     }
 }
 
