@@ -80,8 +80,8 @@ enum Commands {
             help = "Legacy sealed database from an older rrudrok release (repeatable)"
         )]
         observations: Vec<PathBuf>,
-        /// Confirmed malicious OCI manifest digest to include in the saved ATT&CK evaluation (repeatable)
-        #[arg(long, value_name="SHA256_DIGEST", value_parser=parse_image_digest)]
+        /// Legacy analyze option. New catalogs omit ATT&CK evaluation.
+        #[arg(long, hide = true, value_name="SHA256_DIGEST", value_parser=parse_image_digest)]
         malicious_image: Vec<String>,
 
         #[arg(
@@ -97,8 +97,8 @@ enum Commands {
 
 #[derive(Args)]
 struct AnalyzeCmd {
-    /// Confirmed malicious OCI manifest digest to include in the saved ATT&CK evaluation (repeatable)
-    #[arg(long, value_name="SHA256_DIGEST", value_parser=parse_image_digest)]
+    /// Legacy analyze option. New catalogs omit ATT&CK evaluation.
+    #[arg(long, hide = true, value_name="SHA256_DIGEST", value_parser=parse_image_digest)]
     malicious_image: Vec<String>,
 
     #[arg(long = "case", conflicts_with_all = ["kernel_dumps", "isf", "pod_manifests", "pod_core_dirs", "container_core_manifests", "daemon_cores"], help = "JSON bundle with explicit node-to-input mapping; paths relative to this file")]
@@ -362,7 +362,7 @@ enum ShowView {
     /// Cross-node and intra-node pod communication relations
     #[command(visible_alias = "relations")]
     Between,
-    /// Read MITRE ATT&CK findings and their evidence
+    /// Read a legacy catalog with saved MITRE ATT&CK findings and evidence
     Attack {
         #[arg(
             long,

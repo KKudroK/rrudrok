@@ -394,7 +394,7 @@ impl AnalysisReader {
     ) -> Result<Vec<AttackBehaviorChain>> {
         anyhow::ensure!(
             self.caps.has_table("attack_behavior_chains"),
-            "No saved ATT&CK chains. Run analyze in a new output directory."
+            "This catalog has no saved ATT&CK chains. Open a legacy catalog with a saved evaluation."
         );
         storage::read_chains(self, filter, malicious_images)
     }
@@ -415,7 +415,7 @@ impl AnalysisReader {
     ) -> Result<Vec<AttackMapping>> {
         anyhow::ensure!(
             self.caps.has_table("attack_findings"),
-            "No saved ATT&CK findings. Run analyze in a new output directory."
+            "This catalog has no saved ATT&CK findings. Open a legacy catalog with a saved evaluation."
         );
         storage::read_findings(self, filter, technique, malicious_images)
     }
