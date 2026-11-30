@@ -1,0 +1,165 @@
+{
+  "main_binary_sha256": "8c983be384702c547979684a43725b15993f245ac98bd2f8e262e7108437d3e8",
+  "main_commit": "9d9883c27e2c1901f1bd51aa4ae9e18011a9faa6",
+  "candidate_commit": "ea6b3f9",
+  "candidate_binary_sha256": "889b21e0e3bcdcc0690e49f3beee8da41e6d07c510cd8d86fe3b42e1b09789dd",
+  "whole_source_check": {
+    "method": "Independent ELF64 PT_LOAD/PT_NOTE and LiME range parsing. Compared retained bytes and address/file offsets to source inputs. RS02 uses each node scope of the merged DB.",
+    "captures": {
+      "RS01_single": {
+        "lime_inputs": 1,
+        "core_inputs": 7,
+        "matched_lime_payload_bytes": 461783040,
+        "matched_core_load_bytes": 253669376,
+        "matched_core_note_bytes": 39764,
+        "matched_memory_extents": 4506
+      },
+      "RS02_k3s-falco": {
+        "lime_inputs": 1,
+        "core_inputs": 2,
+        "matched_lime_payload_bytes": 422653952,
+        "matched_core_load_bytes": 87482368,
+        "matched_core_note_bytes": 11916,
+        "matched_memory_extents": 3869
+      },
+      "RS02_k3s-worker2": {
+        "lime_inputs": 1,
+        "core_inputs": 2,
+        "matched_lime_payload_bytes": 425713664,
+        "matched_core_load_bytes": 87482368,
+        "matched_core_note_bytes": 11916,
+        "matched_memory_extents": 3497
+      },
+      "RS09_S3_worker1": {
+        "lime_inputs": 1,
+        "core_inputs": 4,
+        "matched_lime_payload_bytes": 292036608,
+        "matched_core_load_bytes": 88440832,
+        "matched_core_note_bytes": 19808,
+        "matched_memory_extents": 3272
+      },
+      "four_lang_single": {
+        "lime_inputs": 1,
+        "core_inputs": 5,
+        "matched_lime_payload_bytes": 700104704,
+        "matched_core_load_bytes": 74100736,
+        "matched_memory_extents": 8799
+      }
+    },
+    "combined_memory_payload_bytes": 2893467648
+  },
+  "rs09_s3_worker1": {
+    "kernel_lime_sha256": "4f4992c735e2aca2a4dbd15735c182c1c11e11c36f3e081c82755ff095f79cdd",
+    "kernel_manifest_sha256": "b9cbab5463dbe2443347e8bd45d4b666ea66327fa04b4a9eb843f145da817935",
+    "candidate_standalone_db_sha256": "805aeaf7f60d811944e2583209cfeda9895fc80a196a4349ae2e2360016e5fe5",
+    "both_versions": {
+      "socket_count": 87,
+      "nonzero_filter_pointers": 1,
+      "observed_null_filter_pointers": 86,
+      "owner_pid": 2200,
+      "owner_fd": 3,
+      "socket_family": "AF_PACKET",
+      "stored_socket_filter_pointer_matches": true
+    },
+    "main_saved_structure_types": [
+      "file",
+      "inode",
+      "sock",
+      "task_struct"
+    ],
+    "candidate_source_checks": {
+      "pointers_compared_by_independent_page_table_walk": 87,
+      "standalone_cli_matches_original_lime": {
+        "sock.sk_filter": {
+          "source_file_offset": 36622816,
+          "byte_length": 8
+        },
+        "sk_filter.prog": {
+          "source_file_offset": 75302808,
+          "byte_length": 8
+        },
+        "bpf_prog.len": {
+          "source_file_offset": 175320684,
+          "byte_length": 4,
+          "observed_value": "28"
+        },
+        "bpf_prog.type": {
+          "source_file_offset": 175320676,
+          "byte_length": 4,
+          "observed_value": "0"
+        },
+        "bpf_prog.tag": {
+          "source_file_offset": 175320692,
+          "byte_length": 8
+        }
+      },
+      "program_length_original_bytes": "1c000000",
+      "program_length_physical_address": "0x000000002db6b00c",
+      "all_tag_bytes_zero": true,
+      "standalone_queries_preserved_db_sha256": true
+    },
+    "scope": "Single captured worker node, one non-null socket filter. A filter attached to a socket does not establish malware identity or execution."
+  },
+  "four_lang": {
+    "db_hash_after_standalone_queries": "95aa91c2547a6794c2ad0b895382a8b5ba41a34d181442578b28444e60761f3d",
+    "new_rows": {
+      "elf_notes": 42,
+      "elf_note_fields": 970,
+      "elf_file_mappings": 77,
+      "elf_thread_positions": 9,
+      "elf_thread_files": 9,
+      "elf_thread_code": 4,
+      "elf_thread_go_stacks": 0,
+      "kernel_field_reads": 68822,
+      "kernel_field_spans": 68682,
+      "memory_regions": 13438,
+      "memory_manifest_gaps": 21
+    },
+    "mcp": {
+      "protocol": "2025-11-25",
+      "tools": [
+        {
+          "tool": "case_view",
+          "same_as_cli": true
+        },
+        {
+          "tool": "memory_sources",
+          "same_as_cli": true
+        },
+        {
+          "tool": "input_records",
+          "same_as_cli": true
+        },
+        {
+          "tool": "kernel_fields",
+          "same_as_cli": true
+        },
+        {
+          "tool": "memory_bytes",
+          "same_as_cli": true
+        }
+      ],
+      "rejects_oversize": true,
+      "field_pagination": true,
+      "db_sha256_unchanged": "95aa91c2547a6794c2ad0b895382a8b5ba41a34d181442578b28444e60761f3d"
+    }
+  },
+  "mcp_cluster": {
+    "protocol": "2025-11-25",
+    "sdk": "1.30.0",
+    "dataset": "RS02 two-node cluster",
+    "checks": {
+      "duplicate_input_requires_node": true,
+      "unknown_node_rejected": true,
+      "unknown_input_rejected": true,
+      "overflow_read_rejected": true,
+      "negative_offset_rejected": true,
+      "fields_without_scope_rejected": true,
+      "oversize_read_rejected": true,
+      "both_nodes_discoverable": true,
+      "ordered_field_pagination_on_both_nodes": true,
+      "node_local_memory_matches_each_original_at_same_physical_address": true
+    },
+    "shared_physical_address": "0x10033cff0"
+  }
+}

@@ -14,8 +14,8 @@ use crate::net::{format_capture_timestamp, normalize_ip, normalize_pod_uid};
 
 mod function_flow;
 mod memory_inventory;
-mod memory_resources;
 mod memory_notes;
+mod memory_resources;
 pub(crate) use function_flow::store_function_flows;
 pub use function_flow::{
     FunctionFlowArgument, FunctionFlowArgumentSource, FunctionFlowBlock, FunctionFlowCall,

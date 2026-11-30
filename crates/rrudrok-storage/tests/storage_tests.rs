@@ -3233,16 +3233,11 @@ fn pod_core_verified_ciphertext_recovers_locked_file_when_dcache_extents_empty()
         serde_json::to_value(same).unwrap(),
         serde_json::to_value(locked).unwrap()
     );
-    assert_eq!(
-        stored
+    for saved in [&reader, &stored] {
+        assert!(saved
             .attack_mappings(&QueryFilter::default(), None)
-            .unwrap()
-            .len(),
-        reader
-            .attack_mappings(&QueryFilter::default(), None)
-            .unwrap()
-            .len()
-    );
+            .is_err());
+    }
     let full_result: serde_json::Value =
         serde_json::from_slice(&fs::read(out_dir.join("details/result.json")).unwrap()).unwrap();
     assert_eq!(full_result["aead_core_scan"], json!("enabled"));

@@ -769,7 +769,14 @@ pub(crate) fn collect_process_fds(
     files_va: u64,
     out: &mut Vec<KernelFdRecord>,
 ) {
-    collect_process_fds_capped(kernel, process_key, host_pid, files_va, PROCESS_FD_LIMIT, out);
+    collect_process_fds_capped(
+        kernel,
+        process_key,
+        host_pid,
+        files_va,
+        PROCESS_FD_LIMIT,
+        out,
+    );
 }
 
 pub(crate) fn collect_process_fds_capped(

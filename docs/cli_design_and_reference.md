@@ -1,6 +1,6 @@
 # rrudrok CLI 설계 기준과 명령어 명세
 
-`rrudrok`은 수집된 커널 메모리(`LiME` + `ISF`)와 프로세스 메모리(`PodDump` ELF Core + `manifest.json`)에서 **쿠버네티스(Kubernetes) 환경 특화 분석 결과**를 얻는 데 필요한 명령만 제공합니다. 커널 단독 원자료 조회나 런타임 단독 리버싱 조회, 내부 저장 오프셋 확인 명령은 CLI에서 제외했습니다.
+rrudrok은 노드 커널의 LiME·ISF와 파드 프로세스의 Core·manifest를 함께 분석합니다. 파드별 조사 결과와 아직 관계가 확인되지 않은 메모리를 모두 조회할 수 있습니다.
 
 ---
 
@@ -8,18 +8,17 @@
 
 ## 1. CLI 설계 기준
 
-### 1.1 포함 대상과 제외 대상
+### 1.1 목적별 조회
 
-- **포함 대상 (최상위 4개 + `show` 14개)**:
-  - 수집 입력 묶음 생성·검증 및 분석 실행(`init`, `analyze`, `use`)
-  - 클러스터·파드 현황과 레플리카 비교(`show summary`, `nodes`, `pods`, `diff`, `pod`)
-  - K8s 제어 평면·자격증명·컨테이너 격리(`show secrets`, `control-sockets`, `share-host`)
-  - 교차 계층 파드 통신·요청·세션 복호화·컨테이너 변조 복구·타임라인(`show between`, `chains`, `requests`, `sessions`, `drift`, `timeline`)
-- **제외 대상 (단독 커널·단독 런타임 조회 16개 명령)**:
-  - **커널 단독 원자료 조회**: `fds`, `threads`, `printk`, `slab`, `vfs`, `files`, `net`, `processes`, `process` (내부 커널 엔진은 계속 동작해 K8s 교차 분석의 근거로 쓰이지만, 일반 OS 목록 조회 명령은 노출하지 않음. 파일 추출은 `show drift --save-to`로 일원화)
-  - **런타임·리버싱·원시 메모리 단독 조회**: `code`, `goroutines`, `objects`, `read-memory`, `inspect` (내부 런타임 엔진이 추출한 고루틴·객체·키 정보는 `chains`·`requests`·`sessions`·`secrets`·`diff`의 근거로만 사용)
-  - **혼합·중복 호환 명령**: `find`, `cases`(`show pod --all`과 중복)
-- 분석 범위 일부가 제한된 경우(`partial`)에는 `show summary`(상세 내용은 `--detail`)와 `show pod`의 `[10] gaps` 섹션에서 그 이유를 바로 안내합니다.
+| 확인할 내용 | 명령 |
+|---|---|
+| 수집본과 대상, 파드별 차이 | `show summary`, `nodes`, `containers`, `pods`, `pod`, `diff` |
+| 권한·자격 증명·컨테이너 제어 | `show secrets`, `account-chains`, `image-flows`, `control-sockets`, `share-host` |
+| 통신 상대와 프로세스·커널 연결 | `show between`, `chains`, `requests`, `sessions` |
+| 파일 변화와 시각 | `show drift`, `timeline` |
+| 원래 메모리 주소·자료형·스레드·자원, 함수 호출과 인자 | `show memory`, `structure`, `flow` |
+
+분석 범위가 제한된 경우 `show summary --detail`과 `show pod`의 누락 항목에서 이유를 확인합니다. 각 입력의 주소별 누락은 `show memory --input INPUT_ID --gaps`에서 봅니다. 과거 형식에서 저장한 MITRE 결과는 `show attack`으로 읽을 수 있습니다.
 
 ### 1.2 새 기능을 추가할 때의 규칙
 
@@ -32,18 +31,18 @@
 
 ---
 
-## 2. 최상위 명령어 (4개)
+## 2. 최상위 명령어
 
 | 명령어 | 역할 | 주요 옵션 |
 |---|---|---|
 | `rrudrok init [PATH]` | 노드별 입력 경로를 적는 `case.json` 템플릿 생성 (기본 `case.json`, 기존 파일 보존) | - |
 | `rrudrok analyze` | 단일 및 다중 노드 메모리 덤프 분석 실행 (`--daemon-core` 호스트 CRI 데몬 Go 런타임 및 커널 상주 VMA 분석 포함) | `--case <FILE>`, `-o/--out <DIR>`, `--check-inputs`, `--verify-hashes`, `--skip-aead-core-scan`, `--timeout <SEC>`, `--kernel-dump`, `--isf`, `--pod-manifest`, `--pod-core-dir`, `--daemon-core`, `--control-socket-path` |
+| `rrudrok replay` | 보관된 이전 분석 자료로 새 결과 생성. 원본이 빠진 입력은 부분 보존으로 기록 | `--help`에서 인자 확인 |
 | `rrudrok use <OUT_DIR>` | 현재 작업 폴더에 기본 결과 디렉터리(`.rrudrok.json`) 저장 | - |
 | `rrudrok show [SUBCOMMAND]` | 저장된 K8s 분석 결과 조회 (하위 명령 생략 시 `summary`) | 아래 공통 옵션 및 단계별 명령 참고 |
 
 전역 출력 옵션(모든 명령 공통): `--json`, `--quiet`, `--color <auto|always|never>`, `--width <40..500>`
 `--skip-aead-core-scan`은 Pod Core 전체의 정렬 간격 AEAD 암호문 탐색만 생략한다. 페이지 캐시와 정확한 포인터 참조로 찾은 암호문 검사, 세션, 자격 증명, 증거 연결 분석은 계속 수행한다. 건너뛴 후보는 `decrypted_status=not_attempted_policy`로 남으며, `details/result.json`에 선택한 정책을 기록한다. 이 옵션을 생략하면 기존 전체 탐색을 수행한다.
-참고: 기존 사용법 호환을 위해 `rrudrok inspect <ID>`와 `rrudrok show cases`는 숨김 호환 명령(`--help` 기본 목록 제외)으로 유지한다.
 
 ---
 
@@ -64,6 +63,28 @@
 | `show pods --controllers` | 메모리에서 찾은 CronJob·Job 등 관리 설정을 보여 줍니다. 연결된 파드가 없어도 이름과 예약 시간을 확인할 수 있습니다. | `--node`, `--pid`, `--detail`, `--json` |
 | `show diff [BASE] [TARGET]` | 같은 워크로드 레플리카 중 이상 징후가 가장 적은 파드를 기준으로 자동 비교하거나, 지정한 두 파드를 직접 비교 (EXE 경로 파드 UID 충돌 포함) | `--namespace <NS>` |
 | `show pod <POD>` / `show pod --all` | 단일 파드 또는 전체 파드의 요약. 항목을 선택하면 해당 근거를 표시 | `--section <01..10 또는 별칭>` |
+
+#### 수집한 메모리와 스레드의 실행 위치 보기
+
+`rrudrok show memory`는 노드별 입력 ID, 주소 종류, 저장 상태, 구간 수를 보여 줍니다. 프로세스 Core의 주소는 그 프로세스 안에서만 뜻이 있습니다. `lime:primary`의 주소는 해당 노드의 물리 메모리 위치입니다. 여러 노드의 결과에서 값을 읽을 때에는 `--node`로 노드를 고릅니다. 같은 이름이 두 번 보이면 목록의 노드 ID를 사용합니다.
+
+| 알고 싶은 내용 | 명령 |
+|---|---|
+| 특정 파드의 Core 입력 ID | `rrudrok show memory --pod <POD>` |
+| 입력에 기록된 주소 범위와 파일 위치 | `rrudrok show memory --input <ID>` |
+| 해당 위치의 바이트 32개와 원본 파일 위치 | `rrudrok show memory --input <ID> --address <HEX> --length 32` |
+| 빠진 구간과 수집기가 기록한 이유 | `rrudrok show memory --input <ID> --gaps` |
+| 수집 당시 스레드 번호, 명령 위치, 스택 위치, 연결된 파일과 함수 | `rrudrok show memory --input <CORE_ID> --threads` |
+| Go 객체가 참조한 파일 번호와 커널 자원의 현재 값 | `rrudrok show memory --input <CORE_ID> --resources --fd <번호>` |
+| Core에 남은 기록, 레지스터와 값 | `rrudrok show memory --input <CORE_ID> --notes` |
+| Core에 기록된 파일 이름과 메모리에 놓인 위치 | `rrudrok show memory --input <CORE_ID> --mappings` |
+| 커널에서 찾은 구조체 종류와 시작 주소 | `rrudrok show memory --structures --type task_struct` |
+| 커널 필드의 값, 읽기 상태와 근거 위치 | `rrudrok show memory --fields --type sock --address <HEX> --field sk_filter` |
+| 원래 지원하던 파드 내부 객체 검색 | `rrudrok show memory --pod <POD> <QUERY>` |
+
+주소는 16진수로 씁니다. 바이트는 한 번에 1~65,536개를 읽습니다. 출력에서 `zero`는 확인한 바이트가 0이라는 뜻입니다. `outside_indexed_regions`는 요청한 주소가 기록된 범위 밖이라는 뜻입니다. 같은 가상 주소를 덮는 구간이 둘이면 목록에서 `--region <번호>`를 골라 읽습니다. Core 기록의 원문은 `--notes --region <번호> --address <구간 안의 위치> --length <길이>`로 읽습니다.
+
+스레드 화면의 명령 위치는 수집 당시 CPU 상태에서 복원한 값입니다. 같은 Core에서 그 위치를 포함하는 파일·함수를 찾으면 함께 표시합니다. 커널 가상 주소에서 특정 자료형의 기존 필드 목록을 보려면 `rrudrok show structure <TYPE> <HEX>`를 사용합니다. 목록은 `--limit`과 `--offset`으로 나누어 읽고, `--json`으로 같은 조회 결과를 받을 수 있습니다.
 
 #### 파드의 함수와 호출 보기
 
