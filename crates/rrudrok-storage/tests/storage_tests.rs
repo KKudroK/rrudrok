@@ -1768,7 +1768,7 @@ fn go_bss_global_key_pipe_binding_and_overlayfs_aead_decryption() {
         issues: vec![],
     };
 
-    let kernel_report = KernelAnalysisReport {
+    let mut kernel_report = KernelAnalysisReport {
         kernel,
         node_name: "n1".into(),
         boot_id: "boot-aead".into(),
@@ -1819,7 +1819,7 @@ fn go_bss_global_key_pipe_binding_and_overlayfs_aead_decryption() {
         manifest_path: manifest_path.clone(),
         manifest_mappings: vec![],
     };
-    let manifest = PodManifestLoaded {
+    let mut manifest = PodManifestLoaded {
         manifest_path,
         manifest_sha256: "0000".into(),
         schema: Some(2),
@@ -1887,28 +1887,113 @@ fn go_bss_global_key_pipe_binding_and_overlayfs_aead_decryption() {
                     }
                 }),
             },
+            EvidenceRecordItem {
+                record_id: "cu:1:cfg".into(),
+                target_id: "400:9000".into(),
+                input_id: "core:400:9000".into(),
+                kind: "control_flow".into(),
+                detail_file: None,
+                json_pointer: None,
+                payload: json!({
+                    "cfg_closed": true,
+                    "blocks": [
+                        {"start":"0x490000","end":"0x49000a","instructions":3,"terminator":"conditional_jump"},
+                        {"start":"0x49000a","end":"0x49000b","instructions":1,"terminator":"return"}
+                    ],
+                    "edges": [
+                        {"source":"0x490000","target":"0x490000","kind":"branch_true","status":"resolved"},
+                        {"source":"0x490000","target":"0x49000a","kind":"branch_false","status":"resolved"}
+                    ],
+                    "calls": [{
+                        "pc":"0x490004","target":"0x480000","target_name":"main.consume",
+                        "kind":"direct","target_status":"resolved_name","arg_status":"partial",
+                        "signature_basis":"observed_callee_input_uses",
+                        "arguments":[{
+                            "name":"input","location":"rax","status":"entry_register","value":"entry rax",
+                            "origin_pcs":["0x490000"],"value_class":"buffer","length":14,"capacity":16,
+                            "source":{"kind":"function_parameter","name":"path","ordinal":1},
+                            "input_use":{"slot":1,"pc":"0x480010","callee":"main.consume","role":"buffer","value_class":"buffer"},
+                            "new_optional_field":"older Readers ignore additive annotations"
+                        }, {
+                            "name":"path","location":"rsi","status":"process_argv_element","value":"argv[1]",
+                            "origin_pcs":["0x490000"],"value_class":"pointer",
+                            "source":{"kind":"process_argv_element","pc":"0x490000","argv_index":1,
+                                      "startup_proof_pcs":["0x470000","0x470010"]}
+                        }]
+                    }]
+                }),
+            },
+            EvidenceRecordItem {
+                record_id: "cu:1:dis".into(),
+                target_id: "400:9000".into(),
+                input_id: "core:400:9000".into(),
+                kind: "disassembly".into(),
+                detail_file: None,
+                json_pointer: None,
+                payload: json!({
+                    "instructions":[
+                        {"pc":"0x490000","size":4,"mnemonic":"mov"},
+                        {"pc":"0x490004","size":4,"mnemonic":"call"},
+                        {"pc":"0x490008","size":2,"mnemonic":"jne"},
+                        {"pc":"0x49000a","size":1,"mnemonic":"ret"}
+                    ]
+                }),
+            },
         ],
         observations: vec![],
-        code_units: vec![CodeUnitRecord {
-            unit_id: "cu:1".into(),
-            target_id: "400:9000".into(),
-            input_id: "core:400:9000".into(),
-            module_id: "main".into(),
-            name: "main.encryptLogs".into(),
-            kind: "function".into(),
-            record_id: "cu:1:meta".into(),
-            start_addr: 0x490000,
-            end_addr: 0x490100,
-        }],
-        code_reps: vec![CodeRepRecord {
-            representation_id: "rep:1".into(),
-            unit_id: "cu:1".into(),
-            kind: "pseudocode".into(),
-            producer: "rrudrok-runtime".into(),
-            producer_version: "1.0.0".into(),
-            status: "complete".into(),
-            record_id: "cu:1:meta".into(),
-        }],
+        code_units: vec![
+            CodeUnitRecord {
+                unit_id: "cu:1".into(),
+                target_id: "400:9000".into(),
+                input_id: "core:400:9000".into(),
+                module_id: "main".into(),
+                name: "main.encryptLogs".into(),
+                kind: "function".into(),
+                record_id: "cu:1:meta".into(),
+                start_addr: 0x490000,
+                end_addr: 0x490100,
+            },
+            CodeUnitRecord {
+                unit_id: "cu:catalog".into(),
+                target_id: "400:9000".into(),
+                input_id: "core:400:9000".into(),
+                module_id: "main".into(),
+                name: "main.catalogOnly".into(),
+                kind: "function".into(),
+                record_id: "".into(),
+                start_addr: 0x491000,
+                end_addr: 0x491100,
+            },
+        ],
+        code_reps: vec![
+            CodeRepRecord {
+                representation_id: "rep:1".into(),
+                unit_id: "cu:1".into(),
+                kind: "pseudocode".into(),
+                producer: "rrudrok-runtime".into(),
+                producer_version: "1.0.0".into(),
+                status: "complete".into(),
+                record_id: "cu:1:meta".into(),
+            },
+            CodeRepRecord {
+                representation_id: "rep:cfg".into(),
+                unit_id: "cu:1".into(),
+                kind: "control_flow".into(),
+                producer: "rrudrok-runtime".into(),
+                producer_version: "1.0.0".into(),
+                status: "complete".into(),
+                record_id: "cu:1:cfg".into(),
+            },
+            CodeRepRecord {
+                representation_id: "rep:dis".into(),
+                unit_id: "cu:1".into(),
+                kind: "disassembly".into(),
+                producer: "rrudrok-runtime".into(),
+                producer_version: "1.0.0".into(),
+                status: "complete".into(),
+                record_id: "cu:1:dis".into(),
+            },
+        ],
         blobs: vec![],
         runtime_objects: vec![
             RuntimeObjectRecord {
@@ -1972,10 +2057,10 @@ fn go_bss_global_key_pipe_binding_and_overlayfs_aead_decryption() {
         run_id: "run-aead-v8",
         kernel_report: &kernel_report,
         isf_path: &isf_path,
-        pod_manifests: &[manifest],
-        pod_targets: &[pod_target],
+        pod_manifests: std::slice::from_ref(&manifest),
+        pod_targets: std::slice::from_ref(&pod_target),
         pod_core_dirs: &[],
-        runtime_results: &[rt],
+        runtime_results: std::slice::from_ref(&rt),
         verify_hashes: false,
         started_at: "2026-11-18T00:00:00Z",
         finished_at: "2026-11-18T00:00:05Z",
@@ -2005,10 +2090,10 @@ fn go_bss_global_key_pipe_binding_and_overlayfs_aead_decryption() {
             .unwrap();
         assert_eq!(public, stored, "{table}");
     }
-    let manifest: serde_json::Value =
+    let storage_manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(out_dir.join("manifest.json")).unwrap()).unwrap();
-    assert_eq!(manifest["evidence_format"], 1);
-    let packs = manifest["packs"].as_array().unwrap();
+    assert_eq!(storage_manifest["evidence_format"], 1);
+    let packs = storage_manifest["packs"].as_array().unwrap();
     for name in [
         "blobs/kernel_structures.bin",
         "blobs/audit_runs.bin",
@@ -2049,6 +2134,128 @@ fn go_bss_global_key_pipe_binding_and_overlayfs_aead_decryption() {
     assert_eq!(units[0].dialect.as_deref(), Some("go"));
     assert_eq!(units[0].source_file.as_deref(), Some("main.go"));
     assert_eq!(units[0].source_line, Some(42));
+
+    let saved: String = reader
+        .conn
+        .query_row(
+            "SELECT flow_json FROM function_flow_views WHERE unit_id='cu:1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    let stored_count = reader
+        .conn
+        .query_row("SELECT count(*) FROM function_flow_views", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap();
+    assert_eq!(stored_count, 1);
+    assert_eq!(saved["blocks"][0]["terminator_pc"], "0x490008");
+    assert_eq!(saved["edges"][0]["in_cycle"], true);
+    assert_eq!(
+        saved["calls"][0]["arguments"][0]["input_use"]["role"],
+        "buffer"
+    );
+    assert!(saved.get("disassembly").is_none());
+
+    let isolated = td.path.join("flow_db_only");
+    fs::create_dir(&isolated).unwrap();
+    fs::copy(out_dir.join("analysis.db"), isolated.join("analysis.db")).unwrap();
+    let before = fs::read(isolated.join("analysis.db")).unwrap();
+    let standalone = AnalysisReader::open(&isolated.join("analysis.db")).unwrap();
+    let flow = standalone
+        .function_flows(&QueryFilter {
+            query: Some("main.encryptLogs".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(flow.precomputed);
+    assert_eq!(flow.blocks[0].condition.as_deref(), Some("jne"));
+    assert!(flow.edges[0].in_cycle);
+    assert_eq!(flow.calls[0].block.as_deref(), Some("0x490000"));
+    let argument = &flow.calls[0].arguments[0];
+    let source = argument.source.as_ref().unwrap();
+    assert_eq!(source.name.as_deref(), Some("path"));
+    assert_eq!(source.ordinal, Some(1));
+    assert_eq!(argument.length, Some(14));
+    assert_eq!(argument.capacity, Some(16));
+    assert_eq!(argument.input_use.as_ref().unwrap().pc, "0x480010");
+    assert_eq!(
+        argument.input_use.as_ref().unwrap().value_class.as_deref(),
+        Some("buffer")
+    );
+    let argv_argument = &flow.calls[0].arguments[1];
+    let argv_source = argv_argument.source.as_ref().unwrap();
+    assert_eq!(argv_source.kind, "process_argv_element");
+    assert_eq!(argv_source.argv_index, Some(1));
+    assert_eq!(argv_source.pc.as_deref(), Some("0x490000"));
+    assert_eq!(argv_source.startup_proof_pcs, ["0x470000", "0x470010"]);
+    assert_eq!(argv_argument.origin_pcs, ["0x490000"]);
+    assert_eq!(fs::read(isolated.join("analysis.db")).unwrap(), before);
+
+    let second_dir = td.path.join("flow_second_node");
+    kernel_report.node_name = "n2".into();
+    kernel_report.boot_id = "boot-aead-2".into();
+    kernel_report.isolation.scope = rrudrok_core::control_socket::CaptureScope {
+        node_name: "n2".into(),
+        boot_id: "boot-aead-2".into(),
+        capture_id: "run-aead-v8-2".into(),
+    };
+    manifest.node = Some("n2".into());
+    manifest.boot_id = Some("boot-aead-2".into());
+    write_analysis_outputs(&WriteParams {
+        out_dir: &second_dir,
+        run_id: "run-aead-v8-2",
+        kernel_report: &kernel_report,
+        isf_path: &isf_path,
+        pod_manifests: &[manifest],
+        pod_targets: &[pod_target],
+        pod_core_dirs: &[],
+        runtime_results: &[rt],
+        verify_hashes: false,
+        started_at: "2026-11-18T00:00:10Z",
+        finished_at: "2026-11-18T00:00:15Z",
+    })
+    .unwrap();
+
+    let cluster_dir = td.path.join("flow_cluster");
+    fs::create_dir_all(cluster_dir.join("details")).unwrap();
+    rrudrok_storage::correlate_existing_node_dirs(
+        &cluster_dir,
+        &[
+            ("first".into(), out_dir.clone()),
+            ("second".into(), second_dir),
+        ],
+    )
+    .unwrap();
+    let isolated_cluster = td.path.join("flow_cluster_db_only");
+    fs::create_dir(&isolated_cluster).unwrap();
+    fs::copy(
+        cluster_dir.join("analysis.db"),
+        isolated_cluster.join("analysis.db"),
+    )
+    .unwrap();
+    let clustered = AnalysisReader::open(&isolated_cluster.join("analysis.db")).unwrap();
+    let flows = clustered
+        .function_flows(&QueryFilter {
+            query: Some("main.encryptLogs".into()),
+            all: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(flows.len(), 2);
+    assert!(flows
+        .iter()
+        .all(|flow| flow.precomputed && flow.edges[0].in_cycle));
+    let mut sources: Vec<_> = flows
+        .iter()
+        .filter_map(|flow| flow.source_node_id.as_deref())
+        .collect();
+    sources.sort_unstable();
+    assert_eq!(sources, ["first", "second"]);
 
     let drifts = reader.drift(&QueryFilter::default()).unwrap();
     let enc_drift = drifts

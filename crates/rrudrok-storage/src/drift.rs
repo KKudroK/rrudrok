@@ -1176,7 +1176,11 @@ pub(crate) fn populate_container_drift_with_targets(
                             &assembled.covered_ranges,
                         ) {
                             code_cov_summary = Some(code_cov);
+                            let mut code_records = HashMap::new();
                             for rec in &rt.records {
+                                if !rt.code_units.is_empty() {
+                                    code_records.insert(rec.record_id.as_str(), rec);
+                                }
                                 if rec.kind == "elf_buildinfo" {
                                     elf_detail["go_buildinfo"] = rec.payload.clone();
                                     if let Some(mpath) = rec
@@ -1227,10 +1231,8 @@ pub(crate) fn populate_container_drift_with_targets(
                                 let rec_ref = inserted_records
                                     .contains(&cu.record_id)
                                     .then_some(cu.record_id.as_str());
-                                let fn_meta = rt
-                                    .records
-                                    .iter()
-                                    .find(|r| r.record_id == cu.record_id)
+                                let fn_meta = code_records
+                                    .get(cu.record_id.as_str())
                                     .and_then(|r| r.payload.get("function"));
                                 let source_file = fn_meta
                                     .and_then(|f| f.get("source_file"))
@@ -1275,6 +1277,7 @@ pub(crate) fn populate_container_drift_with_targets(
                                     rep.record_id,
                                 ])?;
                             }
+                            crate::reader::store_function_flows(tx, &rt, &code_records)?;
                             reconstructed_unit_count =
                                 rt.code_reps
                                     .iter()

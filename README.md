@@ -64,10 +64,16 @@ rrudrok show account-chains --detail
 rrudrok show image-flows --detail
 rrudrok show attack --chains
 rrudrok show requests --all
+rrudrok show flow --pod web-app-0
+rrudrok show flow main.handle --pod web-app-0 --calls-only
+rrudrok show flow main.handle --pod web-app-0 --callee tls
+rrudrok show flow main.handle --pod web-app-0 --callee tls --detail
 rrudrok show sessions --protocol tls
 rrudrok show drift --detail
 rrudrok show timeline
 ```
+
+`show flow --calls-only`는 함수 호출과 전달값을 코드 순서로 보여 줍니다. 앞 호출에서 받은 값은 `result of open`처럼 어디서 왔는지 보여 줍니다. `--callee`로 호출 이름을 좁히고, `--callee --detail`에서 코드 주소와 갈림길, 전달값의 근거를 확인할 수 있습니다.
 
 `case.json`의 상대 경로는 그 파일이 있는 폴더를 기준으로 읽습니다. 한 파일에는 한 클러스터의 노드를 넣으며, 다른 클러스터는 별도 결과 폴더로 분석하고 `rrudrok use`로 전환합니다. 같은 노드 이름이 중복되거나 `PodDump`의 노드·부팅 식별자(`boot_id`)가 `KernelDump`와 다르면 분석 전에 멈춥니다. `--check-inputs`는 입력 구조와 귀속 검사이며 덤프 전체 해시·ISF 해석 성공을 보장하지 않습니다.
 
@@ -90,6 +96,7 @@ rrudrok show timeline
 | 파드 간 통신 | `show between` | 커널 `conntrack`(Service VIP DNAT/SNAT)·소켓·`TIME_WAIT`·32비트 TCP 순서 번호 대조 기반 파드·노드 간 통신 관계 |
 | 교차 계층 증거 체인 | `show chains` | 런타임 객체·고루틴 → 커널 FD → 소켓/CRI → 상대·종료 파드 연결, `cri_exec_chain` 자손 계보 및 3단계 파일 피해 귀속 |
 | Go 요청·세션 복호화 | `show requests`, `show sessions` | Go(`1.26`/`1.27`) 현재 HTTP/1·HTTP/2 요청과 고루틴·소켓 연결, Go/Rust/C/C++/`kTLS` 128비트 인증 태그 검증 TLS·AEAD 평문 복호화 |
+| 함수 호출과 분기 | `show flow` | Go·Rust·C·C++ 함수의 호출과 전달값, 분기와 반복 가능 경로 |
 | 컨테이너 변조·복구 | `show drift [--save-to]` | `memfd` 파일리스 실행, `containerd-shim` 신원 불일치, 호스트 소켓 마운트, 하이브리드 ELF64 복원 및 무패딩 파일 추출, 암호화 파일 복호화 |
 | 파드 타임라인 | `show timeline` | 노드 부팅 기준 시각(`KERN_BOOT_NS`: 샌드박스 대비 경과 시간, `shim` 실행, SLAB 종료 프로세스 시작), 수집 시각(`CAPTURE_UTC`), 시각 미상 잔존물(`UNKNOWN_TIME`) 분리 |
 

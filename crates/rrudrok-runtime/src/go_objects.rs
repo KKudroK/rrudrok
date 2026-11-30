@@ -706,7 +706,7 @@ pub(crate) fn build_go_code_context_with_recovery(
                         c.types
                             .get(&ptr)
                             .map(|t| t.name.clone())
-                            .unwrap_or_else(|| "uintptr".to_string())
+                            .unwrap_or_else(|| "unknown".to_string())
                     };
                     let params = (0..in_cnt)
                         .map(|i| {

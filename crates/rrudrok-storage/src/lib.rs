@@ -9,6 +9,7 @@ pub mod cluster;
 pub mod control_socket;
 pub mod credentials;
 mod evidence;
+pub mod flow_tree;
 mod host_journal;
 pub mod image_flow;
 pub(crate) mod image_identity;

@@ -65,6 +65,28 @@
 | `show diff [BASE] [TARGET]` | 같은 워크로드 레플리카 중 이상 징후가 가장 적은 파드를 기준으로 자동 비교하거나, 지정한 두 파드를 직접 비교 (EXE 경로 파드 UID 충돌 포함) | `--namespace <NS>` |
 | `show pod <POD>` / `show pod --all` | 단일 파드 또는 전체 파드의 요약. 항목을 선택하면 해당 근거를 표시 | `--section <01..10 또는 별칭>` |
 
+#### 파드의 함수와 호출 보기
+
+`show flow`는 Go, Rust, C, C++에서 복원한 함수를 같은 형식으로 보여 줍니다. 함수 이름이나 시작 주소를 고르면 코드가 부를 수 있는 함수와 전달값, 갈림길을 볼 수 있습니다. 파일 이름이나 자료의 길이를 확인할 수 있는 곳에는 해당 값을 표시합니다. 호출 순간의 값을 알 수 없는 곳은 미확인으로 표시합니다.
+
+```shell
+rrudrok show flow --pod web-app-0
+rrudrok show flow main.handle --pod web-app-0 --calls-only
+rrudrok show flow main.handle --pod web-app-0 --callee tls
+rrudrok show flow main.handle --pod web-app-0 --callee tls --detail
+rrudrok show flow read_sample --language c --detail
+rrudrok show flow read_sample --depth 2
+rrudrok show flow read_sample --representation both --json
+```
+
+- `--calls-only`는 호출과 전달값을 코드 순서로 보여 줍니다. 같은 이름의 호출이 여러 곳에 있으면 번호를 붙여 어느 호출에서 값을 받는지 표시합니다. 다른 갈림길에 있는 호출이 함께 나올 수 있습니다.
+- `incoming filename`은 이 함수가 받은 `filename`을 그대로 전달한다는 뜻입니다. `incoming value 2`의 숫자는 실행 파일에서 값을 전달하는 자리의 번호입니다. 전달값을 알 수 없으면 `?`, 함수 안에서 사용을 확인한 입력만 찾았으면 `…`를 표시합니다.
+- `argv[1]`은 프로그램을 시작할 때 받은 목록에서 첫 인자가 놓이는 자리입니다. 그 자리에서 값을 읽는 코드가 확인되면 인자가 어디서 왔는지 표시합니다.
+- `--callee`는 확인한 호출 이름으로 찾고, 기본 화면에는 해당 호출과 전달값을 보여 줍니다. 함수 이름이 겹치면 파드·노드·대상 ID를 함께 지정할 수 있습니다.
+- `--detail`은 코드 주소, 갈림길과 반복 경로, 값이 놓인 CPU 레지스터를 표시합니다. 선택한 호출 주변의 갈림길을 보려면 `--callee`와 `--detail`을 함께 씁니다. `--json` 출력에도 분기와 근거가 담깁니다.
+- `--depth`는 같은 수집본·프로세스에서 시작 주소가 확인된 다른 함수까지 펼칩니다. 재귀나 이미 펼친 함수는 표시만 남깁니다. 한 함수에서 최대 6단계, 전체 128곳까지 따라갑니다.
+- `--representation pseudocode`는 사람이 읽기 좋게 풀어 쓴 코드, `disassembly`는 CPU가 읽는 명령, `both`는 두 가지를 표시합니다. 복원이 부분적일 때는 누락 범위와 확인된 명령을 함께 살펴볼 수 있습니다. 이전 분석 결과에 전달값 근거가 없으면 원래 수집본을 다시 분석해야 새 근거가 생깁니다.
+
 ### 3.3 2단계 — 제어 평면·자격증명·컨테이너 격리 (`K8s Control & Isolation`)
 
 | 명령어 | 설명 | 전용 옵션 |

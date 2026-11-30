@@ -12,6 +12,15 @@ use std::path::{Path, PathBuf};
 
 use crate::net::{format_capture_timestamp, normalize_ip, normalize_pod_uid};
 
+mod function_flow;
+pub(crate) use function_flow::store_function_flows;
+pub use function_flow::{
+    FunctionFlowArgument, FunctionFlowArgumentSource, FunctionFlowBlock, FunctionFlowCall,
+    FunctionFlowEdge, FunctionFlowEvidence, FunctionFlowInputUse, FunctionFlowView,
+};
+
+const MAX_CODE_DETAIL_RECORD_BYTES: i64 = 2 * 1024 * 1024;
+
 /// Query filtering & pagination controls shared across `show` views.
 #[derive(Debug, Clone, Default)]
 pub struct QueryFilter {
@@ -3337,7 +3346,7 @@ impl AnalysisReader {
     }
 
     pub fn code(&self, filter: &QueryFilter) -> Result<Vec<CodeUnitView>> {
-        self.code_with_selection(filter, None)
+        self.code_with_selection(filter, None, false)
     }
 
     /// Load saved representations for one exact function on one capture node.
@@ -3364,7 +3373,7 @@ impl AnalysisReader {
             ..Default::default()
         };
         Ok(self
-            .code_with_selection(&filter, Some((node, source_node_id, unit, target)))?
+            .code_with_selection(&filter, Some((node, source_node_id, unit, target)), false)?
             .pop())
     }
 
@@ -3372,6 +3381,7 @@ impl AnalysisReader {
         &self,
         filter: &QueryFilter,
         selection: Option<(&str, Option<&str>, &str, &str)>,
+        flow_index: bool,
     ) -> Result<Vec<CodeUnitView>> {
         let exact_unit = selection.map(|(_, _, unit, _)| unit);
         let target = self.resolve_target_filter(filter)?;
@@ -3388,7 +3398,7 @@ impl AnalysisReader {
                 .collect()
         };
 
-        for (node_name, base_dir, conn, caps) in scopes {
+        'sources: for (node_name, base_dir, conn, caps) in scopes {
             let source = self.sub_nodes.iter().find(|source| source.dir == base_dir);
             let source_id = source.map(|source| source.node_id.as_str());
             if selection.is_some_and(|(node, source, _, _)| {
@@ -3407,7 +3417,7 @@ impl AnalysisReader {
             }
             type RepEntry = (String, String, Option<(String, i64, i64)>);
             let mut reps_by_uid: HashMap<String, Vec<RepEntry>> = HashMap::new();
-            if caps.has_table("code_representations") {
+            if !flow_index && caps.has_table("code_representations") {
                 let join_rec = caps.has_table("record_refs");
                 let rsql = if join_rec {
                     "SELECT cr.unit_id, cr.kind, cr.status, rr.path, rr.byte_offset, rr.byte_length
@@ -3445,20 +3455,49 @@ impl AnalysisReader {
             let has_cu_meta = caps.has_col("code_units", "dialect")
                 && caps.has_col("code_units", "source_file")
                 && caps.has_col("code_units", "source_line");
-            let cu_sql = if has_cu_meta {
+            let cu_sql = if flow_index {
+                let (source, dialect) = if has_cu_meta {
+                    ("cu.source_file, cu.source_line", "NULLIF(cu.dialect, '')")
+                } else {
+                    ("NULL, NULL", "NULL")
+                };
+                let legacy_dialect = if caps.has_table("code_representations") {
+                    "(SELECT CASE rep.producer WHEN 'go_runtime_analyzer' THEN 'go'
+                         WHEN 'rust_runtime_analyzer' THEN 'rust'
+                         WHEN 'native_runtime_analyzer' THEN 'native' END
+                       FROM code_representations rep WHERE rep.unit_id=cu.unit_id
+                         AND rep.kind='control_flow' LIMIT 1)"
+                } else {
+                    "NULL"
+                };
+                let restriction = if exact_unit.is_some() {
+                    "cu.unit_id=?1"
+                } else {
+                    "?1 IS NULL"
+                };
+                format!(
+                    "SELECT cu.unit_id, cu.target_id, cu.module_id, cu.name, cu.kind,
+                            cr.start_addr, cr.end_addr, {source}, COALESCE({dialect}, {legacy_dialect})
+                     FROM code_units cu LEFT JOIN code_ranges cr ON cr.unit_id=cu.unit_id AND cr.ordinal=0
+                     WHERE cu.kind='function' AND {restriction}
+                     ORDER BY cu.target_id, cu.unit_id"
+                )
+            } else if has_cu_meta {
                 "SELECT cu.unit_id, cu.target_id, cu.module_id, cu.name, cu.kind, cr.start_addr, cr.end_addr,
                         cu.source_file, cu.source_line, cu.dialect
                  FROM code_units cu
                  LEFT JOIN code_ranges cr ON cr.unit_id = cu.unit_id
                  WHERE (?1 IS NULL OR cu.unit_id = ?1) ORDER BY cu.target_id, cu.unit_id"
+                    .to_string()
             } else {
                 "SELECT cu.unit_id, cu.target_id, cu.module_id, cu.name, cu.kind, cr.start_addr, cr.end_addr,
                         NULL, NULL, NULL
                  FROM code_units cu
                  LEFT JOIN code_ranges cr ON cr.unit_id = cu.unit_id
                  WHERE (?1 IS NULL OR cu.unit_id = ?1) ORDER BY cu.target_id, cu.unit_id"
+                    .to_string()
             };
-            let mut s = conn.prepare(cu_sql)?;
+            let mut s = conn.prepare(&cu_sql)?;
             let mut rows = s.query([exact_unit])?;
             while let Some(r) = rows.next()? {
                 let uid: String = r.get(0)?;
@@ -3480,12 +3519,19 @@ impl AnalysisReader {
                 let source_file: Option<String> = r.get(7)?;
                 let source_line: Option<i64> = r.get(8)?;
                 let dialect: Option<String> = r.get(9)?;
+                let start_addr = decode_be_u64_blob(r.get(5)?);
+                if flow_index
+                    && !function_flow::matches_dialect(dialect.as_deref(), filter.kind.as_deref())
+                {
+                    continue;
+                }
                 if let Some(ref q) = filter.query {
                     let ql = q.to_ascii_lowercase();
                     if !name.to_ascii_lowercase().contains(&ql)
                         && !uid.to_ascii_lowercase().contains(&ql)
                         && !matches_q(source_file.as_deref(), &ql)
                         && !matches_q(dialect.as_deref(), &ql)
+                        && !(flow_index && start_addr.as_deref() == Some(ql.as_str()))
                     {
                         continue;
                     }
@@ -3506,7 +3552,7 @@ impl AnalysisReader {
                                     < filter.effective_limit())
                         {
                             if let Some((p, o, l)) = loc.as_ref().filter(|(_, _, length)| {
-                                selection.is_none() || *length <= 2 * 1024 * 1024
+                                selection.is_none() || *length <= MAX_CODE_DETAIL_RECORD_BYTES
                             }) {
                                 if let Some(val) =
                                     read_record_at(conn, base_dir, p, Some(*o), Some(*l))
@@ -3529,7 +3575,7 @@ impl AnalysisReader {
                     module_id: r.get(2)?,
                     name,
                     kind: r.get(4)?,
-                    start_addr: decode_be_u64_blob(r.get(5)?),
+                    start_addr,
                     end_addr: decode_be_u64_blob(r.get(6)?),
                     source_file,
                     source_line,
@@ -3537,6 +3583,10 @@ impl AnalysisReader {
                     representations: reps,
                     detail,
                 });
+                if flow_index && out.len() >= filter.offset.saturating_add(filter.effective_limit())
+                {
+                    break 'sources;
+                }
             }
         }
         Ok(slice_vec(out, filter))

@@ -787,7 +787,13 @@ pub(crate) fn lookup_c_prototype(name: &str) -> Option<CProto> {
             arg_names: &["sockfd", "backlog"],
             flag_arg: None,
         },
-        "accept" | "accept4" => CProto {
+        "accept" => CProto {
+            ret_type: "int",
+            ret_name: "client_fd",
+            arg_names: &["sockfd", "addr", "addrlen"],
+            flag_arg: None,
+        },
+        "accept4" => CProto {
             ret_type: "int",
             ret_name: "client_fd",
             arg_names: &["sockfd", "addr", "addrlen", "flags"],
@@ -823,10 +829,22 @@ pub(crate) fn lookup_c_prototype(name: &str) -> Option<CProto> {
             arg_names: &["stream"],
             flag_arg: None,
         },
-        "malloc" | "calloc" | "realloc" => CProto {
+        "malloc" => CProto {
             ret_type: "void*",
             ret_name: "mem",
             arg_names: &["size"],
+            flag_arg: None,
+        },
+        "calloc" => CProto {
+            ret_type: "void*",
+            ret_name: "mem",
+            arg_names: &["count", "size"],
+            flag_arg: None,
+        },
+        "realloc" => CProto {
+            ret_type: "void*",
+            ret_name: "mem",
+            arg_names: &["ptr", "size"],
             flag_arg: None,
         },
         "free" => CProto {
@@ -841,7 +859,13 @@ pub(crate) fn lookup_c_prototype(name: &str) -> Option<CProto> {
             arg_names: &["s"],
             flag_arg: None,
         },
-        "strcmp" | "strncmp" | "memcmp" => CProto {
+        "strcmp" => CProto {
+            ret_type: "int",
+            ret_name: "cmp",
+            arg_names: &["lhs", "rhs"],
+            flag_arg: None,
+        },
+        "strncmp" | "memcmp" => CProto {
             ret_type: "int",
             ret_name: "cmp",
             arg_names: &["lhs", "rhs", "n"],
@@ -871,15 +895,22 @@ pub(crate) fn lookup_c_prototype(name: &str) -> Option<CProto> {
             arg_names: &["ssl", "buf", "num"],
             flag_arg: None,
         },
-        "EVP_DecryptInit_ex"
-        | "EVP_DecryptUpdate"
-        | "EVP_DecryptFinal_ex"
-        | "EVP_EncryptInit_ex"
-        | "EVP_EncryptUpdate"
-        | "EVP_EncryptFinal_ex" => CProto {
+        "EVP_DecryptInit_ex" | "EVP_EncryptInit_ex" => CProto {
+            ret_type: "int",
+            ret_name: "evp_ok",
+            arg_names: &["ctx", "cipher", "impl", "key", "iv"],
+            flag_arg: None,
+        },
+        "EVP_DecryptUpdate" | "EVP_EncryptUpdate" => CProto {
             ret_type: "int",
             ret_name: "evp_ok",
             arg_names: &["ctx", "out", "outl", "in", "inl"],
+            flag_arg: None,
+        },
+        "EVP_DecryptFinal_ex" | "EVP_EncryptFinal_ex" => CProto {
+            ret_type: "int",
+            ret_name: "evp_ok",
+            arg_names: &["ctx", "out", "outl"],
             flag_arg: None,
         },
         _ => return None,

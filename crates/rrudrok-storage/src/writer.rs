@@ -2120,7 +2120,11 @@ pub(crate) fn project(
                     }
                 });
 
+            let mut code_records = HashMap::new();
             for rec in &rt.records {
+                if !rt.code_units.is_empty() {
+                    code_records.insert(rec.record_id.as_str(), rec);
+                }
                 let (off, len, rsha) = details_pack.append_value(&rec.payload)?;
                 record_count += 1;
                 let rec_input =
@@ -2193,10 +2197,8 @@ pub(crate) fn project(
                     } else {
                         core_input_id.as_str()
                     };
-                let fn_meta = rt
-                    .records
-                    .iter()
-                    .find(|r| r.record_id == cu.record_id)
+                let fn_meta = code_records
+                    .get(cu.record_id.as_str())
                     .and_then(|r| r.payload.get("function"));
                 let source_file = fn_meta
                     .and_then(|f| f.get("source_file"))
@@ -2242,6 +2244,7 @@ pub(crate) fn project(
                     rep.record_id,
                 ])?;
             }
+            crate::reader::store_function_flows(&tx, rt, &code_records)?;
 
             for obj in &rt.runtime_objects {
                 let record_id = if inserted_records.contains(&obj.object_id) {
@@ -2668,6 +2671,10 @@ pub(crate) fn project(
     )?;
 
     crate::indicators::materialize(&tx)?;
+    tx.execute(
+        "INSERT INTO storage_state(key,value) VALUES ('function_flow_views_version','1')",
+        [],
+    )?;
     crate::result_store::save_packs(&tx, p.out_dir, "", true)?;
     tx.commit()?;
     crate::reader::materialize_schema_v9_views(p.out_dir, &mut conn)?;

@@ -1037,27 +1037,47 @@ fn eval_simple_dw_op_addr(expr: &[u8], addr_size: u8) -> Option<u64> {
 }
 
 fn eval_simple_dw_loc(expr: &[u8]) -> (Option<i64>, Option<u16>) {
-    if expr.is_empty() {
+    let Some((&op, operand)) = expr.split_first() else {
         return (None, None);
-    }
-    let op = expr[0];
+    };
     if op == 0x91 {
         // DW_OP_fbreg sleb128
-        let mut c = Cursor::new(&expr[1..]);
-        if let Some(off) = c.sleb() {
+        let mut c = Cursor::new(operand);
+        if let Some(off) = c.sleb().filter(|_| c.pos == operand.len()) {
             return (Some(off), None);
         }
-    } else if (0x50..=0x6f).contains(&op) {
+    } else if (0x50..=0x6f).contains(&op) && operand.is_empty() {
         // DW_OP_reg0..reg31
         return (None, Some((op - 0x50) as u16));
     } else if op == 0x90 {
         // DW_OP_regx uleb128
-        let mut c = Cursor::new(&expr[1..]);
-        if let Some(r) = c.uleb() {
-            return (None, Some(r as u16));
+        let mut c = Cursor::new(operand);
+        if let Some(r) = c.uleb().filter(|_| c.pos == operand.len()) {
+            return (None, u16::try_from(r).ok());
         }
     }
     (None, None)
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::eval_simple_dw_loc;
+
+    #[test]
+    fn simple_location_requires_the_whole_expression() {
+        assert_eq!(eval_simple_dw_loc(&[0x55]), (None, Some(5)));
+        assert_eq!(eval_simple_dw_loc(&[0x90, 0x7f]), (None, Some(127)));
+        assert_eq!(eval_simple_dw_loc(&[0x91, 0x78]), (Some(-8), None));
+        // Two one-byte pieces, held in different registers.
+        assert_eq!(
+            eval_simple_dw_loc(&[0x55, 0x93, 1, 0x54, 0x93, 1]),
+            (None, None)
+        );
+        assert_eq!(eval_simple_dw_loc(&[0x90, 5, 0x93, 1]), (None, None));
+        // A computed address followed by DW_OP_deref.
+        assert_eq!(eval_simple_dw_loc(&[0x91, 0x78, 0x06]), (None, None));
+        assert_eq!(eval_simple_dw_loc(&[0x90, 0x80, 0x80, 4]), (None, None));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1290,8 +1310,12 @@ fn parse_debug_info(
                     // DW_TAG_formal_parameter | DW_TAG_variable
                     let is_param = decl.tag == 0x05;
                     if let Some(ref mut sub) = current_sub {
-                        if active_sub_depth.is_some_and(|sd| depth >= sd) {
-                            if let Some(vname) = name {
+                        if active_sub_depth
+                            .is_some_and(|sd| depth >= sd && (!is_param || depth == sd))
+                        {
+                            // Keep unnamed direct formals in order. Nested
+                            // inlined formals describe a different function.
+                            if let Some(vname) = name.or_else(|| is_param.then(String::new)) {
                                 let (fbreg_offset, reg) = location
                                     .as_deref()
                                     .map(eval_simple_dw_loc)

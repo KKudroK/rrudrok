@@ -1,5 +1,10 @@
 -- One analysis bundle contains one completed evaluation of its configured rules.
 PRAGMA user_version = 10;
+CREATE TABLE function_flow_views (
+    unit_id TEXT PRIMARY KEY REFERENCES code_units(unit_id),
+    flow_json TEXT NOT NULL CHECK(json_type(flow_json)='object')
+) STRICT;
+
 CREATE TABLE attack_evaluations (
     analysis_run_id TEXT PRIMARY KEY REFERENCES analysis_runs(run_id),
     catalog_version TEXT NOT NULL,

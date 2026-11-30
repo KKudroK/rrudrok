@@ -1,6 +1,8 @@
 //! Runtime analysis engine: identifies Go / Rust / Native / Managed runtimes and
 //! produces unified TargetAnalysisResult outputs (`engine = "runtime"`).
 
+mod call_evidence;
+mod call_inputs;
 pub mod code_idioms;
 pub mod code_recon;
 pub mod core_scan;
@@ -909,7 +911,7 @@ fn emit_one_function(
     let pseudo_rendered = f.rust_view.as_ref().map(|v| v.complete).unwrap_or_else(|| {
         f.pseudocode
             .as_ref()
-            .map(|p| p.mode != "machine_listing")
+            .map(|p| p.complete && p.mode != "machine_listing")
             .unwrap_or(false)
     });
     let status = if f.complete && pseudo_rendered {

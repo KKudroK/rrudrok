@@ -958,35 +958,56 @@ impl ElfCore {
     }
 
     pub fn pieces(&self, start: u64, end: u64) -> Vec<(u64, &[u8])> {
-        let mut out = Vec::new();
-        if start >= end {
-            return out;
-        }
-        let mut idx = self
+        self.pieces_with_offsets(start, end)
+            .map(|(va, _, bytes)| (va, bytes))
+            .collect()
+    }
+
+    /// Captured virtual ranges with their actual offsets in the backing file.
+    pub fn pieces_with_offsets(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> impl Iterator<Item = (u64, u64, &[u8])> {
+        let idx = self
             .segments
             .partition_point(|s| s.p_vaddr + s.p_filesz <= start);
-        while idx < self.segments.len() {
-            let seg = &self.segments[idx];
-            if seg.p_vaddr >= end {
-                break;
-            }
-            let seg_end = seg.p_vaddr + seg.p_filesz;
-            let lo = start.max(seg.p_vaddr);
-            let hi = end.min(seg_end);
-            if lo < hi {
-                let off = (seg.p_offset + (lo - seg.p_vaddr)) as usize;
-                let len = (hi - lo) as usize;
-                if let Some(slice) = self.map.get(off..off + len) {
-                    out.push((lo, slice));
+        self.segments[idx..]
+            .iter()
+            .take_while(move |s| s.p_vaddr < end)
+            .filter_map(move |seg| {
+                let seg_end = seg.p_vaddr + seg.p_filesz;
+                let lo = start.max(seg.p_vaddr);
+                let hi = end.min(seg_end);
+                if lo >= hi {
+                    return None;
                 }
-            }
-            idx += 1;
-        }
-        out
+                let off = seg.p_offset.checked_add(lo - seg.p_vaddr)?;
+                let last = off.checked_add(hi - lo)?;
+                Some((
+                    lo,
+                    off,
+                    self.map
+                        .get(usize::try_from(off).ok()?..usize::try_from(last).ok()?)?,
+                ))
+            })
     }
 
     pub fn auxv_value(&self, tag: u64) -> Option<u64> {
         self.auxv.iter().find(|&&(k, _)| k == tag).map(|&(_, v)| v)
+    }
+
+    /// Address from the process's captured NT_AUXV, excluding synthesized ELF inputs.
+    pub fn captured_process_entry(&self) -> Option<u64> {
+        if self.map.get(..6)? != b"\x7fELF\x02\x01"
+            || read_u16_le(&self.map, 16).ok()? != 4
+            || read_u16_le(&self.map, 18).ok()? != 62
+        {
+            return None;
+        }
+        let mut entries = self.auxv.iter().filter(|&&(tag, _)| tag == 9);
+        let &(_, entry) = entries.next()?;
+        (entry != 0 && entries.next().is_none()).then_some(entry)
     }
 
     pub fn segment_at(&self, va: u64) -> Option<&PtLoadSegment> {

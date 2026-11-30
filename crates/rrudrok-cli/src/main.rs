@@ -5,6 +5,7 @@ mod api_render;
 mod attack_evidence;
 mod attack_report;
 mod attack_server;
+mod flow_show;
 mod memory_show;
 mod pod_show;
 mod progress_view;
@@ -179,7 +180,7 @@ struct AnalyzeCmd {
 
 #[derive(Args)]
 #[command(
-    after_help = "Investigation Stages:\n  1. Cluster & Pod Overview : summary, nodes, pods, containers, diff [BASE] [TARGET], pod <POD|--all> [--section],\n                              memory --pod <POD> <QUERY>, structure <TYPE> <HEX_ADDR> [--field NAME]\n  2. K8s Control & Isolation: secrets [--kind|--mismatch-only|--service-account|--token],\n                              account-chains [--service-account], control-sockets, share-host [--kind]\n  3. Cross-Layer Evidence   : between, chains [--kind|--scope], image-flows, requests [--protocol],\n                              sessions [--protocol|--source], drift [--kind|--save-to], timeline [--kind],\n                              attack [--technique ID] [--chains] [--matrix PATH.html]"
+    after_help = "Investigation Stages:\n  1. Cluster & Pod Overview : summary, nodes, pods, containers, diff [BASE] [TARGET], pod <POD|--all> [--section],\n                              memory --pod <POD> <QUERY>, structure <TYPE> <HEX_ADDR> [--field NAME]\n  2. K8s Control & Isolation: secrets [--kind|--mismatch-only|--service-account|--token],\n                              account-chains [--service-account], control-sockets, share-host [--kind]\n  3. Cross-Layer Evidence   : between, chains [--kind|--scope], image-flows, requests [--protocol],\n                              sessions [--protocol|--source], drift [--kind|--save-to], timeline [--kind],\n                              attack [--technique ID] [--chains] [--matrix PATH.html]\n  4. Program Flow           : flow [FUNCTION] [--detail]"
 )]
 struct ShowCmd {
     #[arg(
@@ -302,6 +303,34 @@ enum ShowView {
     Memory {
         /// Address, object ID, or text to find in recovered runtime objects
         query: String,
+    },
+    /// Read saved calls, conditions, and repeat paths for recovered functions
+    #[command(
+        after_help = "Examples:\n  rrudrok show flow main.handle --pod api --calls-only\n  rrudrok show flow main.handle --pod api --callee os.\n  rrudrok show flow 0x401000 --pid 32 --detail --json"
+    )]
+    Flow {
+        /// Function name, function ID, or hexadecimal address
+        function: Option<String>,
+        /// Filter by code language
+        #[arg(long, value_enum)]
+        language: Option<flow_show::Language>,
+        /// Follow recovered calls in this process up to the given depth (maximum 6)
+        #[arg(long, requires = "function", value_parser = flow_show::parse_depth)]
+        depth: Option<usize>,
+        /// Include the saved instruction listing or pseudocode for the selected function
+        #[arg(long, value_enum, requires = "function")]
+        representation: Option<flow_show::Representation>,
+        /// Match a resolved callee name by substring (repeatable)
+        #[arg(
+            long,
+            requires = "function",
+            value_name = "NAME",
+            value_parser = clap::builder::NonEmptyStringValueParser::new()
+        )]
+        callee: Vec<String>,
+        /// List calls and their inputs in code order. Use --detail for addresses and paths.
+        #[arg(long, conflicts_with = "detail")]
+        calls_only: bool,
     },
     /// Credential lineage with SA request/response relations under --detail
     #[command(visible_alias = "lineage")]
@@ -716,7 +745,12 @@ fn read_list_page<T>(
     })?;
     let has_more = data.len() > limit;
     data.truncate(limit);
-    println!("Showing {} matches (offset {})", data.len(), filter.offset);
+    let matches = if data.len() == 1 { "match" } else { "matches" };
+    println!(
+        "Showing {} {matches} (offset {})",
+        data.len(),
+        filter.offset
+    );
     if has_more {
         println!(
             "Next: --offset {}   |   All matches: --all",
@@ -802,6 +836,36 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
     }
     anyhow::ensure!(cmd.target_id.is_none() || !matches!(view,ShowView::Summary | ShowView::Nodes | ShowView::Diff{..} | ShowView::Between | ShowView::Timeline{..}), "This view has no process-target attribution. Use show pods, chains, drift, sessions or requests with --target-id.");
     match view {
+        ShowView::Flow {
+            function,
+            language,
+            depth,
+            representation,
+            callee,
+            calls_only,
+        } => {
+            let filter = QueryFilter {
+                query: function.clone(),
+                kind: language
+                    .map(flow_show::Language::storage_name)
+                    .map(str::to_owned),
+                ..base_filter
+            };
+            let data = read_list_page(&filter, json_out, |query| reader.function_flows(query))?;
+            flow_show::display(
+                &reader,
+                data,
+                flow_show::DisplayOptions {
+                    selected: function.is_some(),
+                    detail: cmd.detail,
+                    json: json_out,
+                    depth: depth.unwrap_or_default(),
+                    representation: *representation,
+                    callee,
+                    calls_only: *calls_only,
+                },
+            )?;
+        }
         ShowView::Structure {
             type_name,
             address,

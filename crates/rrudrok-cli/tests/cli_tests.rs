@@ -81,6 +81,7 @@ fn cli_help_commands_work_and_standalone_commands_are_removed() {
         &["analyze", "--help"][..],
         &["show", "--help"][..],
         &["show", "pod", "--help"][..],
+        &["show", "flow", "--help"][..],
     ] {
         let out = Command::new(bin()).args(args).output().unwrap();
         assert!(
@@ -124,6 +125,7 @@ fn cli_help_commands_work_and_standalone_commands_are_removed() {
         "sessions",
         "drift",
         "timeline",
+        "flow",
     ] {
         assert!(
             show_text.contains(expected),
