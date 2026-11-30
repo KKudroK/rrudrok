@@ -7,7 +7,8 @@ use rrudrok_kernel::processes::ProcessRecord;
 use rrudrok_kernel::slab::PodPathHint;
 use rusqlite::{params, Transaction};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::IpAddr;
 
 use crate::net::{
     format_capture_timestamp, is_loopback_or_unspecified, normalize_container_id, normalize_ip,
@@ -798,6 +799,58 @@ pub fn populate_pod_inventory_and_backfill(
         ])?;
     }
 
+    Ok(())
+}
+
+pub(crate) fn backfill_snapshot_pod_ips(
+    tx: &Transaction<'_>,
+    node_name: &str,
+    pod_ips: &BTreeMap<String, IpAddr>,
+) -> Result<()> {
+    if pod_ips.is_empty() {
+        return Ok(());
+    }
+    let mut update = tx.prepare(
+        "UPDATE pod_inventory
+         SET pod_ip = ?1, basis_json = json_set(basis_json, '$.pod_ip_source', 'snapshot_metadata')
+         WHERE node_name = ?2 AND pod_uid = ?3 AND pod_ip IS NULL",
+    )?;
+    for (uid, ip) in pod_ips {
+        update.execute(params![ip.to_string(), node_name, uid])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_ip_fills_only_known_pods_on_the_matching_node() -> Result<()> {
+    let mut db = rusqlite::Connection::open_in_memory()?;
+    let tx = db.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE pod_inventory(node_name TEXT, pod_uid TEXT, pod_ip TEXT, basis_json TEXT);
+         INSERT INTO pod_inventory VALUES ('worker', 'known', NULL, '{\"sources\":[]}'),
+            ('worker', 'observed', '10.1.0.2', '{}'), ('other', 'known', NULL, '{}');",
+    )?;
+    let metadata = BTreeMap::from([
+        ("known".into(), IpAddr::from([10, 1, 0, 3])),
+        ("observed".into(), IpAddr::from([10, 1, 0, 4])),
+        ("missing".into(), IpAddr::from([10, 1, 0, 5])),
+    ]);
+    backfill_snapshot_pod_ips(&tx, "worker", &metadata)?;
+    let mut query = tx.prepare(
+        "SELECT pod_ip, json_extract(basis_json, '$.pod_ip_source') FROM pod_inventory ORDER BY rowid",
+    )?;
+    let rows: Vec<(Option<String>, Option<String>)> = query
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(
+        rows,
+        vec![
+            (Some("10.1.0.3".into()), Some("snapshot_metadata".into())),
+            (Some("10.1.0.2".into()), None),
+            (None, None),
+        ]
+    );
     Ok(())
 }
 

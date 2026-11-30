@@ -173,9 +173,9 @@ fn normalize_ipv6(raw_bytes: &[u8]) -> Option<String> {
     }
 }
 
-pub fn scan_network(kernel: &LinuxKernel, fds: &[KernelFdRecord]) -> Result<NetworkScanResult> {
-    type SockOwner = (Vec<i64>, Option<String>, Option<String>);
-    let mut sock_owners: HashMap<u64, SockOwner> = HashMap::new();
+type SockOwner = (Vec<i64>, Option<String>, Option<String>);
+
+fn add_socket_owners(sock_owners: &mut HashMap<u64, SockOwner>, fds: &[KernelFdRecord]) {
     for fd in fds {
         if let Some(ref sk_str) = fd.sk_address {
             if let Ok(sk_va) = u64::from_str_radix(sk_str.trim_start_matches("0x"), 16) {
@@ -192,7 +192,19 @@ pub fn scan_network(kernel: &LinuxKernel, fds: &[KernelFdRecord]) -> Result<Netw
             }
         }
     }
+}
 
+pub fn scan_network(kernel: &LinuxKernel, fds: &[KernelFdRecord]) -> Result<NetworkScanResult> {
+    scan_network_with_workload_sockets(kernel, fds, &[])
+}
+
+pub(crate) fn scan_network_with_workload_sockets(
+    kernel: &LinuxKernel,
+    fds: &[KernelFdRecord],
+    workload_socket_fds: &[KernelFdRecord],
+) -> Result<NetworkScanResult> {
+    let mut sock_owners = HashMap::new();
+    add_socket_owners(&mut sock_owners, fds);
     let skc_family_off = kernel
         .isf
         .nested_offset("sock", "__sk_common.skc_family")
@@ -265,12 +277,25 @@ pub fn scan_network(kernel: &LinuxKernel, fds: &[KernelFdRecord]) -> Result<Netw
         }
     }
 
+    if !workload_socket_fds.is_empty() {
+        add_socket_owners(&mut sock_owners, workload_socket_fds);
+        let mut additional_addresses: Vec<_> = sock_owners
+            .keys()
+            .copied()
+            .filter(|sk| !seen_sk.contains(sk))
+            .collect();
+        additional_addresses.sort_unstable();
+        all_sk_addrs.extend(additional_addresses);
+    }
+
     let mut sockets = Vec::new();
     let mut socket_states = Vec::new();
     let mut socket_payloads = Vec::new();
     let mut ktls_sessions = Vec::new();
 
     for sk_va in all_sk_addrs {
+        // Socket addresses found only by the workload FD pass are metadata evidence.
+        let recover_payload = seen_sk.contains(&sk_va);
         let (pids, file_addr, ino_num) = sock_owners
             .get(&sk_va)
             .cloned()
@@ -373,7 +398,10 @@ pub fn scan_network(kernel: &LinuxKernel, fds: &[KernelFdRecord]) -> Result<Netw
         let sock_addr_str = format!("{sk_va:#x}");
 
         // Recover sk_buff queues when nonempty (bounded cleanly)
-        if socket_payloads.len() < 1536 && (rx_head_off.is_some() || tx_head_off.is_some()) {
+        if recover_payload
+            && socket_payloads.len() < 1536
+            && (rx_head_off.is_some() || tx_head_off.is_some())
+        {
             if let Some(rx_off) = rx_head_off {
                 collect_skb_queue(
                     kernel,
@@ -447,7 +475,7 @@ pub fn scan_network(kernel: &LinuxKernel, fds: &[KernelFdRecord]) -> Result<Netw
                 }
             }
         }
-        if (family_num == 2 || family_num == 10) && protocol == "TCP" {
+        if recover_payload && (family_num == 2 || family_num == 10) && protocol == "TCP" {
             if let (Some(ulp_off), Some(ref ko)) = (icsk_ulp_off, &ktls_offsets) {
                 if let Some(ktls) = inspect_ktls_socket(kernel, sk_va, ulp_off, ko) {
                     ktls_sessions.push(ktls);

@@ -201,6 +201,7 @@ pub(super) fn project(
         Inputs::observations(db, &cores),
         published_dir,
         malicious_images,
+        &std::collections::BTreeMap::new(),
     )
     .context("Project stored node observations")
 }

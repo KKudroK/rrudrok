@@ -177,7 +177,11 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
     );
     stage.finish("complete");
     let stage = progress.start("kernel", "sockets / conntrack / network queues");
-    let mut network_res = network::scan_network(&kernel, &proc_res.fds)?;
+    let mut network_res = network::scan_network_with_workload_sockets(
+        &kernel,
+        &proc_res.fds,
+        &proc_res.workload_socket_fds,
+    )?;
     stage.finish("complete");
     let stage = progress.start("kernel", "runtime control sockets");
     let control_fds = control_socket::all_control_fds(&kernel, &proc_res.processes, &proc_res.fds);
@@ -327,6 +331,9 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
     );
     stage.finish("complete");
 
+    let mut fds = proc_res.fds;
+    fds.extend(proc_res.workload_socket_fds);
+
     Ok(KernelAnalysisReport {
         kernel: Arc::clone(&kernel),
         node_name: case.source_node_name().to_string(),
@@ -337,7 +344,7 @@ pub fn analyze_kernel_with_isolation_options_and_progress(
         root_pgt_physical: kernel.root_pgt_physical,
         kaslr_slide: kernel.relocation,
         processes: proc_res.processes,
-        fds: proc_res.fds,
+        fds,
         threads: proc_res.threads,
         thread_activities: proc_res.thread_activities,
         syscall_buffers: proc_res.syscall_buffers,

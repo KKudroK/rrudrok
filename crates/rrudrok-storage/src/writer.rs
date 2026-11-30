@@ -14,12 +14,15 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use crate::net::{
     norm_hex, normalize_container_id, normalize_ip, normalize_pod_uid, normalize_tcp_state,
 };
-use crate::pod_inventory::{derive_intra_node_relations, populate_pod_inventory_and_backfill};
+use crate::pod_inventory::{
+    backfill_snapshot_pod_ips, derive_intra_node_relations, populate_pod_inventory_and_backfill,
+};
 
 pub const SCHEMA_V1: &str = include_str!("../sql/schema.sql");
 pub const SCHEMA_V2: &str = include_str!("../sql/schema_v2.sql");
@@ -243,6 +246,7 @@ pub fn write_analysis_outputs_with_progress_options(
         crate::observations::Inputs::Capture,
         p.out_dir,
         &[],
+        &BTreeMap::new(),
     )
     .map(|(summary, _)| summary)
 }
@@ -280,6 +284,7 @@ pub(crate) fn project(
     inputs: crate::observations::Inputs<'_>,
     published_dir: &Path,
     malicious_images: &[String],
+    snapshot_pod_ips: &BTreeMap<String, IpAddr>,
 ) -> Result<(SingleNodeWriteSummary, Connection)> {
     let stage = progress.start("storage", "input fingerprints / evidence records");
     fs::create_dir_all(p.out_dir)?;
@@ -2485,6 +2490,7 @@ pub(crate) fn project(
         &p.kernel_report.processes,
         &p.kernel_report.network.socket_payloads,
     )?;
+    backfill_snapshot_pod_ips(&tx, &node_name, snapshot_pod_ips)?;
     derive_intra_node_relations(&tx, &node_name, cap_started_utc.as_deref())?;
     stage.finish("complete");
 

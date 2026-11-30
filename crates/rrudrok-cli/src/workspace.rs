@@ -1,12 +1,15 @@
 //! Explicit input bundles and a directory-local result selection.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use rrudrok_core::capture::DumpCase;
-use rrudrok_core::elf_core::{load_container_core_manifest, load_pod_manifest_detailed};
+use rrudrok_core::elf_core::{
+    load_container_core_manifest, load_pod_manifest_detailed, parse_strict_pod_uuid,
+};
 use rrudrok_storage::{AnalysisReader, NodeInputSpec};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 const CONTEXT_FILE: &str = ".rrudrok.json";
@@ -16,6 +19,10 @@ const CONTEXT_FILE: &str = ".rrudrok.json";
 pub struct CaseFile {
     pub version: u32,
     pub cluster: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_metadata: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub service_ips: BTreeSet<IpAddr>,
     pub nodes: Vec<CaseNode>,
 }
 
@@ -24,6 +31,8 @@ pub struct CaseFile {
 pub struct CaseNode {
     pub kernel_dump: PathBuf,
     pub isf: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_node: Option<String>,
     #[serde(default)]
     pub pod_manifests: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -34,6 +43,46 @@ pub struct CaseNode {
     pub daemon_cores: Vec<PathBuf>,
 }
 
+#[derive(Deserialize)]
+struct SnapshotMetadata {
+    pods: BTreeMap<String, Vec<SnapshotPod>>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotPod {
+    uid: String,
+    ip: Option<String>,
+}
+
+fn usable_ip(ip: IpAddr) -> bool {
+    !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast()
+}
+
+fn snapshot_pod_ips(pods: &[SnapshotPod]) -> Result<BTreeMap<String, IpAddr>> {
+    let mut ips = BTreeMap::new();
+    for pod in pods {
+        let Some(raw) = pod.ip.as_deref().map(str::trim).filter(|ip| !ip.is_empty()) else {
+            continue;
+        };
+        let uid = parse_strict_pod_uuid(&pod.uid)
+            .with_context(|| format!("Invalid Pod UID in snapshot metadata: {}", pod.uid))?;
+        let ip = raw
+            .parse::<IpAddr>()
+            .with_context(|| format!("Invalid Pod IP for {uid} in snapshot metadata"))?
+            .to_canonical();
+        ensure!(
+            usable_ip(ip),
+            "Invalid Pod IP {ip} for {uid} in snapshot metadata"
+        );
+        let previous = ips.insert(uid.clone(), ip);
+        ensure!(
+            previous.is_none_or(|previous| previous == ip),
+            "Conflicting Pod IPs for {uid} in snapshot metadata"
+        );
+    }
+    Ok(ips)
+}
+
 fn resolve(base: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_owned()
@@ -42,8 +91,8 @@ fn resolve(base: &Path, path: &Path) -> PathBuf {
     }
 }
 
-pub fn load_case(path: &Path, verify_hashes: bool) -> Result<(String, Vec<NodeInputSpec>)> {
-    let case: CaseFile = serde_json::from_slice(
+pub fn load_case(path: &Path, verify_hashes: bool) -> Result<(CaseFile, Vec<NodeInputSpec>)> {
+    let mut case: CaseFile = serde_json::from_slice(
         &fs::read(path).with_context(|| format!("Cannot read case {}", path.display()))?,
     )
     .context("Invalid case file")?;
@@ -51,7 +100,12 @@ pub fn load_case(path: &Path, verify_hashes: bool) -> Result<(String, Vec<NodeIn
         bail!("Case requires version=1, a non-empty cluster name, and at least one node");
     }
     let base = path.parent().unwrap_or(Path::new("."));
-    let specs = case
+    case.service_ips = case.service_ips.iter().map(IpAddr::to_canonical).collect();
+    ensure!(
+        case.service_ips.iter().copied().all(usable_ip),
+        "Invalid Service IP in case file"
+    );
+    let mut specs = case
         .nodes
         .iter()
         .map(|n| NodeInputSpec {
@@ -70,7 +124,32 @@ pub fn load_case(path: &Path, verify_hashes: bool) -> Result<(String, Vec<NodeIn
         })
         .collect::<Vec<_>>();
     validate_specs(&specs)?;
-    Ok((case.cluster, specs))
+    if let Some(metadata_path) = case.snapshot_metadata.as_mut() {
+        *metadata_path = fs::canonicalize(resolve(base, metadata_path))?;
+        let mut metadata: SnapshotMetadata = serde_json::from_slice(&fs::read(&*metadata_path)?)
+            .with_context(|| format!("Invalid snapshot metadata {}", metadata_path.display()))?;
+        for (node, spec) in case.nodes.iter().zip(&mut specs) {
+            let dump = DumpCase::open(&spec.kernel_dump_dir, false)?;
+            let key = node
+                .snapshot_node
+                .as_deref()
+                .unwrap_or_else(|| dump.source_node_name());
+            let pods = metadata.pods.remove(key);
+            ensure!(
+                node.snapshot_node.is_none() || pods.is_some(),
+                "Missing or duplicate snapshot node {key}"
+            );
+            if let Some(pods) = pods {
+                spec.snapshot_pod_ips = snapshot_pod_ips(&pods)?;
+            }
+        }
+    } else {
+        ensure!(
+            case.nodes.iter().all(|node| node.snapshot_node.is_none()),
+            "snapshot_node requires snapshot_metadata"
+        );
+    }
+    Ok((case, specs))
 }
 
 /// Reject ambiguous node attribution before creating any output.
@@ -169,9 +248,12 @@ pub fn init_case(path: &Path) -> Result<()> {
     let value = CaseFile {
         version: 1,
         cluster: "lab".into(),
+        snapshot_metadata: None,
+        service_ips: BTreeSet::new(),
         nodes: vec![CaseNode {
             kernel_dump: "evidence/node_1/kernel".into(),
             isf: "evidence/symbols/kernel.isf.json".into(),
+            snapshot_node: None,
             pod_manifests: vec!["evidence/node_1/pod/manifest.json".into()],
             pod_core_dirs: vec![],
             container_core_manifests: vec![],
@@ -192,7 +274,7 @@ pub fn init_case(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn case_scope(cluster: Option<&str>, specs: &[NodeInputSpec]) -> Result<Vec<u8>> {
+pub fn case_scope(case: Option<&CaseFile>, specs: &[NodeInputSpec]) -> Result<Vec<u8>> {
     let nodes = specs
         .iter()
         .map(|spec| {
@@ -209,7 +291,9 @@ pub fn case_scope(cluster: Option<&str>, specs: &[NodeInputSpec]) -> Result<Vec<
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(serde_json::to_vec_pretty(&serde_json::json!({
-        "version": 1, "cluster": cluster, "nodes": nodes, "atomic_snapshot": false
+        "version": 1, "cluster": case.map(|case| &case.cluster), "nodes": nodes, "atomic_snapshot": false,
+        "snapshot_metadata": case.and_then(|case| case.snapshot_metadata.as_deref()),
+        "service_ips": case.into_iter().flat_map(|case| &case.service_ips).collect::<Vec<_>>(),
     }))?)
 }
 

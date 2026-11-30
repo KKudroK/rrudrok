@@ -568,9 +568,9 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer
     let stage = progress
         .reporter
         .start("input", "validate inputs / node and boot identity");
-    let (cluster, mut specs) = if let Some(path) = &cmd.case_file {
-        let (name, specs) = workspace::load_case(path, cmd.verify_hashes)?;
-        (Some(name), specs)
+    let (case, mut specs) = if let Some(path) = &cmd.case_file {
+        let (case, specs) = workspace::load_case(path, cmd.verify_hashes)?;
+        (Some(case), specs)
     } else {
         (None, distribute_manifests_to_nodes(cmd)?)
     };
@@ -589,7 +589,7 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
-                    "status": "input_structure_valid", "cluster": cluster,
+                    "status": "input_structure_valid", "cluster": case.as_ref().map(|case| &case.cluster),
                     "nodes": specs.len(), "payload_hash_verified": false,
                     "pod_manifests": specs.iter().map(|s| s.pod_manifest_paths.len()).sum::<usize>()
                 }))?
@@ -611,7 +611,7 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer
         "Output already exists: {}; choose a new -o directory",
         cmd.out.display()
     );
-    let scope = workspace::case_scope(cluster.as_deref(), &specs)?;
+    let scope = workspace::case_scope(case.as_ref(), &specs)?;
     let outcome = (|| -> Result<()> {
         if specs.len() == 1 {
             let sum = analyze_single_node_with_indicators(

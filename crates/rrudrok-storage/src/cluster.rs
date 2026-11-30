@@ -13,9 +13,10 @@ use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -34,6 +35,7 @@ pub struct NodeInputSpec {
     pub pod_core_dirs: Vec<PathBuf>,
     pub container_core_manifests: Vec<PathBuf>,
     pub daemon_core_paths: Vec<PathBuf>,
+    pub snapshot_pod_ips: BTreeMap<String, IpAddr>,
     pub verify_hashes: bool,
     pub skip_aead_core_scan: bool,
     pub isolation_options: rrudrok_core::isolation::IsolationOptions,
@@ -323,6 +325,7 @@ fn analyze_single_node_inner(
         crate::observations::Inputs::Capture,
         out_dir,
         malicious_images,
+        &spec.snapshot_pod_ips,
     )?;
     drop(kernel_report);
     drop(runtime_results);

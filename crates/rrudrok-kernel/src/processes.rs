@@ -109,6 +109,7 @@ pub struct KernelThreadRecord {
 pub struct ProcessScanResult {
     pub processes: Vec<ProcessRecord>,
     pub fds: Vec<KernelFdRecord>,
+    pub(crate) workload_socket_fds: Vec<KernelFdRecord>,
     pub threads: Vec<KernelThreadRecord>,
     pub thread_activities: Vec<KernelThreadActivityRecord>,
     pub syscall_buffers: Vec<KernelSyscallBufferRecord>,
@@ -165,6 +166,7 @@ pub fn scan_processes(
 
     let mut processes = Vec::new();
     let mut fds = Vec::new();
+    let mut workload_socket_fds = Vec::new();
     let mut threads = Vec::new();
     let mut thread_activities = Vec::new();
     let mut syscall_buffers = Vec::new();
@@ -442,6 +444,21 @@ pub fn scan_processes(
                 }
                 fds.extend(proc_fds);
                 all_vmas.extend(proc_vmas);
+            } else if pod_uid.is_some() && container_id.is_some() {
+                if let Some(files_va) = files_off
+                    .and_then(|off| kernel.layer.read_u64(cur + off).ok())
+                    .filter(|&addr| is_kvaddr(addr))
+                {
+                    collect_process_fds_with_scope(
+                        kernel,
+                        &process_key,
+                        pid,
+                        files_va,
+                        PROCESS_FD_LIMIT,
+                        FdScanScope::Sockets,
+                        &mut workload_socket_fds,
+                    );
+                }
             } else if is_kvaddr(mm_address) && pod_uid.is_none() {
                 let cmd_path = exe_path
                     .as_deref()
@@ -524,6 +541,7 @@ pub fn scan_processes(
     Ok(ProcessScanResult {
         processes,
         fds,
+        workload_socket_fds,
         threads,
         thread_activities,
         syscall_buffers,
@@ -736,6 +754,14 @@ fn collect_live_thread_addrs(
     }
 }
 
+const PROCESS_FD_LIMIT: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FdScanScope {
+    All,
+    Sockets,
+}
+
 pub(crate) fn collect_process_fds(
     kernel: &LinuxKernel,
     process_key: &str,
@@ -743,7 +769,7 @@ pub(crate) fn collect_process_fds(
     files_va: u64,
     out: &mut Vec<KernelFdRecord>,
 ) {
-    collect_process_fds_capped(kernel, process_key, host_pid, files_va, 4096, out);
+    collect_process_fds_capped(kernel, process_key, host_pid, files_va, PROCESS_FD_LIMIT, out);
 }
 
 pub(crate) fn collect_process_fds_capped(
@@ -752,6 +778,26 @@ pub(crate) fn collect_process_fds_capped(
     host_pid: i64,
     files_va: u64,
     max_fds_cap: usize,
+    out: &mut Vec<KernelFdRecord>,
+) {
+    collect_process_fds_with_scope(
+        kernel,
+        process_key,
+        host_pid,
+        files_va,
+        max_fds_cap,
+        FdScanScope::All,
+        out,
+    );
+}
+
+fn collect_process_fds_with_scope(
+    kernel: &LinuxKernel,
+    process_key: &str,
+    host_pid: i64,
+    files_va: u64,
+    max_fds_cap: usize,
+    scope: FdScanScope,
     out: &mut Vec<KernelFdRecord>,
 ) {
     let fdt_off = match kernel.isf.field_offset("files_struct", "fdt") {
@@ -774,19 +820,47 @@ pub(crate) fn collect_process_fds_capped(
         Ok(b) => b,
         Err(_) => return,
     };
+    let open_fds = if scope == FdScanScope::Sockets {
+        kernel
+            .isf
+            .field_offset("fdtable", "open_fds")
+            .and_then(|off| kernel.layer.read_u64(fdt_va + off).ok())
+            .filter(|&addr| is_kvaddr(addr))
+            .and_then(|addr| kernel.layer.read(addr, max_fds.div_ceil(8)).ok())
+    } else {
+        None
+    };
 
     let f_path_off = kernel.isf.field_offset("file", "f_path");
     let f_path_dentry_off = kernel.isf.nested_offset("file", "f_path.dentry");
     let f_path_mnt_off = kernel.isf.nested_offset("file", "f_path.mnt");
     let f_inode_off = kernel.isf.field_offset("file", "f_inode");
+    let inode_mode_off = kernel.isf.field_offset("inode", "i_mode");
     let f_mapping_off = kernel.isf.field_offset("file", "f_mapping");
     let f_priv_off = kernel.isf.field_offset("file", "private_data");
 
     let mut dentry_cache: HashMap<u64, String> = HashMap::new();
 
     for (fd, chunk) in ptrs_bytes.chunks_exact(8).enumerate() {
+        if open_fds
+            .as_ref()
+            .and_then(|bits| bits.get(fd / 8))
+            .is_some_and(|&bits| bits & (1 << (fd % 8)) == 0)
+        {
+            continue;
+        }
         let file_va = u64::from_le_bytes(chunk.try_into().unwrap());
         if !is_kvaddr(file_va) {
+            continue;
+        }
+        let inode_va = f_inode_off
+            .and_then(|o| kernel.layer.read_u64(file_va + o).ok())
+            .filter(|&v| is_kvaddr(v));
+        let socket_inode = inode_va
+            .zip(inode_mode_off)
+            .and_then(|(inode, off)| kernel.layer.read_u16(inode + off).ok())
+            .map(|mode| (mode & 0o170000) == 0o140000);
+        if scope == FdScanScope::Sockets && socket_inode == Some(false) {
             continue;
         }
         let (dentry_va, mnt_va) = resolve_file_dentry_and_mnt(
@@ -809,41 +883,7 @@ pub(crate) fn collect_process_fds_capped(
             String::new()
         };
 
-        let inode_va = f_inode_off
-            .and_then(|o| kernel.layer.read_u64(file_va + o).ok())
-            .filter(|&v| is_kvaddr(v));
-
-        let (inode_number, i_mode, i_nlink, sb_va, s_magic) = if let Some(ino_va) = inode_va {
-            let ino = kernel
-                .isf
-                .field_offset("inode", "i_ino")
-                .and_then(|o| kernel.layer.read_u64(ino_va + o).ok());
-            let mode = kernel
-                .isf
-                .field_offset("inode", "i_mode")
-                .and_then(|o| kernel.layer.read_u16(ino_va + o).ok());
-            let nlink = kernel
-                .isf
-                .field_offset("inode", "i_nlink")
-                .and_then(|o| kernel.layer.read_u32(ino_va + o).ok());
-            let sb = kernel
-                .isf
-                .field_offset("inode", "i_sb")
-                .and_then(|o| kernel.layer.read_u64(ino_va + o).ok())
-                .filter(|&v| is_kvaddr(v));
-            let magic = sb.and_then(|s| {
-                kernel
-                    .isf
-                    .field_offset("super_block", "s_magic")
-                    .and_then(|o| kernel.layer.read_u64(s + o).ok())
-            });
-            (ino, mode, nlink, sb, magic)
-        } else {
-            (None, None, None, None, None)
-        };
-
-        let is_sock = i_mode.map(|m| (m & 0o170000) == 0o140000).unwrap_or(false)
-            || path.starts_with("socket:[");
+        let is_sock = socket_inode.unwrap_or(false) || path.starts_with("socket:[");
         let sk_address = if is_sock {
             f_priv_off
                 .and_then(|o| kernel.layer.read_u64(file_va + o).ok())
@@ -859,6 +899,34 @@ pub(crate) fn collect_process_fds_capped(
                 })
         } else {
             None
+        };
+        if scope == FdScanScope::Sockets && sk_address.is_none() {
+            continue;
+        }
+
+        let (inode_number, i_nlink, sb_va, s_magic) = if let Some(ino_va) = inode_va {
+            let ino = kernel
+                .isf
+                .field_offset("inode", "i_ino")
+                .and_then(|o| kernel.layer.read_u64(ino_va + o).ok());
+            let nlink = kernel
+                .isf
+                .field_offset("inode", "i_nlink")
+                .and_then(|o| kernel.layer.read_u32(ino_va + o).ok());
+            let sb = kernel
+                .isf
+                .field_offset("inode", "i_sb")
+                .and_then(|o| kernel.layer.read_u64(ino_va + o).ok())
+                .filter(|&v| is_kvaddr(v));
+            let magic = sb.and_then(|s| {
+                kernel
+                    .isf
+                    .field_offset("super_block", "s_magic")
+                    .and_then(|o| kernel.layer.read_u64(s + o).ok())
+            });
+            (ino, nlink, sb, magic)
+        } else {
+            (None, None, None, None)
         };
 
         let kind = if is_sock {

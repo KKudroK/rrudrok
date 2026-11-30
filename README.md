@@ -71,6 +71,10 @@ rrudrok show timeline
 
 `case.json`의 상대 경로는 그 파일이 있는 폴더를 기준으로 읽습니다. 한 파일에는 한 클러스터의 노드를 넣으며, 다른 클러스터는 별도 결과 폴더로 분석하고 `rrudrok use`로 전환합니다. 같은 노드 이름이 중복되거나 `PodDump`의 노드·부팅 식별자(`boot_id`)가 `KernelDump`와 다르면 분석 전에 멈춥니다. `--check-inputs`는 입력 구조와 귀속 검사이며 덤프 전체 해시·ISF 해석 성공을 보장하지 않습니다.
 
+케이스의 선택 필드인 **snapshot_metadata**에 수집 시점 JSON 파일 경로를 지정할 수 있습니다. JSON의 **pods**는 노드 이름별로 Pod의 **uid**와 **ip** 목록을 담습니다. 메타데이터의 노드 이름이 KernelDump의 이름과 다르면 케이스의 해당 노드에 **snapshot_node**를 지정합니다. 러드럭은 같은 노드와 Pod UID의 기존 인벤토리에서 비어 있는 IP를 채우고 근거에 **snapshot_metadata**를 남깁니다.
+
+확인된 Service 가상 IP는 케이스의 **service_ips** 배열에 기록할 수 있습니다. 러드럭은 이 주소들을 분석 결과의 **case_scope.json**에 저장합니다.
+
 `use`는 현재 폴더의 `.rrudrok.json`에 선택한 결과를 저장합니다. 조회 경로는 `-o` → `RRUDROK_OUT` → 현재 폴더의 `analysis.db` → `.rrudrok.json` 순서로 선택합니다. 기존 결과 폴더는 덮어쓰지 않습니다.
 
 ## 주요 K8s 특화 분석 기능
