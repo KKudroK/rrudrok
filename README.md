@@ -145,6 +145,10 @@ python mcp_server/server.py --rrudrok /path/to/rrudrok --db /path/to/analysis.db
 
 MCP 클라이언트의 표준 입출력 서버 설정에는 위 Python 실행 파일과 인자를 등록한다. 네 언어 수집본으로 공식 Python SDK 1.30.0 클라이언트를 연결해 도구 다섯 개의 응답을 동일한 CLI 조회와 대조했다. 파이프 FD, 이벤트 카운터 값과 바이트를 포함해 다섯 응답이 일치했고 조회 전후 DB의 SHA-256도 같았다. 두 노드의 RS02에서는 같은 물리 주소를 노드별로 열어 각 LiME의 다른 값과 일치하는지 확인했다. 노드 생략, 범위를 넘는 읽기, 잘못된 입력 등 10개 검사를 통과했다. [MCP 도구 명세](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) · [대조 코드](evaluation/verify_mcp.py)
 
+## 프로젝트 발표에서 열 수 있는 GUI
+
+별도 GUI 브랜치 `feature/dashboard-memory-evidence`는 이 DB를 읽는다. 첫 화면의 **Go 객체 연결**에서 실제로 연결된 파일 번호를 선택하면 Go 객체의 Core 입력과 객체 ID, 커널 자원의 값, 파일 내 원본 위치를 차례로 확인할 수 있다. RS09에서는 **Network → 패킷 필터**에서 프로세스와 FD, 프로그램 길이, 원본 4바이트를 확인한다. 같은 DB를 CLI, MCP, GUI에서 열어 같은 값과 위치를 재확인했다. [GUI 저장소](https://github.com/KKudroK/kkudrok_gui)
+
 ## 적용 범위
 
 분석 대상은 수집기가 실제로 확보한 메모리다. 빠진 페이지, 덤프에 남지 않은 과거 사건, 지원하는 자료형이 없는 바이트에서 뜻을 자동으로 알아낼 수는 없다. 원문을 남겨 이후에 다른 해석을 검토할 수 있다. 소켓에 필터가 붙은 사실은 필터의 용도와 별개다. 기존 v10 DB는 당시 저장된 결과를 읽을 수 있으며, 전체 주소 조회와 자원 내부 상태를 추가하려면 원본 입력으로 다시 분석해야 한다. MCP 검증은 로컬 표준 입출력 연결에서 수행했다.
