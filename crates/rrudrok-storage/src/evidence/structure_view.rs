@@ -15,13 +15,7 @@ impl AnalysisReader {
         let db = if self.sub_nodes.is_empty() {
             &self.conn
         } else {
-            let n = node.context("Select --node when reading a cluster kernel address")?;
-            let sub = self
-                .sub_nodes
-                .iter()
-                .find(|s| s.node_name == n || s.node_id == n)
-                .context("Unknown node")?;
-            &sub.conn
+            self.memory_node(node, "decoded_structure_fields")?.2
         };
         let supported: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_list WHERE name='decoded_structure_fields')",

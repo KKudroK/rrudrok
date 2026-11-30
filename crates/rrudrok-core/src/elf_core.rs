@@ -332,21 +332,24 @@ impl ElfCore {
             bail!("Expected ELF64 little-endian: {}", path.display());
         }
 
-        let e_phoff = read_u64_le(&map, 32)? as usize;
-        let e_shoff = read_u64_le(&map, 40)? as usize;
+        let e_phoff = usize::try_from(read_u64_le(&map, 32)?)?;
+        let e_shoff = usize::try_from(read_u64_le(&map, 40)?)?;
         let e_phentsize = read_u16_le(&map, 54)? as usize;
         let e_phnum_raw = read_u16_le(&map, 56)? as usize;
         let e_shentsize = read_u16_le(&map, 58)? as usize;
-        let e_phnum = if e_phnum_raw == 0xffff
-            && e_shoff > 0
-            && e_shentsize >= 64
-            && e_shoff.saturating_add(64) <= map.len()
-        {
+        let e_phnum = if e_phnum_raw == 0xffff {
+            anyhow::ensure!(
+                e_shoff > 0 && e_shentsize >= 64 && e_shoff <= map.len() - 64,
+                "Missing ELF extended program header count"
+            );
             read_u32_le(&map, e_shoff + 44)? as usize
         } else {
             e_phnum_raw
-        }
-        .min(65536);
+        };
+        anyhow::ensure!(
+            e_phnum == 0 || (e_phentsize >= 56 && e_phoff >= 64),
+            "Invalid ELF program header table"
+        );
 
         let mut segments = Vec::new();
         let mut prstatus = Vec::new();
@@ -355,7 +358,10 @@ impl ElfCore {
         let mut auxv = Vec::new();
 
         for i in 0..e_phnum {
-            let Some(off) = e_phoff.checked_add(i * e_phentsize) else {
+            let Some(off) = i
+                .checked_mul(e_phentsize)
+                .and_then(|relative| e_phoff.checked_add(relative))
+            else {
                 break;
             };
             if off > map.len() - 56 {
@@ -789,19 +795,30 @@ impl ElfCore {
         auxv: &mut Vec<(u64, u64)>,
     ) {
         let mut pos = 0usize;
-        while pos + 12 <= data.len() {
+        while data.len() - pos >= 12 {
             let namesz = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
             let descsz = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
             let ntype = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap());
             pos += 12;
-            let name_aligned = (namesz + 3) & !3;
-            let desc_aligned = (descsz + 3) & !3;
-            if pos + name_aligned + desc_aligned > data.len() {
+            let Some(name_aligned) = namesz.checked_add(3).map(|v| v & !3) else {
                 break;
-            }
-            let name = &data[pos..pos + namesz.saturating_sub(1)];
-            let desc = &data[pos + name_aligned..pos + name_aligned + descsz];
-            pos += name_aligned + desc_aligned;
+            };
+            let Some(desc_aligned) = descsz.checked_add(3).map(|v| v & !3) else {
+                break;
+            };
+            let Some(desc_start) = pos.checked_add(name_aligned) else {
+                break;
+            };
+            let Some(next) = desc_start
+                .checked_add(desc_aligned)
+                .filter(|end| *end <= data.len())
+            else {
+                break;
+            };
+            let name = &data[pos..pos + namesz];
+            let name = name.strip_suffix(&[0]).unwrap_or(name);
+            let desc = &data[desc_start..desc_start + descsz];
+            pos = next;
 
             if name == b"CORE" || name == b"LINUX" {
                 match ntype {
@@ -876,31 +893,30 @@ impl ElfCore {
                     }
                     0x46494c45 if desc.len() >= 16 => {
                         // NT_FILE ("FILE")
-                        let count = u64::from_le_bytes(desc[0..8].try_into().unwrap()) as usize;
+                        let count = u64::from_le_bytes(desc[0..8].try_into().unwrap());
                         let page_size = u64::from_le_bytes(desc[8..16].try_into().unwrap());
-                        let table_end = 16 + count * 24;
-                        if table_end <= desc.len() {
-                            let mut str_pos = table_end;
-                            for i in 0..count {
-                                let o = 16 + i * 24;
-                                let start = u64::from_le_bytes(desc[o..o + 8].try_into().unwrap());
-                                let end =
-                                    u64::from_le_bytes(desc[o + 8..o + 16].try_into().unwrap());
-                                let file_off =
-                                    u64::from_le_bytes(desc[o + 16..o + 24].try_into().unwrap())
-                                        * page_size;
-                                let nul = desc[str_pos..]
-                                    .iter()
-                                    .position(|&b| b == 0)
-                                    .unwrap_or(desc.len() - str_pos);
-                                let path = String::from_utf8_lossy(&desc[str_pos..str_pos + nul])
-                                    .into_owned();
-                                str_pos += nul + 1;
+                        if count > ((desc.len() - 16) / 24) as u64 || page_size == 0 {
+                            continue;
+                        }
+                        let table_end = 16 + count as usize * 24;
+                        let mut names = &desc[table_end..];
+                        for row in desc[16..table_end].chunks_exact(24) {
+                            let Some(nul) = names.iter().position(|&b| b == 0) else {
+                                break;
+                            };
+                            let path = &names[..nul];
+                            names = &names[nul + 1..];
+                            let start = u64::from_le_bytes(row[..8].try_into().unwrap());
+                            let end = u64::from_le_bytes(row[8..16].try_into().unwrap());
+                            let pages = u64::from_le_bytes(row[16..].try_into().unwrap());
+                            if let Some(file_offset) =
+                                pages.checked_mul(page_size).filter(|_| start < end)
+                            {
                                 mapped_files.push(MappedFileEntry {
                                     start,
                                     end,
-                                    file_offset: file_off,
-                                    path,
+                                    file_offset,
+                                    path: String::from_utf8_lossy(path).into_owned(),
                                 });
                             }
                         }
@@ -1846,6 +1862,16 @@ pub struct PodTarget {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestMemoryGap {
+    pub start: u64,
+    pub end: u64,
+    pub status: String,
+    pub reason: Option<String>,
+    pub errno: Option<i64>,
+    pub flags: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PodManifestLoaded {
     pub manifest_path: PathBuf,
     pub manifest_sha256: String,
@@ -1860,6 +1886,8 @@ pub struct PodManifestLoaded {
     pub status: Option<String>,
     pub targets: Vec<PodTarget>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub memory_gaps: BTreeMap<String, Vec<ManifestMemoryGap>>,
 }
 
 /// A separately captured container process. It need not belong to a Kubernetes Pod.
@@ -2066,6 +2094,7 @@ pub fn load_pod_manifest_detailed(
 
     let mut targets = Vec::new();
     let mut warnings = Vec::new();
+    let mut memory_gaps = BTreeMap::new();
     let mut seen_identities: std::collections::HashMap<(i64, i64), Option<String>> =
         std::collections::HashMap::new();
 
@@ -2214,12 +2243,58 @@ pub fn load_pod_manifest_detailed(
                 .unwrap_or_default();
             let begin_ns = p.get("begin_ns").and_then(|x| x.as_i64()).or(top_begin_ns);
             let end_ns = p.get("end_ns").and_then(|x| x.as_i64()).or(top_end_ns);
-            let manifest_mappings = details
+            let mapping_rows = details
                 .and_then(|d| d.get("mappings").or_else(|| d.get("ranges")))
                 .or_else(|| p.get("mappings").or_else(|| p.get("ranges")))
-                .and_then(|x| x.as_array())
+                .and_then(|x| x.as_array());
+            let manifest_mappings = mapping_rows
                 .map(|arr| parse_manifest_mappings(arr))
                 .unwrap_or_default();
+            let errors = details
+                .and_then(|d| {
+                    d.get("read_errors")
+                        .or_else(|| d.pointer("/coverage/read_errors"))
+                })
+                .or_else(|| p.get("read_errors"))
+                .and_then(|x| x.as_array());
+            let mut gaps = Vec::new();
+            let exclusions = mapping_rows
+                .into_iter()
+                .flatten()
+                .filter(|r| r.get("selected").and_then(|v| v.as_bool()) == Some(false))
+                .map(|r| ("policy_excluded", r));
+            for (status, row) in
+                exclusions.chain(errors.into_iter().flatten().map(|r| ("read_error", r)))
+            {
+                let range = row
+                    .get("start")
+                    .and_then(|v| v.as_u64())
+                    .zip(row.get("end").and_then(|v| v.as_u64()));
+                if let Some((start, end)) = range.filter(|(start, end)| start < end) {
+                    gaps.push(ManifestMemoryGap {
+                        start,
+                        end,
+                        status: status.into(),
+                        reason: row
+                            .get("kind")
+                            .or_else(|| row.get("reason"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned),
+                        errno: row.get("errno").and_then(|v| v.as_i64()),
+                        flags: row
+                            .get("flags")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|v| v.try_into().ok()),
+                    });
+                } else {
+                    warnings.push(format!(
+                        "Invalid {status} address range for target {target_id}"
+                    ));
+                }
+            }
+            if !gaps.is_empty() {
+                memory_gaps.insert(target_id.clone(), gaps);
+            }
 
             targets.push(PodTarget {
                 target_id,
@@ -2284,6 +2359,7 @@ pub fn load_pod_manifest_detailed(
         status: top_status,
         targets,
         warnings,
+        memory_gaps,
     })
 }
 
@@ -2409,4 +2485,43 @@ fn read_u64_le(b: &[u8], off: usize) -> Result<u64> {
     Ok(u64::from_le_bytes(
         b.get(off..off + 8).context("EOF")?.try_into().unwrap(),
     ))
+}
+
+#[cfg(test)]
+mod note_layout_tests {
+    use super::*;
+
+    fn files(desc: &[u8]) -> Vec<MappedFileEntry> {
+        let mut note = Vec::new();
+        note.extend_from_slice(&5u32.to_le_bytes());
+        note.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+        note.extend_from_slice(&0x46494c45u32.to_le_bytes());
+        note.extend_from_slice(b"CORE\0\0\0\0");
+        note.extend_from_slice(desc);
+        note.resize(note.len().next_multiple_of(4), 0);
+        let mut mappings = Vec::new();
+        ElfCore::parse_notes(
+            &note,
+            &mut Vec::new(),
+            &mut None,
+            &mut mappings,
+            &mut Vec::new(),
+        );
+        mappings
+    }
+
+    #[test]
+    fn partial_file_note_keeps_only_complete_mapping_entries() {
+        let mut desc = Vec::new();
+        for word in [3u64, 4096, 1, 2, u64::MAX, 3, 4, 7, 5, 6, 8] {
+            desc.extend_from_slice(&word.to_le_bytes());
+        }
+        desc.extend_from_slice(b"overflow\0ok\0unfinished");
+        let mappings = files(&desc);
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings[0].path, "ok");
+        assert_eq!(mappings[0].file_offset, 7 * 4096);
+        desc[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(files(&desc).is_empty());
+    }
 }

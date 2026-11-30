@@ -27,6 +27,15 @@ use crate::pod_inventory::{
 pub const SCHEMA_V1: &str = include_str!("../sql/schema.sql");
 pub const SCHEMA_V2: &str = include_str!("../sql/schema_v2.sql");
 pub const SCHEMA_V10: &str = include_str!("../sql/schema_v10.sql");
+pub const SCHEMA_V11: &str = concat!(
+    include_str!("../sql/core_inventory.sql"),
+    "\n",
+    include_str!("../sql/kernel_inventory.sql"),
+    "\n",
+    include_str!("../sql/schema_v11.sql"),
+    "\n",
+    include_str!("../sql/memory_resources.sql"),
+);
 pub const SCHEMA_V9: &str = include_str!("../sql/schema_v9.sql");
 pub const SCHEMA_V8: &str = include_str!("../sql/schema_v8.sql");
 pub const SCHEMA_V7: &str = include_str!("../sql/schema_v7.sql");
@@ -269,7 +278,7 @@ pub(crate) fn create_catalog(dir: &Path, include_node_evidence: bool) -> Result<
     let tx = conn.transaction()?;
     for schema in [
         SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8, SCHEMA_V9,
-        SCHEMA_V10,
+        SCHEMA_V10, SCHEMA_V11,
     ] {
         tx.execute_batch(schema)?;
     }
@@ -286,6 +295,10 @@ pub(crate) fn project(
     malicious_images: &[String],
     snapshot_pod_ips: &BTreeMap<String, IpAddr>,
 ) -> Result<(SingleNodeWriteSummary, Connection)> {
+    anyhow::ensure!(
+        malicious_images.is_empty(),
+        "Schema v11 does not generate MITRE mappings; omit --malicious-image"
+    );
     let stage = progress.start("storage", "input fingerprints / evidence records");
     fs::create_dir_all(p.out_dir)?;
     fs::create_dir_all(p.out_dir.join("details/memory_reads"))?;
@@ -613,6 +626,19 @@ pub(crate) fn project(
         inserted_input_ids.insert(input_id);
     }
 
+    let manifest_gaps: HashMap<_, _> = p
+        .pod_manifests
+        .iter()
+        .enumerate()
+        .flat_map(|(index, m)| {
+            m.memory_gaps.iter().map(move |(target, gaps)| {
+                (
+                    (m.manifest_path.as_path(), target.as_str()),
+                    (format!("pod:manifest:{index}"), gaps.as_slice()),
+                )
+            })
+        })
+        .collect();
     let mut target_input_ids: HashMap<String, String> = HashMap::new();
     for t in p.pod_targets {
         let input_id = format!("core:{}", t.target_id);
@@ -641,7 +667,29 @@ pub(crate) fn project(
                 t.capture_status,
             ],
         )?;
-        inserted_input_ids.insert(input_id.clone());
+        if inserted_input_ids.insert(input_id.clone()) {
+            crate::core_inventory::store(
+                &tx,
+                inputs,
+                &input_id,
+                &t.target_id,
+                &t.core_path,
+                Some(t),
+                manifest_gaps
+                    .get(&(t.manifest_path.as_path(), t.target_id.as_str()))
+                    .map(|(id, gaps)| (id.as_str(), *gaps)),
+            )?;
+        } else {
+            let prior: String = tx.query_row(
+                "SELECT file_path FROM inputs WHERE input_id=?",
+                [&input_id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                prior == t.core_path.to_string_lossy(),
+                "Conflicting Core files for input {input_id}"
+            );
+        }
         target_input_ids.insert(t.target_id.clone(), input_id);
     }
 
@@ -1046,8 +1094,14 @@ pub(crate) fn project(
             if mem_src == "daemon_core" {
                 if let Some(cpath) = prov.payload.get("core_path").and_then(Value::as_str) {
                     let cp = PathBuf::from(cpath);
-                    if let Ok((dsha, dsz)) = inputs.fingerprint(&cp, p.verify_hashes, None) {
-                        tx.execute(
+                    let (dsha, dsz, status) = match inputs.fingerprint(&cp, p.verify_hashes, None) {
+                        Ok((sha, size)) => (sha, size, "provided"),
+                        Err(error) => {
+                            tx.execute("INSERT INTO diagnostics(engine_name,severity,code,target_id,message) VALUES('memory_inventory','warning','daemon_input_unavailable',?,?)",params![rt.target_id,format!("{error:#}")])?;
+                            (String::new(), 0, "unavailable")
+                        }
+                    };
+                    tx.execute(
                             "INSERT OR IGNORE INTO inputs(input_id, run_id, input_kind, file_path, sha256, size_bytes, captured_started_at, captured_ended_at, capture_status)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                             params![
@@ -1059,10 +1113,29 @@ pub(crate) fn project(
                                 dsz as i64,
                                 cap_start,
                                 cap_end,
-                                "provided",
+                                status,
                             ],
                         )?;
-                        inserted_input_ids.insert(input_id.clone());
+                    if inserted_input_ids.insert(input_id.clone()) {
+                        crate::core_inventory::store(
+                            &tx,
+                            inputs,
+                            &input_id,
+                            &rt.target_id,
+                            &cp,
+                            None,
+                            None,
+                        )?;
+                    } else {
+                        let prior: String = tx.query_row(
+                            "SELECT file_path FROM inputs WHERE input_id=?",
+                            [&input_id],
+                            |row| row.get(0),
+                        )?;
+                        anyhow::ensure!(
+                            prior == cpath,
+                            "Conflicting daemon Core files for input {input_id}"
+                        );
                     }
                 }
             }
@@ -1083,6 +1156,7 @@ pub(crate) fn project(
                         .get("process_identity")
                         .and_then(|pi| pi.get("host_pid"))
                         .and_then(Value::as_i64)
+                        .filter(|pid| *pid > 0)
                         .and_then(|pid| process_key_by_pid.get(&pid).cloned())
                 });
             if let Some(ref pk) = pkey {
@@ -1116,8 +1190,8 @@ pub(crate) fn project(
             "INSERT INTO kernel_fds(
                 process_key, host_pid, fd, file_address, kind, path, inode_address, inode_number,
                 sk_address, filesystem_magic, unlinked, superblock_address, mapping_address,
-                detail_file, json_pointer, binding_pointer
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                detail_file, json_pointer, binding_pointer, observed_process_key
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         )?;
         let mut stmt_res = tx.prepare(
             "INSERT OR IGNORE INTO resources(
@@ -1172,6 +1246,7 @@ pub(crate) fn project(
                 "details/kernel/summary.json",
                 jptr,
                 jptr,
+                fd.process_key,
             ])?;
 
             let resource_id = if let Some(ref sk) = fd.sk_address {
@@ -2481,7 +2556,10 @@ pub(crate) fn project(
 
     stage.finish("complete");
     let stage = progress.start("storage", "source observations");
+    crate::kernel_inventory::save_physical(&tx, case).context("store LiME physical inventory")?;
     crate::evidence::collect(&tx, p, &node_name, &boot_id)?;
+    crate::kernel_inventory::save_report_fields(&tx, p.kernel_report)
+        .context("read kernel object fields from LiME")?;
     stage.finish("complete");
     let stage = progress.start("storage", "Pod inventory / intra-node relations");
     // 13. Derive Pod Inventory, backfill Pod metadata on live/dead tasks, and detect intra-node relations
@@ -2621,7 +2699,7 @@ pub(crate) fn project(
     }
     drop(evidence_packs);
     let manifest_val = json!({
-        "storage_version": 10,
+        "storage_version": 11,
         "evidence_format": 1,
         "packs": packs,
         "record_count": record_count,
@@ -2670,6 +2748,8 @@ pub(crate) fn project(
         }))?],
     )?;
 
+    crate::elf_notes::link_execution(&tx)?;
+    crate::memory_resources::link(&tx, p.pod_targets)?;
     crate::indicators::materialize(&tx)?;
     tx.execute(
         "INSERT INTO storage_state(key,value) VALUES ('function_flow_views_version','1')",
@@ -2678,7 +2758,6 @@ pub(crate) fn project(
     crate::result_store::save_packs(&tx, p.out_dir, "", true)?;
     tx.commit()?;
     crate::reader::materialize_schema_v9_views(p.out_dir, &mut conn)?;
-    crate::attack::materialize_attack_results(p.out_dir, &mut conn, malicious_images)?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
     stage.finish("complete");
 

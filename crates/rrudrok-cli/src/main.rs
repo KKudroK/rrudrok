@@ -91,7 +91,7 @@ enum Commands {
         )]
         out: PathBuf,
     },
-    /// Inspect Kubernetes forensic findings across 3 investigation stages (Schema v10..v2)
+    /// Read saved Kubernetes findings and memory evidence (Schema v11..v2)
     Show(ShowCmd),
 }
 
@@ -180,7 +180,7 @@ struct AnalyzeCmd {
 
 #[derive(Args)]
 #[command(
-    after_help = "Investigation Stages:\n  1. Cluster & Pod Overview : summary, nodes, pods, containers, diff [BASE] [TARGET], pod <POD|--all> [--section],\n                              memory --pod <POD> <QUERY>, structure <TYPE> <HEX_ADDR> [--field NAME]\n  2. K8s Control & Isolation: secrets [--kind|--mismatch-only|--service-account|--token],\n                              account-chains [--service-account], control-sockets, share-host [--kind]\n  3. Cross-Layer Evidence   : between, chains [--kind|--scope], image-flows, requests [--protocol],\n                              sessions [--protocol|--source], drift [--kind|--save-to], timeline [--kind],\n                              attack [--technique ID] [--chains] [--matrix PATH.html]\n  4. Program Flow           : flow [FUNCTION] [--detail]"
+    after_help = "Investigation Stages:\n  1. Cluster & Pod Overview : summary, nodes, pods, containers, diff [BASE] [TARGET], pod <POD|--all> [--section],\n                              memory [--input ID] [--threads|--resources|--gaps], memory --pod <POD> <QUERY>, structure <TYPE> <HEX_ADDR> [--field NAME]\n  2. K8s Control & Isolation: secrets [--kind|--mismatch-only|--service-account|--token],\n                              account-chains [--service-account], control-sockets, share-host [--kind]\n  3. Cross-Layer Evidence   : between, chains [--kind|--scope], image-flows, requests [--protocol],\n                              sessions [--protocol|--source], drift [--kind|--save-to], timeline [--kind],\n                              attack [--technique ID] [--chains] [--matrix PATH.html]\n  4. Program Flow           : flow [FUNCTION] [--detail]"
 )]
 struct ShowCmd {
     #[arg(
@@ -299,11 +299,8 @@ enum ShowView {
         )]
         sections: Vec<String>,
     },
-    /// Search recovered Pod process memory objects by address or retained text
-    Memory {
-        /// Address, object ID, or text to find in recovered runtime objects
-        query: String,
-    },
+    /// Inspect saved memory inputs, regions, bytes, fields and Core notes, or find Pod runtime objects
+    Memory(memory_show::MemoryArgs),
     /// Read saved calls, conditions, and repeat paths for recovered functions
     #[command(
         after_help = "Examples:\n  rrudrok show flow main.handle --pod api --calls-only\n  rrudrok show flow main.handle --pod api --callee os.\n  rrudrok show flow 0x401000 --pid 32 --detail --json"
@@ -822,7 +819,8 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
     let view = cmd.view.as_ref().unwrap_or(&ShowView::Summary);
     let required = match view {
         ShowView::Diff { .. } => Some("pod_comparisons"),
-        ShowView::Memory { .. } | ShowView::Pod { .. } => Some("pod_dossiers"),
+        ShowView::Memory(args) if args.query.is_some() => Some("pod_dossiers"),
+        ShowView::Pod { .. } => Some("pod_dossiers"),
         ShowView::Timeline { .. } => Some("timeline_events"),
         ShowView::AccountChains { .. } => Some("service_account_chains"),
         ShowView::ImageFlows => Some("workload_image_flows"),
@@ -1016,8 +1014,8 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 col,
             )?;
         }
-        ShowView::Memory { query } => {
-            memory_show::show(&reader, cmd, query, json_out, col)?;
+        ShowView::Memory(args) => {
+            memory_show::dispatch(&reader, cmd, &base_filter, args, json_out, col)?;
         }
         ShowView::Between => {
             let data = reader.between(&base_filter)?;

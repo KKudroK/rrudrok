@@ -13,11 +13,15 @@ use std::path::{Path, PathBuf};
 use crate::net::{format_capture_timestamp, normalize_ip, normalize_pod_uid};
 
 mod function_flow;
+mod memory_inventory;
+mod memory_resources;
+mod memory_notes;
 pub(crate) use function_flow::store_function_flows;
 pub use function_flow::{
     FunctionFlowArgument, FunctionFlowArgumentSource, FunctionFlowBlock, FunctionFlowCall,
     FunctionFlowEdge, FunctionFlowEvidence, FunctionFlowInputUse, FunctionFlowView,
 };
+pub use memory_inventory::MAX_MEMORY_READ_BYTES;
 
 const MAX_CODE_DETAIL_RECORD_BYTES: i64 = 2 * 1024 * 1024;
 
@@ -1354,7 +1358,9 @@ impl AnalysisReader {
             "Analysis incomplete: catalog initialization in progress"
         );
         crate::evidence::bind_reader(&conn, &caps)?;
-        if require_complete && !require_attack_evaluation && caps.user_version >= 10 {
+        if require_complete
+            && ((!require_attack_evaluation && caps.user_version == 10) || caps.user_version >= 11)
+        {
             anyhow::ensure!(
                 caps.has_table("pod_dossiers"),
                 "Analysis incomplete: dashboard views are missing"
@@ -1393,7 +1399,7 @@ impl AnalysisReader {
             anyhow::ensure!(ready, "Analysis incomplete: stored views are not ready");
         }
 
-        if require_attack_evaluation && caps.user_version >= 10 {
+        if require_attack_evaluation && caps.user_version == 10 {
             let complete:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM attack_evaluations WHERE evaluation_status='complete')",[],|r|r.get(0))?;
             anyhow::ensure!(
                 complete,
@@ -6193,7 +6199,7 @@ pub fn materialize_schema_v9_views(out_dir: &Path, conn: &mut Connection) -> Res
     }
 
     // Publish dashboard views independently of the ATT&CK evaluation on v10.
-    if version < 10 {
+    if version != 10 {
         tx.execute_batch("INSERT OR REPLACE INTO storage_state(key,value) VALUES ('view_state','complete'),('catalog_complete','1')")?;
     } else {
         tx.execute_batch("INSERT OR REPLACE INTO storage_state(key,value) VALUES ('dashboard_view_state','complete')")?;

@@ -222,6 +222,10 @@ fn store_finding(tx: &Transaction<'_>, m: &AttackMapping) -> Result<i64> {
 }
 
 fn check_evaluation(db: &Connection, images: &[String]) -> Result<()> {
+    ensure!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 11,
+        "Schema v11 does not include MITRE mapping"
+    );
     let (state, reason, recorded):(String,Option<String>,String)=db.query_row(
         "SELECT evaluation_status,failure_reason,malicious_image_digests_json FROM attack_evaluations",[],
         |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).context("Missing ATT&CK evaluation")?;

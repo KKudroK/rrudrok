@@ -1833,6 +1833,7 @@ fn go_bss_global_key_pipe_binding_and_overlayfs_aead_decryption() {
         status: Some("complete".into()),
         targets: vec![pod_target.clone()],
         warnings: vec![],
+        memory_gaps: Default::default(),
     };
 
     let rt = TargetAnalysisResult {
@@ -2824,6 +2825,7 @@ fn ingests_known_library_streams_residuals_exec_k8s_db_ssh_end_to_end() {
         status: Some("complete".into()),
         targets: vec![pod_target.clone()],
         warnings: vec![],
+        memory_gaps: Default::default(),
     };
 
     write_analysis_outputs(&WriteParams {
@@ -3034,6 +3036,7 @@ fn pod_core_verified_ciphertext_recovers_locked_file_when_dcache_extents_empty()
         status: Some("complete".into()),
         targets: vec![pod_target.clone()],
         warnings: vec![],
+        memory_gaps: Default::default(),
     };
 
     let mut rt = TargetAnalysisResult {
@@ -3405,6 +3408,7 @@ fn pass2_aead_core_scan_enforces_work_budget_for_large_blobs_and_decrypts_small_
         status: Some("complete".into()),
         targets: vec![pod_target.clone()],
         warnings: vec![],
+        memory_gaps: Default::default(),
     };
 
     let mut rt = TargetAnalysisResult {

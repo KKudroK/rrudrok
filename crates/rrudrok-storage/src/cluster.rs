@@ -1535,6 +1535,10 @@ pub(crate) fn merge_projections_with_finish(
     malicious_images: &[String],
 ) -> Result<ClusterWriteSummary> {
     let mut evidences = Vec::with_capacity(node_dirs.len());
+    anyhow::ensure!(
+        malicious_images.is_empty(),
+        "Schema v11 does not generate MITRE mappings; omit --malicious-image"
+    );
     for node in node_dirs {
         evidences.push(load_node_network_evidence(
             &node.slug, &node.dir, &node.rows,
@@ -2281,7 +2285,7 @@ pub(crate) fn merge_projections_with_finish(
     )?;
 
     let manifest_bytes = serde_json::to_vec_pretty(&json!({
-        "storage_version": 10,
+        "storage_version": 11,
         "cluster": true,
         "node_count": node_summaries.len(),
         "packs": [],
@@ -2321,7 +2325,6 @@ pub(crate) fn merge_projections_with_finish(
         crate::result_store::merge_node(&mut conn, &node.slug, &node.dir)?;
     }
     crate::reader::materialize_schema_v9_views(out_dir, &mut conn)?;
-    crate::attack::materialize_attack_results(out_dir, &mut conn, malicious_images)?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
 
     Ok(ClusterWriteSummary {
@@ -2433,8 +2436,38 @@ fn analyze_host_daemons(
 
     // 1. Explicit --daemon-core ELF core dumps
     for (idx, path) in spec.daemon_core_paths.iter().enumerate() {
-        let Ok(core) = ElfCore::open(path) else {
-            continue;
+        let core = match ElfCore::open(path) {
+            Ok(core) => core,
+            Err(error) => {
+                let target_id = format!("daemon:core:{idx}");
+                let record = build_daemon_provenance_item(
+                    &target_id,
+                    &format!("core:{target_id}"),
+                    "daemon_core",
+                    path,
+                    None,
+                    0,
+                    "unknown",
+                    case,
+                    &Default::default(),
+                );
+                out.push(rrudrok_runtime::TargetAnalysisResult {
+                    engine: "runtime".into(),
+                    runtime: "unknown".into(),
+                    status: "failed".into(),
+                    records: vec![record],
+                    runtime_issues: vec![rrudrok_runtime::RuntimeIssueRecord {
+                        code: "daemon_core_unavailable".into(),
+                        severity: "error".into(),
+                        target_id: target_id.clone(),
+                        runtime: "unknown".into(),
+                        message: format!("Cannot read supplied daemon Core: {error:#}"),
+                    }],
+                    target_id,
+                    ..Default::default()
+                });
+                continue;
+            }
         };
         let vma_avail = core.summarize_vma_availability();
         let elf_pid = core
@@ -2475,7 +2508,7 @@ fn analyze_host_daemons(
                         is_host_cri_daemon_proc(kp) && kp.comm.eq_ignore_ascii_case(&elf_comm)
                     })
                     .collect();
-                (cands.len() == 1).then_some(cands[0])
+                (cands.len() == 1).then(|| cands[0])
             });
 
         let pid = matched_proc.map(|p| p.host_pid).or(elf_pid).unwrap_or(0);
