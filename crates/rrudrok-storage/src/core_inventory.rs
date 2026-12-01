@@ -2,7 +2,7 @@
 //! Streams PT_LOAD extents into `memory_regions`/`memory_extents`/`content_blobs`,
 //! manifest gaps into `memory_gaps`, and PT_NOTE records into `elf_notes`/`elf_threads`/`elf_file_mappings`.
 
-use crate::blob_store::{addr_to_blob, is_all_zero, BlobWriter};
+use crate::blob_store::{addr_to_blob, split_zero_pages, BlobWriter};
 use anyhow::{ensure, Context, Result};
 use rrudrok_core::elf_core::{
     normalize_file_byte_ranges, FileByteRange, ManifestMemoryGap, MappingInfo, PodTarget,
@@ -350,29 +350,33 @@ pub(crate) fn store_core_v13(
                 }
                 Ok(got) => {
                     let slice = &bytes[..got];
-                    if is_all_zero(slice) {
-                        ins_extent.execute(params![
-                            node_id,
-                            input_id,
-                            h.index as i64,
-                            cursor as i64,
-                            got as i64,
-                            "zero",
-                            offset as i64,
-                            Option::<&[u8]>::None,
-                        ])?;
-                    } else {
-                        let sha = blobs.put_bytes(db, slice)?;
-                        ins_extent.execute(params![
-                            node_id,
-                            input_id,
-                            h.index as i64,
-                            cursor as i64,
-                            got as i64,
-                            "stored",
-                            offset as i64,
-                            &sha[..],
-                        ])?;
+                    for (rel_off, run_len, is_zero) in split_zero_pages(slice) {
+                        let abs_cursor = cursor + rel_off as u64;
+                        let abs_offset = offset + rel_off as u64;
+                        if is_zero {
+                            ins_extent.execute(params![
+                                node_id,
+                                input_id,
+                                h.index as i64,
+                                abs_cursor as i64,
+                                run_len as i64,
+                                "zero",
+                                abs_offset as i64,
+                                Option::<&[u8]>::None,
+                            ])?;
+                        } else {
+                            let sha = blobs.put_bytes(db, &slice[rel_off..rel_off + run_len])?;
+                            ins_extent.execute(params![
+                                node_id,
+                                input_id,
+                                h.index as i64,
+                                abs_cursor as i64,
+                                run_len as i64,
+                                "stored",
+                                abs_offset as i64,
+                                &sha[..],
+                            ])?;
+                        }
                     }
                     cursor += got as u64;
                     seek_needed = false;

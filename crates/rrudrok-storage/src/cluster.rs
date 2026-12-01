@@ -829,7 +829,7 @@ fn correlate_and_finalize_cluster(
     )?;
     let intra_count = (total_relations - cross_count).max(0);
     tx.commit()?;
-    seal_v13_journal(conn)?;
+    seal_v13_journal(conn, cluster_run_id)?;
 
     let mut no_cross_link_nodes = Vec::new();
     for ns in &mut node_summaries {

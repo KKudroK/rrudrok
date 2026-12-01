@@ -198,7 +198,7 @@ pub(crate) fn write_single_node_v13(
         )?;
         tx.commit()?;
     }
-    seal_v13_journal(&conn)?;
+    seal_v13_journal(&conn, p.run_id)?;
 
     Ok(SingleNodeWriteSummary {
         out_dir: p.out_dir.to_path_buf(),
@@ -239,9 +239,10 @@ pub(crate) fn ingest_node_into_v13(
     snapshot_pod_ips: &BTreeMap<String, IpAddr>,
     progress: &rrudrok_core::progress::Reporter,
 ) -> Result<NodeIngestOutcome> {
-    let stage = progress.start("storage", "inputs / physical & core memory");
-    let case = &p.kernel_report.kernel.case;
     let node_name = resolve_node_name(p.kernel_report);
+    let node_progress = progress.for_node(&node_name);
+    let stage = node_progress.start("storage", "write node results / correlate evidence");
+    let case = &p.kernel_report.kernel.case;
     let boot_id = if !p.kernel_report.boot_id.is_empty() {
         p.kernel_report.boot_id.clone()
     } else {
@@ -2351,7 +2352,7 @@ pub(crate) fn finalize_v13_database(
     progress: &rrudrok_core::progress::Reporter,
 ) -> Result<()> {
     let stage = progress.start(
-        "storage",
+        "finalize",
         "cross-node AEAD / secrets / replica diff / 17-verb activities",
     );
     crate::sessions::populate_cluster_aead_decryption_v13(db, blobs)?;
@@ -2405,7 +2406,6 @@ pub(crate) fn finalize_v13_database(
         "UPDATE analysis_runs
          SET finished_at = ?2,
              overall_status = ?3,
-             view_state = 'complete',
              total_nodes = ?4,
              total_pods = ?5,
              total_processes = ?6,
@@ -2427,9 +2427,32 @@ pub(crate) fn finalize_v13_database(
     Ok(())
 }
 
-/// Checkpoint WAL and switch `journal_mode = DELETE` so `analysis.db` is a single portable file.
-pub(crate) fn seal_v13_journal(conn: &Connection) -> Result<()> {
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")?;
+/// Verify foreign-key integrity, switch to durable `journal_mode = DELETE`, and atomically
+/// mark `analysis_runs.view_state = 'complete'` so `analysis.db` is a single portable file.
+pub(crate) fn seal_v13_journal(conn: &Connection, run_id: &str) -> Result<()> {
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    {
+        let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check")?;
+        let mut rows = fk_stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            let table: String = row.get(0)?;
+            let rowid: Option<i64> = row.get(1)?;
+            let parent: String = row.get(2)?;
+            let fkid: i64 = row.get(3)?;
+            anyhow::bail!(
+                "Schema v13 foreign key violation in table '{table}' (rowid={rowid:?}, parent='{parent}', fkid={fkid})"
+            );
+        }
+    }
+    conn.execute_batch(
+        "PRAGMA locking_mode = NORMAL;
+         PRAGMA journal_mode = DELETE;
+         PRAGMA synchronous = FULL;",
+    )?;
+    conn.execute(
+        "UPDATE analysis_runs SET view_state = 'complete' WHERE run_id = ?1",
+        params![run_id],
+    )?;
     Ok(())
 }
 

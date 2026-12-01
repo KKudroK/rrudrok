@@ -2,8 +2,11 @@
 //! Pre-decodes all ISF struct fields during `analyze` so `show structure` performs zero
 //! read-time bit decoding or ISF parsing, and extracts attached classic/extended socket BPF filters.
 
-use crate::blob_store::{addr_to_blob, is_all_zero, parse_hex_addr, BlobWriter};
+use crate::blob_store::{
+    addr_to_blob, pack_with_hash, parse_hex_addr, split_zero_pages, BlobWriter,
+};
 use anyhow::{ensure, Context, Result};
+use rayon::prelude::*;
 use rrudrok_core::{
     capture::{DumpCase, RangeStatus},
     isf::{Isf, IsfField},
@@ -38,13 +41,32 @@ pub(crate) fn readable_prefix(case: &DumpCase, address: u64, length: usize) -> O
 }
 
 /// Stream LiME physical memory ranges directly into v13 `memory_regions`, `memory_extents`,
-/// and `content_blobs` (deduplicating identical chunks and storing zero ranges without blobs).
+/// and `content_blobs` with 4 KiB page-level zero coalescing and parallel Rayon batch hashing/packing.
 pub(crate) fn save_physical_v13(
     db: &Connection,
     blobs: &mut BlobWriter,
     node_id: &str,
     case: &DumpCase,
 ) -> Result<()> {
+    const PACK_BATCH: usize = 128;
+
+    enum ExtentPlan<'a> {
+        Direct {
+            region_idx: i64,
+            offset: i64,
+            len: i64,
+            status: &'static str,
+            source_offset: Option<i64>,
+        },
+        Stored {
+            region_idx: i64,
+            offset: i64,
+            len: i64,
+            source_offset: i64,
+            slice: &'a [u8],
+        },
+    }
+
     let mut ins_region = db.prepare_cached(
         "INSERT INTO memory_regions(
             node_id, input_id, region_index, start_addr_be, byte_length,
@@ -58,7 +80,75 @@ pub(crate) fn save_physical_v13(
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
 
+    let flush_plans = |plans: &mut Vec<ExtentPlan<'_>>,
+                       blobs: &mut BlobWriter,
+                       ins_extent: &mut rusqlite::CachedStatement<'_>|
+     -> Result<()> {
+        if plans.is_empty() {
+            return Ok(());
+        }
+        let stored_slices: Vec<&[u8]> = plans
+            .iter()
+            .filter_map(|p| match p {
+                ExtentPlan::Stored { slice, .. } => Some(*slice),
+                ExtentPlan::Direct { .. } => None,
+            })
+            .collect();
+        let packed: Vec<([u8; 32], &'static str, Vec<u8>)> = stored_slices
+            .par_iter()
+            .map(|s| pack_with_hash(s))
+            .collect();
+        let mut packed_iter = packed.into_iter();
+        for plan in plans.drain(..) {
+            match plan {
+                ExtentPlan::Direct {
+                    region_idx,
+                    offset,
+                    len,
+                    status,
+                    source_offset,
+                } => {
+                    ins_extent.execute(params![
+                        node_id,
+                        LIME_INPUT_ID,
+                        region_idx,
+                        offset,
+                        len,
+                        status,
+                        source_offset,
+                        Option::<&[u8]>::None,
+                    ])?;
+                }
+                ExtentPlan::Stored {
+                    region_idx,
+                    offset,
+                    len,
+                    source_offset,
+                    slice,
+                } => {
+                    let (hash, enc, data) =
+                        packed_iter.next().expect("packed count matches stored");
+                    let sha = blobs.put_prepacked(db, hash, enc, slice.len(), &data)?;
+                    ins_extent.execute(params![
+                        node_id,
+                        LIME_INPUT_ID,
+                        region_idx,
+                        offset,
+                        len,
+                        "stored",
+                        source_offset,
+                        &sha[..],
+                    ])?;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let mut plans: Vec<ExtentPlan<'_>> = Vec::with_capacity(PACK_BATCH * 2);
+    let mut stored_in_batch = 0usize;
     let mut partial = false;
+
     for (idx, r) in case.ranges.iter().enumerate() {
         let len = r
             .end
@@ -83,16 +173,13 @@ pub(crate) fn save_physical_v13(
                 RangeStatus::PolicyExcluded => "policy_excluded",
                 _ => "excluded",
             };
-            ins_extent.execute(params![
-                node_id,
-                LIME_INPUT_ID,
-                idx as i64,
-                0i64,
-                len as i64,
-                ext_status,
-                Option::<i64>::None,
-                Option::<&[u8]>::None,
-            ])?;
+            plans.push(ExtentPlan::Direct {
+                region_idx: idx as i64,
+                offset: 0,
+                len: len as i64,
+                status: ext_status,
+                source_offset: None,
+            });
             continue;
         }
         let mut pos = 0u64;
@@ -102,51 +189,68 @@ pub(crate) fn save_physical_v13(
             let source_offset = r.payload_offset.and_then(|o| o.checked_add(pos));
             let bytes = readable_prefix(case, addr, n);
             match (bytes, source_offset) {
-                (Some(b), Some(so)) if is_all_zero(b) => {
-                    n = b.len();
-                    ins_extent.execute(params![
-                        node_id,
-                        LIME_INPUT_ID,
-                        idx as i64,
-                        pos as i64,
-                        n as i64,
-                        "zero",
-                        so as i64,
-                        Option::<&[u8]>::None,
-                    ])?;
-                }
                 (Some(b), Some(so)) => {
                     n = b.len();
-                    let sha = blobs.put_bytes(db, b)?;
-                    ins_extent.execute(params![
-                        node_id,
-                        LIME_INPUT_ID,
-                        idx as i64,
-                        pos as i64,
-                        n as i64,
-                        "stored",
-                        so as i64,
-                        &sha[..],
-                    ])?;
+                    for (rel_off, run_len, is_zero) in split_zero_pages(b) {
+                        let abs_off = pos + rel_off as u64;
+                        let abs_so = so + rel_off as u64;
+                        if is_zero {
+                            if let Some(ExtentPlan::Direct {
+                                region_idx,
+                                offset,
+                                len: prev_len,
+                                status,
+                                source_offset: Some(prev_so),
+                            }) = plans.last_mut()
+                            {
+                                if *region_idx == idx as i64
+                                    && *status == "zero"
+                                    && (*offset + *prev_len) == abs_off as i64
+                                    && (*prev_so + *prev_len) == abs_so as i64
+                                {
+                                    *prev_len += run_len as i64;
+                                    continue;
+                                }
+                            }
+                            plans.push(ExtentPlan::Direct {
+                                region_idx: idx as i64,
+                                offset: abs_off as i64,
+                                len: run_len as i64,
+                                status: "zero",
+                                source_offset: Some(abs_so as i64),
+                            });
+                        } else {
+                            plans.push(ExtentPlan::Stored {
+                                region_idx: idx as i64,
+                                offset: abs_off as i64,
+                                len: run_len as i64,
+                                source_offset: abs_so as i64,
+                                slice: &b[rel_off..rel_off + run_len],
+                            });
+                            stored_in_batch += 1;
+                            if stored_in_batch >= PACK_BATCH {
+                                flush_plans(&mut plans, blobs, &mut ins_extent)?;
+                                stored_in_batch = 0;
+                            }
+                        }
+                    }
                 }
                 _ => {
                     partial = true;
                     n = n.min(4096 - (addr % 4096) as usize);
-                    ins_extent.execute(params![
-                        node_id,
-                        LIME_INPUT_ID,
-                        idx as i64,
-                        pos as i64,
-                        n as i64,
-                        "read_error",
-                        source_offset.map(|v| v as i64),
-                        Option::<&[u8]>::None,
-                    ])?;
+                    plans.push(ExtentPlan::Direct {
+                        region_idx: idx as i64,
+                        offset: pos as i64,
+                        len: n as i64,
+                        status: "read_error",
+                        source_offset: source_offset.map(|v| v as i64),
+                    });
                 }
             }
             pos += n as u64;
         }
     }
+    flush_plans(&mut plans, blobs, &mut ins_extent)?;
 
     let (status, detail) = if case.ranges.is_empty() {
         (
@@ -312,7 +416,6 @@ fn format_isf_type(ty: &Value) -> String {
 struct DecodedMember {
     name: String,
     field_type: String,
-    type_json: Value,
     byte_offset: u64,
     bit_offset: u64,
     bit_length: u64,
@@ -346,7 +449,6 @@ fn decode_field_from_buf(
         return DecodedMember {
             name: member_name.to_string(),
             field_type: ftype,
-            type_json: field.type_info.clone(),
             byte_offset: placement,
             bit_offset: placement * 8,
             bit_length: 0,
@@ -363,7 +465,6 @@ fn decode_field_from_buf(
         return DecodedMember {
             name: member_name.to_string(),
             field_type: ftype,
-            type_json: field.type_info.clone(),
             byte_offset: bit_off / 8,
             bit_offset: bit_off,
             bit_length: bit_len,
@@ -387,7 +488,6 @@ fn decode_field_from_buf(
         return DecodedMember {
             name: member_name.to_string(),
             field_type: ftype,
-            type_json: field.type_info.clone(),
             byte_offset: start_byte as u64,
             bit_offset: bit_off,
             bit_length: bit_len,
@@ -455,7 +555,6 @@ fn decode_field_from_buf(
     DecodedMember {
         name: member_name.to_string(),
         field_type: ftype,
-        type_json: field.type_info.clone(),
         byte_offset: start_byte as u64,
         bit_offset: bit_off,
         bit_length: bit_len,
@@ -706,7 +805,6 @@ pub(crate) fn save_kernel_structures_v13(
             decoded_all.push(json!({
                 "member": dm.name,
                 "type": dm.field_type,
-                "type_info": dm.type_json,
                 "byte_offset": dm.byte_offset,
                 "bit_offset": dm.bit_offset,
                 "bit_width": dm.bit_length,

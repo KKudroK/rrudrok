@@ -146,6 +146,37 @@ pub(crate) fn pack_payload(raw: &[u8]) -> (&'static str, Vec<u8>) {
     }
 }
 
+/// Compute SHA-256 and packed (`raw` or `lz4`) representation off-thread for parallel batch ingestion.
+pub(crate) fn pack_with_hash(raw: &[u8]) -> ([u8; 32], &'static str, Vec<u8>) {
+    let hash: [u8; 32] = Sha256::digest(raw).into();
+    let (enc, data) = pack_payload(raw);
+    (hash, enc, data)
+}
+
+/// Split a byte slice at 4 KiB page boundaries into contiguous `(offset, len, is_zero)` runs.
+pub(crate) fn split_zero_pages(bytes: &[u8]) -> Vec<(usize, usize, bool)> {
+    const PAGE: usize = 4096;
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let step = (bytes.len() - pos).min(PAGE);
+        let z = is_all_zero(&bytes[pos..pos + step]);
+        if let Some(last) = runs.last_mut() {
+            if last.2 == z {
+                last.1 += step;
+                pos += step;
+                continue;
+            }
+        }
+        runs.push((pos, step, z));
+        pos += step;
+    }
+    runs
+}
+
 pub(crate) fn unpack_payload(encoding: &str, raw_len: usize, data: &[u8]) -> Result<Vec<u8>> {
     match encoding {
         "raw" => {
@@ -184,6 +215,25 @@ impl BlobWriter {
             "INSERT OR IGNORE INTO content_blobs(sha256, encoding, raw_length, data) VALUES (?1, ?2, ?3, ?4)",
         )?;
         stmt.execute(params![&hash[..], enc, raw.len() as i64, data])?;
+        Ok(hash)
+    }
+
+    /// Store pre-hashed and pre-packed bytes (computed in parallel via Rayon) into `content_blobs`.
+    pub(crate) fn put_prepacked(
+        &mut self,
+        conn: &Connection,
+        hash: [u8; 32],
+        enc: &str,
+        raw_len: usize,
+        data: &[u8],
+    ) -> Result<[u8; 32]> {
+        if !self.seen.insert(hash) {
+            return Ok(hash);
+        }
+        let mut stmt = conn.prepare_cached(
+            "INSERT OR IGNORE INTO content_blobs(sha256, encoding, raw_length, data) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        stmt.execute(params![&hash[..], enc, raw_len as i64, data])?;
         Ok(hash)
     }
 
@@ -254,6 +304,12 @@ pub fn read_blob_by_hex(conn: &Connection, sha_hex: &str) -> Result<Option<(Vec<
 }
 
 /// Initialize a brand-new v13 `analysis.db` with `PRAGMA user_version = 13` and 51 STRICT tables.
+///
+/// Uses bulk-creation pragmas (`page_size = 16384`, `locking_mode = EXCLUSIVE`, `journal_mode = OFF`,
+/// `synchronous = OFF`, `foreign_keys = OFF`) while `analysis_runs.view_state = 'building'` to avoid
+/// 2x WAL write amplification. `seal_v13_journal` subsequently enables `foreign_keys = ON`, runs
+/// `PRAGMA foreign_key_check`, switches to durable `journal_mode = DELETE` + `synchronous = FULL`,
+/// and commits `view_state = 'complete'`.
 pub fn init_v13_database(db_path: &std::path::Path) -> Result<Connection> {
     if db_path.exists() {
         std::fs::remove_file(db_path)
@@ -265,11 +321,13 @@ pub fn init_v13_database(db_path: &std::path::Path) -> Result<Connection> {
     let conn = Connection::open(db_path)
         .with_context(|| format!("Failed to create v13 catalog at {}", db_path.display()))?;
     conn.execute_batch(
-        "PRAGMA foreign_keys = ON;
-         PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+        "PRAGMA page_size = 16384;
+         PRAGMA locking_mode = EXCLUSIVE;
+         PRAGMA journal_mode = OFF;
+         PRAGMA synchronous = OFF;
+         PRAGMA foreign_keys = OFF;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -65536;",
+         PRAGMA cache_size = -131072;",
     )?;
     conn.execute_batch(SCHEMA_V13)?;
     Ok(conn)
