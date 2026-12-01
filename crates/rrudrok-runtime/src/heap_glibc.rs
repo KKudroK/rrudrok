@@ -149,14 +149,22 @@ fn detect_foreign_allocator(core: &ElfCore) -> Option<&'static str> {
 }
 
 fn walk_chunks(core: &ElfCore, start: u64, end: u64) -> (Vec<(u64, u64, u64)>, bool) {
+    // A valid-looking size may skip over pages missing between two captured headers.
+    let mut captured_end = start;
+    for (va, file_offset, bytes) in core.pieces_with_offsets(start, end) {
+        if va != captured_end || !core.is_file_range_covered(file_offset, bytes.len() as u64) {
+            break;
+        }
+        captured_end += bytes.len() as u64;
+    }
     let mut chunks = Vec::new();
     let mut cursor = start;
-    while cursor + 16 <= end && chunks.len() < 1_000_000 {
+    while captured_end - cursor >= 16 && chunks.len() < 1_000_000 {
         let Some(size_word) = core.read_u64(cursor + 8) else {
             return (chunks, false);
         };
         let csize = size_word & !7;
-        if csize < 32 || csize % 16 != 0 || cursor.saturating_add(csize) > end {
+        if csize < 32 || csize % 16 != 0 || csize > captured_end - cursor {
             return (chunks, false);
         }
         chunks.push((cursor, csize, size_word & 7));
@@ -430,20 +438,33 @@ fn recover_heap_with_policy(core: &ElfCore, rust_policy: bool) -> HeapReport {
         .filter(|m| (m.path.is_empty() || m.path == "[anon]") && m.is_writable() && m.is_readable())
         .collect();
     let mut regions: Vec<(String, u64, u64)> = Vec::new();
-    let named_main = core.mappings.iter().find(|m| m.path == "[heap]");
+    let mut heap_maps = core.mappings.iter().skip_while(|m| m.path != "[heap]");
+    let named_main = heap_maps.next().map(|first| {
+        let mut end = first.end;
+        for mapping in heap_maps {
+            if mapping.path != "[heap]" || mapping.start != end {
+                break;
+            }
+            end = mapping.end;
+        }
+        (first.start, end)
+    });
     // ELF cores often omit the [heap] label. Only infer a main heap when the
     // anonymous mapping contains a complete, coherent glibc chunk chain.
     let inferred_main = if rust_policy && named_main.is_none() {
-        rw_anon.iter().copied().find(|m| {
-            let (chunks, complete) = walk_chunks(core, m.start, m.end);
-            complete && chunks.len() >= 3
-        })
+        rw_anon
+            .iter()
+            .find(|m| {
+                let (chunks, complete) = walk_chunks(core, m.start, m.end);
+                complete && chunks.len() >= 3
+            })
+            .map(|m| (m.start, m.end))
     } else {
         None
     };
-    if let Some(main) = named_main.or(inferred_main) {
-        let start = (main.start + 15) & !15;
-        regions.push(("main".to_string(), start, main.end));
+    if let Some((start, end)) = named_main.or(inferred_main) {
+        let start = (start + 15) & !15;
+        regions.push(("main".to_string(), start, end));
     } else if !has_writable {
         report
             .issues

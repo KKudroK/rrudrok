@@ -399,6 +399,59 @@ fn rust_profiles_lookup_and_format_family() {
 }
 
 #[test]
+fn glibc_heap_walk_crosses_only_adjacent_captured_heap_mappings() {
+    let td = TempDir::new("split_heap");
+    let base = 0x0100_0000;
+    for (case, second_start, second_path, first_filesz, complete) in [
+        ("adjacent", base + 0x100, "[heap]", 0x100u64, true),
+        ("gap", base + 0x110, "[heap]", 0x100, false),
+        ("other_mapping", base + 0x100, "[anon]", 0x100, false),
+        ("missing_bytes", base + 0x100, "[heap]", 0x80, false),
+    ] {
+        let mut first = vec![0u8; 0x100];
+        first[8..16].copy_from_slice(&0x41u64.to_le_bytes());
+        // This chunk starts in the first mapping and ends in the second.
+        first[0x48..0x50].copy_from_slice(&0x101u64.to_le_bytes());
+        let mut second = vec![0u8; 0x100];
+        second[0x48..0x50].copy_from_slice(&0xc1u64.to_le_bytes());
+        let mut image = build_synthetic_elf_core(&[
+            SegSpec {
+                vaddr: base,
+                flags: 6,
+                path: "[heap]",
+                data: first,
+            },
+            SegSpec {
+                vaddr: second_start,
+                flags: 6,
+                path: second_path,
+                data: second,
+            },
+        ]);
+        // The first PT_LOAD follows the PT_NOTE. Keep p_memsz and the mapped range intact.
+        let first_load_filesz = 64 + 56 + 32;
+        image[first_load_filesz..first_load_filesz + 8]
+            .copy_from_slice(&first_filesz.to_le_bytes());
+        let path = td.path.join(case);
+        fs::write(&path, image).unwrap();
+        let report = recover_heap(&ElfCore::open(&path).unwrap());
+        let arena = report
+            .arenas
+            .iter()
+            .find(|arena| arena.arena == "main")
+            .unwrap();
+        if complete {
+            assert_eq!(arena.walked_end, Some(base + 0x200), "{case}");
+            assert_eq!(arena.top, Some(base + 0x140), "{case}");
+        } else {
+            assert_eq!(arena.walked_end, Some(base + 0x40), "{case}");
+            assert_eq!(arena.top, None, "{case}");
+            assert_eq!(report.status, "partial", "{case}");
+        }
+    }
+}
+
+#[test]
 fn glibc_tcache_safe_linking_decoding_recovers_freed_chunks() {
     let td = TempDir::new("glibc_safe_link");
     let mut main_code = vec![0xc3u8; 0x1000];
