@@ -928,8 +928,13 @@ pub(crate) fn populate_secret_lineage_with_inputs(
             }
         }
         // Check structured runtime objects (e.g. C++ TokenHandler, Go values, Rust maps)
+        let rec_by_id: HashMap<&str, &rrudrok_runtime::EvidenceRecordItem> = rt
+            .records
+            .iter()
+            .map(|r| (r.record_id.as_str(), r))
+            .collect();
         for obj in &rt.runtime_objects {
-            if let Some(rec) = rt.records.iter().find(|r| r.record_id == obj.object_id) {
+            if let Some(rec) = rec_by_id.get(obj.object_id.as_str()) {
                 let s = rec.payload.to_string();
                 if s.contains("eyJ") {
                     let tname = if obj.type_name.is_empty() {
@@ -1361,6 +1366,52 @@ pub(crate) fn populate_secret_lineage_with_inputs(
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, '[]')",
     )?;
 
+    // Pre-serialize eligible runtime records once across all secret candidates so
+    // sighting search scales linearly instead of re-serializing JSON per secret.
+    struct IndexedRuntimeRec<'a> {
+        pmeta: Option<&'a ProcRow>,
+        rec: &'a rrudrok_runtime::EvidenceRecordItem,
+        json_str: String,
+    }
+    let indexed_runtime_recs: Vec<IndexedRuntimeRec<'_>> = if by_key.is_empty() {
+        Vec::new()
+    } else {
+        let mut v = Vec::new();
+        for rt in runtime_results {
+            let pmeta = proc_by_target.get(&rt.target_id);
+            for rec in &rt.records {
+                if !matches!(
+                    rec.kind.as_str(),
+                    "runtime_object"
+                        | "go_object"
+                        | "go_http_request"
+                        | "go_http_client"
+                        | "go_k8s_config"
+                        | "go_cloud_credential"
+                        | "go_db_client"
+                        | "go_http2_hpack_table"
+                        | "go_http2_stream"
+                        | "go_grpc_stream"
+                        | "go_ssh_session"
+                        | "go_cipher_context"
+                        | "native_pg_conn"
+                        | "runtime_tls_material"
+                ) && !rec.kind.starts_with("rust_")
+                    && !rec.kind.starts_with("native_")
+                    && !rec.kind.starts_with("cpp_")
+                {
+                    continue;
+                }
+                v.push(IndexedRuntimeRec {
+                    pmeta,
+                    rec,
+                    json_str: rec.payload.to_string(),
+                });
+            }
+        }
+        v
+    };
+
     for (_, mut cand) in by_key {
         let canonical_id = format!("api:token:{}", fingerprint(&cand.raw_value));
         let sa_candidate = registry.tokens.contains_key(&canonical_id)
@@ -1475,79 +1526,64 @@ pub(crate) fn populate_secret_lineage_with_inputs(
                     }
                 }
             }
-            for rec in &rt.records {
-                if !matches!(
-                    rec.kind.as_str(),
-                    "runtime_object"
-                        | "go_object"
-                        | "go_http_request"
-                        | "go_http_client"
-                        | "go_k8s_config"
-                        | "go_cloud_credential"
-                        | "go_db_client"
-                        | "go_http2_hpack_table"
-                        | "go_http2_stream"
-                        | "go_grpc_stream"
-                        | "go_ssh_session"
-                        | "go_cipher_context"
-                        | "native_pg_conn"
-                        | "runtime_tls_material"
-                ) && !rec.kind.starts_with("rust_")
-                    && !rec.kind.starts_with("native_")
-                    && !rec.kind.starts_with("cpp_")
-                {
-                    continue;
-                }
-                let s = rec.payload.to_string();
+        }
+        let needle_lower = (cand.secret_kind == "symmetric_key").then(|| {
+            let lower = needle.to_ascii_lowercase();
+            let no_prefix = lower.strip_prefix("0x").unwrap_or(&lower).to_string();
+            (lower, no_prefix)
+        });
+        for item in &indexed_runtime_recs {
+            let rec = item.rec;
+            let pmeta = item.pmeta;
+            let s = item.json_str.as_str();
+            let sym_match = needle_lower.as_ref().is_some_and(|(nl, nnp)| {
                 let s_lower = s.to_ascii_lowercase();
-                let needle_lower = needle.to_ascii_lowercase();
-                let needle_no_prefix = needle_lower.strip_prefix("0x").unwrap_or(&needle_lower);
-                if !payload_contains_secret(&rec.payload, &needle, &cand.secret_kind)
-                    && !contains_secret(&s, &needle, &cand.secret_kind)
-                    && !(cand.secret_kind == "symmetric_key"
-                        && (s_lower.contains(&needle_lower) || s_lower.contains(needle_no_prefix)))
-                {
-                    continue;
-                }
-                let in_headers = rec.kind == "go_http_request"
-                    || rec
-                        .payload
-                        .get("headers")
-                        .map(|h| {
-                            payload_contains_secret(h, &needle, &cand.secret_kind)
-                                || contains_secret(&h.to_string(), &needle, &cand.secret_kind)
-                        })
-                        .unwrap_or(false);
-                let loc_kind = if in_headers {
-                    "go_http_header"
-                } else if rec.kind == "runtime_tls_material" {
-                    "runtime_tls_material"
-                } else if rec.kind == "runtime_object" {
-                    "runtime_object"
-                } else {
-                    "go_runtime_object"
-                };
-                let addr = rec
-                    .payload
-                    .get("connection_address")
-                    .or_else(|| rec.payload.get("request_address"))
-                    .or_else(|| rec.payload.get("address"))
-                    .and_then(|v| v.as_str())
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| Some(rec.record_id.clone()));
-                push_sighting(SightingDraft {
-                    node_name: node_name.to_string(),
-                    pod_uid: pmeta.and_then(|p| p.pod_uid.clone()),
-                    pod_name: pmeta.and_then(|p| p.pod_name.clone()),
-                    pod_namespace: pmeta.and_then(|p| p.pod_namespace.clone()),
-                    host_pid: pmeta.map(|p| p.host_pid),
-                    comm: pmeta.map(|p| p.comm.clone()),
-                    location_kind: loc_kind.to_string(),
-                    address_or_path: addr,
-                    context_preview: Some(clean_preview(&s, 160)),
-                });
+                s_lower.contains(nl.as_str()) || s_lower.contains(nnp.as_str())
+            });
+            if !sym_match
+                && !contains_secret(s, &needle, &cand.secret_kind)
+                && !payload_contains_secret(&rec.payload, &needle, &cand.secret_kind)
+            {
+                continue;
             }
+            let in_headers = rec.kind == "go_http_request"
+                || rec
+                    .payload
+                    .get("headers")
+                    .map(|h| {
+                        payload_contains_secret(h, &needle, &cand.secret_kind)
+                            || contains_secret(&h.to_string(), &needle, &cand.secret_kind)
+                    })
+                    .unwrap_or(false);
+            let loc_kind = if in_headers {
+                "go_http_header"
+            } else if rec.kind == "runtime_tls_material" {
+                "runtime_tls_material"
+            } else if rec.kind == "runtime_object" {
+                "runtime_object"
+            } else {
+                "go_runtime_object"
+            };
+            let addr = rec
+                .payload
+                .get("connection_address")
+                .or_else(|| rec.payload.get("request_address"))
+                .or_else(|| rec.payload.get("address"))
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .or_else(|| Some(rec.record_id.clone()));
+            push_sighting(SightingDraft {
+                node_name: node_name.to_string(),
+                pod_uid: pmeta.and_then(|p| p.pod_uid.clone()),
+                pod_name: pmeta.and_then(|p| p.pod_name.clone()),
+                pod_namespace: pmeta.and_then(|p| p.pod_namespace.clone()),
+                host_pid: pmeta.map(|p| p.host_pid),
+                comm: pmeta.map(|p| p.comm.clone()),
+                location_kind: loc_kind.to_string(),
+                address_or_path: addr,
+                context_preview: Some(clean_preview(s, 160)),
+            });
         }
         for (path, puid, text) in &recovered_dcache_texts {
             if contains_secret(text, &needle, &cand.secret_kind) {

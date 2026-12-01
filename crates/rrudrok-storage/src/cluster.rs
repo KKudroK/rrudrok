@@ -453,7 +453,7 @@ pub fn analyze_and_write_cluster_with_progress(
 
     let mut node_summaries: Vec<NodeRunSummary> = Vec::with_capacity(analyzed_nodes.len());
     let mut overall_partial = false;
-    for node in &analyzed_nodes {
+    for node in analyzed_nodes {
         let wp = WriteParams {
             out_dir,
             run_id: &cluster_run_id,
@@ -478,6 +478,9 @@ pub fn analyze_and_write_cluster_with_progress(
             &progress.for_node(&node.node_id),
         )?;
         tx.commit()?;
+        // Release each node's in-memory buffers right after its commit without contending on
+        // the process heap lock during SQLite ingestion.
+        drop(node);
         if outcome.overall_status != "complete" {
             overall_partial = true;
         }
@@ -493,7 +496,6 @@ pub fn analyze_and_write_cluster_with_progress(
             isolation_status: outcome.isolation_status,
         });
     }
-    drop(analyzed_nodes);
 
     correlate_and_finalize_cluster(
         &mut conn,

@@ -241,7 +241,9 @@ pub(crate) fn ingest_node_into_v13(
 ) -> Result<NodeIngestOutcome> {
     let node_name = resolve_node_name(p.kernel_report);
     let node_progress = progress.for_node(&node_name);
-    let stage = node_progress.start("storage", "write node results / correlate evidence");
+    let node_storage_stage =
+        node_progress.start("storage", "write node results / correlate evidence");
+    let stage = node_progress.start("storage", "capture metadata / PodDump core inventory");
     let case = &p.kernel_report.kernel.case;
     let boot_id = if !p.kernel_report.boot_id.is_empty() {
         p.kernel_report.boot_id.clone()
@@ -620,7 +622,7 @@ pub(crate) fn ingest_node_into_v13(
     stage.finish("complete");
 
     // 3. Unified `processes` (`live`, `exited_slab`, `core_only`, `census_only`) + `process_candidates`
-    let stage = progress.start("storage", "processes / threads / VMAs / FDs / sockets");
+    let stage = node_progress.start("storage", "processes / threads / VMAs / FDs / sockets");
     let mut targets_by_pid: HashMap<i64, Vec<&PodTarget>> = HashMap::new();
     for t in p.pod_targets {
         targets_by_pid.entry(t.host_pid).or_default().push(t);
@@ -2182,7 +2184,7 @@ pub(crate) fn ingest_node_into_v13(
     stage.finish("complete");
 
     // 12. Kernel ISF structures + decoded member blobs + indexed field reads + socket_filters + files/file_extents
-    let stage = progress.start("storage", "ISF kernel structures / cached files");
+    let stage = node_progress.start("storage", "ISF kernel structures / cached files");
     crate::kernel_inventory::save_kernel_structures_v13(db, blobs, node_id, p.kernel_report)
         .context("save kernel ISF structures and file extents into v13")?;
     // Also persist VFS residual unlinked inodes not already present in `files`
@@ -2214,7 +2216,7 @@ pub(crate) fn ingest_node_into_v13(
     stage.finish("complete");
 
     // 13. Runtime code units, call edges, goroutines, typed objects, roots, links
-    let stage = progress.start("storage", "runtime code / goroutines / objects");
+    let stage = node_progress.start("storage", "runtime code / goroutines / objects");
     for rt in p.runtime_results {
         let default_iid = target_input_ids
             .get(&rt.target_id)
@@ -2225,7 +2227,7 @@ pub(crate) fn ingest_node_into_v13(
     stage.finish("complete");
 
     // 14. Isolation namespaces & host_accesses (before intra-node relations so host netns is ready)
-    let stage = progress.start("storage", "namespaces / isolation / pods");
+    let stage = node_progress.start("storage", "namespaces / isolation / pods");
     crate::isolation::persist_isolation_v13(
         db,
         node_id,
@@ -2260,7 +2262,7 @@ pub(crate) fn ingest_node_into_v13(
     stage.finish("complete");
 
     // 16. Container drift & memfd ELF reconstruction
-    let stage = progress.start("storage", "container drift / recovered ELF code");
+    let stage = node_progress.start("storage", "container drift / recovered ELF code");
     crate::drift::populate_container_drift_v13(
         db,
         blobs,
@@ -2272,7 +2274,7 @@ pub(crate) fn ingest_node_into_v13(
     stage.finish("complete");
 
     // 17. Control socket trace, runtime resource bindings & sessions
-    let stage = progress.start("storage", "sessions / bindings / control sockets");
+    let stage = node_progress.start("storage", "sessions / bindings / control sockets");
     crate::control_socket::persist_control_trace_v13(
         db,
         blobs,
@@ -2289,7 +2291,7 @@ pub(crate) fn ingest_node_into_v13(
     stage.finish("complete");
 
     // 18. Credentials, secret sightings, and recovered K8s API requests
-    let stage = progress.start("storage", "credentials / API requests / AEAD");
+    let stage = node_progress.start("storage", "credentials / API requests / secret lineage");
     crate::credentials::populate_credentials_v13(
         db,
         blobs,
@@ -2298,8 +2300,10 @@ pub(crate) fn ingest_node_into_v13(
         p.pod_targets,
         p.runtime_results,
     )?;
+    stage.finish("complete");
 
     // 19. Verified intra-node AEAD decryption (drift files + socket/syscall/runtime frames)
+    let stage = node_progress.start("storage", "symmetric AEAD decryption");
     crate::sessions::populate_symmetric_aead_decryption_v13(
         db,
         blobs,
@@ -2325,6 +2329,8 @@ pub(crate) fn ingest_node_into_v13(
             |r| r.get(0),
         )
         .unwrap_or(0);
+
+    node_storage_stage.finish("complete");
 
     Ok(NodeIngestOutcome {
         node_id: node_id.to_string(),
@@ -2355,12 +2361,37 @@ pub(crate) fn finalize_v13_database(
         "finalize",
         "cross-node AEAD / secrets / replica diff / 17-verb activities",
     );
-    crate::sessions::populate_cluster_aead_decryption_v13(db, blobs)?;
-    crate::credentials::finalize_secrets_v13(db)?;
-    crate::diff::materialize_replica_differences_v13(db)?;
-    let total_activities = crate::activities::materialize_activities_v13(db)?;
-    crate::indicators::materialize_v13(db)?;
-    crate::pod_inventory::refresh_pod_summaries_v13(db)?;
+    {
+        let s = progress.start("finalize_step", "populate_cluster_aead_decryption_v13");
+        crate::sessions::populate_cluster_aead_decryption_v13(db, blobs)?;
+        s.finish("complete");
+    }
+    {
+        let s = progress.start("finalize_step", "finalize_secrets_v13");
+        crate::credentials::finalize_secrets_v13(db)?;
+        s.finish("complete");
+    }
+    {
+        let s = progress.start("finalize_step", "materialize_replica_differences_v13");
+        crate::diff::materialize_replica_differences_v13(db)?;
+        s.finish("complete");
+    }
+    let total_activities = {
+        let s = progress.start("finalize_step", "materialize_activities_v13");
+        let n = crate::activities::materialize_activities_v13(db)?;
+        s.finish("complete");
+        n
+    };
+    {
+        let s = progress.start("finalize_step", "indicators::materialize_v13");
+        crate::indicators::materialize_v13(db)?;
+        s.finish("complete");
+    }
+    {
+        let s = progress.start("finalize_step", "refresh_pod_summaries_v13");
+        crate::pod_inventory::refresh_pod_summaries_v13(db)?;
+        s.finish("complete");
+    }
 
     let total_nodes: i64 = db.query_row("SELECT count(*) FROM capture_nodes", [], |r| r.get(0))?;
     let total_pods: i64 = db.query_row("SELECT count(*) FROM pods", [], |r| r.get(0))?;

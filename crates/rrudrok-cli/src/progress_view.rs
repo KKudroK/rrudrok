@@ -447,6 +447,37 @@ mod tests {
         assert!(d.render(500.0, false).join("\n").contains("Kernel  FAILED"));
     }
     #[test]
+    fn nested_storage_substages_keep_running_until_outer_storage_finishes() {
+        let mut d = Dashboard::default();
+        let make = |id: u64, stage: &str, status: &str| ProgressEvent {
+            id,
+            scope: Scope {
+                node: Some("worker-a".into()),
+                ..Default::default()
+            },
+            engine: "storage".into(),
+            stage: stage.into(),
+            status: status.into(),
+            elapsed_ms: 100.0,
+        };
+        d.receive(
+            &make(1, "write node results / correlate evidence", "running"),
+            0.0,
+        );
+        d.receive(&make(2, "symmetric AEAD decryption", "running"), 100.0);
+        d.receive(&make(2, "symmetric AEAD decryption", "complete"), 250.0);
+        let mid = d.render(300.0, false).join("\n");
+        assert!(mid.contains("Save node results  RUNNING"));
+        d.receive(
+            &make(1, "write node results / correlate evidence", "complete"),
+            400.0,
+        );
+        d.finished = true;
+        let done = d.render(500.0, false).join("\n");
+        assert!(done.contains("Save node results  FINISHED"));
+        assert!(done.contains("Step 2/4: Analyzing nodes  FINISHED"));
+    }
+    #[test]
     fn small_viewport_is_bounded_and_final_tree_keeps_every_process() {
         let lines: Vec<_> = (0..100)
             .map(|n| format!("PID {n} 한글 process · Go"))

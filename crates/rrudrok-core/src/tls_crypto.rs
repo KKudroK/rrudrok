@@ -850,6 +850,25 @@ pub fn try_decrypt_aead_blob_with_key(
     cipher_kind: SymmetricCipherKind,
     raw: &[u8],
 ) -> Option<VerifiedSymmetricPlaintext> {
+    let owned_gcm = matches!(
+        cipher_kind,
+        SymmetricCipherKind::Aes128Gcm
+            | SymmetricCipherKind::Aes192Gcm
+            | SymmetricCipherKind::Aes256Gcm
+    )
+    .then(|| AesGcmPreparedKey::new(key))
+    .flatten();
+    try_decrypt_aead_blob_with_prepared_key(key, owned_gcm.as_ref(), cipher_kind, raw)
+}
+
+/// Faster variant of `try_decrypt_aead_blob_with_key` that reuses a pre-expanded
+/// `AesGcmPreparedKey` (key schedule + 8-bit Shoup GHASH table) across many buffers.
+pub fn try_decrypt_aead_blob_with_prepared_key(
+    key: &[u8],
+    prepared_gcm: Option<&AesGcmPreparedKey>,
+    cipher_kind: SymmetricCipherKind,
+    raw: &[u8],
+) -> Option<VerifiedSymmetricPlaintext> {
     let expected_key_len = match cipher_kind {
         SymmetricCipherKind::Aes128Gcm => 16,
         SymmetricCipherKind::Aes192Gcm => 24,
@@ -943,11 +962,24 @@ pub fn try_decrypt_aead_blob_with_key(
         _ => unreachable!(),
     };
 
+    let fallback_gcm = if prepared_gcm.is_none()
+        && matches!(
+            cipher_kind,
+            SymmetricCipherKind::Aes128Gcm
+                | SymmetricCipherKind::Aes192Gcm
+                | SymmetricCipherKind::Aes256Gcm
+        ) {
+        AesGcmPreparedKey::new(key)
+    } else {
+        None
+    };
+    let gcm_ref = prepared_gcm.or(fallback_gcm.as_ref());
+
     let open_payload = |nonce: &[u8; 12], aad: &[u8], ct_tag: &[u8]| -> Option<Vec<u8>> {
         match cipher_kind {
             SymmetricCipherKind::Aes128Gcm
             | SymmetricCipherKind::Aes192Gcm
-            | SymmetricCipherKind::Aes256Gcm => aes_gcm_open(key, nonce, aad, ct_tag),
+            | SymmetricCipherKind::Aes256Gcm => gcm_ref?.open(nonce, aad, ct_tag),
             SymmetricCipherKind::ChaCha20Poly1305 => {
                 let k32: &[u8; 32] = key.try_into().ok()?;
                 chacha20_poly1305_open(k32, nonce, aad, ct_tag)
@@ -2118,16 +2150,104 @@ fn ghash(h: u128, aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
     y.to_be_bytes()
 }
 
+const fn build_ghash_red_8bit() -> [u16; 256] {
+    let mut tbl = [0u16; 256];
+    let mut rem = 0usize;
+    while rem < 256 {
+        let mut acc = 0u16;
+        let mut bit = 0usize;
+        while bit < 8 {
+            if ((rem >> bit) & 1) != 0 {
+                acc ^= 0xe100u16 >> (7 - bit);
+            }
+            bit += 1;
+        }
+        tbl[rem] = acc;
+        rem += 1;
+    }
+    tbl
+}
+
+const GHASH_RED_8BIT: [u16; 256] = build_ghash_red_8bit();
+
+#[inline]
+fn gf128_mul_x(v: u128) -> u128 {
+    const R: u128 = 0xe100_0000_0000_0000_0000_0000_0000_0000;
+    (v >> 1) ^ if (v & 1) != 0 { R } else { 0 }
+}
+
 pub struct AesGcmPreparedKey {
     aes: AesKey,
-    h: u128,
+    ghash_table: [u128; 256],
 }
 
 impl AesGcmPreparedKey {
     pub fn new(key: &[u8]) -> Option<Self> {
         let aes = AesKey::new(key)?;
         let h = u128::from_be_bytes(aes.encrypt_block(&[0u8; 16]));
-        Some(Self { aes, h })
+        let mut ghash_table = [0u128; 256];
+        ghash_table[0x80] = h;
+        ghash_table[0x40] = gf128_mul_x(ghash_table[0x80]);
+        ghash_table[0x20] = gf128_mul_x(ghash_table[0x40]);
+        ghash_table[0x10] = gf128_mul_x(ghash_table[0x20]);
+        ghash_table[0x08] = gf128_mul_x(ghash_table[0x10]);
+        ghash_table[0x04] = gf128_mul_x(ghash_table[0x08]);
+        ghash_table[0x02] = gf128_mul_x(ghash_table[0x04]);
+        ghash_table[0x01] = gf128_mul_x(ghash_table[0x02]);
+        let mut i = 2usize;
+        while i < 256 {
+            let mut j = 1usize;
+            while j < i {
+                ghash_table[i + j] = ghash_table[i] ^ ghash_table[j];
+                j += 1;
+            }
+            i <<= 1;
+        }
+        Some(Self { aes, ghash_table })
+    }
+
+    #[inline]
+    fn mul_h(&self, y: u128) -> u128 {
+        let bytes = y.to_be_bytes();
+        let mut z = self.ghash_table[bytes[15] as usize];
+        for &b in bytes[..15].iter().rev() {
+            let rem = (z & 0xff) as usize;
+            z = (z >> 8)
+                ^ ((GHASH_RED_8BIT[rem] as u128) << 112)
+                ^ self.ghash_table[b as usize];
+        }
+        z
+    }
+
+    pub fn ghash(&self, aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+        let mut y = 0u128;
+        let mut aad_chunks = aad.chunks_exact(16);
+        for chunk in aad_chunks.by_ref() {
+            let blk: [u8; 16] = chunk.try_into().unwrap();
+            y = self.mul_h(y ^ u128::from_be_bytes(blk));
+        }
+        let aad_rem = aad_chunks.remainder();
+        if !aad_rem.is_empty() {
+            let mut blk = [0u8; 16];
+            blk[..aad_rem.len()].copy_from_slice(aad_rem);
+            y = self.mul_h(y ^ u128::from_be_bytes(blk));
+        }
+        let mut ct_chunks = ciphertext.chunks_exact(16);
+        for chunk in ct_chunks.by_ref() {
+            let blk: [u8; 16] = chunk.try_into().unwrap();
+            y = self.mul_h(y ^ u128::from_be_bytes(blk));
+        }
+        let ct_rem = ct_chunks.remainder();
+        if !ct_rem.is_empty() {
+            let mut blk = [0u8; 16];
+            blk[..ct_rem.len()].copy_from_slice(ct_rem);
+            y = self.mul_h(y ^ u128::from_be_bytes(blk));
+        }
+        let mut len_blk = [0u8; 16];
+        len_blk[0..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+        len_blk[8..16].copy_from_slice(&((ciphertext.len() as u64) * 8).to_be_bytes());
+        y = self.mul_h(y ^ u128::from_be_bytes(len_blk));
+        y.to_be_bytes()
     }
 
     pub fn verify_tag_nonce12(&self, raw: &[u8]) -> bool {
@@ -2139,13 +2259,53 @@ impl AesGcmPreparedKey {
         j0[15] = 1;
         let tag_mask = self.aes.encrypt_block(&j0);
         let ct_len = raw.len() - 12 - 16;
-        let expected = ghash(self.h, &[], &raw[12..12 + ct_len]);
+        let expected = self.ghash(&[], &raw[12..12 + ct_len]);
         let tag = &raw[12 + ct_len..];
         let mut diff = 0u8;
         for i in 0..16 {
             diff |= expected[i] ^ tag_mask[i] ^ tag[i];
         }
         diff == 0
+    }
+
+    pub fn open(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        ciphertext_and_tag: &[u8],
+    ) -> Option<Vec<u8>> {
+        if ciphertext_and_tag.len() < 16 {
+            return None;
+        }
+        let ct_len = ciphertext_and_tag.len() - 16;
+        let ct = &ciphertext_and_tag[..ct_len];
+        let tag = &ciphertext_and_tag[ct_len..];
+
+        let mut j0 = [0u8; 16];
+        j0[..12].copy_from_slice(nonce);
+        j0[15] = 1;
+
+        let tag_mask = self.aes.encrypt_block(&j0);
+        let mut expected_tag = self.ghash(aad, ct);
+        for i in 0..16 {
+            expected_tag[i] ^= tag_mask[i];
+        }
+        if !ct_eq_16(&expected_tag, tag) {
+            return None;
+        }
+
+        let mut out = Vec::with_capacity(ct_len);
+        let mut ctr = 2u32;
+        for chunk in ct.chunks(16) {
+            let mut icb = j0;
+            icb[12..16].copy_from_slice(&ctr.to_be_bytes());
+            ctr = ctr.wrapping_add(1);
+            let ks = self.aes.encrypt_block(&icb);
+            for (i, &b) in chunk.iter().enumerate() {
+                out.push(b ^ ks[i]);
+            }
+        }
+        Some(out)
     }
 }
 
@@ -2155,40 +2315,7 @@ pub fn aes_gcm_open(
     aad: &[u8],
     ciphertext_and_tag: &[u8],
 ) -> Option<Vec<u8>> {
-    if ciphertext_and_tag.len() < 16 {
-        return None;
-    }
-    let aes = AesKey::new(key)?;
-    let ct_len = ciphertext_and_tag.len() - 16;
-    let ct = &ciphertext_and_tag[..ct_len];
-    let tag = &ciphertext_and_tag[ct_len..];
-
-    let h = u128::from_be_bytes(aes.encrypt_block(&[0u8; 16]));
-    let mut j0 = [0u8; 16];
-    j0[..12].copy_from_slice(nonce);
-    j0[15] = 1;
-
-    let tag_mask = aes.encrypt_block(&j0);
-    let mut expected_tag = ghash(h, aad, ct);
-    for i in 0..16 {
-        expected_tag[i] ^= tag_mask[i];
-    }
-    if !ct_eq_16(&expected_tag, tag) {
-        return None;
-    }
-
-    let mut out = Vec::with_capacity(ct_len);
-    let mut ctr = 2u32;
-    for chunk in ct.chunks(16) {
-        let mut icb = j0;
-        icb[12..16].copy_from_slice(&ctr.to_be_bytes());
-        ctr = ctr.wrapping_add(1);
-        let ks = aes.encrypt_block(&icb);
-        for (i, &b) in chunk.iter().enumerate() {
-            out.push(b ^ ks[i]);
-        }
-    }
-    Some(out)
+    AesGcmPreparedKey::new(key)?.open(nonce, aad, ciphertext_and_tag)
 }
 
 // ---------------------------------------------------------------------------
@@ -3818,5 +3945,34 @@ mod tests {
             hits128.iter().any(|h| h.offset == 8 && h.key == key128),
             "expected tail-only AES-128 recovery, got {hits128:?}"
         );
+    }
+
+    #[test]
+    fn shoup_8bit_ghash_matches_reference_bitwise_ghash() {
+        let key = hex::decode("feffe9928665731c6d6a8f9467308308").unwrap();
+        let prep = AesGcmPreparedKey::new(&key).unwrap();
+        let aes = AesKey::new(&key).unwrap();
+        let h = u128::from_be_bytes(aes.encrypt_block(&[0u8; 16]));
+
+        // Single-bit and edge values
+        let mut edge_vals = vec![0u128, u128::MAX, 1u128, 1u128 << 127, 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210];
+        for bit in 0..128 {
+            edge_vals.push(1u128 << bit);
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15_6c62_272e_07bb_0142u128;
+        for _ in 0..1000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            edge_vals.push(state);
+        }
+        for y in edge_vals {
+            assert_eq!(prep.mul_h(y), gf128_mul(y, h), "mismatch for y={y:#034x}");
+        }
+
+        // Full multi-block GHASH with partial trailing AAD and CT
+        let aad: Vec<u8> = (0u8..37).collect();
+        let ct: Vec<u8> = (0u8..119).map(|x| x.wrapping_mul(31)).collect();
+        assert_eq!(prep.ghash(&aad, &ct), ghash(h, &aad, &ct));
     }
 }

@@ -7,11 +7,11 @@ use rrudrok_core::elf_core::{ElfCore, PodTarget};
 use rrudrok_core::tls_crypto::{
     carve_tls_ciphertext_records, chacha20_poly1305_open, decode_base64_flex,
     decrypt_tls_records_any_seq, decrypt_tls_stream, invert_aes_dec_schedule_to_master_key,
-    invert_aes_round_words_to_master_key, tls_version_label, try_decrypt_aead_blob_with_key,
-    try_decrypt_aes_gcm_with_carved_key, try_decrypt_chacha_with_candidate,
-    try_decrypt_openssl_salted_blob, try_decrypt_symmetric_blob, AesGcmPreparedKey,
-    CarvedChaChaCandidate, DecryptedTlsRecord, SymmetricCipherKind, TlsHalfConnState,
-    VerifiedSymmetricPlaintext,
+    invert_aes_round_words_to_master_key, tls_version_label,
+    try_decrypt_aead_blob_with_prepared_key, try_decrypt_aes_gcm_with_carved_key,
+    try_decrypt_chacha_with_candidate, try_decrypt_openssl_salted_blob, try_decrypt_symmetric_blob,
+    AesGcmPreparedKey, CarvedChaChaCandidate, DecryptedTlsRecord, SymmetricCipherKind,
+    TlsHalfConnState, VerifiedSymmetricPlaintext,
 };
 use rrudrok_kernel::cri_wire::decode_http2_plain_streams;
 use rrudrok_kernel::network::{KernelSocketRecord, NetworkScanResult};
@@ -3620,7 +3620,11 @@ fn extract_sym_keys_and_frames_from_json(
     }
 }
 
-fn try_aead_decrypt_blob_any_cipher(key: &[u8], raw: &[u8]) -> Vec<VerifiedSymmetricPlaintext> {
+fn try_aead_decrypt_blob_any_cipher_prepared(
+    key: &[u8],
+    prepared_gcm: Option<&AesGcmPreparedKey>,
+    raw: &[u8],
+) -> Vec<VerifiedSymmetricPlaintext> {
     if raw.len() < 28 {
         return Vec::new();
     }
@@ -3638,7 +3642,9 @@ fn try_aead_decrypt_blob_any_cipher(key: &[u8], raw: &[u8]) -> Vec<VerifiedSymme
     };
     let mut hits = Vec::new();
     for &cipher in ciphers {
-        if let Some(res) = try_decrypt_aead_blob_with_key(key, cipher, raw) {
+        if let Some(res) =
+            try_decrypt_aead_blob_with_prepared_key(key, prepared_gcm, cipher, raw)
+        {
             if res.tag_verified {
                 hits.push(res);
                 return hits;
@@ -3660,7 +3666,9 @@ fn try_aead_decrypt_blob_any_cipher(key: &[u8], raw: &[u8]) -> Vec<VerifiedSymme
             let slice = &raw[off + 4..off + 4 + flen];
             let mut matched = false;
             for &cipher in ciphers {
-                if let Some(mut res) = try_decrypt_aead_blob_with_key(key, cipher, slice) {
+                if let Some(mut res) =
+                    try_decrypt_aead_blob_with_prepared_key(key, prepared_gcm, cipher, slice)
+                {
                     if res.tag_verified {
                         res.layout = if big_endian {
                             format!("u32be_stream:{}", res.layout)
@@ -3688,6 +3696,7 @@ fn try_aead_decrypt_blob_any_cipher(key: &[u8], raw: &[u8]) -> Vec<VerifiedSymme
 #[derive(Clone)]
 struct AeadKeyCandidate {
     key: Vec<u8>,
+    prepared_gcm: Option<std::sync::Arc<AesGcmPreparedKey>>,
     label: String,
     pod_uid: Option<String>,
     host_pid: Option<i64>,
@@ -3786,9 +3795,11 @@ pub(crate) fn populate_symmetric_aead_decryption_v13(
             existing
         } else {
             let new_idx = keys.len();
+            let prepared_gcm = AesGcmPreparedKey::new(&raw_key).map(std::sync::Arc::new);
             key_idx_by_bytes.insert(raw_key.clone(), new_idx);
             keys.push(AeadKeyCandidate {
                 key: raw_key,
+                prepared_gcm,
                 label,
                 pod_uid,
                 host_pid,
@@ -3826,6 +3837,8 @@ pub(crate) fn populate_symmetric_aead_decryption_v13(
         remote_ep: Option<String>,
     }
     let mut runtime_frames: Vec<RuntimeFrameCand> = Vec::new();
+    let mut seen_runtime_frame_keys: HashSet<(Option<String>, Option<i64>, [u8; 32])> =
+        HashSet::new();
 
     for rt in runtime_results {
         let pmeta = proc_by_target.get(&rt.target_id);
@@ -3859,9 +3872,11 @@ pub(crate) fn populate_symmetric_aead_decryption_v13(
             .iter()
             .map(|r| (r.record_id.as_str(), r))
             .collect();
+        let mut visited_rec_ids: HashSet<&str> = HashSet::new();
 
         for obj in &rt.runtime_objects {
             if let Some(rec) = rec_by_id.get(obj.object_id.as_str()) {
+                visited_rec_ids.insert(rec.record_id.as_str());
                 let base = root_by_obj
                     .get(obj.object_id.as_str())
                     .map(|r| format!("{} ({r})", obj.type_name))
@@ -3880,20 +3895,23 @@ pub(crate) fn populate_symmetric_aead_decryption_v13(
                     push_key_with_ctx(k, lbl, puid.clone(), hpid, &[], &[]);
                 }
                 for (fr, lbl) in found_f {
-                    runtime_frames.push(RuntimeFrameCand {
-                        raw: fr,
-                        label: lbl,
-                        target_id: rt.target_id.clone(),
-                        pod_uid: puid.clone(),
-                        host_pid: hpid,
-                        process_key: pkey.clone(),
-                        comm: comm.clone(),
-                        pod_name: pname.clone(),
-                        pod_ns: pns.clone(),
-                        fd: rt_conn_hint.as_ref().and_then(|c| c.0),
-                        local_ep: rt_conn_hint.as_ref().and_then(|c| c.1.clone()),
-                        remote_ep: rt_conn_hint.as_ref().and_then(|c| c.2.clone()),
-                    });
+                    let digest: [u8; 32] = Sha256::digest(&fr).into();
+                    if seen_runtime_frame_keys.insert((puid.clone(), hpid, digest)) {
+                        runtime_frames.push(RuntimeFrameCand {
+                            raw: fr,
+                            label: lbl,
+                            target_id: rt.target_id.clone(),
+                            pod_uid: puid.clone(),
+                            host_pid: hpid,
+                            process_key: pkey.clone(),
+                            comm: comm.clone(),
+                            pod_name: pname.clone(),
+                            pod_ns: pns.clone(),
+                            fd: rt_conn_hint.as_ref().and_then(|c| c.0),
+                            local_ep: rt_conn_hint.as_ref().and_then(|c| c.1.clone()),
+                            remote_ep: rt_conn_hint.as_ref().and_then(|c| c.2.clone()),
+                        });
+                    }
                 }
             }
         }
@@ -4009,6 +4027,9 @@ pub(crate) fn populate_symmetric_aead_decryption_v13(
                     }
                 }
             }
+            if visited_rec_ids.contains(rec.record_id.as_str()) {
+                continue;
+            }
             let mut found_k = Vec::new();
             let mut found_f = Vec::new();
             extract_sym_keys_and_frames_from_json(
@@ -4023,20 +4044,23 @@ pub(crate) fn populate_symmetric_aead_decryption_v13(
                 push_key_with_ctx(k, lbl, puid.clone(), hpid, &[], &[]);
             }
             for (fr, lbl) in found_f {
-                runtime_frames.push(RuntimeFrameCand {
-                    raw: fr,
-                    label: lbl,
-                    target_id: rt.target_id.clone(),
-                    pod_uid: puid.clone(),
-                    host_pid: hpid,
-                    process_key: pkey.clone(),
-                    comm: comm.clone(),
-                    pod_name: pname.clone(),
-                    pod_ns: pns.clone(),
-                    fd: rt_conn_hint.as_ref().and_then(|c| c.0),
-                    local_ep: rt_conn_hint.as_ref().and_then(|c| c.1.clone()),
-                    remote_ep: rt_conn_hint.as_ref().and_then(|c| c.2.clone()),
-                });
+                let digest: [u8; 32] = Sha256::digest(&fr).into();
+                if seen_runtime_frame_keys.insert((puid.clone(), hpid, digest)) {
+                    runtime_frames.push(RuntimeFrameCand {
+                        raw: fr,
+                        label: lbl,
+                        target_id: rt.target_id.clone(),
+                        pod_uid: puid.clone(),
+                        host_pid: hpid,
+                        process_key: pkey.clone(),
+                        comm: comm.clone(),
+                        pod_name: pname.clone(),
+                        pod_ns: pns.clone(),
+                        fd: rt_conn_hint.as_ref().and_then(|c| c.0),
+                        local_ep: rt_conn_hint.as_ref().and_then(|c| c.1.clone()),
+                        remote_ep: rt_conn_hint.as_ref().and_then(|c| c.2.clone()),
+                    });
+                }
             }
         }
     }
@@ -4191,7 +4215,6 @@ pub(crate) fn populate_symmetric_aead_decryption_v13(
 
     type CachedCoreChunks = (std::sync::Arc<ElfCore>, Vec<(u64, Vec<u8>)>);
     let mut core_cache: HashMap<usize, Option<CachedCoreChunks>> = HashMap::new();
-    let mut prepared_gcm_by_key: HashMap<Vec<u8>, Option<AesGcmPreparedKey>> = HashMap::new();
     #[derive(Clone)]
     struct CoreCipherOwnedHit {
         ct_sha: String,
@@ -4382,11 +4405,6 @@ pub(crate) fn populate_symmetric_aead_decryption_v13(
             if target_indices.is_empty() {
                 continue;
             }
-            for kc in &scoped_keys {
-                prepared_gcm_by_key
-                    .entry(kc.key.clone())
-                    .or_insert_with(|| AesGcmPreparedKey::new(&kc.key));
-            }
             let is_chacha_key = |kc: &AeadKeyCandidate| {
                 kc.key.len() == 32 && kc.label.to_ascii_lowercase().contains("chacha")
             };
@@ -4413,19 +4431,27 @@ pub(crate) fn populate_symmetric_aead_decryption_v13(
                         u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
                     let len_prefix_match = u32_be + 4 == exp_sz || u32_le + 4 == exp_sz;
                     for (ki, &kc) in scoped_keys.iter().enumerate() {
-                        let gcm_hit = prepared_gcm_by_key
-                            .get(&kc.key)
-                            .and_then(|o| o.as_ref())
+                        let gcm_hit = kc
+                            .prepared_gcm
+                            .as_deref()
                             .is_some_and(|g| g.verify_tag_nonce12(slice));
                         if gcm_hit || (allow_hdr && len_prefix_match) {
-                            let hits = try_aead_decrypt_blob_any_cipher(&kc.key, slice);
+                            let hits = try_aead_decrypt_blob_any_cipher_prepared(
+                                &kc.key,
+                                kc.prepared_gcm.as_deref(),
+                                slice,
+                            );
                             if !hits.is_empty()
                                 && (allow_hdr || hits.iter().all(|h| !h.layout.starts_with("hdr")))
                             {
                                 return Some((hits, ki));
                             }
                         } else if len_prefix_match {
-                            let hits = try_aead_decrypt_blob_any_cipher(&kc.key, slice);
+                            let hits = try_aead_decrypt_blob_any_cipher_prepared(
+                                &kc.key,
+                                kc.prepared_gcm.as_deref(),
+                                slice,
+                            );
                             if !hits.is_empty() && hits.iter().all(|h| !h.layout.starts_with("hdr"))
                             {
                                 return Some((hits, ki));
@@ -4552,7 +4578,7 @@ pub(crate) fn populate_symmetric_aead_decryption_v13(
                                 pass2_eval_bytes_used.saturating_add(est_eval_bytes);
                             let prepared_list: Vec<Option<&AesGcmPreparedKey>> = scoped_keys
                                 .iter()
-                                .map(|kc| prepared_gcm_by_key.get(&kc.key).and_then(|o| o.as_ref()))
+                                .map(|kc| kc.prepared_gcm.as_deref())
                                 .collect();
                             let chacha_flags: Vec<bool> =
                                 scoped_keys.iter().map(|kc| is_chacha_key(kc)).collect();
@@ -4611,8 +4637,10 @@ pub(crate) fn populate_symmetric_aead_decryption_v13(
                                                             });
                                                         if gcm_hit || len_prefix {
                                                             let hits =
-                                                                try_aead_decrypt_blob_any_cipher(
-                                                                    &kc.key, window,
+                                                                try_aead_decrypt_blob_any_cipher_prepared(
+                                                                    &kc.key,
+                                                                    prepared_list[ki],
+                                                                    window,
                                                                 );
                                                             if !hits.is_empty()
                                                                 && hits.iter().all(|h| {
@@ -4769,7 +4797,11 @@ pub(crate) fn populate_symmetric_aead_decryption_v13(
         let candidate_slice = &buf[..contiguous_end];
         let mut decrypted_hit = false;
         for kc in &ordered {
-            let hits = try_aead_decrypt_blob_any_cipher(&kc.key, candidate_slice);
+            let hits = try_aead_decrypt_blob_any_cipher_prepared(
+                &kc.key,
+                kc.prepared_gcm.as_deref(),
+                candidate_slice,
+            );
             if !hits.is_empty() {
                 let mut joined_plain = Vec::new();
                 for h in &hits {
@@ -5004,7 +5036,7 @@ pub(crate) fn populate_symmetric_aead_decryption_v13(
         Ok(())
     };
 
-    // 2a. Socket payloads
+    // 2a. Socket payloads (parallel AEAD verification, sequential SQLite emission)
     let mut sock_concat: BTreeMap<(String, String), Vec<u8>> = BTreeMap::new();
     for sp in &kernel_report.network.socket_payloads {
         if sp.raw_bytes.is_empty() {
@@ -5018,10 +5050,35 @@ pub(crate) fn populate_symmetric_aead_decryption_v13(
             e.extend_from_slice(&sp.raw_bytes[..sp.raw_bytes.len().min(take)]);
         }
     }
-    for ((sa, dir), bytes) in &sock_concat {
-        if bytes.len() < 28 {
-            continue;
-        }
+    let sock_entries: Vec<((String, String), Vec<u8>)> = sock_concat.into_iter().collect();
+    let sock_matches: Vec<(usize, &AeadKeyCandidate, Vec<VerifiedSymmetricPlaintext>)> =
+        sock_entries
+            .par_iter()
+            .enumerate()
+            .filter_map(|(idx, ((sa, _dir), bytes))| {
+                if bytes.len() < 28 {
+                    return None;
+                }
+                let sk = sock_by_addr.get(sa.as_str()).copied();
+                let owner_pid = sk.and_then(|s| s.owner_pids.first().copied());
+                let pmeta = owner_pid.and_then(|pid| proc_by_pid.get(&pid));
+                let puid = pmeta.and_then(|p| p.pod_uid.as_deref());
+                let ordered = order_aead_keys_for_scope(&keys, puid, owner_pid, &peer_pods);
+                for kc in ordered {
+                    let hits = try_aead_decrypt_blob_any_cipher_prepared(
+                        &kc.key,
+                        kc.prepared_gcm.as_deref(),
+                        bytes,
+                    );
+                    if !hits.is_empty() {
+                        return Some((idx, kc, hits));
+                    }
+                }
+                None
+            })
+            .collect();
+    for (idx, kc, hits) in sock_matches {
+        let ((sa, dir), _) = &sock_entries[idx];
         let sk = sock_by_addr.get(sa.as_str()).copied();
         let owner_pid = sk.and_then(|s| s.owner_pids.first().copied());
         let pmeta = owner_pid.and_then(|pid| proc_by_pid.get(&pid));
@@ -5033,118 +5090,147 @@ pub(crate) fn populate_symmetric_aead_decryption_v13(
             sk.and_then(|s| format_ep(normalize_ip(s.src_ip.as_deref()).as_deref(), s.src_port));
         let remote_ep =
             sk.and_then(|s| format_ep(normalize_ip(s.dst_ip.as_deref()).as_deref(), s.dst_port));
-        let ordered = order_aead_keys_for_scope(&keys, puid, owner_pid, &peer_pods);
-        for kc in ordered {
-            let hits = try_aead_decrypt_blob_any_cipher(&kc.key, bytes);
-            if !hits.is_empty() {
-                let flow_dir = match dir.as_str() {
-                    "write" | "retransmit" | "send" | "peer_receive" => "outbound",
-                    _ => "inbound",
-                };
-                emit_aead_session(
-                    blobs,
-                    puid,
-                    pmeta.and_then(|p| p.pod_name.as_deref()),
-                    pmeta.and_then(|p| p.pod_namespace.as_deref()),
-                    pmeta.map(|p| p.process_key.as_str()),
-                    pmeta.and_then(|p| p.target_id.as_deref()),
-                    owner_pid,
-                    pmeta.map(|p| p.comm.as_str()),
-                    flow_dir,
-                    "aead_socket_queue",
-                    "in_progress",
-                    fd,
-                    Some(sa.as_str()),
-                    local_ep.as_deref(),
-                    remote_ep.as_deref(),
-                    kc,
-                    &hits,
-                    Some("socket_queue"),
-                )?;
-                break;
-            }
-        }
+        let flow_dir = match dir.as_str() {
+            "write" | "retransmit" | "send" | "peer_receive" => "outbound",
+            _ => "inbound",
+        };
+        emit_aead_session(
+            blobs,
+            puid,
+            pmeta.and_then(|p| p.pod_name.as_deref()),
+            pmeta.and_then(|p| p.pod_namespace.as_deref()),
+            pmeta.map(|p| p.process_key.as_str()),
+            pmeta.and_then(|p| p.target_id.as_deref()),
+            owner_pid,
+            pmeta.map(|p| p.comm.as_str()),
+            flow_dir,
+            "aead_socket_queue",
+            "in_progress",
+            fd,
+            Some(sa.as_str()),
+            local_ep.as_deref(),
+            remote_ep.as_deref(),
+            kc,
+            &hits,
+            Some("socket_queue"),
+        )?;
     }
 
-    // 2b. Syscall / Pipe buffers
-    for sb in &kernel_report.syscall_buffers {
-        let raw = if !sb.raw_bytes.is_empty() {
-            sb.raw_bytes.clone()
-        } else if let Some(ref rhex) = sb.raw_hex {
-            hex::decode(rhex.trim()).unwrap_or_default()
-        } else {
-            continue;
-        };
-        if raw.len() < 28 {
-            continue;
-        }
+    // 2b. Syscall / Pipe buffers (parallel AEAD verification, sequential SQLite emission)
+    let sys_matches: Vec<(usize, &AeadKeyCandidate, Vec<VerifiedSymmetricPlaintext>)> =
+        kernel_report
+            .syscall_buffers
+            .par_iter()
+            .enumerate()
+            .filter_map(|(idx, sb)| {
+                let raw = if !sb.raw_bytes.is_empty() {
+                    sb.raw_bytes.clone()
+                } else if let Some(ref rhex) = sb.raw_hex {
+                    hex::decode(rhex.trim()).unwrap_or_default()
+                } else {
+                    return None;
+                };
+                if raw.len() < 28 {
+                    return None;
+                }
+                let pmeta = proc_by_pkey
+                    .get(&sb.process_key)
+                    .or_else(|| proc_by_pid.get(&sb.tid));
+                let puid = pmeta.and_then(|p| p.pod_uid.as_deref());
+                let hpid = pmeta.map(|p| p.host_pid);
+                let ordered = order_aead_keys_for_scope(&keys, puid, hpid, &peer_pods);
+                for kc in ordered {
+                    let hits = try_aead_decrypt_blob_any_cipher_prepared(
+                        &kc.key,
+                        kc.prepared_gcm.as_deref(),
+                        &raw,
+                    );
+                    if !hits.is_empty() {
+                        return Some((idx, kc, hits));
+                    }
+                }
+                None
+            })
+            .collect();
+    for (idx, kc, hits) in sys_matches {
+        let sb = &kernel_report.syscall_buffers[idx];
         let pmeta = proc_by_pkey
             .get(&sb.process_key)
             .or_else(|| proc_by_pid.get(&sb.tid));
         let puid = pmeta.and_then(|p| p.pod_uid.as_deref());
         let hpid = pmeta.map(|p| p.host_pid);
-        let ordered = order_aead_keys_for_scope(&keys, puid, hpid, &peer_pods);
-        for kc in ordered {
-            let hits = try_aead_decrypt_blob_any_cipher(&kc.key, &raw);
-            if !hits.is_empty() {
-                emit_aead_session(
-                    blobs,
-                    puid,
-                    pmeta.and_then(|p| p.pod_name.as_deref()),
-                    pmeta.and_then(|p| p.pod_namespace.as_deref()),
-                    Some(sb.process_key.as_str()),
-                    pmeta.and_then(|p| p.target_id.as_deref()),
-                    hpid,
-                    pmeta.map(|p| p.comm.as_str()),
-                    sb.direction.as_str(),
-                    "aead_pipe_buffer",
-                    "in_progress",
-                    sb.fd,
-                    None,
-                    None,
-                    None,
-                    kc,
-                    &hits,
-                    Some("pipe_or_syscall_buffer"),
-                )?;
-                break;
-            }
-        }
+        emit_aead_session(
+            blobs,
+            puid,
+            pmeta.and_then(|p| p.pod_name.as_deref()),
+            pmeta.and_then(|p| p.pod_namespace.as_deref()),
+            Some(sb.process_key.as_str()),
+            pmeta.and_then(|p| p.target_id.as_deref()),
+            hpid,
+            pmeta.map(|p| p.comm.as_str()),
+            sb.direction.as_str(),
+            "aead_pipe_buffer",
+            "in_progress",
+            sb.fd,
+            None,
+            None,
+            None,
+            kc,
+            &hits,
+            Some("pipe_or_syscall_buffer"),
+        )?;
     }
 
-    // 2c. Runtime frames
-    for fr in runtime_frames {
-        if fr.raw.len() < 28 {
-            continue;
-        }
-        let ordered =
-            order_aead_keys_for_scope(&keys, fr.pod_uid.as_deref(), fr.host_pid, &peer_pods);
-        for kc in ordered {
-            let hits = try_aead_decrypt_blob_any_cipher(&kc.key, &fr.raw);
-            if !hits.is_empty() {
-                emit_aead_session(
-                    blobs,
+    // 2c. Runtime frames (deduplicated + parallel AEAD verification, sequential SQLite emission)
+    let rt_matches: Vec<(usize, &AeadKeyCandidate, Vec<VerifiedSymmetricPlaintext>)> =
+        runtime_frames
+            .par_iter()
+            .enumerate()
+            .filter_map(|(idx, fr)| {
+                if fr.raw.len() < 28 {
+                    return None;
+                }
+                let ordered = order_aead_keys_for_scope(
+                    &keys,
                     fr.pod_uid.as_deref(),
-                    fr.pod_name.as_deref(),
-                    fr.pod_ns.as_deref(),
-                    fr.process_key.as_deref(),
-                    Some(fr.target_id.as_str()),
                     fr.host_pid,
-                    fr.comm.as_deref(),
-                    "buffer",
-                    "aead_runtime_frame",
-                    "retained",
-                    fr.fd,
-                    None,
-                    fr.local_ep.as_deref(),
-                    fr.remote_ep.as_deref(),
-                    kc,
-                    &hits,
-                    Some(fr.label.as_str()),
-                )?;
-                break;
-            }
-        }
+                    &peer_pods,
+                );
+                for kc in ordered {
+                    let hits = try_aead_decrypt_blob_any_cipher_prepared(
+                        &kc.key,
+                        kc.prepared_gcm.as_deref(),
+                        &fr.raw,
+                    );
+                    if !hits.is_empty() {
+                        return Some((idx, kc, hits));
+                    }
+                }
+                None
+            })
+            .collect();
+    for (idx, kc, hits) in rt_matches {
+        let fr = &runtime_frames[idx];
+        emit_aead_session(
+            blobs,
+            fr.pod_uid.as_deref(),
+            fr.pod_name.as_deref(),
+            fr.pod_ns.as_deref(),
+            fr.process_key.as_deref(),
+            Some(fr.target_id.as_str()),
+            fr.host_pid,
+            fr.comm.as_deref(),
+            "buffer",
+            "aead_runtime_frame",
+            "retained",
+            fr.fd,
+            None,
+            fr.local_ep.as_deref(),
+            fr.remote_ep.as_deref(),
+            kc,
+            &hits,
+            Some(fr.label.as_str()),
+        )?;
     }
 
     Ok(())
@@ -5202,8 +5288,10 @@ pub(crate) fn populate_cluster_aead_decryption_v13(
             let puid = normalize_pod_uid(r.get::<_, Option<String>>(2)?.as_deref());
             if let Some(bytes) = decode_exact_hex_sym_key(&raw, true) {
                 if seen_keys.insert(bytes.clone()) {
+                    let prepared_gcm = AesGcmPreparedKey::new(&bytes).map(std::sync::Arc::new);
                     keys.push(AeadKeyCandidate {
                         key: bytes,
+                        prepared_gcm,
                         label: lbl,
                         pod_uid: puid,
                         host_pid: None,
@@ -5234,71 +5322,123 @@ pub(crate) fn populate_cluster_aead_decryption_v13(
         raw: Vec<u8>,
     }
     let mut frame_cands: Vec<ClusterFrameCand> = Vec::new();
+    let mut seen_cluster_frames: HashSet<(String, Option<String>, Option<i64>, [u8; 32])> =
+        HashSet::new();
 
-    // Scan runtime_objects.fields_json across all nodes for additional keys & ciphertext frames
+    // Scan runtime_objects.fields_json across all nodes in parallel for additional keys & ciphertext frames
     {
-        let mut s = db.prepare(
-            "SELECT ro.node_id, ro.target_id, ro.type_name, ro.fields_json,
-                    p.process_key, p.host_pid, p.comm, p.pod_uid, p.pod_name, p.pod_namespace
-             FROM runtime_objects ro
-             LEFT JOIN processes p ON p.node_id = ro.node_id AND p.target_id = ro.target_id
-             WHERE ro.fields_json IS NOT NULL AND ro.is_boilerplate = 0",
-        )?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            let nid: String = r.get(0)?;
-            let tid: String = r.get(1)?;
-            let tname: String = r.get(2)?;
-            let fjson: String = r.get(3)?;
-            let Ok(val) = serde_json::from_str::<Value>(&fjson) else {
-                continue;
-            };
-            let pkey: Option<String> = r.get(4)?;
-            let hpid: Option<i64> = r.get(5)?;
-            let comm: Option<String> = r.get(6)?;
-            let puid = normalize_pod_uid(r.get::<_, Option<String>>(7)?.as_deref());
-            let pname: Option<String> = r.get(8)?;
-            let pns: Option<String> = r.get(9)?;
-            let mut fk = Vec::new();
-            let mut ff = Vec::new();
-            extract_sym_keys_and_frames_from_json(
-                &val,
-                &tname,
-                &tname,
-                is_sym_key_field(&tname),
-                &mut fk,
-                &mut ff,
-            );
-            for (k, lbl) in fk {
+        #[allow(clippy::type_complexity)]
+        let raw_rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = {
+            let mut s = db.prepare(
+                "SELECT ro.node_id, ro.target_id, ro.type_name, ro.fields_json,
+                        p.process_key, p.host_pid, p.comm, p.pod_uid, p.pod_name, p.pod_namespace
+                 FROM runtime_objects ro
+                 LEFT JOIN processes p ON p.node_id = ro.node_id AND p.target_id = ro.target_id
+                 WHERE ro.fields_json IS NOT NULL AND ro.is_boilerplate = 0",
+            )?;
+            let mapped = s.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    normalize_pod_uid(r.get::<_, Option<String>>(7)?.as_deref()),
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            })?;
+            mapped.collect::<rusqlite::Result<_>>()?
+        };
+
+        let extracted: Vec<(
+            Vec<(Vec<u8>, String, Option<String>, Option<i64>)>,
+            Vec<ClusterFrameCand>,
+        )> = raw_rows
+            .into_par_iter()
+            .filter_map(
+                |(nid, tid, tname, fjson, pkey, hpid, comm, puid, pname, pns)| {
+                    let val = serde_json::from_str::<Value>(&fjson).ok()?;
+                    let mut fk = Vec::new();
+                    let mut ff = Vec::new();
+                    extract_sym_keys_and_frames_from_json(
+                        &val,
+                        &tname,
+                        &tname,
+                        is_sym_key_field(&tname),
+                        &mut fk,
+                        &mut ff,
+                    );
+                    if fk.is_empty() && ff.is_empty() {
+                        return None;
+                    }
+                    let ks = fk
+                        .into_iter()
+                        .map(|(k, lbl)| (k, lbl, puid.clone(), hpid))
+                        .collect();
+                    let fs = ff
+                        .into_iter()
+                        .map(|(raw, lbl)| ClusterFrameCand {
+                            node_id: nid.clone(),
+                            pod_uid: puid.clone(),
+                            pod_name: pname.clone(),
+                            pod_ns: pns.clone(),
+                            process_key: pkey.clone(),
+                            target_id: Some(tid.clone()),
+                            host_pid: hpid,
+                            comm: comm.clone(),
+                            source_kind: "aead_cross_node_frame",
+                            fd: None,
+                            sock_blob: None,
+                            local_ep: None,
+                            remote_ep: None,
+                            label: Some(lbl),
+                            raw,
+                        })
+                        .collect();
+                    Some((ks, fs))
+                },
+            )
+            .collect();
+
+        for (ks, fs) in extracted {
+            for (k, lbl, puid, hpid) in ks {
                 if seen_keys.insert(k.clone()) {
+                    let prepared_gcm = AesGcmPreparedKey::new(&k).map(std::sync::Arc::new);
                     keys.push(AeadKeyCandidate {
                         key: k,
+                        prepared_gcm,
                         label: lbl,
-                        pod_uid: puid.clone(),
+                        pod_uid: puid,
                         host_pid: hpid,
                         paired_ivs_16: Vec::new(),
                         paired_nonces_12: Vec::new(),
                     });
                 }
             }
-            for (raw, lbl) in ff {
-                frame_cands.push(ClusterFrameCand {
-                    node_id: nid.clone(),
-                    pod_uid: puid.clone(),
-                    pod_name: pname.clone(),
-                    pod_ns: pns.clone(),
-                    process_key: pkey.clone(),
-                    target_id: Some(tid.clone()),
-                    host_pid: hpid,
-                    comm: comm.clone(),
-                    source_kind: "aead_cross_node_frame",
-                    fd: None,
-                    sock_blob: None,
-                    local_ep: None,
-                    remote_ep: None,
-                    label: Some(lbl),
-                    raw,
-                });
+            for fc in fs {
+                let digest: [u8; 32] = Sha256::digest(&fc.raw).into();
+                if seen_cluster_frames.insert((
+                    fc.node_id.clone(),
+                    fc.pod_uid.clone(),
+                    fc.host_pid,
+                    digest,
+                )) {
+                    frame_cands.push(fc);
+                }
             }
         }
     }
@@ -5307,7 +5447,7 @@ pub(crate) fn populate_cluster_aead_decryption_v13(
         return Ok(());
     }
 
-    // Undecrypted drift_files across nodes with cross-node keys
+    // Undecrypted drift_files across nodes with cross-node keys (parallel verification)
     {
         let mut s = db.prepare(
             "SELECT drift_id, pod_uid, content_sha256, basis_json
@@ -5325,57 +5465,74 @@ pub(crate) fn populate_cluster_aead_decryption_v13(
                 ))
             })?
             .collect::<rusqlite::Result<_>>()?;
+        let drift_inputs: Vec<(String, Option<String>, String, Vec<u8>)> = rows
+            .into_iter()
+            .filter_map(|(drift_id, puid, csha, bjson)| {
+                let raw = read_blob_bytes(db, &csha).ok()??;
+                if raw.len() < 28 || raw.len() > 4 * 1024 * 1024 {
+                    return None;
+                }
+                Some((drift_id, puid, bjson, raw))
+            })
+            .collect();
+        let drift_hits: Vec<(usize, &AeadKeyCandidate, Vec<VerifiedSymmetricPlaintext>)> =
+            drift_inputs
+                .par_iter()
+                .enumerate()
+                .filter_map(|(idx, (_drift_id, puid, _bjson, raw))| {
+                    let ordered =
+                        order_aead_keys_for_scope(&keys, puid.as_deref(), None, &workload_adj);
+                    for kc in ordered {
+                        let hits = try_aead_decrypt_blob_any_cipher_prepared(
+                            &kc.key,
+                            kc.prepared_gcm.as_deref(),
+                            raw,
+                        );
+                        if !hits.is_empty() {
+                            return Some((idx, kc, hits));
+                        }
+                    }
+                    None
+                })
+                .collect();
         let mut upd = db.prepare_cached(
             "UPDATE drift_files
              SET decrypted_sha256 = ?2, decrypt_basis = ?3, preview_text = COALESCE(?4, preview_text),
                  basis_json = ?5
              WHERE drift_id = ?1",
         )?;
-        for (drift_id, puid, csha, bjson) in rows {
-            let Ok(Some(raw)) = read_blob_bytes(db, &csha) else {
-                continue;
-            };
-            if raw.len() < 28 || raw.len() > 4 * 1024 * 1024 {
-                continue;
+        for (idx, kc, hits) in drift_hits {
+            let (drift_id, _puid, bjson, _raw) = &drift_inputs[idx];
+            let mut joined = Vec::new();
+            for h in &hits {
+                joined.extend_from_slice(&h.plaintext);
             }
-            let ordered = order_aead_keys_for_scope(&keys, puid.as_deref(), None, &workload_adj);
-            for kc in ordered {
-                let hits = try_aead_decrypt_blob_any_cipher(&kc.key, &raw);
-                if hits.is_empty() {
-                    continue;
-                }
-                let mut joined = Vec::new();
-                for h in &hits {
-                    joined.extend_from_slice(&h.plaintext);
-                }
-                let pt_sha = blobs.put_bytes(db, &joined)?;
-                let prev = clean_preview(&String::from_utf8_lossy(&joined), 1200);
-                let mut bobj: Value = serde_json::from_str(&bjson).unwrap_or_else(|_| json!({}));
-                if let Some(m) = bobj.as_object_mut() {
-                    m.insert(
-                        "decryption".to_string(),
-                        json!({
-                            "status": "tag_verified",
-                            "tag_verified": true,
-                            "cipher": hits[0].cipher,
-                            "layout": hits[0].layout,
-                            "nonce_hex": hex::encode(hits[0].nonce),
-                            "key_label": kc.label,
-                            "key_owner_pod_uid": kc.pod_uid,
-                            "cross_node_peer_key": true,
-                            "plaintext_bytes": joined.len(),
-                        }),
-                    );
-                }
-                upd.execute(params![
-                    drift_id,
-                    &pt_sha[..],
-                    format!("tag_verified_cross_node:{}:{}", hits[0].cipher, kc.label),
-                    prev,
-                    bobj.to_string(),
-                ])?;
-                break;
+            let pt_sha = blobs.put_bytes(db, &joined)?;
+            let prev = clean_preview(&String::from_utf8_lossy(&joined), 1200);
+            let mut bobj: Value = serde_json::from_str(bjson).unwrap_or_else(|_| json!({}));
+            if let Some(m) = bobj.as_object_mut() {
+                m.insert(
+                    "decryption".to_string(),
+                    json!({
+                        "status": "tag_verified",
+                        "tag_verified": true,
+                        "cipher": hits[0].cipher,
+                        "layout": hits[0].layout,
+                        "nonce_hex": hex::encode(hits[0].nonce),
+                        "key_label": kc.label,
+                        "key_owner_pod_uid": kc.pod_uid,
+                        "cross_node_peer_key": true,
+                        "plaintext_bytes": joined.len(),
+                    }),
+                );
             }
+            upd.execute(params![
+                drift_id,
+                &pt_sha[..],
+                format!("tag_verified_cross_node:{}:{}", hits[0].cipher, kc.label),
+                prev,
+                bobj.to_string(),
+            ])?;
         }
     }
 
@@ -5393,23 +5550,29 @@ pub(crate) fn populate_cluster_aead_decryption_v13(
             let csha: Vec<u8> = r.get(12)?;
             if let Ok(Some(raw)) = read_blob_bytes(db, &csha) {
                 if raw.len() >= 28 {
-                    frame_cands.push(ClusterFrameCand {
-                        node_id: r.get(0)?,
-                        pod_uid: normalize_pod_uid(r.get::<_, Option<String>>(1)?.as_deref()),
-                        pod_name: r.get(2)?,
-                        pod_ns: r.get(3)?,
-                        process_key: r.get(4)?,
-                        target_id: r.get(5)?,
-                        host_pid: r.get(6)?,
-                        comm: r.get(7)?,
-                        source_kind: "aead_cross_node_socket",
-                        fd: r.get(8)?,
-                        sock_blob: r.get(9)?,
-                        local_ep: r.get(10)?,
-                        remote_ep: r.get(11)?,
-                        label: Some("session_blob".to_string()),
-                        raw,
-                    });
+                    let nid: String = r.get(0)?;
+                    let puid = normalize_pod_uid(r.get::<_, Option<String>>(1)?.as_deref());
+                    let hpid: Option<i64> = r.get(6)?;
+                    let digest: [u8; 32] = Sha256::digest(&raw).into();
+                    if seen_cluster_frames.insert((nid.clone(), puid.clone(), hpid, digest)) {
+                        frame_cands.push(ClusterFrameCand {
+                            node_id: nid,
+                            pod_uid: puid,
+                            pod_name: r.get(2)?,
+                            pod_ns: r.get(3)?,
+                            process_key: r.get(4)?,
+                            target_id: r.get(5)?,
+                            host_pid: hpid,
+                            comm: r.get(7)?,
+                            source_kind: "aead_cross_node_socket",
+                            fd: r.get(8)?,
+                            sock_blob: r.get(9)?,
+                            local_ep: r.get(10)?,
+                            remote_ep: r.get(11)?,
+                            label: Some("session_blob".to_string()),
+                            raw,
+                        });
+                    }
                 }
             }
         }
@@ -5443,74 +5606,91 @@ pub(crate) fn populate_cluster_aead_decryption_v13(
          )",
     )?;
 
-    for fc in frame_cands {
-        let ordered =
-            order_aead_keys_for_scope(&keys, fc.pod_uid.as_deref(), fc.host_pid, &workload_adj);
-        for kc in ordered {
-            let hits = try_aead_decrypt_blob_any_cipher(&kc.key, &fc.raw);
-            if hits.is_empty() {
-                continue;
-            }
-            let mut combined = Vec::new();
-            for h in &hits {
-                combined.extend_from_slice(&h.plaintext);
-            }
-            let pt_sha = blobs.put_bytes(db, &combined)?;
-            if !existing_aead_sha.insert((fc.pod_uid.clone(), pt_sha.to_vec())) {
-                break;
-            }
-            let (method_s, uri_s, host_h, status_code, prev_utf8) =
-                format_decrypted_tls_payload(&combined, None);
-            let corr = extract_correlation_ids(&prev_utf8);
-            let cross_node =
-                kc.pod_uid.is_some() && fc.pod_uid.is_some() && kc.pod_uid != fc.pod_uid;
-            let detail = json!({
-                "tag_verified": true,
-                "cipher": hits[0].cipher,
-                "layout": hits[0].layout,
-                "nonce_hex": hex::encode(hits[0].nonce),
-                "record_count": hits.len(),
-                "key_label": kc.label,
-                "key_sha256_prefix": &hex::encode(Sha256::digest(&kc.key))[..12],
-                "key_owner_pod_uid": kc.pod_uid,
-                "cross_node_peer_key": cross_node,
-                "frame_source": fc.label,
-                "sock_address": fc.sock_blob.as_deref().and_then(blob_to_hex),
-                "correlation_ids": corr,
-            });
-            sess_seq += 1;
-            stmt_sess.execute(params![
-                format!("sess:cluster:{sess_seq}:{}", fc.source_kind),
-                fc.node_id,
-                fc.process_key,
-                fc.target_id,
-                fc.pod_uid,
-                fc.pod_name,
-                fc.pod_ns,
-                fc.host_pid,
-                fc.comm,
-                fc.source_kind,
-                "aead",
-                if cross_node { "cross_node" } else { "buffer" },
-                "retained",
-                fc.fd,
-                fc.sock_blob.as_deref(),
-                fc.local_ep,
-                fc.remote_ep,
-                method_s,
-                host_h,
-                uri_s,
-                status_code,
-                Option::<String>::None,
-                hits[0].cipher,
-                1i64,
-                combined.len() as i64,
-                &pt_sha[..],
-                prev_utf8,
-                detail.to_string(),
-            ])?;
-            break;
+    let cluster_frame_hits: Vec<(usize, &AeadKeyCandidate, Vec<VerifiedSymmetricPlaintext>)> =
+        frame_cands
+            .par_iter()
+            .enumerate()
+            .filter_map(|(idx, fc)| {
+                let ordered = order_aead_keys_for_scope(
+                    &keys,
+                    fc.pod_uid.as_deref(),
+                    fc.host_pid,
+                    &workload_adj,
+                );
+                for kc in ordered {
+                    let hits = try_aead_decrypt_blob_any_cipher_prepared(
+                        &kc.key,
+                        kc.prepared_gcm.as_deref(),
+                        &fc.raw,
+                    );
+                    if !hits.is_empty() {
+                        return Some((idx, kc, hits));
+                    }
+                }
+                None
+            })
+            .collect();
+
+    for (idx, kc, hits) in cluster_frame_hits {
+        let fc = &frame_cands[idx];
+        let mut combined = Vec::new();
+        for h in &hits {
+            combined.extend_from_slice(&h.plaintext);
         }
+        let pt_sha = blobs.put_bytes(db, &combined)?;
+        if !existing_aead_sha.insert((fc.pod_uid.clone(), pt_sha.to_vec())) {
+            continue;
+        }
+        let (method_s, uri_s, host_h, status_code, prev_utf8) =
+            format_decrypted_tls_payload(&combined, None);
+        let corr = extract_correlation_ids(&prev_utf8);
+        let cross_node =
+            kc.pod_uid.is_some() && fc.pod_uid.is_some() && kc.pod_uid != fc.pod_uid;
+        let detail = json!({
+            "tag_verified": true,
+            "cipher": hits[0].cipher,
+            "layout": hits[0].layout,
+            "nonce_hex": hex::encode(hits[0].nonce),
+            "record_count": hits.len(),
+            "key_label": kc.label,
+            "key_sha256_prefix": &hex::encode(Sha256::digest(&kc.key))[..12],
+            "key_owner_pod_uid": kc.pod_uid,
+            "cross_node_peer_key": cross_node,
+            "frame_source": fc.label,
+            "sock_address": fc.sock_blob.as_deref().and_then(blob_to_hex),
+            "correlation_ids": corr,
+        });
+        sess_seq += 1;
+        stmt_sess.execute(params![
+            format!("sess:cluster:{sess_seq}:{}", fc.source_kind),
+            fc.node_id,
+            fc.process_key,
+            fc.target_id,
+            fc.pod_uid,
+            fc.pod_name,
+            fc.pod_ns,
+            fc.host_pid,
+            fc.comm,
+            fc.source_kind,
+            "aead",
+            if cross_node { "cross_node" } else { "buffer" },
+            "retained",
+            fc.fd,
+            fc.sock_blob.as_deref(),
+            fc.local_ep,
+            fc.remote_ep,
+            method_s,
+            host_h,
+            uri_s,
+            status_code,
+            Option::<String>::None,
+            hits[0].cipher,
+            1i64,
+            combined.len() as i64,
+            &pt_sha[..],
+            prev_utf8,
+            detail.to_string(),
+        ])?;
     }
 
     Ok(())
