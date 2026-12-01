@@ -53,6 +53,8 @@ pub struct ClusterWriteSummary {
     pub overall_status: String,
     pub node_count: usize,
     pub total_pods: usize,
+    pub unique_pods: usize,
+    pub pod_observations: usize,
     pub relation_count: usize,
     pub cross_node_relation_count: usize,
     pub intra_node_relation_count: usize,
@@ -821,7 +823,7 @@ fn correlate_and_finalize_cluster(
         progress,
     )?;
 
-    let total_pods: i64 = tx.query_row("SELECT count(*) FROM pods", [], |r| r.get(0))?;
+    let (pod_observations, unique_pods) = crate::pod_inventory::pod_counts(&tx)?;
     let total_relations: i64 =
         tx.query_row("SELECT count(*) FROM peer_relations", [], |r| r.get(0))?;
     let cross_count: i64 = tx.query_row(
@@ -851,7 +853,9 @@ fn correlate_and_finalize_cluster(
         run_id: cluster_run_id.to_string(),
         overall_status: overall_status.to_string(),
         node_count: node_summaries.len(),
-        total_pods: total_pods.max(0) as usize,
+        total_pods: pod_observations as usize,
+        unique_pods: unique_pods as usize,
+        pod_observations: pod_observations as usize,
         relation_count: total_relations.max(0) as usize,
         cross_node_relation_count: cross_count.max(0) as usize,
         intra_node_relation_count: intra_count as usize,

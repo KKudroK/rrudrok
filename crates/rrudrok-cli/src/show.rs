@@ -800,6 +800,8 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
             if json_out && crate::rr_agent_json::enabled() {
                 let mut result = serde_json::to_value(&item)?;
                 result["counts"]["nodes"] = json!(item.total_nodes);
+                result["counts"]["pods"] = json!(item.unique_pods);
+                result["counts"]["pod_observations"] = json!(item.pod_observations);
                 render::emit_item_json("summary/v1", &result)?;
             } else if json_out {
                 render::emit_item_json("summary/v1", &item)?;

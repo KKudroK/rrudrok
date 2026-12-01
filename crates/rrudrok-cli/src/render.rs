@@ -229,11 +229,12 @@ pub fn render_single_analyze(sum: &SingleNodeWriteSummary, elapsed_ms: u128, col
 
 pub fn render_cluster_analyze(sum: &ClusterWriteSummary, elapsed_ms: u128, col: Colorizer) {
     terminal::line(format_args!(
-        "{}  run={}  nodes={}  pods={}  relations={} (cross={}, intra={})  status={}",
+        "{}  run={}  nodes={}  pods={}  pod observations={}  relations={} (cross={}, intra={})  status={}",
         col.green("CLUSTER ANALYZE COMPLETE"),
         sum.run_id,
         sum.node_count,
-        sum.total_pods,
+        sum.unique_pods,
+        sum.pod_observations,
         sum.relation_count,
         sum.cross_node_relation_count,
         sum.intra_node_relation_count,
@@ -295,9 +296,10 @@ pub fn render_summary(s: &RunSummaryView, col: Colorizer) {
         s.view_state
     ));
     terminal::line(format_args!(
-        "  nodes={}  pods={}  processes={}  activities={}  diagnostics(info={}, warn={}, err={})",
+        "  nodes={}  pods={}  pod observations={}  processes={}  activities={}  diagnostics(info={}, warn={}, err={})",
         s.total_nodes,
-        s.total_pods,
+        s.unique_pods.map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
+        s.pod_observations.unwrap_or(s.counts.pods),
         s.total_processes,
         s.total_activities,
         s.diagnostic_counts.info,

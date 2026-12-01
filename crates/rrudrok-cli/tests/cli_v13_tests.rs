@@ -319,6 +319,107 @@ fn capabilities_works_without_output_dir_and_covers_all_51_tables() {
 }
 
 #[test]
+fn pod_dossier_uses_node_evidence_and_preserves_observation_counts() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let conn = Connection::open(dir.path().join("analysis.db")).unwrap();
+    for i in 0..6 {
+        let node = format!("metadata-{i}");
+        conn.execute("INSERT INTO capture_nodes(node_id,run_id,node_name,boot_id,capture_id,kernel_release,capture_policy,policy_status,overall_status,isf_path)
+            SELECT ?1,run_id,?1,?1,?1,kernel_release,capture_policy,policy_status,overall_status,isf_path FROM capture_nodes WHERE node_id='node:w1'", [&node]).unwrap();
+        conn.execute("INSERT INTO pods(node_id,pod_uid,pod_name,pod_namespace,state,confidence) VALUES(?1,'pod-1','web-0','prod','dead','low')", [&node]).unwrap();
+    }
+    conn.execute_batch("UPDATE processes SET pod_uid='only-in-process';
+        UPDATE pods SET pod_name=NULL WHERE node_id='node:w1';
+        INSERT INTO pods(node_id,pod_uid,pod_name,pod_namespace,state,confidence) VALUES
+          ('metadata-0','other-uid','web-0-long','prod','dead','low'), ('metadata-0','',NULL,NULL,'dead','low');
+        UPDATE analysis_runs SET total_pods=9;").unwrap();
+    let query = |args: &[&str], agent: bool, success: bool| -> Value {
+        let mut cmd = Command::new(bin());
+        cmd.env_remove("RRUDROK_JSON_PROFILE");
+        if agent {
+            cmd.env("RRUDROK_JSON_PROFILE", "rr-agent");
+        }
+        let out = cmd
+            .args(["--json", "show", "-o"])
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.success(), success, "{json}");
+        json
+    };
+    for selector in ["pod-1", "web-0", "prod/web-0"] {
+        assert_eq!(
+            query(&["pod", selector], false, true)["item"]["pod"]["node_id"],
+            "node:w1"
+        );
+    }
+    assert_eq!(
+        query(&["pod", "web-0-long"], false, true)["item"]["pod"]["pod_uid"],
+        "other-uid"
+    );
+    assert!(query(&["pod", "web"], false, false)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Multiple Pod UIDs"));
+    assert_eq!(
+        query(&["--node", "metadata-0", "pod", "pod-1"], false, true)["item"]["pod"]["node_id"],
+        "metadata-0"
+    );
+    conn.execute(
+        "UPDATE pods SET target_count=1 WHERE node_id='metadata-2' AND pod_uid='pod-1'",
+        [],
+    )
+    .unwrap();
+    assert!(query(&["pod", "pod-1"], false, false)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("--node"));
+    conn.execute(
+        "UPDATE pods SET live_proc_count=0 WHERE node_id='node:w1'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        query(&["pod", "pod-1"], false, true)["item"]["pod"]["node_id"],
+        "metadata-2"
+    );
+    conn.execute("UPDATE pods SET target_count=0", []).unwrap();
+    assert!(query(&["pod", "pod-1"], true, false)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("--node"));
+    conn.execute(
+        "UPDATE pods SET pause_pid=42 WHERE node_id='metadata-3'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        query(&["pod", "pod-1"], true, true)["pod"]["node_id"],
+        "metadata-3"
+    );
+    let normal = query(&["summary"], false, true);
+    assert_eq!(normal["item"]["unique_pods"], 3);
+    assert_eq!(normal["item"]["pod_observations"], 9);
+    assert_eq!(normal["item"]["total_pods"], 9);
+    assert_eq!(normal["item"]["counts"]["pods"], 9);
+    let mut old_summary = normal["item"].clone();
+    let fields = old_summary.as_object_mut().unwrap();
+    fields.remove("unique_pods");
+    fields.remove("pod_observations");
+    let old: rrudrok_storage::RunSummaryView = serde_json::from_value(old_summary).unwrap();
+    assert_eq!(old.unique_pods, None);
+    assert_eq!(old.pod_observations, None);
+    assert_eq!(old.counts.pods, 9);
+    let agent = query(&["summary"], true, true);
+    assert_eq!(agent["counts"]["pods"], 3);
+    assert_eq!(agent["counts"]["pod_observations"], 9);
+    assert_eq!(query(&["pods", "--all"], false, true)["total"], 9);
+}
+
+#[test]
 fn selecting_a_missing_result_names_the_requested_path() {
     let dir = TempDir::new().unwrap();
     let missing = dir.path().join("missing-analysis.db");

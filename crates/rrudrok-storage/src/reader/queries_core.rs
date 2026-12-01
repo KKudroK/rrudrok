@@ -87,6 +87,7 @@ impl AnalysisReader {
             Ok(self.conn.query_row(&sql, [], |r| r.get(0))?)
         };
 
+        let (pod_observations, unique_pods) = crate::pod_inventory::pod_counts(&self.conn)?;
         let counts = TableCountSummary {
             inputs: tbl_count("inputs")?,
             content_blobs: tbl_count("content_blobs")?,
@@ -125,7 +126,7 @@ impl AnalysisReader {
             runtime_roots: tbl_count("runtime_roots")?,
             runtime_links: tbl_count("runtime_links")?,
             resource_bindings: tbl_count("resource_bindings")?,
-            pods: tbl_count("pods")?,
+            pods: pod_observations,
             secrets: tbl_count("secrets")?,
             secret_sightings: tbl_count("secret_sightings")?,
             sessions: tbl_count("sessions")?,
@@ -173,6 +174,8 @@ impl AnalysisReader {
             view_state,
             total_nodes,
             total_pods,
+            unique_pods: Some(unique_pods),
+            pod_observations: Some(pod_observations),
             total_processes,
             total_activities,
             counts,

@@ -16,6 +16,18 @@ use crate::net::{
     normalize_pod_uid, parse_pod_path,
 };
 
+/// Number of node observations and number of distinct Pod identities in this case.
+pub(crate) fn pod_counts(conn: &Connection) -> Result<(i64, i64)> {
+    Ok(conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM pods), COUNT(*) FROM (
+             SELECT pod_uid FROM pods WHERE trim(pod_uid) <> ''
+             UNION SELECT pod_uid FROM processes WHERE trim(pod_uid) <> ''
+         )",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
 #[derive(Default, Clone)]
 struct PodAccum {
     pod_uid: String,

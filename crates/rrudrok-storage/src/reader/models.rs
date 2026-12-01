@@ -78,6 +78,11 @@ pub struct RunSummaryView {
     pub view_state: String,
     pub total_nodes: i64,
     pub total_pods: i64,
+    // Older serialized summaries lack these counts; reading a database populates both.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unique_pods: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pod_observations: Option<i64>,
     pub total_processes: i64,
     pub total_activities: i64,
     pub counts: TableCountSummary,

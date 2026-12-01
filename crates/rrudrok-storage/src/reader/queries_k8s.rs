@@ -14,6 +14,61 @@ use super::{
 use anyhow::{bail, Result};
 use rusqlite::{params, params_from_iter, types::Value as SqlVal};
 
+fn select_dossier_pod(mut observations: Vec<PodView>, selector: &str) -> Result<PodView> {
+    let selector = selector.trim();
+    let normalized_uid = crate::net::normalize_pod_uid(Some(selector));
+    let matches_uid = |pod: &PodView| {
+        pod.pod_uid
+            .eq_ignore_ascii_case(normalized_uid.as_deref().unwrap_or(selector))
+    };
+    let (namespace, name) = selector
+        .split_once('/')
+        .map_or((None, selector), |(ns, n)| (Some(ns), n));
+    let matches_name = |pod: &PodView| {
+        pod.pod_name
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case(name))
+            && namespace.is_none_or(|ns| {
+                pod.pod_namespace
+                    .as_deref()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(ns))
+            })
+    };
+    if observations.iter().any(matches_uid) {
+        observations.retain(matches_uid);
+    } else {
+        let named_uids = observations
+            .iter()
+            .filter(|pod| matches_name(pod))
+            .map(|pod| pod.pod_uid.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        if !named_uids.is_empty() {
+            observations.retain(|pod| named_uids.contains(&pod.pod_uid));
+        }
+    }
+    let mut rows = observations.into_iter();
+    let Some(first) = rows.next() else {
+        bail!("Pod '{selector}' not found");
+    };
+    if rows.len() == 0 {
+        return Ok(first);
+    }
+    if rows
+        .as_slice()
+        .iter()
+        .any(|pod| pod.pod_uid != first.pod_uid)
+    {
+        bail!("Multiple Pod UIDs match '{selector}'; select a Pod UID from `show pods`");
+    }
+    let mut backed = std::iter::once(first).chain(rows).filter(|pod| {
+        pod.live_proc_count > 0 || pod.target_count > 0 || pod.pause_pid.is_some_and(|pid| pid > 0)
+    });
+    match (backed.next(), backed.next()) {
+        (Some(pod), None) => Ok(pod),
+        _ => bail!("Pod '{selector}' was observed on multiple nodes; use --node <NODE> to select an observation"),
+    }
+}
+
 impl AnalysisReader {
     // =========================================================================
     // Group 8: Pods, Secrets, Sessions, Peer Relations, Drift, Diff
@@ -66,13 +121,11 @@ impl AnalysisReader {
         let scope = QueryFilter {
             node: node.map(str::to_string),
             pod: Some(selector.to_string()),
-            limit: Some(5),
+            limit: Some(0),
             ..Default::default()
         };
         let pods = self.pods(&scope, None, None)?.items;
-        let Some(pod) = pods.into_iter().next() else {
-            bail!("Pod '{selector}' not found");
-        };
+        let pod = select_dossier_pod(pods, selector)?;
         let pod_scope = QueryFilter {
             node: Some(pod.node_id.clone()),
             pod: Some(pod.pod_uid.clone()),
