@@ -869,7 +869,7 @@ pub fn derive_intra_node_relations(
              FROM kernel_sockets s
              JOIN socket_owners o ON o.socket_id = s.id
              JOIN processes p ON p.host_pid = o.host_pid
-             WHERE (p.comm IN ('kube-proxy', 'kubelet') OR p.host_pid = 1)
+             WHERE p.host_pid = 1
                AND s.netns_inum IS NOT NULL",
         )?;
         let mut rows = s_hn.query([])?;
@@ -976,13 +976,7 @@ pub fn derive_intra_node_relations(
         };
         rel_idx += 1;
         let rid = format!("intra:{node_name}:{rel_idx}");
-        let is_infra_port = matches!(dp, Some(53 | 9153 | 10250 | 10256))
-            || matches!(sp, Some(53 | 9153 | 10250 | 10256));
-        let flow_category = if is_infra_port && src_pid.is_none() {
-            "cni_infra"
-        } else {
-            "workload"
-        };
+        let flow_category = "workload";
         stmt_ins.execute(params![
             rid,
             "direct_tcp_5tuple",

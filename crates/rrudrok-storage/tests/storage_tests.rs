@@ -60,9 +60,7 @@ fn store_fixture_views(dir: &std::path::Path, comparisons: bool) {
         db.execute_batch("INSERT INTO analysis_runs(run_id,started_at,overall_status) SELECT 'fixture','0','complete' WHERE NOT EXISTS(SELECT 1 FROM analysis_runs)").unwrap();
     }
     rrudrok_storage::materialize_schema_v9_views(dir, &mut db).unwrap();
-    if comparisons {
-        rrudrok_storage::attack::materialize_attack_results(dir, &mut db, &[]).unwrap();
-    }
+    if comparisons {}
 }
 
 #[test]
@@ -1733,6 +1731,7 @@ fn go_bss_global_key_pipe_binding_and_overlayfs_aead_decryption() {
             devname: Some("overlay".into()),
             exposure_kind: "host_mount".into(),
         }],
+        ..Default::default()
     };
     let pipe_fd = KernelFdRecord {
         process_key: "400:9000".into(),
@@ -1748,6 +1747,7 @@ fn go_bss_global_key_pipe_binding_and_overlayfs_aead_decryption() {
         unlinked: Some(0),
         superblock_address: None,
         mapping_address: None,
+        ..Default::default()
     };
     let enc_dc = DcacheFileRecord {
         file_id: "dcache:1".into(),
@@ -1779,6 +1779,7 @@ fn go_bss_global_key_pipe_binding_and_overlayfs_aead_decryption() {
         kaslr_slide: 0,
         processes: vec![kp],
         fds: vec![pipe_fd],
+        pipes: vec![],
         threads: vec![],
         thread_activities: vec![],
         syscall_buffers: vec![],
@@ -1792,6 +1793,7 @@ fn go_bss_global_key_pipe_binding_and_overlayfs_aead_decryption() {
         printk_events: vec![],
         carved_artifacts: vec![],
         isolation: IsolationSnapshot::default(),
+        coverage: vec![],
         scan_warnings: vec![],
     };
 
@@ -1832,6 +1834,7 @@ fn go_bss_global_key_pipe_binding_and_overlayfs_aead_decryption() {
         end_ns: None,
         status: Some("complete".into()),
         targets: vec![pod_target.clone()],
+        census_processes: Vec::new(),
         warnings: vec![],
         memory_gaps: Default::default(),
     };
@@ -2699,6 +2702,7 @@ fn ingests_known_library_streams_residuals_exec_k8s_db_ssh_end_to_end() {
         is_shim_exec_child: false,
         delta_ticks_after_sandbox: None,
         host_mounts: vec![],
+        ..Default::default()
     };
     let kp_child = ProcessRecord {
         process_key: "202:20".into(),
@@ -2726,6 +2730,7 @@ fn ingests_known_library_streams_residuals_exec_k8s_db_ssh_end_to_end() {
         is_shim_exec_child: false,
         delta_ticks_after_sandbox: None,
         host_mounts: vec![],
+        ..Default::default()
     };
     let kfd = KernelFdRecord {
         process_key: "100:10".into(),
@@ -2741,6 +2746,7 @@ fn ingests_known_library_streams_residuals_exec_k8s_db_ssh_end_to_end() {
         unlinked: Some(0),
         superblock_address: None,
         mapping_address: None,
+        ..Default::default()
     };
     let mut knet = NetworkScanResult::default();
     knet.sockets.push(KernelSocketRecord {
@@ -2767,6 +2773,7 @@ fn ingests_known_library_streams_residuals_exec_k8s_db_ssh_end_to_end() {
         kaslr_slide: 0,
         processes: vec![kp_parent, kp_child],
         fds: vec![kfd],
+        pipes: vec![],
         threads: vec![],
         thread_activities: vec![],
         syscall_buffers: vec![],
@@ -2780,6 +2787,7 @@ fn ingests_known_library_streams_residuals_exec_k8s_db_ssh_end_to_end() {
         printk_events: vec![],
         carved_artifacts: vec![],
         isolation: IsolationSnapshot::default(),
+        coverage: vec![],
         scan_warnings: vec![],
     };
 
@@ -2820,6 +2828,7 @@ fn ingests_known_library_streams_residuals_exec_k8s_db_ssh_end_to_end() {
         end_ns: None,
         status: Some("complete".into()),
         targets: vec![pod_target.clone()],
+        census_processes: Vec::new(),
         warnings: vec![],
         memory_gaps: Default::default(),
     };
@@ -3031,6 +3040,7 @@ fn pod_core_verified_ciphertext_recovers_locked_file_when_dcache_extents_empty()
         end_ns: None,
         status: Some("complete".into()),
         targets: vec![pod_target.clone()],
+        census_processes: Vec::new(),
         warnings: vec![],
         memory_gaps: Default::default(),
     };
@@ -3094,6 +3104,7 @@ fn pod_core_verified_ciphertext_recovers_locked_file_when_dcache_extents_empty()
         is_shim_exec_child: false,
         delta_ticks_after_sandbox: None,
         host_mounts: vec![],
+        ..Default::default()
     };
     let kfd = KernelFdRecord {
         process_key: "100:10".into(),
@@ -3109,6 +3120,7 @@ fn pod_core_verified_ciphertext_recovers_locked_file_when_dcache_extents_empty()
         unlinked: Some(0),
         superblock_address: None,
         mapping_address: None,
+        ..Default::default()
     };
     let kdc = DcacheFileRecord {
         file_id: "6608".into(),
@@ -3135,6 +3147,7 @@ fn pod_core_verified_ciphertext_recovers_locked_file_when_dcache_extents_empty()
         kaslr_slide: 0,
         processes: vec![kp],
         fds: vec![kfd],
+        pipes: vec![],
         threads: vec![],
         thread_activities: vec![],
         syscall_buffers: vec![],
@@ -3148,6 +3161,7 @@ fn pod_core_verified_ciphertext_recovers_locked_file_when_dcache_extents_empty()
         printk_events: vec![],
         carved_artifacts: vec![],
         isolation: IsolationSnapshot::default(),
+        coverage: vec![],
         scan_warnings: vec![],
     };
 
@@ -3229,11 +3243,6 @@ fn pod_core_verified_ciphertext_recovers_locked_file_when_dcache_extents_empty()
         serde_json::to_value(same).unwrap(),
         serde_json::to_value(locked).unwrap()
     );
-    for saved in [&reader, &stored] {
-        assert!(saved
-            .attack_mappings(&QueryFilter::default(), None)
-            .is_err());
-    }
     let full_result: serde_json::Value =
         serde_json::from_slice(&fs::read(out_dir.join("details/result.json")).unwrap()).unwrap();
     assert_eq!(full_result["aead_core_scan"], json!("enabled"));
@@ -3398,6 +3407,7 @@ fn pass2_aead_core_scan_enforces_work_budget_for_large_blobs_and_decrypts_small_
         end_ns: None,
         status: Some("complete".into()),
         targets: vec![pod_target.clone()],
+        census_processes: Vec::new(),
         warnings: vec![],
         memory_gaps: Default::default(),
     };
@@ -3464,6 +3474,7 @@ fn pass2_aead_core_scan_enforces_work_budget_for_large_blobs_and_decrypts_small_
         is_shim_exec_child: false,
         delta_ticks_after_sandbox: None,
         host_mounts: vec![],
+        ..Default::default()
     };
     let kernel_report = KernelAnalysisReport {
         kernel,
@@ -3490,6 +3501,7 @@ fn pass2_aead_core_scan_enforces_work_budget_for_large_blobs_and_decrypts_small_
                 unlinked: Some(0),
                 superblock_address: None,
                 mapping_address: None,
+                ..Default::default()
             },
             KernelFdRecord {
                 process_key: "100:10".into(),
@@ -3505,8 +3517,10 @@ fn pass2_aead_core_scan_enforces_work_budget_for_large_blobs_and_decrypts_small_
                 unlinked: Some(0),
                 superblock_address: None,
                 mapping_address: None,
+                ..Default::default()
             },
         ],
+        pipes: vec![],
         threads: vec![],
         thread_activities: vec![],
         syscall_buffers: vec![],
@@ -3549,6 +3563,7 @@ fn pass2_aead_core_scan_enforces_work_budget_for_large_blobs_and_decrypts_small_
         printk_events: vec![],
         carved_artifacts: vec![],
         isolation: IsolationSnapshot::default(),
+        coverage: vec![],
         scan_warnings: vec![],
     };
 
@@ -4027,95 +4042,6 @@ fn target_scope_exact_chain_ids_and_historical_pids_use_stored_evidence() {
     assert!(historical[0].src_pid.is_none());
 }
 
-#[test]
-fn dashboard_reader_opens_published_views_before_attack_evaluation() {
-    use rrudrok_storage::writer::{SCHEMA_V10, SCHEMA_V9};
-    let dir = TestDir::new("dashboard_views");
-    let mut db = open_initialized_v4_db(&dir.path.join("analysis.db"));
-    db.execute_batch(SCHEMA_V9).unwrap();
-    db.execute_batch(SCHEMA_V10).unwrap();
-    db.execute_batch(
-        "INSERT INTO analysis_runs(run_id,started_at,overall_status,boot_id,node_name)
-        VALUES('run','0','complete','boot','node')",
-    )
-    .unwrap();
-    assert!(AnalysisReader::open_for_dashboard(&dir.path).is_err());
-    rrudrok_storage::materialize_schema_v9_views(&dir.path, &mut db).unwrap();
-    assert!(AnalysisReader::open_for_dashboard(&dir.path).is_ok());
-    assert!(AnalysisReader::open(&dir.path).is_err());
-    db.execute(
-        "UPDATE storage_state SET value='building' WHERE key='dashboard_view_state'",
-        [],
-    )
-    .unwrap();
-    assert!(AnalysisReader::open_for_dashboard(&dir.path).is_err());
-    db.execute(
-        "UPDATE storage_state SET value='complete' WHERE key='dashboard_view_state'",
-        [],
-    )
-    .unwrap();
-    rrudrok_storage::attack::materialize_attack_results(&dir.path, &mut db, &[]).unwrap();
-    assert!(AnalysisReader::open(&dir.path).is_ok());
-}
-
-#[test]
-fn saved_attack_results_are_visible_only_after_publication() {
-    let dir = TestDir::new("saved_attack");
-    let path = dir.path.join("analysis.db");
-    std::fs::File::create_new(&path).unwrap();
-    assert!(AnalysisReader::open(&path).is_err());
-    let db = open_initialized_v4_db(&path);
-    db.execute_batch(rrudrok_storage::writer::SCHEMA_V10)
-        .unwrap();
-    db.execute_batch("INSERT INTO analysis_runs(run_id,started_at,overall_status,boot_id,node_name) VALUES('r','start','complete','boot','node-a');
-        INSERT INTO attack_evaluations VALUES('r','v20',printf('%064d',0),'[]','building',NULL);
-        INSERT INTO attack_techniques VALUES('T1613','Stored technique','1.1','https://attack.mitre.org/');
-        INSERT INTO attack_findings(finding_id,analysis_run_id,technique_id,verdict,node_name,behavior,interpretation_limit)
-        VALUES(1,'r','T1613','observed','node-a','Stored behavior','Stored limit'),
-              (2,'r','T1613','insufficient_evidence','node-b','Unmet condition','Stored limit');
-        INSERT INTO attack_finding_evidence VALUES(1,1,'second'),(1,0,'first');
-        INSERT INTO attack_condition_checks VALUES(1,0,'uid','Compare Pod UID',1,'uid == recorded','evaluated','[]');").unwrap();
-    assert!(AnalysisReader::open(&path).is_err());
-    db.execute(
-        "UPDATE attack_evaluations SET evaluation_status='complete'",
-        [],
-    )
-    .unwrap();
-    let reader = AnalysisReader::open(&path).unwrap();
-    let findings = reader
-        .attack_mappings(&QueryFilter::default(), None)
-        .unwrap();
-    assert_eq!(findings.len(), 1);
-    assert_eq!(findings[0].behavior, "Stored behavior");
-    assert_eq!(findings[0].evidence_ids, ["first", "second"]);
-    let historical_name: &'static str = findings[0].technique.name;
-    assert_eq!(historical_name, "Stored technique");
-    let details = QueryFilter {
-        detail: true,
-        ..Default::default()
-    };
-    assert_eq!(
-        reader
-            .attack_mappings(&details, Some("t1613"))
-            .unwrap()
-            .len(),
-        2
-    );
-    let registry_digest = format!("sha256:{}", "a".repeat(64));
-    assert!(reader
-        .attack_mappings_with_images(&details, None, &[registry_digest])
-        .is_err());
-    assert!(reader.attack_chains(&details, &[]).unwrap().is_empty());
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
-            .get::<_, i64>(
-            0
-        ))
-        .unwrap(),
-        0
-    );
-}
-
 mod schema_v12_tests {
     use super::*;
     use rrudrok_core::capture::DumpCase;
@@ -4400,6 +4326,7 @@ mod schema_v12_tests {
             end_ns: core_begin_ns.map(|v| v + 50_000_000),
             status: Some("complete".into()),
             targets: vec![target.clone()],
+            census_processes: Vec::new(),
             warnings: vec![],
             memory_gaps: Default::default(),
         }];
@@ -4478,6 +4405,7 @@ mod schema_v12_tests {
             is_shim_exec_child: false,
             delta_ticks_after_sandbox: None,
             host_mounts: vec![],
+            ..Default::default()
         };
         let mut processes = vec![p1];
         if shared_sock {
@@ -4507,6 +4435,7 @@ mod schema_v12_tests {
                 is_shim_exec_child: false,
                 delta_ticks_after_sandbox: None,
                 host_mounts: vec![],
+                ..Default::default()
             };
             processes.push(p2);
         }
@@ -4525,6 +4454,7 @@ mod schema_v12_tests {
                 unlinked: Some(0),
                 superblock_address: None,
                 mapping_address: None,
+                ..Default::default()
             },
             KernelFdRecord {
                 process_key: "500:100".into(),
@@ -4540,6 +4470,7 @@ mod schema_v12_tests {
                 unlinked: Some(0),
                 superblock_address: None,
                 mapping_address: None,
+                ..Default::default()
             },
         ];
         if shared_sock {
@@ -4557,6 +4488,7 @@ mod schema_v12_tests {
                 unlinked: Some(0),
                 superblock_address: None,
                 mapping_address: None,
+                ..Default::default()
             });
         }
         let mut knet = NetworkScanResult::default();
@@ -4598,6 +4530,7 @@ mod schema_v12_tests {
             kaslr_slide: 0,
             processes,
             fds,
+            pipes: vec![],
             threads: vec![],
             thread_activities: vec![],
             syscall_buffers: vec![],
@@ -4618,6 +4551,7 @@ mod schema_v12_tests {
                 },
                 ..Default::default()
             },
+            coverage: vec![],
             scan_warnings: vec![],
         }
     }
@@ -4664,7 +4598,6 @@ mod schema_v12_tests {
             "SELECT indicator_evidence_id, indicator_kind, node_name, hash_coverage FROM indicator_candidates LIMIT 1",
             "SELECT sock_address, protocol, detail_file, json_pointer FROM kernel_sockets LIMIT 1",
             "SELECT sock_address, host_pid, fd, payload_status FROM kernel_socket_states LIMIT 1",
-            "SELECT chain_index, node_name, account_namespace, service_account, capture_id, record_json FROM service_account_chains LIMIT 1",
             "SELECT fd_row_id, object_id, binding_id FROM memory_resource_objects LIMIT 1",
         ] {
             let mut stmt = db.prepare(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));

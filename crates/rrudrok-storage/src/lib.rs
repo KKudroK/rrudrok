@@ -1,9 +1,6 @@
 //! Storage, multi-node cluster orchestration, Schema v4/v2 queries, and file recovery.
 
-pub mod account_chain;
 pub mod api_usage;
-pub mod attack;
-mod attribution;
 mod captured_file;
 pub mod cluster;
 pub mod control_socket;
@@ -12,14 +9,11 @@ pub mod credentials;
 mod elf_notes;
 mod evidence;
 pub mod flow_tree;
-mod host_journal;
-pub mod image_flow;
 pub(crate) mod image_identity;
 pub mod isolation;
 mod kernel_inventory;
 mod memory_resources;
 pub mod observations;
-mod pod_discovery;
 pub use isolation::{HostAccessView, IsolationView};
 pub(crate) mod cross_layer;
 pub mod diff;
@@ -33,8 +27,7 @@ pub(crate) mod target_filter;
 pub mod writer;
 
 pub use cluster::{
-    analyze_and_write_cluster, analyze_and_write_cluster_with_progress,
-    analyze_cluster_with_indicators, analyze_single_node, analyze_single_node_with_indicators,
+    analyze_and_write_cluster, analyze_and_write_cluster_with_progress, analyze_single_node,
     analyze_single_node_with_progress, correlate_existing_node_dirs, correlate_nodes,
     ClusterWriteSummary, ConntrackRow, CorrelatedRelation, NodeInputSpec, NodeNetworkEvidence,
     NodeRunSummary, PodRow, SocketRow, TimewaitRow,

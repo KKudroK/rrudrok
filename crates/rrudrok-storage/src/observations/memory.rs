@@ -1,10 +1,6 @@
 use super::records::{copy_verified_payload, unpack};
-#[cfg(test)]
-use super::records::{insert_payload, payload_digest};
 use anyhow::{ensure, Context, Result};
 use memmap2::{Mmap, MmapMut};
-#[cfg(test)]
-use rayon::prelude::*;
 use rrudrok_core::{
     capture::{PhysRange, RangeStatus},
     elf_core::{
@@ -13,8 +9,6 @@ use rrudrok_core::{
     },
 };
 
-#[cfg(test)]
-use rusqlite::params;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -88,69 +82,6 @@ struct CoreLayout {
     covered_file_ranges: Vec<FileByteRange>,
 }
 
-#[cfg(test)]
-pub(super) fn save_core(db: &Connection, t: &PodTarget) -> Result<()> {
-    let core = match ElfCore::open_with_mappings(&t.core_path, &t.manifest_mappings) {
-        Ok(c) => c,
-        Err(e) => {
-            db.execute(
-                "INSERT INTO core_image VALUES(?,NULL,0,?)",
-                params![t.target_id, format!("{e:#}")],
-            )?;
-            return Ok(());
-        }
-    };
-    // Save only bytes of mapped PT_LOAD segments. Program headers and notes are represented by the decoded layout.
-    let mut spans = Vec::new();
-    for s in &core.segments {
-        let end = s
-            .p_offset
-            .checked_add(s.p_filesz)
-            .context("Core segment overflow")?
-            .min(core.map.len() as u64);
-        if end > s.p_offset {
-            spans.push(FileByteRange {
-                start: s.p_offset,
-                end,
-            });
-        }
-    }
-    let layout = CoreLayout {
-        segments: core.segments,
-        prstatus: core.prstatus,
-        prpsinfo: core.prpsinfo,
-        mapped_files: core.mapped_files,
-        mappings: core.mappings,
-        auxv: core.auxv,
-        covered_file_ranges: core.covered_file_ranges,
-    };
-    db.execute(
-        "INSERT INTO core_image VALUES(?,?,?,NULL)",
-        params![t.target_id, serde_json::to_string(&layout)?, core.map.len()],
-    )?;
-    let mut chunks: Vec<(u64, u64)> = Vec::new();
-    for span in rrudrok_core::elf_core::normalize_file_byte_ranges(&spans) {
-        for start in (span.start..span.end).step_by(CHUNK as usize) {
-            chunks.push((start, span.end.min(start + CHUNK)));
-        }
-    }
-    let map = &core.map;
-    let hashed: Vec<_> = chunks
-        .par_iter()
-        .map(|&(start, end)| payload_digest(&map[start as usize..end as usize]))
-        .collect();
-    let mut stmt = db.prepare_cached("INSERT INTO core_span VALUES(?,?,?)")?;
-    for ((start, end), (digest, non_zero)) in chunks.into_iter().zip(hashed) {
-        let data = &map[start as usize..end as usize];
-        stmt.execute(params![
-            t.target_id,
-            start,
-            insert_payload(db, digest, data, non_zero)?
-        ])?;
-    }
-    Ok(())
-}
-
 pub(super) fn load_core(db: &Connection, t: &PodTarget) -> Result<ElfCore> {
     let (json, len, error): (Option<String>, usize, Option<String>) = db.query_row(
         "SELECT layout,original_length,error FROM core_image WHERE target=?",
@@ -200,6 +131,7 @@ pub(super) fn load_core(db: &Connection, t: &PodTarget) -> Result<ElfCore> {
         map: map.make_read_only()?,
         segments: layout.segments,
         prstatus: layout.prstatus,
+        siginfo: Vec::new(),
         prpsinfo: layout.prpsinfo,
         mapped_files: layout.mapped_files,
         mappings: layout.mappings,

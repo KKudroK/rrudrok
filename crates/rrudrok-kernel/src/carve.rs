@@ -1104,23 +1104,6 @@ fn has_non_distro_exec_target(s: &str) -> bool {
     .any(|m| s.contains(m))
 }
 
-fn is_standard_cron_noise(s: &str) -> bool {
-    let low = s.to_ascii_lowercase();
-    [
-        "e2scrub_all",
-        "/usr/lib/sysstat",
-        "/etc/cron.d/sysstat",
-        "/etc/cron.d/anacron",
-        "/etc/cron.d/mdadm",
-        "/etc/cron.d/popularity-contest",
-        "/etc/cron.d/.placeholder",
-        "dpkg-query",
-        "systemd-sysv-install",
-    ]
-    .iter()
-    .any(|m| low.contains(m))
-}
-
 fn extract_printable_block(
     buf: &[u8],
     start: usize,
@@ -1351,10 +1334,7 @@ fn carve_physical_ram_residuals(
                             || matched.contains("wget ")))
                 {
                     let clean = matched.trim();
-                    if !is_standard_cron_noise(clean)
-                        && !clean.contains("ls -la /etc/cron")
-                        && local_seen.insert(format!("cron:{clean}"))
-                    {
+                    if local_seen.insert(format!("cron:{clean}")) {
                         local_out.push(CarvedForensicArtifact {
                             artifact_kind: "cron_job_residual".to_string(),
                             source: "kernel_page_residual".to_string(),
@@ -1388,7 +1368,7 @@ fn carve_physical_ram_residuals(
                                 || block.contains("ENTRYPOINT "))
                             && !block.contains("Usage: ")
                     } else {
-                        !block.contains("k8s.gcr.io/") && !block.contains("docker.io/rancher/")
+                        true
                     };
                     if valid_build
                         && local_seen.insert(format!(

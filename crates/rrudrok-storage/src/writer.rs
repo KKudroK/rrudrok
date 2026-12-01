@@ -244,7 +244,6 @@ pub fn write_analysis_outputs_with_progress_options(
         skip_aead_core_scan,
         crate::observations::Inputs::Capture,
         p.out_dir,
-        &[],
         &BTreeMap::new(),
     )
     .map(|(summary, _)| summary)
@@ -286,13 +285,8 @@ pub(crate) fn project(
     skip_aead_core_scan: bool,
     inputs: crate::observations::Inputs<'_>,
     published_dir: &Path,
-    malicious_images: &[String],
     snapshot_pod_ips: &BTreeMap<String, IpAddr>,
 ) -> Result<(SingleNodeWriteSummary, Connection)> {
-    anyhow::ensure!(
-        malicious_images.is_empty(),
-        "Schema v12 does not generate MITRE mappings; omit --malicious-image"
-    );
     let stage = progress.start("storage", "input fingerprints / evidence records");
     fs::create_dir_all(p.out_dir)?;
     fs::create_dir_all(p.out_dir.join("details/memory_reads"))?;
@@ -2857,15 +2851,7 @@ pub(crate) fn project(
         inputs,
         p.pod_targets,
     )?;
-    crate::cross_layer::populate_common_forensic_chains_with_inputs(
-        p.out_dir,
-        inputs,
-        &tx,
-        &node_name,
-        p.pod_targets,
-        p.kernel_report,
-    )?;
-    crate::pod_discovery::link(&tx, &node_name, &p.kernel_report.boot_id, &det_capture_id)?;
+    crate::cross_layer::populate_common_forensic_chains(&tx, &node_name, p.kernel_report)?;
     crate::evidence::correlate(&tx)?;
     stage.finish("complete");
     let stage = progress.start("storage", "flush records / commit database");

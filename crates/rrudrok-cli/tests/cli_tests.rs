@@ -698,7 +698,6 @@ fn show_diff_and_orthogonal_filters_work_end_to_end() {
     }
     let mut conn = conn;
     rrudrok_storage::materialize_schema_v9_views(&out_dir, &mut conn).unwrap();
-    rrudrok_storage::attack::materialize_attack_results(&out_dir, &mut conn, &[]).unwrap();
     drop(conn);
 
     let run = |args: &[&str]| {

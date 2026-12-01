@@ -9,7 +9,7 @@ use rrudrok_core::tls_crypto::{
     decrypt_tls_records_any_seq, decrypt_tls_stream, invert_aes_dec_schedule_to_master_key,
     invert_aes_round_words_to_master_key, tls_version_label, try_decrypt_aead_blob_with_key,
     try_decrypt_aes_gcm_with_carved_key, try_decrypt_chacha_with_candidate,
-    try_decrypt_openssl_salted_blob, try_decrypt_ransomware_blob, AesGcmPreparedKey,
+    try_decrypt_openssl_salted_blob, try_decrypt_symmetric_blob, AesGcmPreparedKey,
     CarvedChaChaCandidate, DecryptedTlsRecord, SymmetricCipherKind, TlsHalfConnState,
     VerifiedSymmetricPlaintext,
 };
@@ -278,34 +278,118 @@ fn is_pod_dead_state(state: &str) -> bool {
     )
 }
 
-fn is_infra_pod(ns: Option<&str>, name: Option<&str>) -> bool {
-    if let Some(n) = ns.map(|s| s.trim().to_ascii_lowercase()) {
-        if matches!(
-            n.as_str(),
-            "kube-system"
-                | "calico-system"
-                | "tigera-operator"
-                | "calico-apiserver"
-                | "local-path-storage"
-        ) {
-            return true;
+fn format_go_net_addr_value(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        return (!s.trim().is_empty()).then(|| s.to_string());
+    }
+    let obj = v.as_object()?;
+    // Unwrap interface wrapper {"dynamic_type": ..., "value": ...} or {"fields": ...}
+    if let Some(inner) = obj.get("value").or_else(|| obj.get("fields")) {
+        if let Some(formatted) = format_go_net_addr_value(inner) {
+            return Some(formatted);
         }
     }
-    if let Some(nm) = name.map(|s| s.trim().to_ascii_lowercase()) {
-        if nm.starts_with("calico-")
-            || nm.starts_with("kube-")
-            || nm.starts_with("coredns-")
-            || nm.starts_with("etcd-")
-            || nm.starts_with("tigera-operator-")
-        {
-            return true;
+    if let Some(name) = obj.get("Name").and_then(Value::as_str) {
+        if !name.is_empty() {
+            return Some(name.to_string());
         }
     }
-    false
+    let ip_val = obj.get("IP")?;
+    let port = obj.get("Port").and_then(Value::as_i64);
+    let ip_bytes: Option<Vec<u8>> = if let Some(hex_s) = ip_val.as_str() {
+        hex_s.strip_prefix("0x").and_then(|h| hex::decode(h).ok())
+    } else if let Some(arr) = ip_val.as_array() {
+        arr.iter()
+            .map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok()))
+            .collect()
+    } else {
+        None
+    };
+    let bytes = ip_bytes?;
+    let ip_str = if bytes.len() == 4 {
+        std::net::Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]).to_string()
+    } else if bytes.len() == 16 {
+        let raw: [u8; 16] = bytes.try_into().ok()?;
+        let v6 = std::net::Ipv6Addr::from(raw);
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            v4.to_string()
+        } else {
+            format!("[{v6}]")
+        }
+    } else {
+        return None;
+    };
+    Some(match port {
+        Some(p) if p > 0 => format!("{ip_str}:{p}"),
+        _ => ip_str,
+    })
 }
 
-fn endpoint_port(ep: Option<&str>) -> Option<i64> {
-    split_host_port(ep?).1
+/// Recursively extract `(fd, path, laddr, raddr)` from a Go/Rust/Native runtime object,
+/// unwrapping `KIND_INTERFACE` (`{"dynamic_type","value"}`), `fields`, `conn`, `file`, `fd`, and `pfd`.
+pub(crate) fn extract_runtime_handle_fields(
+    root: &Value,
+) -> (Option<i64>, Option<String>, Option<String>, Option<String>) {
+    fn walk(
+        v: &Value,
+        depth: usize,
+        fd_num: &mut Option<i64>,
+        fpath: &mut Option<String>,
+        laddr: &mut Option<String>,
+        raddr: &mut Option<String>,
+    ) {
+        if depth > 10 {
+            return;
+        }
+        let Some(obj) = v.as_object() else {
+            return;
+        };
+        if fd_num.is_none() {
+            for k in ["Sysfd", "fd", "raw_fd", "fileno"] {
+                if let Some(n) = obj.get(k).and_then(Value::as_i64) {
+                    if (0..65536).contains(&n) {
+                        *fd_num = Some(n);
+                        break;
+                    }
+                }
+            }
+        }
+        if fpath.is_none() {
+            for k in ["name", "Name", "path"] {
+                if let Some(s) = obj.get(k).and_then(Value::as_str) {
+                    if !s.is_empty() {
+                        *fpath = Some(s.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        if laddr.is_none() {
+            if let Some(lv) = obj.get("laddr") {
+                *laddr = format_go_net_addr_value(lv);
+            }
+        }
+        if raddr.is_none() {
+            if let Some(rv) = obj.get("raddr") {
+                *raddr = format_go_net_addr_value(rv);
+            }
+        }
+        for key in [
+            "fields", "value", "file", "File", "conn", "Conn", "fd", "pfd", "netFD",
+        ] {
+            if let Some(child) = obj.get(key) {
+                if child.is_object() {
+                    walk(child, depth + 1, fd_num, fpath, laddr, raddr);
+                }
+            }
+        }
+    }
+    let mut fd_num = None;
+    let mut fpath = None;
+    let mut laddr = None;
+    let mut raddr = None;
+    walk(root, 0, &mut fd_num, &mut fpath, &mut laddr, &mut raddr);
+    (fd_num, fpath, laddr, raddr)
 }
 
 fn summarize_runtime_actors_from_db(
@@ -668,9 +752,6 @@ pub(crate) fn populate_handles_and_sessions(
             pod_by_uid.insert(uid, info);
         }
         for info in pod_by_uid.values() {
-            if is_infra_pod(info.pod_namespace.as_deref(), info.pod_name.as_deref()) {
-                continue;
-            }
             if let Some(ref ip) = info.pod_ip {
                 if !is_loopback_or_unspecified(Some(ip)) && ip_counts.get(ip) == Some(&1) {
                     ip_to_pod.insert(ip.clone(), info.clone());
@@ -914,7 +995,7 @@ pub(crate) fn populate_handles_and_sessions(
         };
         let pmeta = proc_by_target.get(tid);
 
-        // Map runtime_objects handles (`os.File`, `internal/poll.FD`, `net.TCPConn`, `tls.Conn`, `Request`, `TcpStream`, `TokenHandler`)
+        // Map runtime_objects handles (`os.File`, `internal/poll.FD`, `net.TCPConn`, `tls.Conn`, `Request`, `TcpStream`, `FILE*`)
         let payload_by_id: HashMap<&str, &Value> = rt
             .records
             .iter()
@@ -930,76 +1011,25 @@ pub(crate) fn populate_handles_and_sessions(
                     let s = format!("objrec:{}", obj.object_id);
                     payload_by_id.get(s.as_str()).copied()
                 });
-            let fields = val.and_then(|v| v.get("fields").or(Some(v)));
-            let fd_num = [val, fields].into_iter().flatten().find_map(|v| {
-                [
-                    "/Sysfd",
-                    "/fd",
-                    "/pfd/Sysfd",
-                    "/pfd/fields/Sysfd",
-                    "/file/pfd/Sysfd",
-                    "/file/fields/pfd/fields/Sysfd",
-                    "/conn/fd/pfd/Sysfd",
-                    "/conn/fields/fd/fields/pfd/fields/Sysfd",
-                    "/conn/conn/fd/pfd/Sysfd",
-                    "/conn/fields/conn/fields/fd/fields/pfd/fields/Sysfd",
-                ]
-                .into_iter()
-                .find_map(|ptr| v.pointer(ptr).and_then(Value::as_i64))
-            });
-            let fpath = [val, fields]
-                .into_iter()
-                .flatten()
-                .find_map(|v| {
-                    [
-                        "/name",
-                        "/Name",
-                        "/path",
-                        "/file/name",
-                        "/file/fields/name",
-                        "/file/Name",
-                    ]
-                    .into_iter()
-                    .find_map(|ptr| v.pointer(ptr).and_then(Value::as_str))
-                })
-                .map(str::to_string);
-            let laddr = [val, fields]
-                .into_iter()
-                .flatten()
-                .find_map(|v| {
-                    [
-                        "/laddr",
-                        "/fd/laddr",
-                        "/conn/fd/laddr",
-                        "/conn/fields/fd/fields/laddr",
-                    ]
-                    .into_iter()
-                    .find_map(|ptr| v.pointer(ptr).and_then(Value::as_str))
-                })
-                .map(str::to_string);
-            let raddr = [val, fields]
-                .into_iter()
-                .flatten()
-                .find_map(|v| {
-                    [
-                        "/raddr",
-                        "/fd/raddr",
-                        "/conn/fd/raddr",
-                        "/conn/fields/fd/fields/raddr",
-                    ]
-                    .into_iter()
-                    .find_map(|ptr| v.pointer(ptr).and_then(Value::as_str))
-                })
-                .map(str::to_string);
+            let (fd_num, fpath, laddr, raddr) = val
+                .map(extract_runtime_handle_fields)
+                .unwrap_or((None, None, None, None));
 
             let kind_ok = matches!(
                 obj.object_kind.as_str(),
                 "go_value"
                     | "rust_tokio_task"
+                    | "rust_std_handle"
+                    | "rust_process_child"
                     | "cpp_vtable_instance"
                     | "rust_global"
                     | "native_global"
                     | "native_stdio_file"
+                    | "glibc_stdio_stream"
+                    | "native_pg_conn"
+                    | "native_curl_easy"
+                    | "native_ssl_ctx"
+                    | "native_lib_handle"
                     | "rust_vec"
                     | "rust_string"
                     | "rust_arc_dyn"
@@ -1014,7 +1044,6 @@ pub(crate) fn populate_handles_and_sessions(
                 || tname.contains("tls.Conn")
                 || tname.contains("http.Request")
                 || tname.contains("Listener")
-                || tname.contains("TokenHandler")
                 || tname.contains("File")
                 || tname.contains("TcpStream")
                 || tname.contains("UnixStream")
@@ -4115,9 +4144,6 @@ pub(crate) fn populate_symmetric_aead_decryption_with_targets(
             pod_by_uid.insert(uid, info);
         }
         for info in pod_by_uid.values() {
-            if is_infra_pod(info.pod_namespace.as_deref(), info.pod_name.as_deref()) {
-                continue;
-            }
             if let Some(ref ip) = info.pod_ip {
                 if !is_loopback_or_unspecified(Some(ip)) && ip_counts.get(ip) == Some(&1) {
                     ip_to_pod.insert(ip.clone(), info.pod_uid.clone());
@@ -5344,7 +5370,7 @@ pub(crate) fn populate_symmetric_aead_decryption_with_targets(
             }
             if !decrypted_hit {
                 for kc in &ordered {
-                    if let Some(fpt) = try_decrypt_ransomware_blob(
+                    if let Some(fpt) = try_decrypt_symmetric_blob(
                         &kc.key,
                         &kc.paired_ivs_16,
                         &kc.paired_nonces_12,
@@ -5667,8 +5693,8 @@ pub(crate) fn populate_cross_layer_chains_with_runtime(
     kernel_fds: &[KernelFdRecord],
     control_trace: Option<&ControlTrace>,
     runtime_results: &[TargetAnalysisResult],
-    inputs: crate::observations::Inputs<'_>,
-    pod_targets: &[PodTarget],
+    _inputs: crate::observations::Inputs<'_>,
+    _pod_targets: &[PodTarget],
 ) -> Result<()> {
     let mut pod_by_uid: HashMap<String, PodInfo> = HashMap::new();
     let mut ip_to_pod: HashMap<String, PodInfo> = HashMap::new();
@@ -5706,9 +5732,6 @@ pub(crate) fn populate_cross_layer_chains_with_runtime(
             pod_by_uid.insert(uid, info);
         }
         for info in pod_by_uid.values() {
-            if is_infra_pod(info.pod_namespace.as_deref(), info.pod_name.as_deref()) {
-                continue;
-            }
             if let Some(ref ip) = info.pod_ip {
                 if !is_loopback_or_unspecified(Some(ip)) && ip_counts.get(ip) == Some(&1) {
                     ip_to_pod.insert(ip.clone(), info.clone());
@@ -5927,17 +5950,6 @@ pub(crate) fn populate_cross_layer_chains_with_runtime(
             };
             let dst_pod = dst_ip.as_deref().and_then(|ip| ip_to_pod.get(ip));
             if dst_pod.map(|d| d.pod_uid == spod.pod_uid).unwrap_or(false) {
-                continue;
-            }
-            let involves_target = spod.state.eq_ignore_ascii_case("target")
-                || dst_pod
-                    .map(|d| d.state.eq_ignore_ascii_case("target"))
-                    .unwrap_or(false);
-            if !involves_target
-                && (is_infra_pod(spod.pod_namespace.as_deref(), spod.pod_name.as_deref())
-                    || src_port == Some(5473)
-                    || dst_port == Some(5473))
-            {
                 continue;
             }
             let src_ep = format_ep(src_ip.as_deref(), src_port);
@@ -6207,18 +6219,14 @@ pub(crate) fn populate_cross_layer_chains_with_runtime(
     drop(stmt_chain);
 
     populate_credential_mismatch_chains_from_db(tx, "single_node", Some(node_name))?;
-    populate_shell_token_use_chains_from_db(tx, "single_node", inputs, pod_targets)?;
     populate_typed_request_chains(tx)?;
     Ok(())
 }
 
 /// Populate scenario-agnostic common forensic correlation chains (F01-F03) during `analyze`.
-pub(crate) fn populate_common_forensic_chains_with_inputs(
-    root: &std::path::Path,
-    inputs: crate::observations::Inputs<'_>,
+pub(crate) fn populate_common_forensic_chains(
     tx: &Transaction,
     node_name: &str,
-    pod_targets: &[PodTarget],
     kernel_report: &KernelAnalysisReport,
 ) -> Result<()> {
     let mut pod_by_uid: HashMap<String, PodInfo> = HashMap::new();
@@ -6307,11 +6315,6 @@ pub(crate) fn populate_common_forensic_chains_with_inputs(
             .value
             .map(|v| format!("{v:#x}"))
             .unwrap_or_else(|| "unknown".into());
-        if puid.is_none()
-            && is_standard_host_suid_tool(proc_rec.and_then(|p| p.exe_path.as_deref()))
-        {
-            continue;
-        }
 
         let code_regions = || {
             kernel_report
@@ -6460,54 +6463,9 @@ pub(crate) fn populate_common_forensic_chains_with_inputs(
         &mut stmt_chain,
         &mut seq,
     )?;
-    let mut events = crate::host_journal::local_events(kernel_report);
-    crate::attribution::local_accounts::collect(
-        inputs,
-        pod_targets,
-        kernel_report,
-        &mut events.actions,
-    )?;
-    crate::attribution::emit(
-        root,
-        tx,
-        kernel_report,
-        node_name,
-        events.actions,
-        &mut stmt_chain,
-        &mut seq,
-    )?;
-    emit_host_image_build_chains(
-        tx,
-        node_name,
-        &pod_by_uid,
-        &events.builds,
-        &mut stmt_chain,
-        &mut seq,
-    )?;
     emit_rbac_binding_chains(tx, node_name, &pod_by_uid, &mut stmt_chain, &mut seq)?;
 
     Ok(())
-}
-
-fn is_standard_host_suid_tool(exe: Option<&str>) -> bool {
-    exe.is_some_and(|p| {
-        matches!(
-            p.trim(),
-            "/usr/bin/sudo"
-                | "/bin/su"
-                | "/usr/bin/su"
-                | "/usr/bin/passwd"
-                | "/usr/bin/chsh"
-                | "/usr/bin/chfn"
-                | "/usr/bin/newgrp"
-                | "/bin/mount"
-                | "/usr/bin/mount"
-                | "/bin/umount"
-                | "/usr/bin/umount"
-                | "/usr/bin/pkexec"
-                | "/usr/bin/gpasswd"
-        )
-    })
 }
 
 #[derive(Clone)]
@@ -6796,208 +6754,6 @@ fn emit_k8s_controller_chains(
 }
 
 // A pullable runtime image ID names the manifest. Bare runtime IDs may name a configuration.
-#[derive(PartialOrd, Ord, PartialEq, Eq)]
-struct RuntimeImage {
-    uid: String,
-    digest: String,
-    manifest_ref: bool,
-}
-
-fn pod_image_references(
-    tx: &Transaction,
-    node: &str,
-    pods: &HashMap<String, PodInfo>,
-) -> Result<BTreeMap<RuntimeImage, i64>> {
-    let mut refs = BTreeMap::new();
-    let mut observed = tx.prepare("SELECT EXISTS(SELECT 1 FROM processes WHERE node_name=?1 AND pod_uid=?2 AND container_id=?3)")?;
-    let mut stmt = tx.prepare(
-        "SELECT detail_json,id,kind FROM carved_artifacts WHERE node_name=?1 AND kind IN ('k8s_pod_json','cached_pod_status') ORDER BY id",
-    )?;
-    let mut rows = stmt.query([node])?;
-    while let Some(row) = rows.next()? {
-        let Some(obj) = carved_object(row.get(0)?) else {
-            continue;
-        };
-        if obj["kind"] != "Pod" {
-            continue;
-        }
-        let Some(uid) = obj.pointer("/metadata/uid").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(pod) = pods.get(uid) else { continue };
-        if pod.pod_namespace.as_deref().is_some_and(|ns| {
-            Some(ns) != obj.pointer("/metadata/namespace").and_then(Value::as_str)
-        }) {
-            continue;
-        }
-        let cached = row.get::<_, String>(2)? == "cached_pod_status";
-        for field in [
-            "containerStatuses",
-            "initContainerStatuses",
-            "ephemeralContainerStatuses",
-        ] {
-            for status in obj["status"][field].as_array().into_iter().flatten() {
-                if cached {
-                    let Some((_, cid)) = status["containerID"]
-                        .as_str()
-                        .and_then(|s| s.split_once("://"))
-                    else {
-                        continue;
-                    };
-                    if !observed.query_row(params![node, uid, cid], |r| r.get::<_, bool>(0))? {
-                        continue;
-                    }
-                }
-                let Some(id) = status["imageID"].as_str() else {
-                    continue;
-                };
-                let (reference, manifest_ref) = match id.rsplit_once('@') {
-                    Some(("", _)) => continue,
-                    Some((_, digest)) => (digest, true),
-                    None => (id, false),
-                };
-                if let Some(digest) = crate::image_identity::manifest_digest(reference) {
-                    refs.entry(RuntimeImage {
-                        uid: uid.to_owned(),
-                        digest: digest.to_owned(),
-                        manifest_ref,
-                    })
-                    .or_insert(row.get(1)?);
-                }
-            }
-        }
-    }
-    Ok(refs)
-}
-
-fn emit_host_image_build_chains(
-    tx: &Transaction,
-    node: &str,
-    pods: &HashMap<String, PodInfo>,
-    events: &[crate::host_journal::BuildEvent],
-    insert: &mut Statement<'_>,
-    seq: &mut usize,
-) -> Result<()> {
-    let images = pod_image_references(tx, node, pods)?;
-    let mut emit = |kind: &str,
-                    pod: Option<&PodInfo>,
-                    path: &str,
-                    summary: String,
-                    basis: Value|
-     -> Result<()> {
-        *seq += 1;
-        insert.execute(params![
-            format!("chain:common:{seq}"),
-            "intra_node",
-            kind,
-            node,
-            None::<String>,
-            "host",
-            None::<String>,
-            None::<i64>,
-            None::<String>,
-            None::<String>,
-            None::<i64>,
-            path,
-            None::<String>,
-            node,
-            pod.map(|p| &p.pod_uid),
-            pod.and_then(|p| p.pod_name.as_deref()),
-            pod.map(|p| &p.state),
-            None::<i64>,
-            None::<String>,
-            pod.and_then(|p| p.pod_name.as_deref()),
-            None::<i64>,
-            None::<String>,
-            json!([path]).to_string(),
-            "[]",
-            summary,
-            "HIGH",
-            basis.to_string()
-        ])?;
-        Ok(())
-    };
-    let mut config_pods = BTreeMap::<String, BTreeMap<&str, Value>>::new();
-    let mut stmt = tx.prepare("SELECT drift_id,path,json_extract(basis_json,'$.extra.image_document')
-        FROM container_drift_files WHERE node_name=?1 AND drift_kind='oci_image_document' ORDER BY path,drift_id")?;
-    let mut rows = stmt.query([node])?;
-    let mut matched = BTreeSet::new();
-    while let Some(row) = rows.next()? {
-        let document: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
-        let config = document["config"].as_str();
-        for (image, record) in &images {
-            let digest = image.digest.as_str();
-            let role = if image.manifest_ref
-                && document["manifests"]
-                    .as_array()
-                    .is_some_and(|ds| ds.iter().any(|d| d.as_str() == Some(digest)))
-            {
-                "manifest"
-            } else if !image.manifest_ref && config == Some(digest) {
-                "config"
-            } else {
-                continue;
-            };
-            let drift: String = row.get(0)?;
-            let proof = json!({"digest":digest,"digest_kind":role,"drift_id":drift,"pod_status_record":record});
-            if let Some(config) = config {
-                config_pods
-                    .entry(config.to_owned())
-                    .or_default()
-                    .entry(&image.uid)
-                    .or_insert_with(|| proof.clone());
-            }
-            if matched.insert((&image.uid, digest, role)) {
-                let path: String = row.get(1)?;
-                emit(
-                    "runtime_image_match",
-                    pods.get(&image.uid),
-                    &path,
-                    format!("Runtime image {role} matches the OCI document"),
-                    proof,
-                )?;
-            }
-        }
-    }
-    for event in events {
-        let mut users = config_pods
-            .get(&event.config_digest)
-            .cloned()
-            .unwrap_or_default();
-        for (image, record) in &images {
-            if !image.manifest_ref && image.digest == event.config_digest {
-                users
-                    .entry(&image.uid)
-                    .or_insert_with(|| json!({"digest":image.digest,"pod_status_record":record}));
-            }
-        }
-        let summary = "Podman recorded a completed image build on this node";
-        let basis = json!({"local_build_event":event, "source":"podman_journal"});
-        if users.is_empty() {
-            emit(
-                "host_image_build_chain",
-                None,
-                &event.journal_path,
-                summary.into(),
-                basis,
-            )?;
-        } else {
-            for (uid, proof) in users {
-                let mut basis = basis.clone();
-                basis["runtime_image"] = proof;
-                emit(
-                    "host_image_build_chain",
-                    pods.get(uid),
-                    &event.journal_path,
-                    format!("{summary}; image matches the Pod"),
-                    basis,
-                )?;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn carved_object(detail: Option<String>) -> Option<Value> {
     let wrapper: Value = serde_json::from_str(&detail?).ok()?;
     serde_json::from_str(wrapper.get("raw_json")?.as_str()?).ok()
@@ -10772,534 +10528,6 @@ pub(crate) fn populate_credential_mismatch_chains_from_db(
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct ShellTokenUse {
-    variable: String,
-    token_file_offset: usize,
-    command_file_offset: usize,
-    response_file_offset: Option<usize>,
-    response_status: Option<u16>,
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
-    if needle.is_empty() || start > haystack.len() {
-        return None;
-    }
-    haystack[start..]
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .map(|offset| start + offset)
-}
-
-fn shell_variable_before_equals(bytes: &[u8], equals: usize) -> Option<String> {
-    if bytes.get(equals) != Some(&b'=') {
-        return None;
-    }
-    let mut start = equals;
-    while start > 0 && equals - start < 64 {
-        let c = bytes[start - 1];
-        if c.is_ascii_alphanumeric() || c == b'_' {
-            start -= 1;
-        } else {
-            break;
-        }
-    }
-    let name = bytes.get(start..equals)?;
-    if name.is_empty() || !(name[0].is_ascii_alphabetic() || name[0] == b'_') {
-        return None;
-    }
-    // An identifier embedded in a longer word is not a shell assignment.
-    if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
-        return None;
-    }
-    std::str::from_utf8(name).ok().map(str::to_string)
-}
-
-fn shell_response_status(bytes: &[u8], variable: &str) -> Option<(usize, u16)> {
-    let assignment = format!("{variable}=");
-    let mut start = 0;
-    while let Some(offset) = find_bytes(bytes, assignment.as_bytes(), start) {
-        start = offset + assignment.len();
-        // The command text contains response=$(curl ...); only a retained value
-        // beginning with a JSON object or array is treated as a response buffer.
-        if !matches!(bytes.get(start), Some(&b'{' | &b'[')) {
-            continue;
-        }
-        let end = bytes[start..bytes.len().min(start.saturating_add(65_536))]
-            .iter()
-            .position(|&b| b == 0)
-            .map(|n| start + n)
-            .unwrap_or(bytes.len().min(start.saturating_add(65_536)));
-        if let Some(status_pos) =
-            find_bytes(bytes, b"HTTP_STATUS:", start).filter(|&pos| pos + 15 <= end)
-        {
-            let digits = &bytes[status_pos + 12..status_pos + 15];
-            if digits.iter().all(u8::is_ascii_digit) {
-                let code = std::str::from_utf8(digits).ok()?.parse().ok()?;
-                return Some((offset, code));
-            }
-        }
-    }
-    None
-}
-
-fn shell_token_use(bytes: &[u8], token: &str) -> Option<ShellTokenUse> {
-    if token.len() < 32 {
-        return None;
-    }
-    let mut start = 0;
-    while let Some(token_at) = find_bytes(bytes, token.as_bytes(), start) {
-        start = token_at + token.len();
-        let Some(equals) = token_at.checked_sub(1) else {
-            continue;
-        };
-        let Some(variable) = shell_variable_before_equals(bytes, equals) else {
-            continue;
-        };
-        if bytes
-            .get(start)
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'_')
-        {
-            continue;
-        }
-        let header = format!("Authorization: Bearer ${variable}");
-        let mut command_start = 0;
-        while let Some(command_at) = find_bytes(bytes, header.as_bytes(), command_start) {
-            command_start = command_at + header.len();
-            let prefix_start = command_at.saturating_sub(256);
-            let prefix = &bytes[prefix_start..command_at];
-            let Some(curl_rel) = prefix.windows(4).rposition(|window| window == b"curl") else {
-                continue;
-            };
-            let curl_at = prefix_start + curl_rel;
-            if find_bytes(bytes, b"-H", curl_at).is_none_or(|pos| pos >= command_at) {
-                continue;
-            }
-            let response_var = curl_at.checked_sub(3).and_then(|equals| {
-                (bytes.get(curl_at - 2..curl_at) == Some(b"$("))
-                    .then(|| shell_variable_before_equals(bytes, equals))
-                    .flatten()
-            });
-            let response = response_var
-                .as_deref()
-                .and_then(|name| shell_response_status(bytes, name));
-            return Some(ShellTokenUse {
-                variable,
-                token_file_offset: token_at,
-                command_file_offset: command_at,
-                response_file_offset: response.map(|(offset, _)| offset),
-                response_status: response.map(|(_, status)| status),
-            });
-        }
-    }
-    None
-}
-
-/// Correlate a foreign Pod's carved ServiceAccount JWT candidate with a shell
-/// variable passed to curl's Authorization header in that same process Core.
-/// The optional HTTP status is a retained shell variable, not a verified wire
-/// response, so this chain never claims server-side authentication success.
-pub(crate) fn populate_shell_token_use_chains_from_db(
-    tx: &Transaction,
-    scope: &str,
-    inputs: crate::observations::Inputs<'_>,
-    pod_targets: &[PodTarget],
-) -> Result<()> {
-    struct Candidate {
-        secret_id: String,
-        sha256_prefix: String,
-        token: String,
-        claim_node: String,
-        claim_pod_uid: String,
-        claim_pod_name: Option<String>,
-        holder_node: String,
-        holder_pod_uid: String,
-        holder_pod_name: Option<String>,
-        host_pid: i64,
-        comm: Option<String>,
-        core_path: String,
-        core_input_id: String,
-    }
-    let mut target_by_input_id: HashMap<String, &PodTarget> = HashMap::new();
-    for t in pod_targets {
-        target_by_input_id.insert(format!("core:{}", t.target_id), t);
-        target_by_input_id.insert(t.target_id.clone(), t);
-    }
-    let mut candidates = Vec::new();
-    {
-        let mut stmt = tx.prepare(
-            "SELECT DISTINCT l.secret_id, l.sha256_prefix, l.raw_value,
-                    claim.node_name, l.jwt_pod_uid, claim.pod_name,
-                    sight.node_name, sight.pod_uid, sight.pod_name, sight.host_pid,
-                    sight.comm, input.file_path, proc.core_input_id
-             FROM secret_lineage l
-             JOIN secret_sightings sight ON sight.secret_id=l.secret_id
-             JOIN pod_inventory claim ON claim.pod_uid=l.jwt_pod_uid
-             JOIN pod_inventory holder ON holder.pod_uid=sight.pod_uid
-             JOIN processes proc ON proc.host_pid=sight.host_pid AND proc.pod_uid=sight.pod_uid
-             JOIN inputs input ON input.input_id=proc.core_input_id
-             WHERE l.secret_kind IN ('k8s_sa_jwt_candidate','k8s_sa_jwt')
-               AND l.raw_value IS NOT NULL AND l.jwt_pod_uid IS NOT NULL
-               AND sight.location_kind LIKE 'core_%'
-               AND input.input_kind='poddump_core'",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let Some(claim_pod_uid) =
-                normalize_pod_uid(row.get::<_, Option<String>>(4)?.as_deref())
-            else {
-                continue;
-            };
-            let Some(holder_pod_uid) =
-                normalize_pod_uid(row.get::<_, Option<String>>(7)?.as_deref())
-            else {
-                continue;
-            };
-            if claim_pod_uid == holder_pod_uid {
-                continue;
-            }
-            candidates.push(Candidate {
-                secret_id: row.get(0)?,
-                sha256_prefix: row.get(1)?,
-                token: row.get(2)?,
-                claim_node: row.get(3)?,
-                claim_pod_uid,
-                claim_pod_name: row.get(5)?,
-                holder_node: row.get(6)?,
-                holder_pod_uid,
-                holder_pod_name: row.get(8)?,
-                host_pid: row.get(9)?,
-                comm: row.get(10)?,
-                core_path: row.get(11)?,
-                core_input_id: row.get(12)?,
-            });
-        }
-    }
-    let mut stmt_chain = tx.prepare(INSERT_CHAIN)?;
-    let mut seen = HashSet::new();
-    for candidate in candidates {
-        let key = (
-            candidate.secret_id.clone(),
-            candidate.holder_node.clone(),
-            candidate.holder_pod_uid.clone(),
-            candidate.host_pid,
-        );
-        if !seen.insert(key) {
-            continue;
-        }
-        // Shell Cores are normally small. Bound this supplemental byte scan so
-        // large application Cores do not change normal analysis cost.
-        let use_evidence = if let Some(target) = target_by_input_id.get(&candidate.core_input_id) {
-            let Ok(core) = inputs.core(target) else {
-                continue;
-            };
-            if core.map.len() > 64 * 1024 * 1024 {
-                continue;
-            }
-            shell_token_use(&core.map, &candidate.token)
-        } else if matches!(inputs, crate::observations::Inputs::Capture) {
-            let path = std::path::PathBuf::from(&candidate.core_path);
-            if !std::fs::metadata(&path).is_ok_and(|meta| meta.len() <= 64 * 1024 * 1024) {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            shell_token_use(&bytes, &candidate.token)
-        } else {
-            None
-        };
-        let Some(use_evidence) = use_evidence else {
-            continue;
-        };
-        let chain_id = format!(
-            "chain:shell-token:{scope}:{}:{}:{}",
-            candidate.sha256_prefix, candidate.holder_pod_uid, candidate.host_pid
-        );
-        let holder_name = candidate
-            .holder_pod_name
-            .as_deref()
-            .unwrap_or(&candidate.holder_pod_uid);
-        let claim_name = candidate
-            .claim_pod_name
-            .as_deref()
-            .unwrap_or(&candidate.claim_pod_uid);
-        stmt_chain.execute(params![
-            chain_id,
-            scope,
-            "credential_shell_token_use",
-            candidate.claim_node,
-            candidate.claim_pod_uid,
-            candidate.claim_pod_name,
-            "JWT_CLAIM_POD",
-            Option::<i64>::None,
-            Option::<String>::None,
-            Option::<String>::None,
-            Option::<i64>::None,
-            Option::<String>::None,
-            Option::<String>::None,
-            candidate.holder_node,
-            candidate.holder_pod_uid,
-            candidate.holder_pod_name,
-            "SHELL_CORE",
-            candidate.host_pid,
-            candidate.comm,
-            Option::<String>::None,
-            Option::<i64>::None,
-            Option::<String>::None,
-            serde_json::to_string(&vec![&candidate.secret_id])?,
-            serde_json::to_string(&vec![&candidate.sha256_prefix])?,
-            Some(format!(
-                "SA token claiming {claim_name} is in {holder_name} shell Core; variable ${} is passed to curl Authorization header; retained shell response status={}",
-                use_evidence.variable,
-                use_evidence
-                    .response_status
-                    .map(|status| status.to_string())
-                    .unwrap_or_else(|| "unavailable".into())
-            )),
-            if use_evidence.response_status.is_some() {
-                "MEDIUM"
-            } else {
-                "LOW"
-            },
-            json!({
-                "secret_id": candidate.secret_id,
-                "jwt_claim_pod_uid": candidate.claim_pod_uid,
-                "holder_pod_uid": candidate.holder_pod_uid,
-                "holder_pid": candidate.host_pid,
-                "token_variable": use_evidence.variable,
-                "token_core_file_offset": use_evidence.token_file_offset,
-                "curl_header_core_file_offset": use_evidence.command_file_offset,
-                "response_core_file_offset": use_evidence.response_file_offset,
-                "shell_response_status": use_evidence.response_status,
-                "status_source": "retained_shell_variable",
-                "network_response_verified": false,
-            })
-            .to_string(),
-        ])?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod shell_token_use_tests {
-    use super::*;
-    use crate::writer::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V4};
-
-    const TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.eyJrb2tlbiI6InNvdXJjZSJ9.signature123456789";
-
-    #[test]
-    fn requires_exact_foreign_token_assignment_and_matching_curl_variable() {
-        let core = format!(
-            "stolen={TOKEN}\0response=$(curl -H \"Authorization: Bearer $stolen\" -w 'HTTP_STATUS:%{{http_code}}' \"$api\")\0response={{\"kind\":\"ConfigMap\"}}HTTP_STATUS:200\0"
-        );
-        let found = shell_token_use(core.as_bytes(), TOKEN).unwrap();
-        assert_eq!(found.variable, "stolen");
-        assert_eq!(found.response_status, Some(200));
-        assert!(found.response_file_offset.is_some());
-        assert!(
-            shell_token_use(core.as_bytes(), "different-token-with-at-least-32-bytes").is_none()
-        );
-        assert!(shell_token_use(
-            format!("stolen={TOKEN}\0curl -H \"Authorization: Bearer $own\"").as_bytes(),
-            TOKEN
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn persists_only_foreign_pod_shell_use_and_labels_status_as_local() {
-        let mut db = Connection::open_in_memory().unwrap();
-        for schema in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4] {
-            db.execute_batch(schema).unwrap();
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let core_path = dir.path().join("shell.core");
-        std::fs::write(
-            &core_path,
-            format!(
-                "stolen={TOKEN}\0response=$(curl -H \"Authorization: Bearer $stolen\" -w 'HTTP_STATUS:%{{http_code}}' \"$api\")\0response={{\"ok\":true}}HTTP_STATUS:200\0"
-            ),
-        )
-        .unwrap();
-        let claim = "11111111-1111-1111-1111-111111111111";
-        let holder = "22222222-2222-2222-2222-222222222222";
-        let tx = db.transaction().unwrap();
-        tx.execute(
-            "INSERT INTO pod_inventory(node_name,pod_uid,pod_name,state,confidence,basis_json)
-             VALUES('node',?1,'source','active','HIGH','{}'),
-                   ('node',?2,'holder','active','HIGH','{}')",
-            params![claim, holder],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO analysis_runs(run_id,started_at,overall_status,boot_id,node_name)
-             VALUES('run','0','complete','boot','node')",
-            [],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO inputs(input_id,run_id,input_kind,file_path,sha256,size_bytes,capture_status)
-             VALUES('core','run','poddump_core',?1,'',1,'complete')",
-            [core_path.to_string_lossy().as_ref()],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO processes(process_key,host_pid,comm,pod_uid,core_input_id,match_status,detail_file,json_pointer)
-             VALUES('shell',42,'sh',?1,'core','matched','','')",
-            [holder],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO secret_lineage(secret_id,secret_kind,key_or_label,sha256_prefix,raw_value,jwt_pod_uid)
-             VALUES('jwt','k8s_sa_jwt_candidate','source-sa','deadbeef',?1,?2)",
-            params![TOKEN, claim],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO secret_sightings(secret_id,node_name,pod_uid,pod_name,host_pid,comm,location_kind)
-             VALUES('jwt','node',?1,'holder',42,'sh','core_rw_jwt')",
-            [holder],
-        )
-        .unwrap();
-        populate_shell_token_use_chains_from_db(
-            &tx,
-            "single_node",
-            crate::observations::Inputs::Capture,
-            &[],
-        )
-        .unwrap();
-        let (kind, confidence, basis): (String, String, String) = tx
-            .query_row(
-                "SELECT chain_kind,confidence,basis_json FROM cross_layer_chains",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(kind, "credential_shell_token_use");
-        assert_eq!(confidence, "MEDIUM");
-        let basis: Value = serde_json::from_str(&basis).unwrap();
-        assert_eq!(basis["shell_response_status"], 200);
-        assert_eq!(basis["network_response_verified"], false);
-        assert!(!basis.to_string().contains(TOKEN));
-    }
-
-    #[test]
-    fn shell_token_use_works_from_observations_db_without_raw_core() {
-        let dir = tempfile::tempdir().unwrap();
-        let core_path = dir.path().join("shell.core");
-        let payload = format!(
-            "stolen={TOKEN}\0response=$(curl -H \"Authorization: Bearer $stolen\" -w 'HTTP_STATUS:%{{http_code}}' \"$api\")\0response={{\"ok\":true}}HTTP_STATUS:200\0"
-        );
-        let mut elf = vec![0u8; 64 + 56 + payload.len()];
-        elf[0..4].copy_from_slice(b"\x7fELF");
-        elf[4] = 2; // ELF64
-        elf[5] = 1; // little endian
-        elf[6] = 1;
-        elf[16..18].copy_from_slice(&4u16.to_le_bytes()); // ET_CORE
-        elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
-        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
-        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
-        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
-        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
-        elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
-        let ph = 64;
-        elf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-        elf[ph + 4..ph + 8].copy_from_slice(&6u32.to_le_bytes()); // RW
-        elf[ph + 8..ph + 16].copy_from_slice(&120u64.to_le_bytes()); // p_offset
-        elf[ph + 16..ph + 24].copy_from_slice(&0x10000u64.to_le_bytes()); // p_vaddr
-        elf[ph + 32..ph + 40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
-        elf[ph + 40..ph + 48].copy_from_slice(&(payload.len() as u64).to_le_bytes());
-        elf[120..].copy_from_slice(payload.as_bytes());
-        std::fs::write(&core_path, &elf).unwrap();
-
-        let target = PodTarget {
-            target_id: "42:10".into(),
-            host_pid: 42,
-            starttime_ticks: 10,
-            pod_uid: Some("22222222-2222-2222-2222-222222222222".into()),
-            pod_name: Some("holder".into()),
-            pod_namespace: Some("default".into()),
-            container_id: Some("cid".into()),
-            container_name: Some("sh".into()),
-            executable: Some("/bin/sh".into()),
-            args: vec!["sh".into()],
-            cgroup: None,
-            core_path: core_path.clone(),
-            manifest_path: dir.path().join("manifest.json"),
-            manifest_mappings: vec![],
-            core_sha256: None,
-            begin_ns: None,
-            end_ns: None,
-            capture_status: "complete".into(),
-        };
-
-        let obs_db = Connection::open_in_memory().unwrap();
-        obs_db
-            .execute_batch(include_str!("../sql/observations.sql"))
-            .unwrap();
-        crate::observations::save_core_for_test(&obs_db, &target).unwrap();
-        std::fs::remove_file(&core_path).unwrap();
-        assert!(!core_path.exists());
-
-        let mut db = Connection::open_in_memory().unwrap();
-        for schema in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4] {
-            db.execute_batch(schema).unwrap();
-        }
-        let claim = "11111111-1111-1111-1111-111111111111";
-        let holder = "22222222-2222-2222-2222-222222222222";
-        let tx = db.transaction().unwrap();
-        tx.execute(
-            "INSERT INTO pod_inventory(node_name,pod_uid,pod_name,state,confidence,basis_json)
-             VALUES('node',?1,'source','active','HIGH','{}'),
-                   ('node',?2,'holder','active','HIGH','{}')",
-            params![claim, holder],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO analysis_runs(run_id,started_at,overall_status,boot_id,node_name)
-             VALUES('run','0','complete','boot','node')",
-            [],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO inputs(input_id,run_id,input_kind,file_path,sha256,size_bytes,capture_status)
-             VALUES('core:42:10','run','poddump_core',?1,'',1,'complete')",
-            [core_path.to_string_lossy().as_ref()],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO processes(process_key,host_pid,comm,pod_uid,core_input_id,match_status,detail_file,json_pointer)
-             VALUES('shell',42,'sh',?1,'core:42:10','matched','','')",
-            [holder],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO secret_lineage(secret_id,secret_kind,key_or_label,sha256_prefix,raw_value,jwt_pod_uid)
-             VALUES('jwt','k8s_sa_jwt_candidate','source-sa','deadbeef',?1,?2)",
-            params![TOKEN, claim],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO secret_sightings(secret_id,node_name,pod_uid,pod_name,host_pid,comm,location_kind)
-             VALUES('jwt','node',?1,'holder',42,'sh','core_rw_jwt')",
-            [holder],
-        )
-        .unwrap();
-        let cores = std::cell::RefCell::new(HashMap::new());
-        let inputs = crate::observations::Inputs::observations(&obs_db, &cores);
-        populate_shell_token_use_chains_from_db(&tx, "single_node", inputs, &[target]).unwrap();
-        let basis: String = tx
-            .query_row("SELECT basis_json FROM cross_layer_chains", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        let basis: Value = serde_json::from_str(&basis).unwrap();
-        assert_eq!(basis["shell_response_status"], 200);
-        assert_eq!(basis["token_core_file_offset"], 120 + 7);
-    }
-}
-
 /// Populate cluster `container_drift_files`, cross-node-enriched `session_buffers`,
 /// and cluster-wide + multi-hop `cross_layer_chains`.
 pub(crate) fn populate_cluster_cross_layer(
@@ -11344,9 +10572,6 @@ pub(crate) fn populate_cluster_cross_layer(
             pods_by_uid.insert(uid, cp);
         }
         for cp in pods_by_uid.values() {
-            if is_infra_pod(cp.pod_namespace.as_deref(), cp.pod_name.as_deref()) {
-                continue;
-            }
             if let Some(ref ip) = cp.pod_ip {
                 if !is_loopback_or_unspecified(Some(ip)) && ip_counts.get(ip) == Some(&1) {
                     ip_to_pod.insert(ip.clone(), cp.clone());
@@ -11776,32 +11001,6 @@ pub(crate) fn populate_cluster_cross_layer(
 
             let s_pod = src_uid.as_deref().and_then(|u| pods_by_uid.get(u));
             let d_pod = dst_uid.as_deref().and_then(|u| pods_by_uid.get(u));
-            let involves_target = s_pod
-                .map(|p| p.state.eq_ignore_ascii_case("target"))
-                .unwrap_or(false)
-                || d_pod
-                    .map(|p| p.state.eq_ignore_ascii_case("target"))
-                    .unwrap_or(false);
-            let src_infra = is_infra_pod(
-                s_pod.and_then(|p| p.pod_namespace.as_deref()),
-                s_pod
-                    .and_then(|p| p.pod_name.as_deref())
-                    .or(src_name.as_deref()),
-            );
-            let dst_infra = is_infra_pod(
-                d_pod.and_then(|p| p.pod_namespace.as_deref()),
-                d_pod
-                    .and_then(|p| p.pod_name.as_deref())
-                    .or(dst_name.as_deref()),
-            );
-            if !involves_target
-                && (src_infra
-                    || dst_infra
-                    || endpoint_port(src_ep.as_deref()) == Some(5473)
-                    || endpoint_port(dst_ep.as_deref()) == Some(5473))
-            {
-                continue;
-            }
             if let (Some(su), Some(du)) = (src_uid.as_deref(), dst_uid.as_deref()) {
                 workload_adj
                     .entry(su.to_string())
@@ -12666,7 +11865,6 @@ mod request_tests {
         emit_rbac_binding_chains(&tx, "node", &pods, &mut insert, &mut seq).unwrap();
         emit_k8s_controller_chains(&tx, "node", &pods, &HashMap::new(), &mut insert, &mut seq)
             .unwrap();
-        emit_host_image_build_chains(&tx, "node", &pods, &[], &mut insert, &mut seq).unwrap();
         let dest = |actor: &str| {
             tx.query_row(
                 "SELECT dst_pod_uid FROM cross_layer_chains WHERE dst_runtime_actor=?1",
@@ -12752,8 +11950,7 @@ mod request_tests {
         let mut seq = 0;
         emit_k8s_controller_chains(&tx, "node", &pods, &HashMap::new(), &mut insert, &mut seq)
             .unwrap();
-        emit_host_image_build_chains(&tx, "node", &pods, &[], &mut insert, &mut seq).unwrap();
-        assert_eq!(seq, 2);
+        assert_eq!(seq, 1);
         let basis = |kind: &str| -> Value {
             let raw: String = tx
                 .query_row(
@@ -12767,7 +11964,6 @@ mod request_tests {
         let controller = basis("k8s_controller_chain");
         assert_eq!(controller["controller_uid"], "schedule-1");
         assert_eq!(controller["pod_to_controller"][1]["uid"], "job-1");
-        assert_eq!(basis("runtime_image_match")["digest"], digest);
 
         // Conflicting ownership can support the direct Pod-to-Job link only.
         carve(
@@ -13000,6 +12196,7 @@ mod request_tests {
             unlinked: None,
             superblock_address: None,
             mapping_address: None,
+            ..Default::default()
         }];
         let knet = NetworkScanResult {
             sockets: vec![
@@ -13497,5 +12694,63 @@ mod host_unit_tests {
             "/etc/systemd/system/example.wants/network-metrics.service"
         )
         .is_none());
+    }
+
+    #[test]
+    fn extract_runtime_handle_fields_unwraps_go_nested_and_rust_handles() {
+        // Go os.File -> file -> pfd -> Sysfd + name
+        let go_file = json!({
+            "fields": {
+                "file": {
+                    "fields": {
+                        "pfd": { "fields": { "Sysfd": 7 } },
+                        "name": "/var/run/secrets/kubernetes.io/serviceaccount/token"
+                    }
+                }
+            }
+        });
+        let (fd, path, laddr, raddr) = extract_runtime_handle_fields(&go_file);
+        assert_eq!(fd, Some(7));
+        assert_eq!(
+            path.as_deref(),
+            Some("/var/run/secrets/kubernetes.io/serviceaccount/token")
+        );
+        assert!(laddr.is_none() && raddr.is_none());
+
+        // Go tls.Conn -> conn (KIND_INTERFACE wrapper) -> *net.TCPConn -> fd -> pfd.Sysfd + net.TCPAddr laddr/raddr
+        let go_tls = json!({
+            "fields": {
+                "conn": {
+                    "dynamic_type": "*net.TCPConn",
+                    "value": {
+                        "fields": {
+                            "fd": {
+                                "fields": {
+                                    "pfd": { "fields": { "Sysfd": 12 } },
+                                    "laddr": {
+                                        "dynamic_type": "*net.TCPAddr",
+                                        "value": { "fields": { "IP": [10, 0, 0, 5], "Port": 51234 } }
+                                    },
+                                    "raddr": {
+                                        "dynamic_type": "*net.TCPAddr",
+                                        "value": { "fields": { "IP": [10, 0, 0, 9], "Port": 443 } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let (fd2, _, la2, ra2) = extract_runtime_handle_fields(&go_tls);
+        assert_eq!(fd2, Some(12));
+        assert_eq!(la2.as_deref(), Some("10.0.0.5:51234"));
+        assert_eq!(ra2.as_deref(), Some("10.0.0.9:443"));
+
+        // Rust std::fs::File / TcpStream raw fd handle
+        let rust_handle = json!({ "fd": 9, "path": "/etc/passwd" });
+        let (fd3, path3, _, _) = extract_runtime_handle_fields(&rust_handle);
+        assert_eq!(fd3, Some(9));
+        assert_eq!(path3.as_deref(), Some("/etc/passwd"));
     }
 }

@@ -219,7 +219,7 @@ impl DumpCase {
             .parent()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty() && *s != "W1")
+            .filter(|s| !s.is_empty())
             .or_else(|| canon.file_stem().and_then(|s| s.to_str()))
             .unwrap_or("raw_lime");
         let artifact_name = canon

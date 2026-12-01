@@ -95,7 +95,6 @@ pub(super) fn project(
     out: &Path,
     published_dir: &Path,
     progress: &Reporter,
-    malicious_images: &[String],
 ) -> Result<(SingleNodeWriteSummary, Connection)> {
     super::seal::verify(db)?;
     let case = Arc::new(case(db, h)?);
@@ -169,8 +168,10 @@ pub(super) fn project(
         threads: load(db, "threads")?,
         thread_activities: load(db, "thread_activities")?,
         syscall_buffers: load(db, "syscall_buffers")?,
+        pipes: Vec::new(),
         vmas: load(db, "vmas")?,
         code_anomalies: load(db, "code_anomalies")?,
+        coverage: Vec::new(),
         dcache_files: load(db, "dcache_files")?,
         printk_events: load(db, "printk_events")?,
         tty_buffers: load(db, "tty_buffers")?,
@@ -200,7 +201,6 @@ pub(super) fn project(
         h.skip_aead_core_scan,
         Inputs::observations(db, &cores),
         published_dir,
-        malicious_images,
         &std::collections::BTreeMap::new(),
     )
     .context("Project stored node observations")

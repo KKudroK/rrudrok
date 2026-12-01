@@ -1,14 +1,12 @@
 use super::{coverage, fact};
 use crate::captured_file::CapturedFile;
 use crate::writer::{BinPackWriter, WriteParams};
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use rrudrok_kernel::{dcache::DcacheFileRecord, KernelAnalysisReport};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Producer {
@@ -269,78 +267,6 @@ pub(super) fn collect(db: &Connection, p: &WriteParams<'_>) -> Result<()> {
     collect_messages(db, report, p.out_dir)
 }
 
-pub(crate) fn writer_counts(db: &Connection) -> Result<BTreeMap<Producer, (bool, usize)>> {
-    let mut result = BTreeMap::new();
-    for p in [Producer::Linux, Producer::Kubernetes] {
-        let counts=db.query_row("SELECT state='complete',recovered FROM read_coverage WHERE fact_set_id=1 AND capture_id=1 AND family=? AND subject_key='writer' AND scope_key='verified host writers'",
-                                [p.family()],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        result.insert(p, counts);
-    }
-    Ok(result)
-}
-pub(crate) fn file_producer(db: &Connection, file: &str) -> Result<Option<Producer>> {
-    let kind=db.query_row("SELECT family FROM read_coverage WHERE fact_set_id=1 AND capture_id=1 AND subject_key=? AND scope_key='verified audit file' AND state IN ('complete','partial')",
-                          [file],|r|r.get::<_,String>(0)).optional()?;
-    Ok(kind.map(|s| {
-        if s == "linux_audit" {
-            Producer::Linux
-        } else {
-            Producer::Kubernetes
-        }
-    }))
-}
-pub(crate) fn linux_bytes(
-    db: &Connection,
-    root: &Path,
-    file: &DcacheFileRecord,
-) -> Result<CapturedFile> {
-    let mut stmt=db.prepare("SELECT p.ordinal,b.pack_path,b.pack_offset,b.byte_length,b.digest FROM current_fact f JOIN fact_payload p USING(fact_id) JOIN stored_blob b USING(digest)
-             WHERE f.kind='file' AND f.natural_key=? AND p.role='audit_run' ORDER BY p.ordinal")?;
-    let mut rows = stmt.query([&file.file_id])?;
-    let mut runs = Vec::new();
-    while let Some(row) = rows.next()? {
-        let rel: String = row.get(1)?;
-        ensure!(
-            matches!(rel.as_str(), AUDIT_PACK),
-            "invalid audit pack path"
-        );
-        let mut input = File::open(root.join(rel))?;
-        input.seek(SeekFrom::Start(row.get(2)?))?;
-        let mut data = vec![0; row.get(3)?];
-        input.read_exact(&mut data)?;
-        let expected: Vec<u8> = row.get(4)?;
-        ensure!(
-            Sha256::digest(&data)[..] == expected,
-            "audit pack digest mismatch"
-        );
-        runs.push((row.get(0)?, data));
-    }
-    Ok(CapturedFile {
-        size: file.size_bytes.try_into()?,
-        runs,
-    })
-}
-pub(crate) fn api_records(db: &Connection, file: &str) -> Result<Vec<(usize, Value)>> {
-    let mut stmt=db.prepare("SELECT p.byte_offset,f.detail_json FROM record_position p JOIN current_fact f USING(fact_id)
-         WHERE p.stream_key=? AND f.kind='api' ORDER BY p.byte_offset")?;
-    let mut rows = stmt.query([file])?;
-    let mut records = Vec::new();
-    while let Some(row) = rows.next()? {
-        records.push((
-            row.get(0)?,
-            serde_json::from_str(row.get_ref(1)?.as_str()?)?,
-        ));
-    }
-    Ok(records)
-}
-
-pub(crate) struct Message {
-    pub socket: String,
-    pub direction: String,
-    pub skb: String,
-    pub offset: usize,
-    pub value: Value,
-}
 fn collect_messages(db: &Connection, report: &KernelAnalysisReport, out: &Path) -> Result<()> {
     const PACK: &str = "blobs/socket_messages.bin";
     let mut pack = BinPackWriter::create(out, PACK)?;
@@ -399,23 +325,4 @@ fn collect_messages(db: &Connection, report: &KernelAnalysisReport, out: &Path) 
         params![path, digest, length],
     )?;
     Ok(())
-}
-pub(crate) fn messages(db: &Connection) -> Result<Vec<Message>> {
-    let mut stmt = db.prepare(
-        "SELECT m.channel_ref,m.direction,p.stream_key,p.byte_offset,f.detail_json
-       FROM current_fact f JOIN message_obs m USING(fact_id) JOIN record_position p USING(fact_id)
-       WHERE f.decoder='socket_queue_json' ORDER BY f.fact_id",
-    )?;
-    let mut rows = stmt.query([])?;
-    let mut result = Vec::new();
-    while let Some(r) = rows.next()? {
-        result.push(Message {
-            socket: r.get(0)?,
-            direction: r.get(1)?,
-            skb: r.get(2)?,
-            offset: r.get(3)?,
-            value: serde_json::from_str(r.get_ref(4)?.as_str()?)?,
-        });
-    }
-    Ok(result)
 }

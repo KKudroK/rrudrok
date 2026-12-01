@@ -438,6 +438,7 @@ mod tests {
             file_offset: 0,
             flags: 5,
             path: String::new(),
+            ..Default::default()
         }];
         store_regions(
             &db,

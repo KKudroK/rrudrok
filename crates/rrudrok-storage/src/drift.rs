@@ -1754,23 +1754,6 @@ fn path_basename(s: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn is_system_binary_masquerade_name(name: &str) -> bool {
-    let base = path_basename(name);
-    matches!(
-        base.as_str(),
-        "pause"
-            | "kube-proxy"
-            | "coredns"
-            | "sh"
-            | "bash"
-            | "sleep"
-            | "systemd"
-            | "runc"
-            | "containerd-shim"
-            | "containerd-shim-runc-v2"
-    ) || base.starts_with("kworker")
-}
-
 pub(crate) fn populate_process_drift_findings(
     tx: &Transaction,
     node_name: &str,
@@ -1953,10 +1936,13 @@ pub(crate) fn populate_process_drift_findings(
         let is_memfd_or_unlinked =
             kp.exe_unlinked || exe_s.contains("memfd:") || exe_s.contains("(deleted)");
         if is_memfd_or_unlinked {
-            if is_system_binary_masquerade_name(&kp.comm)
-                || (!mm_arg0.is_empty() && is_system_binary_masquerade_name(mm_arg0))
+            let exe_base = path_basename(exe_s);
+            if (!kp.comm.is_empty() && !exe_base.is_empty() && path_basename(&kp.comm) != exe_base)
+                || (!mm_arg0.is_empty()
+                    && !exe_base.is_empty()
+                    && path_basename(mm_arg0) != exe_base)
             {
-                reasons.push("memfd_or_unlinked_system_name_imitation");
+                reasons.push("memfd_or_unlinked_name_mismatch");
             }
             if let Some(ref mp) = go_mod {
                 let mod_base = path_basename(mp);
@@ -2168,7 +2154,7 @@ mod tests {
             .collect();
         assert!(reasons.contains(&"kernel_spoofed_comm"));
         assert!(reasons.contains(&"mm_argv_vs_stack_argv_mismatch"));
-        assert!(reasons.contains(&"memfd_or_unlinked_system_name_imitation"));
+        assert!(reasons.contains(&"memfd_or_unlinked_name_mismatch"));
         assert!(reasons.contains(&"go_buildinfo_module_mismatch"));
     }
 }

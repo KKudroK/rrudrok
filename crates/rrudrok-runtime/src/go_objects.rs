@@ -187,6 +187,7 @@ impl AbiTypeInfo {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct ModuleSections {
     pub(crate) data_start: u64,
     pub(crate) data_end: u64,
@@ -600,6 +601,7 @@ fn descriptor_byte_span(core: &ElfCore, addr: u64, info: &AbiTypeInfo, is_go127:
     (base + uncommon + 7) & !7
 }
 
+#[derive(Default)]
 pub(crate) struct TypeCatalog {
     pub(crate) secs: ModuleSections,
     pub(crate) types: BTreeMap<u64, AbiTypeInfo>,
@@ -1133,7 +1135,31 @@ fn decode_go_value(
     if addr == 0 {
         return Value::Null;
     }
-    if depth > 6 {
+    let handle_or_leaf = matches!(
+        ty.kind,
+        KIND_BOOL
+            | KIND_INT
+            | KIND_INT8
+            | KIND_INT16
+            | KIND_INT32
+            | KIND_INT64
+            | KIND_UINT
+            | KIND_UINT8
+            | KIND_UINT16
+            | KIND_UINT32
+            | KIND_UINT64
+            | KIND_UINTPTR
+            | KIND_STRING
+    ) || ty.name.ends_with("poll.FD")
+        || ty.name.ends_with("net.netFD")
+        || ty.name.ends_with("net.TCPAddr")
+        || ty.name.ends_with("net.UDPAddr")
+        || ty.name.ends_with("net.UnixAddr")
+        || ty.name.ends_with("net.IP")
+        || ty.name.ends_with("os.file")
+        || ty.name.ends_with("os.File");
+    let max_depth = if handle_or_leaf { 10 } else { 6 };
+    if depth > max_depth {
         return json!(format!("<depth-limit:{}:{addr:#x}>", ty.name));
     }
     if visited.root_left == 0 || visited.total_left == 0 {
@@ -1510,11 +1536,31 @@ fn decode_hchan(
         }
     }
 
+    let read_sudog_goid = |sudog_va: u64| -> Option<u64> {
+        let g_ptr = core.read_u64(sudog_va)?;
+        if g_ptr < 0x1_0000 || g_ptr % 8 != 0 {
+            return None;
+        }
+        let stk_lo = core.read_u64(g_ptr)?;
+        let stk_hi = core.read_u64(g_ptr + 8)?;
+        if stk_lo == 0 || stk_hi <= stk_lo || stk_hi.saturating_sub(stk_lo) > (64 << 20) {
+            return None;
+        }
+        // runtime.g.goid offset in Go 1.21–1.27 (x86_64) = 152.
+        let goid = core.read_u64(g_ptr + 152)?;
+        (goid > 0 && goid < 10_000_000).then_some(goid)
+    };
+
     let mut pending_send_elems = Vec::new();
+    let mut send_waiter_goids = Vec::new();
     let mut cur = sendq_first;
+    let mut seen_send = HashSet::new();
     for _ in 0..16 {
-        if cur == 0 {
+        if cur == 0 || !seen_send.insert(cur) {
             break;
+        }
+        if let Some(goid) = read_sudog_goid(cur) {
+            send_waiter_goids.push(goid);
         }
         let elem_ptr = core.read_u64(cur + 24).unwrap_or(0);
         if elem_ptr != 0 {
@@ -1526,12 +1572,17 @@ fn decode_hchan(
     }
 
     let mut recv_waiters = 0usize;
+    let mut recv_waiter_goids = Vec::new();
     let mut rcur = recvq_first;
+    let mut seen_recv = HashSet::new();
     for _ in 0..64 {
-        if rcur == 0 {
+        if rcur == 0 || !seen_recv.insert(rcur) {
             break;
         }
         recv_waiters += 1;
+        if let Some(goid) = read_sudog_goid(rcur) {
+            recv_waiter_goids.push(goid);
+        }
         rcur = core.read_u64(rcur + 8).unwrap_or(0);
     }
 
@@ -1543,7 +1594,9 @@ fn decode_hchan(
         "closed": closed != 0,
         "buffered": buffered,
         "pending_send_elems": pending_send_elems,
+        "send_waiter_goids": send_waiter_goids,
         "recv_waiters": recv_waiters,
+        "recv_waiter_goids": recv_waiter_goids,
     }))
 }
 
@@ -1761,28 +1814,6 @@ fn is_interesting_root_type(ty: &AbiTypeInfo) -> bool {
     false
 }
 
-fn is_cri_or_grpc_priority_type(name: &str) -> bool {
-    let short = name.rsplit('.').next().unwrap_or(name);
-    matches!(
-        short,
-        "ExecSyncRequest"
-            | "ExecSyncResponse"
-            | "ExecRequest"
-            | "ExecResponse"
-            | "RunPodSandboxRequest"
-            | "CreateContainerRequest"
-            | "StopContainerRequest"
-            | "RemoveContainerRequest"
-            | "StartContainerRequest"
-            | "execOptions"
-            | "ServerStream"
-            | "Stream"
-            | "http2Server"
-            | "UnixConn"
-            | "netFD"
-    )
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct LiveSpanRecord {
     pub(crate) span_va: u64,
@@ -1922,7 +1953,6 @@ pub(super) struct MspanSlotSeed {
     pub(super) slot_addr: u64,
     pub(super) payload_addr: u64,
     pub(super) type_va: u64,
-    pub(super) is_cri_priority: bool,
     pub(super) is_user: bool,
     pub(super) large_or_malloc_hdr: bool,
 }
@@ -2201,7 +2231,6 @@ fn discover_mspan_typed_slots(core: &ElfCore, cat: &TypeCatalog) -> MspanDiscove
                             if is_malloc_hdr && ms.elemsize > 512 {
                                 discovery.malloc_header_addrs.insert(slot_addr);
                             }
-                            let is_cri_priority = is_cri_or_grpc_priority_type(&ty.name);
                             let is_user = !ty.name.starts_with("runtime.")
                                 && !ty.name.starts_with("reflect.")
                                 && !ty.name.starts_with("internal/");
@@ -2210,7 +2239,6 @@ fn discover_mspan_typed_slots(core: &ElfCore, cat: &TypeCatalog) -> MspanDiscove
                                 slot_addr,
                                 payload_addr,
                                 type_va,
-                                is_cri_priority,
                                 is_user,
                                 large_or_malloc_hdr: !is_malloc_hdr || ms.elemsize > 512,
                             });
@@ -2224,7 +2252,6 @@ fn discover_mspan_typed_slots(core: &ElfCore, cat: &TypeCatalog) -> MspanDiscove
     discovery.live_index.spans.sort_by_key(|s| s.start);
     discovery.seeds.sort_by_key(|s| {
         (
-            u8::from(!s.is_cri_priority),
             u8::from(!s.large_or_malloc_hdr),
             u8::from(!s.is_user),
             s.slot_addr,
@@ -2256,9 +2283,6 @@ impl DecodeCollector {
 
     fn can_accept(&self, type_name: &str) -> bool {
         if self.objects.len() >= 6500 {
-            return false;
-        }
-        if self.objects.len() >= 6000 && !is_cri_or_grpc_priority_type(type_name) {
             return false;
         }
         let is_noise = (type_name.starts_with("runtime.")
@@ -2738,9 +2762,7 @@ fn validate_small_slot_candidate(
     let is_user = !ty.name.starts_with("runtime.")
         && !ty.name.starts_with("reflect.")
         && !ty.name.starts_with("internal/");
-    let is_interesting = is_user
-        || is_interesting_child_promotion_type(&ty.name)
-        || is_cri_or_grpc_priority_type(&ty.name);
+    let is_interesting = is_user || is_interesting_child_promotion_type(&ty.name);
     if !is_interesting && !known_alloc_types.contains(&ty.addr) {
         return None;
     }
@@ -3255,18 +3277,12 @@ pub(crate) fn recover_go_objects_with_catalog(
         .collect();
     let goroutine_stacks = goroutine_stacks_owned.as_slice();
 
-    // Build top types summary list (prioritizing CRI/gRPC + user & stdlib structs/maps/chans).
+    // Build top types summary list (prioritizing user & stdlib structs/maps/chans).
     let mut type_entries: Vec<&AbiTypeInfo> = cat.types.values().collect();
     type_entries.sort_by_key(|t| {
-        let is_cri = is_cri_or_grpc_priority_type(&t.name);
         let is_user = !t.name.starts_with("runtime.") && !t.name.starts_with("internal/");
         let is_composite = matches!(t.kind, KIND_STRUCT | KIND_MAP | KIND_CHAN | KIND_INTERFACE);
-        (
-            u8::from(!is_cri),
-            u8::from(!is_user),
-            u8::from(!is_composite),
-            t.addr,
-        )
+        (u8::from(!is_user), u8::from(!is_composite), t.addr)
     });
     let types_summary: Vec<GoTypeSummary> = type_entries
         .into_iter()
@@ -4270,5 +4286,104 @@ pub(crate) fn recover_go_objects_with_catalog(
         roots,
         links,
         total_catalog_types: cat.types.len(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_hchan_extracts_send_and_recv_waiter_goids() {
+        let base_va = 0x20000u64;
+        let mut mem = vec![0u8; 0x8000];
+        let put_u64 = |buf: &mut [u8], va: u64, v: u64| {
+            let off = (va - base_va) as usize;
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let put_u16 = |buf: &mut [u8], va: u64, v: u16| {
+            let off = (va - base_va) as usize;
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+
+        let ch_va = base_va + 0x100;
+        let recv_sudog = base_va + 0x300;
+        let send_sudog = base_va + 0x400;
+        let recv_g = base_va + 0x600;
+        let send_g = base_va + 0x800;
+        let send_elem = base_va + 0xa00;
+        let elem_type_va = 0x401000u64;
+
+        // runtime.g for recv waiter (goid = 42) and send waiter (goid = 77)
+        put_u64(&mut mem, recv_g, 0xc000_1000);
+        put_u64(&mut mem, recv_g + 8, 0xc000_3000);
+        put_u64(&mut mem, recv_g + 152, 42);
+
+        put_u64(&mut mem, send_g, 0xc000_4000);
+        put_u64(&mut mem, send_g + 8, 0xc000_6000);
+        put_u64(&mut mem, send_g + 152, 77);
+
+        put_u64(&mut mem, send_elem, 0x1234);
+
+        // sudog structs: +0 = g, +8 = next, +24 = elem
+        put_u64(&mut mem, recv_sudog, recv_g);
+        put_u64(&mut mem, send_sudog, send_g);
+        put_u64(&mut mem, send_sudog + 24, send_elem);
+
+        // hchan: elemsize=8, elemtype=elem_type_va, recvq.first=recv_sudog, sendq.first=send_sudog
+        put_u16(&mut mem, ch_va + 24, 8);
+        put_u64(&mut mem, ch_va + 40, elem_type_va);
+        put_u64(&mut mem, ch_va + 64, recv_sudog);
+        put_u64(&mut mem, ch_va + 80, send_sudog);
+
+        let mut elf = vec![0u8; 0x1000];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&4u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        elf[68..72].copy_from_slice(&6u32.to_le_bytes());
+        for (off, val) in [
+            (72, 0x1000u64),
+            (80, base_va),
+            (96, mem.len() as u64),
+            (104, mem.len() as u64),
+            (112, 0x1000),
+        ] {
+            elf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        }
+        elf.extend(mem);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &elf).unwrap();
+        let core = ElfCore::open(file.path()).unwrap();
+
+        let mut cat = TypeCatalog::default();
+        cat.types.insert(
+            elem_type_va,
+            AbiTypeInfo {
+                addr: elem_type_va,
+                size: 8,
+                ptr_bytes: 0,
+                tflag: 0,
+                _align: 8,
+                kind_raw: KIND_UINT64,
+                kind: KIND_UINT64,
+                name: "uint64".into(),
+                elem: 0,
+                array_len: 0,
+                fields: Vec::new(),
+                map_layout: None,
+            },
+        );
+        let mut guard = DecodeGuard::new();
+        let val = decode_hchan(&core, &cat, ch_va, 0, &mut guard).expect("hchan decoded");
+        assert_eq!(val["send_waiter_goids"], json!([77]));
+        assert_eq!(val["recv_waiter_goids"], json!([42]));
+        assert_eq!(val["recv_waiters"], json!(1));
+        assert_eq!(val["pending_send_elems"], json!([0x1234u64]));
     }
 }

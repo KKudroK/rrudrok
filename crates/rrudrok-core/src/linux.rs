@@ -473,6 +473,7 @@ impl LinuxKernel {
             ss: reg("ss", 160),
             fs_base,
             gs_base: 0,
+            ..Default::default()
         })
     }
 

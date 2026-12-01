@@ -60,7 +60,7 @@ impl IsolationMemory for LinuxKernel {
     fn verified_constant(&self, name: &str) -> Option<i64> {
         self.enum_value(name).or_else(|| {
             profile_constant(
-                self.case.kernel_banner().unwrap_or(""),
+                self.field_offset("task_struct", "atomic_flags").is_some(),
                 self.type_size("long unsigned int"),
                 name,
             )
@@ -239,15 +239,14 @@ pub fn isf_field<'a>(
     found
 }
 
-/// Verified profile for the actual supported input. Linux v6.8 sched.h defines
-/// PFA_NO_NEW_PRIVS=0 and TASK_PFA_TEST uses atomic_flags. Keep this narrow:
-/// https://github.com/torvalds/linux/blob/v6.8/include/linux/sched.h#L1588
-pub fn profile_constant(banner: &str, unsigned_long_size: Option<u64>, name: &str) -> Option<i64> {
-    if banner.starts_with("Linux version 6.8.0-142-generic ")
-        && banner.contains("x86_64-linux-gnu")
-        && unsigned_long_size == Some(8)
-        && name == "PFA_NO_NEW_PRIVS"
-    {
+/// Linux `include/linux/sched.h` defines `PFA_NO_NEW_PRIVS = 0` in `task_struct.atomic_flags`
+/// across 64-bit Linux kernels (>= 4.10) whenever `atomic_flags` is present in ISF.
+pub fn profile_constant(
+    has_atomic_flags: bool,
+    unsigned_long_size: Option<u64>,
+    name: &str,
+) -> Option<i64> {
+    if has_atomic_flags && unsigned_long_size == Some(8) && name == "PFA_NO_NEW_PRIVS" {
         Some(0)
     } else {
         None

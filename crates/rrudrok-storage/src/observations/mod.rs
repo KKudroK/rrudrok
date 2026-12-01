@@ -161,21 +161,12 @@ pub fn inspect_replay_nodes(paths: &[PathBuf]) -> Result<Vec<(String, bool)>> {
 
 /// Replay needs only independently sealed node extractions. Nothing in the source directory is used implicitly.
 pub fn replay(paths: &[PathBuf], out: &Path, progress: &Reporter) -> Result<()> {
-    rebuild_with_indicators(paths, out, progress, &[]).map(|_| ())
+    rebuild(paths, out, progress).map(|_| ())
 }
-pub fn replay_with_indicators(
+fn rebuild(
     paths: &[PathBuf],
     out: &Path,
     progress: &Reporter,
-    malicious_images: &[String],
-) -> Result<()> {
-    rebuild_with_indicators(paths, out, progress, malicious_images).map(|_| ())
-}
-fn rebuild_with_indicators(
-    paths: &[PathBuf],
-    out: &Path,
-    progress: &Reporter,
-    malicious_images: &[String],
 ) -> Result<Option<cluster::ClusterWriteSummary>> {
     ensure!(
         !paths.is_empty(),
@@ -255,7 +246,6 @@ fn rebuild_with_indicators(
             &dir,
             &published_dir,
             &nprog,
-            malicious_images,
         )?;
         st.finish("complete");
         nodes.push(cluster::NodeProjection {
@@ -278,7 +268,6 @@ fn rebuild_with_indicators(
             &started.unwrap(),
             finished.as_deref(),
             &nodes,
-            malicious_images,
         )?;
         summary.out_dir = out.clone();
         cs.finish("complete");
@@ -290,11 +279,6 @@ fn rebuild_with_indicators(
     fs::rename(staging.path(), &out)
         .with_context(|| format!("Publish replay {}", out.display()))?;
     Ok(summary)
-}
-
-#[cfg(test)]
-pub(crate) fn save_core_for_test(db: &Connection, t: &PodTarget) -> Result<()> {
-    memory::save_core(db, t)
 }
 
 #[cfg(test)]

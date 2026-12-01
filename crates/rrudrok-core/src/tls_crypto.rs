@@ -1020,7 +1020,7 @@ pub fn try_decrypt_aead_blob_with_key(
 }
 
 // ---------------------------------------------------------------------------
-// Non-AEAD File / Ransomware Decryption (`AES-CBC`, `AES-CTR`, `ChaCha20`, OpenSSL `Salted__`)
+// Non-AEAD Symmetric File Decryption (`AES-CBC`, `AES-CTR`, `ChaCha20`, OpenSSL `Salted__`)
 // ---------------------------------------------------------------------------
 
 pub fn aes_cbc_pkcs7_open(key: &[u8], iv: &[u8; 16], ciphertext: &[u8]) -> Option<Vec<u8>> {
@@ -1730,10 +1730,10 @@ fn looks_high_entropy_iv_or_nonce(b: &[u8]) -> bool {
     distinct >= 6 && zeros <= b.len() / 3
 }
 
-/// Attempts non-AEAD ransomware / CLI file decryption (`AES-CBC` with PKCS#7, `AES-CTR`,
+/// Attempts non-AEAD symmetric file decryption (`AES-CBC` with PKCS#7, `AES-CTR`,
 /// `ChaCha20` stream) using recovered raw symmetric keys and optional paired IVs/nonces.
 /// Plaintext is emitted only when padding/magic/UTF-8 structure gates verify cleanly.
-pub fn try_decrypt_ransomware_blob(
+pub fn try_decrypt_symmetric_blob(
     key: &[u8],
     paired_ivs_16: &[[u8; 16]],
     paired_nonces_12: &[(u32, [u8; 12])],
@@ -1829,7 +1829,7 @@ pub fn try_decrypt_ransomware_blob(
             }
         }
 
-        // 2a. Prepended IV: `iv[16] || ciphertext` (plus optional fixed header) for AES-CBC
+        // 2a. Prepended IV: `iv[16] || ciphertext` for AES-CBC
         if raw.len() >= 32 && (raw.len() - 16) % 16 == 0 {
             if let Ok(iv) = <[u8; 16]>::try_from(&raw[..16]) {
                 if let Some(pt) = aes_cbc_pkcs7_open(key, &iv, &raw[16..]) {
@@ -1841,23 +1841,6 @@ pub fn try_decrypt_ransomware_blob(
                             verification: ver.to_string(),
                             plaintext: pt,
                         });
-                    }
-                }
-            }
-        }
-        for hdr_len in [4usize, 8, 12, 16] {
-            if raw.len() >= hdr_len + 32 && (raw.len() - hdr_len - 16) % 16 == 0 {
-                if let Ok(iv) = <[u8; 16]>::try_from(&raw[hdr_len..hdr_len + 16]) {
-                    if let Some(pt) = aes_cbc_pkcs7_open(key, &iv, &raw[hdr_len + 16..]) {
-                        if let Some(ver) = verify_recovered_file_content(&pt, false) {
-                            return Some(VerifiedFilePlaintext {
-                                cipher: cname.to_string(),
-                                layout: format!("hdr{hdr_len}_iv16_ct_cbc"),
-                                iv_or_nonce_hex: hex::encode(iv),
-                                verification: ver.to_string(),
-                                plaintext: pt,
-                            });
-                        }
                     }
                 }
             }
@@ -3571,7 +3554,7 @@ mod tests {
     }
 
     #[test]
-    fn ransomware_aes_cbc_ctr_chacha20_and_openssl_salted_decrypt_and_reject_noise() {
+    fn symmetric_aes_cbc_ctr_chacha20_and_openssl_salted_decrypt_and_reject_noise() {
         let key256 =
             hex::decode("6eb54675234690b002dc9c5d07b6b8d980b7d239d0f8e3d9e3cb30108c835a98")
                 .unwrap();
@@ -3601,12 +3584,12 @@ mod tests {
         iv_cbc_blob.extend_from_slice(&cbc_ct);
 
         let dec_cbc_paired =
-            try_decrypt_ransomware_blob(&key256, &[iv16], &[], &cbc_ct).expect("paired AES-CBC");
+            try_decrypt_symmetric_blob(&key256, &[iv16], &[], &cbc_ct).expect("paired AES-CBC");
         assert_eq!(dec_cbc_paired.cipher, "AES-256-CBC");
         assert_eq!(dec_cbc_paired.plaintext, pt);
 
         let dec_cbc_prepended =
-            try_decrypt_ransomware_blob(&key256, &[], &[], &iv_cbc_blob).expect("iv16 AES-CBC");
+            try_decrypt_symmetric_blob(&key256, &[], &[], &iv_cbc_blob).expect("iv16 AES-CBC");
         assert_eq!(dec_cbc_prepended.layout, "iv16_ct_cbc");
         assert_eq!(dec_cbc_prepended.plaintext, pt);
 
@@ -3615,7 +3598,7 @@ mod tests {
         let mut iv_ctr_blob = iv16.to_vec();
         iv_ctr_blob.extend_from_slice(&ctr_ct);
         let dec_ctr =
-            try_decrypt_ransomware_blob(&key256, &[], &[], &iv_ctr_blob).expect("iv16 AES-CTR");
+            try_decrypt_symmetric_blob(&key256, &[], &[], &iv_ctr_blob).expect("iv16 AES-CTR");
         assert_eq!(dec_ctr.cipher, "AES-256-CTR");
         assert_eq!(dec_ctr.plaintext, pt);
 
@@ -3628,7 +3611,7 @@ mod tests {
         let mut cc_blob = nonce12.to_vec();
         cc_blob.extend_from_slice(&cc_ct);
         let dec_cc =
-            try_decrypt_ransomware_blob(&key256, &[], &[], &cc_blob).expect("ChaCha20 stream");
+            try_decrypt_symmetric_blob(&key256, &[], &[], &cc_blob).expect("ChaCha20 stream");
         assert_eq!(dec_cc.cipher, "ChaCha20");
         assert_eq!(dec_cc.plaintext, pt);
 
@@ -3742,7 +3725,7 @@ mod tests {
         let mut cfb_blob = iv16.to_vec();
         cfb_blob.extend_from_slice(&cfb_ct);
         let dec_cfb =
-            try_decrypt_ransomware_blob(&key256, &[], &[], &cfb_blob).expect("AES-256-CFB");
+            try_decrypt_symmetric_blob(&key256, &[], &[], &cfb_blob).expect("AES-256-CFB");
         assert_eq!(dec_cfb.cipher, "AES-256-CFB");
         assert_eq!(dec_cfb.plaintext, pt);
 
@@ -3750,7 +3733,7 @@ mod tests {
         let mut ofb_blob = iv16.to_vec();
         ofb_blob.extend_from_slice(&ofb_ct);
         let dec_ofb =
-            try_decrypt_ransomware_blob(&key256, &[], &[], &ofb_blob).expect("AES-256-OFB");
+            try_decrypt_symmetric_blob(&key256, &[], &[], &ofb_blob).expect("AES-256-OFB");
         assert_eq!(dec_ofb.cipher, "AES-256-OFB");
         assert_eq!(dec_ofb.plaintext, pt);
 
@@ -3758,7 +3741,7 @@ mod tests {
         for blk in padded.chunks_exact(16) {
             ecb_ct.extend_from_slice(&aes.encrypt_block(blk.try_into().unwrap()));
         }
-        let dec_ecb = try_decrypt_ransomware_blob(&key256, &[], &[], &ecb_ct).expect("AES-256-ECB");
+        let dec_ecb = try_decrypt_symmetric_blob(&key256, &[], &[], &ecb_ct).expect("AES-256-ECB");
         assert_eq!(dec_ecb.cipher, "AES-256-ECB");
         assert_eq!(dec_ecb.plaintext, pt);
 
@@ -3768,13 +3751,13 @@ mod tests {
         let mut s20_blob = nonce8.to_vec();
         s20_blob.extend_from_slice(&s20_ct);
         let dec_s20 =
-            try_decrypt_ransomware_blob(&key256, &[], &[], &s20_blob).expect("Salsa20 stream");
+            try_decrypt_symmetric_blob(&key256, &[], &[], &s20_blob).expect("Salsa20 stream");
         assert_eq!(dec_s20.cipher, "Salsa20");
         assert_eq!(dec_s20.plaintext, pt);
 
         // 6. Wrong key must fail cleanly on all paths
         let wrong = vec![0x42u8; 32];
-        assert!(try_decrypt_ransomware_blob(&wrong, &[iv16], &[], &iv_cbc_blob).is_none());
+        assert!(try_decrypt_symmetric_blob(&wrong, &[iv16], &[], &iv_cbc_blob).is_none());
         assert!(try_decrypt_openssl_salted_blob(&["wrong".to_string()], &salted).is_none());
     }
 

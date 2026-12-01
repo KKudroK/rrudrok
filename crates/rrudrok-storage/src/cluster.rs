@@ -169,17 +169,7 @@ pub fn analyze_single_node_with_progress(
     run_id: Option<&str>,
     progress: &Reporter,
 ) -> Result<SingleNodeWriteSummary> {
-    analyze_single_node_with_indicators(spec, out_dir, run_id, progress, &[])
-}
-pub fn analyze_single_node_with_indicators(
-    spec: &NodeInputSpec,
-    out_dir: &Path,
-    run_id: Option<&str>,
-    progress: &Reporter,
-    malicious_images: &[String],
-) -> Result<SingleNodeWriteSummary> {
-    analyze_single_node_inner(spec, out_dir, run_id, None, progress, malicious_images)
-        .map(|(summary, _)| summary)
+    analyze_single_node_inner(spec, out_dir, run_id, None, progress).map(|(summary, _)| summary)
 }
 
 fn analyze_single_node_inner(
@@ -188,7 +178,6 @@ fn analyze_single_node_inner(
     run_id: Option<&str>,
     preloaded_isf: Option<(PathBuf, Arc<Isf>)>,
     progress: &Reporter,
-    malicious_images: &[String],
 ) -> Result<(SingleNodeWriteSummary, Connection)> {
     let started_at = Utc::now().to_rfc3339();
     let rid = run_id.map(str::to_string).unwrap_or_else(new_run_id);
@@ -329,7 +318,6 @@ fn analyze_single_node_inner(
         spec.skip_aead_core_scan,
         crate::observations::Inputs::Capture,
         out_dir,
-        malicious_images,
         &spec.snapshot_pod_ips,
     )?;
     drop(kernel_report);
@@ -350,14 +338,6 @@ pub fn analyze_and_write_cluster_with_progress(
     node_specs: &[NodeInputSpec],
     out_dir: &Path,
     progress: &Reporter,
-) -> Result<ClusterWriteSummary> {
-    analyze_cluster_with_indicators(node_specs, out_dir, progress, &[])
-}
-pub fn analyze_cluster_with_indicators(
-    node_specs: &[NodeInputSpec],
-    out_dir: &Path,
-    progress: &Reporter,
-    malicious_images: &[String],
 ) -> Result<ClusterWriteSummary> {
     anyhow::ensure!(
         !node_specs.is_empty(),
@@ -439,7 +419,6 @@ pub fn analyze_cluster_with_indicators(
                 Some(&cluster_run_id),
                 isf_opt.clone(),
                 &progress.for_node(slug),
-                malicious_images,
             )?;
             Ok(NodeProjection {
                 slug: slug.clone(),
@@ -450,14 +429,8 @@ pub fn analyze_cluster_with_indicators(
         .collect::<Result<Vec<_>>>()?;
 
     let stage = progress.start("cluster", "merge nodes / cross-node evidence chains");
-    let result = merge_projections_with_finish(
-        out_dir,
-        &cluster_run_id,
-        &started_at,
-        None,
-        &node_results,
-        malicious_images,
-    )?;
+    let result =
+        merge_projections_with_finish(out_dir, &cluster_run_id, &started_at, None, &node_results)?;
     stage.finish("complete");
     Ok(result)
 }
@@ -879,15 +852,13 @@ fn collect_peer_ram_matches(
 }
 
 fn classify_flow_category(
-    src_port: i64,
-    dst_port: i64,
+    _src_port: i64,
+    _dst_port: i64,
     src_pid: Option<i64>,
     dst_pid: Option<i64>,
 ) -> String {
-    let infra_port = matches!(src_port, 53 | 9153 | 10250 | 10256)
-        || matches!(dst_port, 53 | 9153 | 10250 | 10256);
-    if infra_port && (src_pid.is_none() || dst_pid.is_none()) {
-        "cni_infra".to_string()
+    if src_pid.is_none() && dst_pid.is_none() {
+        "unattributed".to_string()
     } else {
         "workload".to_string()
     }
@@ -896,26 +867,33 @@ fn classify_flow_category(
 /// Core 4-tier horizontal correlation algorithm across nodes.
 pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation> {
     let mut ip_counts: HashMap<String, usize> = HashMap::new();
-    let mut node_host_ips: HashSet<String> = HashSet::new();
+    let mut netns_counts_by_node: HashMap<(String, i64), usize> = HashMap::new();
     for n in nodes {
         for p in &n.pods {
             if let Some(ref ip) = p.pod_ip {
                 if !is_loopback_or_unspecified(Some(ip)) {
                     *ip_counts.entry(ip.clone()).or_insert(0) += 1;
-                    // Pods sharing netns with PID 1 or hostNetwork proxies carry host IP; track duplicates
-                    let proxy_ni = n
-                        .pods
-                        .iter()
-                        .find(|hp| {
-                            hp.pod_name
-                                .as_deref()
-                                .is_some_and(|s| s.starts_with("kube-proxy"))
-                                && hp.netns_inum.is_some()
-                        })
-                        .and_then(|hp| hp.netns_inum);
-                    if proxy_ni.is_some() && p.netns_inum == proxy_ni {
-                        node_host_ips.insert(ip.clone());
-                    }
+                }
+            }
+            if let Some(ni) = p.netns_inum {
+                *netns_counts_by_node
+                    .entry((n.node_name.clone(), ni))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+    let mut node_host_ips: HashSet<String> = HashSet::new();
+    for n in nodes {
+        for p in &n.pods {
+            if let (Some(ref ip), Some(ni)) = (&p.pod_ip, p.netns_inum) {
+                if !is_loopback_or_unspecified(Some(ip))
+                    && netns_counts_by_node
+                        .get(&(n.node_name.clone(), ni))
+                        .copied()
+                        .unwrap_or(0)
+                        > 1
+                {
+                    node_host_ips.insert(ip.clone());
                 }
             }
         }
@@ -1535,7 +1513,7 @@ pub(crate) fn merge_projections(
     started_at: &str,
     node_dirs: &[NodeProjection],
 ) -> Result<ClusterWriteSummary> {
-    merge_projections_with_finish(out_dir, cluster_run_id, started_at, None, node_dirs, &[])
+    merge_projections_with_finish(out_dir, cluster_run_id, started_at, None, node_dirs)
 }
 
 pub(crate) fn merge_projections_with_finish(
@@ -1544,13 +1522,8 @@ pub(crate) fn merge_projections_with_finish(
     started_at: &str,
     fixed_finished_at: Option<&str>,
     node_dirs: &[NodeProjection],
-    malicious_images: &[String],
 ) -> Result<ClusterWriteSummary> {
     let mut evidences = Vec::with_capacity(node_dirs.len());
-    anyhow::ensure!(
-        malicious_images.is_empty(),
-        "Schema v12 does not generate MITRE mappings; omit --malicious-image"
-    );
     for node in node_dirs {
         evidences.push(load_node_network_evidence(
             &node.slug, &node.dir, &node.rows,

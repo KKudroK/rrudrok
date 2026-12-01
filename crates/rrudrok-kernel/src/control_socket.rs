@@ -10,9 +10,13 @@ pub fn build_control_connections(
 ) -> Vec<ControlConnection> {
     let index: BTreeMap<_, _> = endpoints.iter().map(|e| (e.socket, e)).collect();
     let candidate = |e: &UnixEndpointRecord| {
-        e.name
-            .pathname()
-            .is_some_and(|p| options.endpoint_rules.iter().any(|r| r.as_bytes() == p))
+        if options.endpoint_rules.is_empty() {
+            e.name.kind == "pathname" || e.name.kind == "abstract"
+        } else {
+            e.name
+                .pathname()
+                .is_some_and(|p| options.endpoint_rules.iter().any(|r| r.as_bytes() == p))
+        }
     };
     let mut pairs = BTreeSet::new();
     for e in endpoints {
@@ -76,8 +80,6 @@ pub fn build_control_connections(
                 item.fds.dedup();
                 item.caller_role = if item.pod_uid.is_some() {
                     "workload"
-                } else if ["kubelet", "containerd", "crio", "k3s"].contains(&item.comm.as_str()) {
-                    "host_daemon_candidate"
                 } else {
                     "host_process"
                 }

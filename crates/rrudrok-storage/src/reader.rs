@@ -1096,7 +1096,6 @@ pub struct AnalysisReader {
     pub conn: Connection,
     pub caps: DbCapabilities,
     pub sub_nodes: Vec<SubNodeHandle>,
-    require_attack_evaluation: bool,
 }
 
 fn decode_be_u64_blob(blob: Option<Vec<u8>>) -> Option<String> {
@@ -1324,53 +1323,34 @@ fn load_object_links_index(conn: &Connection, caps: &DbCapabilities) -> ObjectLi
 
 impl AnalysisReader {
     pub fn open(out_dir: &Path) -> Result<Self> {
-        Self::open_with_policy(out_dir, true)
+        Self::open_dir(out_dir)
     }
 
-    /// Open a completed analysis for a read-only dashboard without requiring
-    /// the independent ATT&CK evaluation to have finished.
+    /// Open a completed analysis for a read-only dashboard.
     pub fn open_for_dashboard(out_dir: &Path) -> Result<Self> {
-        Self::open_with_policy(out_dir, false)
+        Self::open_dir(out_dir)
     }
 
-    fn open_with_policy(out_dir: &Path, require_attack_evaluation: bool) -> Result<Self> {
+    fn open_dir(out_dir: &Path) -> Result<Self> {
         let directory =
             if out_dir.file_name().is_some_and(|n| n == "analysis.db") && out_dir.is_file() {
                 out_dir.parent().unwrap_or_else(|| Path::new("."))
             } else {
                 out_dir
             };
-        Self::open_catalog_with_policy(directory, true, require_attack_evaluation)
+        Self::open_catalog(directory, true)
     }
 
-    pub(crate) fn open_catalog(out_dir: &Path, require_complete: bool) -> Result<Self> {
-        Self::open_catalog_with_policy(out_dir, require_complete, require_complete)
-    }
-
-    fn open_catalog_with_policy(
-        out_dir: &Path,
-        require_complete: bool,
-        require_attack_evaluation: bool,
-    ) -> Result<Self> {
+    fn open_catalog(out_dir: &Path, require_complete: bool) -> Result<Self> {
         let db_path = out_dir.join("analysis.db");
-        Self::open_catalog_at(
-            out_dir,
-            &db_path,
-            require_complete,
-            require_attack_evaluation,
-        )
+        Self::open_catalog_at(out_dir, &db_path, require_complete)
     }
 
     pub(crate) fn open_staging_catalog(out_dir: &Path, db_path: &Path) -> Result<Self> {
-        Self::open_catalog_at(out_dir, db_path, false, false)
+        Self::open_catalog_at(out_dir, db_path, false)
     }
 
-    fn open_catalog_at(
-        out_dir: &Path,
-        db_path: &Path,
-        require_complete: bool,
-        require_attack_evaluation: bool,
-    ) -> Result<Self> {
+    fn open_catalog_at(out_dir: &Path, db_path: &Path, require_complete: bool) -> Result<Self> {
         anyhow::ensure!(
             db_path.exists(),
             "Analysis database not found at {}",
@@ -1380,21 +1360,14 @@ impl AnalysisReader {
         let mut caps = DbCapabilities::inspect(&conn)?;
         if caps.user_version >= 12 {
             if require_complete {
-                let state: Option<(String, String, i64)> = conn
+                let state: Option<(String, i64)> = conn
                     .query_row(
-                        "SELECT view_state, dashboard_view_state, catalog_complete FROM main.analysis_runs LIMIT 1",
+                        "SELECT view_state, catalog_complete FROM main.analysis_runs LIMIT 1",
                         [],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
-                let ready = state.is_some_and(|(vs, dvs, cc)| {
-                    cc == 1
-                        && (if require_attack_evaluation {
-                            vs == "complete"
-                        } else {
-                            dvs == "complete"
-                        })
-                });
+                let ready = state.is_some_and(|(vs, cc)| cc == 1 && vs == "complete");
                 anyhow::ensure!(ready, "Analysis incomplete: stored views are not ready");
             }
             let is_cluster: bool = conn
@@ -1434,7 +1407,6 @@ impl AnalysisReader {
                 conn,
                 caps,
                 sub_nodes,
-                require_attack_evaluation,
             });
         }
         anyhow::ensure!(
@@ -1444,29 +1416,21 @@ impl AnalysisReader {
             "Analysis incomplete: catalog initialization in progress"
         );
         crate::evidence::bind_reader(&conn, &caps)?;
-        if require_complete
-            && ((!require_attack_evaluation && caps.user_version == 10) || caps.user_version >= 11)
-        {
+        if require_complete && caps.user_version >= 10 {
             anyhow::ensure!(
                 caps.has_table("pod_dossiers"),
                 "Analysis incomplete: dashboard views are missing"
             );
         }
         if require_complete && caps.has_table("pod_dossiers") {
-            let state_key = if !require_attack_evaluation && caps.user_version >= 10 {
-                "dashboard_view_state"
-            } else {
-                "view_state"
-            };
             let mut state: Option<String> = conn.query_row(
-                "SELECT (SELECT value FROM storage_state WHERE key=?1)",
-                [state_key],
+                "SELECT (SELECT value FROM storage_state WHERE key='view_state')",
+                [],
                 |r| r.get(0),
             )?;
-            // Results published before the dashboard marker still use view_state.
-            if state.is_none() && state_key == "dashboard_view_state" {
+            if state.is_none() && caps.user_version >= 10 {
                 state = conn.query_row(
-                    "SELECT (SELECT value FROM storage_state WHERE key='view_state')",
+                    "SELECT (SELECT value FROM storage_state WHERE key='dashboard_view_state')",
                     [],
                     |r| r.get(0),
                 )?;
@@ -1485,13 +1449,6 @@ impl AnalysisReader {
             anyhow::ensure!(ready, "Analysis incomplete: stored views are not ready");
         }
 
-        if require_attack_evaluation && caps.user_version == 10 {
-            let complete:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM attack_evaluations WHERE evaluation_status='complete')",[],|r|r.get(0))?;
-            anyhow::ensure!(
-                complete,
-                "Analysis incomplete: ATT&CK evaluation is not ready"
-            );
-        }
         let mut sub_nodes = Vec::new();
         if caps.has_table("capture_nodes") && caps.has_col("capture_nodes", "sub_output_dir") {
             if let Ok(mut stmt) = conn.prepare(
@@ -1544,7 +1501,6 @@ impl AnalysisReader {
             conn,
             caps,
             sub_nodes,
-            require_attack_evaluation,
         })
     }
 
@@ -1938,12 +1894,10 @@ impl AnalysisReader {
                 .iter()
                 .find(|n| n.node_id == slug)
                 .context("Missing target source")?;
-            return Self::open_with_policy(&source.dir, self.require_attack_evaluation)?.pods(
-                &QueryFilter {
-                    target_id: Some(raw.to_owned()),
-                    ..filter.clone()
-                },
-            );
+            return Self::open(&source.dir)?.pods(&QueryFilter {
+                target_id: Some(raw.to_owned()),
+                ..filter.clone()
+            });
         }
         let mut out = Vec::new();
         if self.caps.has_table("pod_inventory") {
@@ -2578,18 +2532,41 @@ impl AnalysisReader {
         let mut conntrack = Vec::new();
         let mut arp_neighbors = Vec::new();
 
-        let mut known_pod_ips: HashSet<String> = HashSet::new();
-        if filter.external_only && self.caps.has_table("pod_inventory") {
-            if let Ok(mut s) = self
-                .conn
-                .prepare("SELECT pod_ip FROM pod_inventory WHERE pod_ip IS NOT NULL")
-            {
-                if let Ok(mut rows) = s.query([]) {
-                    while let Ok(Some(r)) = rows.next() {
-                        if let Some(ip) =
-                            normalize_ip(r.get::<_, Option<String>>(0).unwrap_or(None).as_deref())
-                        {
-                            known_pod_ips.insert(ip);
+        let mut known_cluster_ips: HashSet<String> = HashSet::new();
+        if filter.external_only {
+            if self.caps.has_table("pod_inventory") {
+                if let Ok(mut s) = self
+                    .conn
+                    .prepare("SELECT pod_ip FROM pod_inventory WHERE pod_ip IS NOT NULL")
+                {
+                    if let Ok(mut rows) = s.query([]) {
+                        while let Ok(Some(r)) = rows.next() {
+                            if let Some(ip) = normalize_ip(
+                                r.get::<_, Option<String>>(0).unwrap_or(None).as_deref(),
+                            ) {
+                                known_cluster_ips.insert(ip);
+                            }
+                        }
+                    }
+                }
+            }
+            if self.caps.has_table("kernel_conntrack") {
+                if let Ok(mut s) = self.conn.prepare(
+                    "SELECT orig_dst_ip, reply_src_ip FROM kernel_conntrack WHERE orig_dst_ip IS NOT NULL AND reply_src_ip IS NOT NULL",
+                ) {
+                    if let Ok(mut rows) = s.query([]) {
+                        while let Ok(Some(r)) = rows.next() {
+                            let oi = normalize_ip(
+                                r.get::<_, Option<String>>(0).unwrap_or(None).as_deref(),
+                            );
+                            let ri = normalize_ip(
+                                r.get::<_, Option<String>>(1).unwrap_or(None).as_deref(),
+                            );
+                            if let (Some(o), Some(rep)) = (oi, ri) {
+                                if o != rep && known_cluster_ips.contains(&rep) {
+                                    known_cluster_ips.insert(o);
+                                }
+                            }
                         }
                     }
                 }
@@ -2606,10 +2583,7 @@ impl AnalysisReader {
                 || ip == "::1"
                 || ip.starts_with("169.254.")
                 || ip.to_ascii_lowercase().starts_with("fe80:")
-                || known_pod_ips.contains(&ip)
-                || ip.starts_with("10.42.")
-                || ip.starts_with("10.43.")
-                || ip.starts_with("10.244."))
+                || known_cluster_ips.contains(&ip))
         };
         let proto_match = |proto_opt: Option<&str>| -> bool {
             filter
@@ -4104,43 +4078,11 @@ impl AnalysisReader {
                     continue;
                 }
             }
-            let parent_snapshot = stored_kind == "parent_child_credential_snapshot"
-                || stored_kind == "privilege_escalation_chain"
-                    && basis.as_ref().is_some_and(|b| {
-                        matches!(
-                            b["transition_kind"].as_str(),
-                            Some(
-                                "parent_nonroot_to_root_child" | "parent_child_credential_snapshot"
-                            )
-                        )
-                    });
-            // Older databases used this label for ownership or a digest match alone.
-            let legacy_build = stored_kind == "host_image_build_chain"
-                && basis
-                    .as_ref()
-                    .and_then(|v| v.get("local_build_event"))
-                    .is_none();
-            let legacy_cron = stored_kind == "host_cron_chain"
-                && !basis.as_ref().is_some_and(|v| {
-                    v.get("source").and_then(Value::as_str) == Some("kernel_parent")
-                        || v.pointer("/source/type").and_then(Value::as_str) == Some("cron_journal")
-                });
-            let chain_kind = if parent_snapshot {
-                "parent_child_credential_snapshot".to_owned()
-            } else if legacy_cron {
-                "legacy_schedule_candidate".to_owned()
-            } else if legacy_build {
-                "legacy_image_artifact_link".to_owned()
-            } else {
-                stored_kind
-            };
-
+            let chain_kind = stored_kind;
             if let Some(ref want_kind) = filter.kind {
-                if !(parent_snapshot
-                    && want_kind.eq_ignore_ascii_case("privilege_escalation_chain"))
-                    && !chain_kind
-                        .to_ascii_lowercase()
-                        .contains(&want_kind.to_ascii_lowercase())
+                if !chain_kind
+                    .to_ascii_lowercase()
+                    .contains(&want_kind.to_ascii_lowercase())
                 {
                     continue;
                 }
@@ -4168,41 +4110,8 @@ impl AnalysisReader {
                 .into_iter()
                 .map(|s| safe_text(&s))
                 .collect();
-            let mut payload_summary = r.get::<_, Option<String>>(24)?.map(|s| safe_text(&s));
-            if legacy_cron {
-                payload_summary =
-                    Some("Legacy schedule candidate based on a shared command token".into());
-            } else if legacy_build {
-                payload_summary =
-                    Some("Legacy artifact association; local build not verified".to_string());
-            }
-            if parent_snapshot {
-                if let Some(b) = &basis {
-                    payload_summary = Some(format!(
-                        "At capture: parent pid={} euid={}, child pid={} euid={}",
-                        b["parent_pid"], b["parent_euid"], b["child_pid"], b["child_euid"]
-                    ));
-                }
-            }
-            let stale_service = chain_kind == "host_service_chain"
-                && dst_endpoint.as_deref().is_some_and(|path| {
-                    let unit = basis
-                        .as_ref()
-                        .and_then(|b| b["cgroup_path"].as_str())
-                        .and_then(crate::cross_layer::host_unit);
-                    unit.is_none() || unit != crate::drift::service_file_name(path)
-                });
-            if stale_service {
-                payload_summary =
-                    Some("Legacy service file candidate; unit ownership was not verified".into());
-            }
-            let confidence: String = if parent_snapshot {
-                "MEDIUM".into()
-            } else if legacy_cron || stale_service {
-                "LOW".into()
-            } else {
-                r.get(25)?
-            };
+            let payload_summary = r.get::<_, Option<String>>(24)?.map(|s| safe_text(&s));
+            let confidence: String = r.get(25)?;
             if let Some(ref q) = filter.query {
                 let ql = q.to_ascii_lowercase();
                 let hit = chain_id.to_ascii_lowercase().contains(&ql)
@@ -6181,7 +6090,7 @@ pub(crate) fn materialize_schema_v9_views_at(
     conn: &mut Connection,
 ) -> Result<()> {
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-    let (diff_profiles, timeline_rows, dossiers, account_chains, image_flows) = {
+    let (diff_profiles, timeline_rows, dossiers) = {
         let reader = AnalysisReader::open_staging_catalog(out_dir, db_path)?;
         let diff_profiles = crate::diff::extract_pod_diff_profiles(&reader)?;
         let timeline_rows = reader.compute_timeline_rows()?;
@@ -6202,55 +6111,13 @@ pub(crate) fn materialize_schema_v9_views_at(
                 dossier_json,
             ));
         }
-        let (account_chains, image_flows) = if reader.caps.user_version >= 10 {
-            let filter = QueryFilter {
-                all: true,
-                detail: true,
-                ..Default::default()
-            };
-            (
-                reader.derive_account_chains(&filter)?,
-                reader.derive_image_flows(&filter)?,
-            )
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        (
-            diff_profiles,
-            timeline_rows,
-            dossiers,
-            account_chains,
-            image_flows,
-        )
+        (diff_profiles, timeline_rows, dossiers)
     };
 
     let tx = conn.transaction()?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version >= 10 {
         crate::diff::store_comparisons(&tx, &diff_profiles)?;
-        tx.execute("DELETE FROM service_account_chains", [])?;
-        let mut accounts = tx.prepare("INSERT INTO service_account_chains VALUES(?,?,?,?,?,?)")?;
-        for (i, row) in account_chains.into_iter().enumerate() {
-            accounts.execute(params![
-                i,
-                row.source_request.node_name,
-                row.namespace,
-                row.new_account_candidate,
-                row.source_request.capture_id,
-                serde_json::to_string(&row)?
-            ])?;
-        }
-        tx.execute("DELETE FROM workload_image_flows", [])?;
-        let mut images = tx.prepare("INSERT INTO workload_image_flows VALUES(?,?,?,?,?)")?;
-        for (i, row) in image_flows.into_iter().enumerate() {
-            images.execute(params![
-                i,
-                row.node_name,
-                row.workload.pod_uid,
-                row.workload.pod_name,
-                serde_json::to_string(&row)?
-            ])?;
-        }
     }
     tx.execute("DELETE FROM pod_diff_profiles", [])?;
     {
@@ -6313,12 +6180,10 @@ pub(crate) fn materialize_schema_v9_views_at(
         }
     }
 
-    // Publish dashboard views independently of the ATT&CK evaluation on v10.
-    if version != 10 {
-        tx.execute_batch("INSERT OR REPLACE INTO storage_state(key,value) VALUES ('view_state','complete'),('catalog_complete','1')")?;
-    } else {
-        tx.execute_batch("INSERT OR REPLACE INTO storage_state(key,value) VALUES ('dashboard_view_state','complete')")?;
-    }
+    // Mark materialized views complete.
+    tx.execute_batch(
+        "INSERT OR REPLACE INTO storage_state(key,value) VALUES ('view_state','complete'),('dashboard_view_state','complete'),('catalog_complete','1')",
+    )?;
     tx.commit()?;
     Ok(())
 }

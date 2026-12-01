@@ -28,6 +28,26 @@ pub struct MappedFileEntry {
 pub struct PrStatus {
     pub pid: i32,
     pub sig: i32,
+    #[serde(default)]
+    pub si_signo: i32,
+    #[serde(default)]
+    pub si_code: i32,
+    #[serde(default)]
+    pub si_errno: i32,
+    #[serde(default)]
+    pub sigpend: u64,
+    #[serde(default)]
+    pub sighold: u64,
+    #[serde(default)]
+    pub ppid: i32,
+    #[serde(default)]
+    pub pgrp: i32,
+    #[serde(default)]
+    pub sid: i32,
+    #[serde(default)]
+    pub utime_us: u64,
+    #[serde(default)]
+    pub stime_us: u64,
     pub r15: u64,
     pub r14: u64,
     pub r13: u64,
@@ -53,6 +73,16 @@ pub struct PrStatus {
     pub gs_base: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SigInfo {
+    pub si_signo: i32,
+    pub si_errno: i32,
+    pub si_code: i32,
+    pub si_pid: Option<i32>,
+    pub si_uid: Option<u32>,
+    pub si_addr: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PrPsInfo {
     pub pid: i32,
@@ -61,13 +91,17 @@ pub struct PrPsInfo {
     pub psargs: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MappingInfo {
     pub start: u64,
     pub end: u64,
     pub file_offset: u64,
     pub flags: u32,
     pub path: String,
+    #[serde(default)]
+    pub dev: Option<String>,
+    #[serde(default)]
+    pub inode: Option<u64>,
 }
 
 impl MappingInfo {
@@ -308,6 +342,7 @@ pub struct ElfCore {
     pub map: Mmap,
     pub segments: Vec<PtLoadSegment>,
     pub prstatus: Vec<PrStatus>,
+    pub siginfo: Vec<SigInfo>,
     pub prpsinfo: Option<PrPsInfo>,
     pub mapped_files: Vec<MappedFileEntry>,
     pub mappings: Vec<MappingInfo>,
@@ -353,6 +388,7 @@ impl ElfCore {
 
         let mut segments = Vec::new();
         let mut prstatus = Vec::new();
+        let mut siginfo = Vec::new();
         let mut prpsinfo = None;
         let mut mapped_files = Vec::new();
         let mut auxv = Vec::new();
@@ -396,6 +432,7 @@ impl ElfCore {
                     Self::parse_notes(
                         &map[p_offset as usize..note_end as usize],
                         &mut prstatus,
+                        &mut siginfo,
                         &mut prpsinfo,
                         &mut mapped_files,
                         &mut auxv,
@@ -426,6 +463,7 @@ impl ElfCore {
             map,
             segments,
             prstatus,
+            siginfo,
             prpsinfo,
             mapped_files,
             mappings,
@@ -650,6 +688,7 @@ impl ElfCore {
             map,
             segments,
             prstatus,
+            siginfo: Vec::new(),
             prpsinfo: None,
             mapped_files,
             mappings,
@@ -713,12 +752,17 @@ impl ElfCore {
                     let ov_start = s_start.max(m.start);
                     let ov_end = s_end.min(m.end);
                     if ov_end > ov_start {
+                        let mf_meta = manifest_mappings
+                            .iter()
+                            .find(|mm| mm.start <= ov_start && mm.end >= ov_end);
                         out.push(MappingInfo {
                             start: ov_start,
                             end: ov_end,
                             file_offset: m.file_offset + (ov_start - m.start),
                             flags: seg.p_flags,
                             path: m.path.clone(),
+                            dev: mf_meta.and_then(|mm| mm.dev.clone()),
+                            inode: mf_meta.and_then(|mm| mm.inode),
                         });
                     }
                 }
@@ -746,6 +790,8 @@ impl ElfCore {
                                 file_offset: mm.file_offset.saturating_add(ov_start - mm.start),
                                 flags: mm.flags,
                                 path,
+                                dev: mm.dev.clone(),
+                                inode: mm.inode,
                             });
                         }
                     }
@@ -780,6 +826,8 @@ impl ElfCore {
                     file_offset: seg.p_offset,
                     flags: seg.p_flags,
                     path,
+                    dev: None,
+                    inode: None,
                 });
             }
         }
@@ -790,6 +838,7 @@ impl ElfCore {
     fn parse_notes(
         data: &[u8],
         prstatus: &mut Vec<PrStatus>,
+        siginfo: &mut Vec<SigInfo>,
         prpsinfo: &mut Option<PrPsInfo>,
         mapped_files: &mut Vec<MappedFileEntry>,
         auxv: &mut Vec<(u64, u64)>,
@@ -823,9 +872,23 @@ impl ElfCore {
             if name == b"CORE" || name == b"LINUX" {
                 match ntype {
                     1 if desc.len() >= 336 => {
-                        // NT_PRSTATUS (x86_64)
+                        // NT_PRSTATUS (x86_64): elf_prstatus layout
+                        let si_signo = i32::from_le_bytes(desc[0..4].try_into().unwrap());
+                        let si_code = i32::from_le_bytes(desc[4..8].try_into().unwrap());
+                        let si_errno = i32::from_le_bytes(desc[8..12].try_into().unwrap());
                         let sig = i32::from_le_bytes(desc[12..16].try_into().unwrap());
+                        let sigpend = u64::from_le_bytes(desc[16..24].try_into().unwrap());
+                        let sighold = u64::from_le_bytes(desc[24..32].try_into().unwrap());
                         let pid = i32::from_le_bytes(desc[32..36].try_into().unwrap());
+                        let ppid = i32::from_le_bytes(desc[36..40].try_into().unwrap());
+                        let pgrp = i32::from_le_bytes(desc[40..44].try_into().unwrap());
+                        let sid = i32::from_le_bytes(desc[44..48].try_into().unwrap());
+                        let ut_sec = u64::from_le_bytes(desc[48..56].try_into().unwrap());
+                        let ut_usec = u64::from_le_bytes(desc[56..64].try_into().unwrap());
+                        let st_sec = u64::from_le_bytes(desc[64..72].try_into().unwrap());
+                        let st_usec = u64::from_le_bytes(desc[72..80].try_into().unwrap());
+                        let utime_us = ut_sec.saturating_mul(1_000_000).saturating_add(ut_usec);
+                        let stime_us = st_sec.saturating_mul(1_000_000).saturating_add(st_usec);
                         let regs_off = 112;
                         let r = |idx: usize| -> u64 {
                             let o = regs_off + idx * 8;
@@ -834,6 +897,16 @@ impl ElfCore {
                         prstatus.push(PrStatus {
                             pid,
                             sig,
+                            si_signo,
+                            si_code,
+                            si_errno,
+                            sigpend,
+                            sighold,
+                            ppid,
+                            pgrp,
+                            sid,
+                            utime_us,
+                            stime_us,
                             r15: r(0),
                             r14: r(1),
                             r13: r(2),
@@ -857,6 +930,29 @@ impl ElfCore {
                             ss: r(20),
                             fs_base: r(21),
                             gs_base: r(22),
+                        });
+                    }
+                    0x53494749 if desc.len() >= 24 => {
+                        // NT_SIGINFO ("SIGI", x86_64 siginfo_t)
+                        let si_signo = i32::from_le_bytes(desc[0..4].try_into().unwrap());
+                        let si_errno = i32::from_le_bytes(desc[4..8].try_into().unwrap());
+                        let si_code = i32::from_le_bytes(desc[8..12].try_into().unwrap());
+                        // Fault signals store si_addr at +16; kill/rt/chld signals store si_pid (+16) and si_uid (+20).
+                        let (si_pid, si_uid, si_addr) = if matches!(si_signo, 4 | 5 | 7 | 8 | 11) {
+                            let addr = u64::from_le_bytes(desc[16..24].try_into().unwrap());
+                            (None, None, (addr != 0).then_some(addr))
+                        } else {
+                            let pid = i32::from_le_bytes(desc[16..20].try_into().unwrap());
+                            let uid = u32::from_le_bytes(desc[20..24].try_into().unwrap());
+                            ((pid > 0).then_some(pid), Some(uid), None)
+                        };
+                        siginfo.push(SigInfo {
+                            si_signo,
+                            si_errno,
+                            si_code,
+                            si_pid,
+                            si_uid,
+                            si_addr,
                         });
                     }
                     3 if desc.len() >= 136 => {
@@ -1504,6 +1600,8 @@ impl ElfCore {
                 file_offset: vma.file_offset,
                 flags: vma.flags,
                 path: vma.path.clone(),
+                dev: None,
+                inode: None,
             });
             if !vma.path.is_empty() && !vma.path.starts_with('[') {
                 mapped_files.push(MappedFileEntry {
@@ -1755,6 +1853,7 @@ impl ElfCore {
             map,
             segments,
             prstatus,
+            siginfo: Vec::new(),
             prpsinfo,
             mapped_files,
             mappings,
@@ -1871,7 +1970,27 @@ pub struct ManifestMemoryGap {
     pub flags: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CensusProcess {
+    pub process_key: String,
+    pub host_pid: i64,
+    pub ppid: Option<i64>,
+    pub starttime_ticks: i64,
+    pub comm: Option<String>,
+    pub executable: Option<String>,
+    pub args: Vec<String>,
+    pub cgroup: Option<String>,
+    pub pod_uid: Option<String>,
+    pub pod_name: Option<String>,
+    pub pod_namespace: Option<String>,
+    pub container_id: Option<String>,
+    pub container_name: Option<String>,
+    pub census_index: usize,
+    pub observed_ns: Option<i64>,
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PodManifestLoaded {
     pub manifest_path: PathBuf,
     pub manifest_sha256: String,
@@ -1885,6 +2004,8 @@ pub struct PodManifestLoaded {
     pub end_ns: Option<i64>,
     pub status: Option<String>,
     pub targets: Vec<PodTarget>,
+    #[serde(default)]
+    pub census_processes: Vec<CensusProcess>,
     pub warnings: Vec<String>,
     #[serde(default)]
     pub memory_gaps: BTreeMap<String, Vec<ManifestMemoryGap>>,
@@ -2331,14 +2452,117 @@ pub fn load_pod_manifest_detailed(
         Ok(())
     };
 
-    // Always prefer top-level `processes` first because PodDump Schema 2 includes both
-    // `censuses` (without file/details) and `processes` (with captured core entries).
+    // Always prefer top-level `processes` for captured Core targets, AND always parse
+    // `censuses` to preserve short-lived or exited processes seen during capture.
     if let Some(procs) = v.get("processes").and_then(|p| p.as_array()) {
         collect_list(procs)?;
     } else if let Some(censuses) = v.get("censuses").and_then(|c| c.as_array()) {
         for census in censuses.iter().rev() {
             if let Some(procs) = census.get("processes").and_then(|p| p.as_array()) {
                 collect_list(procs)?;
+            }
+        }
+    }
+
+    let mut census_processes = Vec::new();
+    let mut seen_census: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
+    if let Some(censuses) = v.get("censuses").and_then(|c| c.as_array()) {
+        for (census_index, census) in censuses.iter().enumerate() {
+            let observed_ns = census
+                .get("ts_ns")
+                .or_else(|| census.get("observed_ns"))
+                .or_else(|| census.get("begin_ns"))
+                .and_then(|x| x.as_i64());
+            let Some(procs) = census.get("processes").and_then(|p| p.as_array()) else {
+                continue;
+            };
+            for p in procs {
+                let ident = p.get("identity");
+                let Some(pid) = ident
+                    .and_then(|i| i.get("pid"))
+                    .or_else(|| p.get("pid"))
+                    .and_then(|x| x.as_i64())
+                else {
+                    continue;
+                };
+                let starttime = ident
+                    .and_then(|i| i.get("starttime").or_else(|| i.get("starttime_ticks")))
+                    .or_else(|| p.get("starttime").or_else(|| p.get("starttime_ticks")))
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(0);
+                if !seen_census.insert((pid, starttime)) {
+                    continue;
+                }
+                let cgroup = p
+                    .get("cgroup")
+                    .or_else(|| ident.and_then(|i| i.get("cgroup")))
+                    .and_then(|x| x.as_str())
+                    .map(String::from);
+                let pod_uid = p
+                    .get("pod_uid")
+                    .and_then(|x| x.as_str())
+                    .map(String::from)
+                    .or_else(|| cgroup.as_deref().and_then(extract_pod_uid_from_cgroup))
+                    .or_else(|| top_pod_uid.clone());
+                let container_id = p
+                    .get("container_id")
+                    .and_then(|x| x.as_str())
+                    .map(String::from)
+                    .or_else(|| cgroup.as_deref().and_then(extract_container_id_from_cgroup));
+                let args = p
+                    .get("cmdline")
+                    .or_else(|| p.get("args"))
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|s| s.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                census_processes.push(CensusProcess {
+                    process_key: format!("{pid}:{starttime}"),
+                    host_pid: pid,
+                    ppid: p
+                        .get("ppid")
+                        .or_else(|| ident.and_then(|i| i.get("ppid")))
+                        .and_then(|x| x.as_i64()),
+                    starttime_ticks: starttime,
+                    comm: p
+                        .get("comm")
+                        .or_else(|| ident.and_then(|i| i.get("comm")))
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                    executable: p
+                        .get("exe")
+                        .or_else(|| p.get("executable"))
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                    args,
+                    cgroup,
+                    pod_uid,
+                    pod_name: p
+                        .get("pod_name")
+                        .and_then(|x| x.as_str())
+                        .map(String::from)
+                        .or_else(|| top_pod_name.clone()),
+                    pod_namespace: p
+                        .get("pod_namespace")
+                        .and_then(|x| x.as_str())
+                        .map(String::from)
+                        .or_else(|| top_pod_namespace.clone()),
+                    container_id,
+                    container_name: p
+                        .get("container_name")
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                    census_index,
+                    observed_ns,
+                    state: p
+                        .get("state")
+                        .or_else(|| p.get("status"))
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                });
             }
         }
     }
@@ -2358,6 +2582,7 @@ pub fn load_pod_manifest_detailed(
         end_ns: top_end_ns,
         status: top_status,
         targets,
+        census_processes,
         warnings,
         memory_gaps,
     })
@@ -2405,12 +2630,16 @@ fn parse_manifest_mappings(arr: &[serde_json::Value]) -> Vec<MappingInfo> {
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string();
+        let dev = item.get("dev").and_then(|x| x.as_str()).map(String::from);
+        let inode = item.get("inode").and_then(|x| x.as_u64());
         out.push(MappingInfo {
             start,
             end,
             file_offset,
             flags,
             path,
+            dev,
+            inode,
         });
     }
     out
@@ -2466,6 +2695,31 @@ pub fn extract_pod_uid_from_cgroup(cg: &str) -> Option<String> {
     None
 }
 
+pub fn extract_container_id_from_cgroup(cg: &str) -> Option<String> {
+    for part in cg.split('/') {
+        for prefix in ["cri-containerd-", "docker-", "crio-"] {
+            if let Some(rest) = part.strip_prefix(prefix) {
+                let cid = rest.trim_end_matches(".scope");
+                if cid.len() >= 12 && cid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Some(cid.to_string());
+                }
+            }
+        }
+        if let Some(rest) = part.strip_prefix("libpod-") {
+            if !rest.starts_with("conmon-") {
+                let cid = rest
+                    .strip_prefix("payload-")
+                    .unwrap_or(rest)
+                    .trim_end_matches(".scope");
+                if cid.len() >= 12 && cid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Some(cid.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 #[inline]
 fn read_u16_le(b: &[u8], off: usize) -> Result<u16> {
     Ok(u16::from_le_bytes(
@@ -2503,11 +2757,130 @@ mod note_layout_tests {
         ElfCore::parse_notes(
             &note,
             &mut Vec::new(),
+            &mut Vec::new(),
             &mut None,
             &mut mappings,
             &mut Vec::new(),
         );
         mappings
+    }
+
+    #[test]
+    fn decodes_full_prstatus_and_siginfo_notes() {
+        let mut notes = Vec::new();
+        // NT_PRSTATUS (type=1, 336 bytes)
+        let mut pr = vec![0u8; 336];
+        pr[0..4].copy_from_slice(&11i32.to_le_bytes()); // si_signo = SIGSEGV
+        pr[4..8].copy_from_slice(&1i32.to_le_bytes()); // si_code = SEGV_MAPERR
+        pr[8..12].copy_from_slice(&0i32.to_le_bytes()); // si_errno
+        pr[12..16].copy_from_slice(&11i32.to_le_bytes()); // pr_cursig
+        pr[16..24].copy_from_slice(&0x104u64.to_le_bytes()); // pr_sigpend
+        pr[24..32].copy_from_slice(&0x200u64.to_le_bytes()); // pr_sighold
+        pr[32..36].copy_from_slice(&4201i32.to_le_bytes()); // pr_pid
+        pr[36..40].copy_from_slice(&4200i32.to_le_bytes()); // pr_ppid
+        pr[40..44].copy_from_slice(&4200i32.to_le_bytes()); // pr_pgrp
+        pr[44..48].copy_from_slice(&4100i32.to_le_bytes()); // pr_sid
+        pr[48..56].copy_from_slice(&2u64.to_le_bytes()); // utime tv_sec
+        pr[56..64].copy_from_slice(&500u64.to_le_bytes()); // utime tv_usec
+        pr[64..72].copy_from_slice(&1u64.to_le_bytes()); // stime tv_sec
+        pr[72..80].copy_from_slice(&250u64.to_le_bytes()); // stime tv_usec
+        pr[112 + 16 * 8..112 + 17 * 8].copy_from_slice(&0x401234u64.to_le_bytes()); // rip
+        notes.extend_from_slice(&5u32.to_le_bytes());
+        notes.extend_from_slice(&(pr.len() as u32).to_le_bytes());
+        notes.extend_from_slice(&1u32.to_le_bytes());
+        notes.extend_from_slice(b"CORE\0\0\0\0");
+        notes.extend_from_slice(&pr);
+
+        // NT_SIGINFO (type=0x53494749, 128 bytes) for SIGSEGV
+        let mut si = vec![0u8; 128];
+        si[0..4].copy_from_slice(&11i32.to_le_bytes());
+        si[4..8].copy_from_slice(&0i32.to_le_bytes());
+        si[8..12].copy_from_slice(&1i32.to_le_bytes());
+        si[16..24].copy_from_slice(&0xdeadbeefu64.to_le_bytes());
+        notes.extend_from_slice(&5u32.to_le_bytes());
+        notes.extend_from_slice(&(si.len() as u32).to_le_bytes());
+        notes.extend_from_slice(&0x53494749u32.to_le_bytes());
+        notes.extend_from_slice(b"CORE\0\0\0\0");
+        notes.extend_from_slice(&si);
+
+        let mut prstatus = Vec::new();
+        let mut siginfo = Vec::new();
+        ElfCore::parse_notes(
+            &notes,
+            &mut prstatus,
+            &mut siginfo,
+            &mut None,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert_eq!(prstatus.len(), 1);
+        assert_eq!(prstatus[0].pid, 4201);
+        assert_eq!(prstatus[0].ppid, 4200);
+        assert_eq!(prstatus[0].pgrp, 4200);
+        assert_eq!(prstatus[0].sid, 4100);
+        assert_eq!(prstatus[0].sigpend, 0x104);
+        assert_eq!(prstatus[0].sighold, 0x200);
+        assert_eq!(prstatus[0].utime_us, 2_000_500);
+        assert_eq!(prstatus[0].stime_us, 1_000_250);
+        assert_eq!(prstatus[0].rip, 0x401234);
+        assert_eq!(siginfo.len(), 1);
+        assert_eq!(siginfo[0].si_signo, 11);
+        assert_eq!(siginfo[0].si_addr, Some(0xdeadbeef));
+    }
+
+    #[test]
+    fn manifest_keeps_censuses_alongside_processes_and_mapping_dev_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let core_path = dir.path().join("100_10.core");
+        std::fs::write(&core_path, b"\x7fELF").unwrap();
+        let manifest_path = dir.path().join("manifest.json");
+        let manifest = serde_json::json!({
+            "schema": 2,
+            "tool": "PodDump",
+            "node": "worker-a",
+            "pod_uid": "11111111-2222-3333-4444-555555555555",
+            "pod_name": "app-0",
+            "pod_namespace": "prod",
+            "processes": [{
+                "identity": {"pid": 100, "starttime": 10},
+                "status": "complete",
+                "file": "100_10.core",
+                "details": {
+                    "mappings": [{
+                        "start": 4096,
+                        "end": 8192,
+                        "flags": "r-xp",
+                        "file_offset": 0,
+                        "path": "/usr/bin/app",
+                        "dev": "08:01",
+                        "inode": 98765
+                    }]
+                }
+            }],
+            "censuses": [{
+                "ts_ns": 1700000000000i64,
+                "processes": [
+                    {"pid": 100, "ppid": 1, "starttime": 10, "comm": "app", "exe": "/usr/bin/app"},
+                    {"pid": 101, "ppid": 100, "starttime": 15, "comm": "helper", "exe": "/bin/sh", "cmdline": ["/bin/sh", "-c", "id"]}
+                ]
+            }]
+        });
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let loaded = load_pod_manifest_detailed(&manifest_path, &[], false).unwrap();
+        assert_eq!(loaded.targets.len(), 1);
+        assert_eq!(
+            loaded.targets[0].manifest_mappings[0].dev.as_deref(),
+            Some("08:01")
+        );
+        assert_eq!(loaded.targets[0].manifest_mappings[0].inode, Some(98765));
+        assert_eq!(loaded.census_processes.len(), 2);
+        let child = loaded
+            .census_processes
+            .iter()
+            .find(|c| c.host_pid == 101)
+            .unwrap();
+        assert_eq!(child.ppid, Some(100));
+        assert_eq!(child.args, vec!["/bin/sh", "-c", "id"]);
     }
 
     #[test]

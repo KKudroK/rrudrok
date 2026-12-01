@@ -374,7 +374,14 @@ where
         for off in (0..bytes.len().saturating_sub(8)).step_by(8) {
             let w = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
             if let Some(s) = read_c_string_limited(core, w, 128) {
-                if s.starts_with("host=") || s.starts_with("postgres") || s == "5432" {
+                if s.starts_with("host=")
+                    || s.starts_with("dbname=")
+                    || s.starts_with("user=")
+                    || s.starts_with("port=")
+                    || s.starts_with("sslmode=")
+                    || s.starts_with("postgres://")
+                    || s.starts_with("postgresql://")
+                {
                     strs.push(s);
                 }
             } else if sock_fd.is_none() && (3..1024).contains(&w) {

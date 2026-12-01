@@ -126,11 +126,13 @@ pub struct RuntimeLinkRecord {
     pub basis: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GoroutineRowRecord {
     pub target_id: String,
     pub goid: String,
     pub g_address: Option<String>,
+    #[serde(default)]
+    pub tid: Option<i64>,
     pub atomicstatus: Option<i64>,
     pub status_label: Option<String>,
     pub waitreason: Option<String>,

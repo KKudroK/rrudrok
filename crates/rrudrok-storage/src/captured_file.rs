@@ -57,12 +57,4 @@ impl CapturedFile {
                 })
         })
     }
-    pub(super) fn get(&self, start: usize, size: usize) -> Option<&[u8]> {
-        let i = self
-            .runs
-            .partition_point(|(offset, _)| *offset <= start)
-            .checked_sub(1)?;
-        let (offset, run) = &self.runs[i];
-        run.get(start - offset..)?.get(..size)
-    }
 }

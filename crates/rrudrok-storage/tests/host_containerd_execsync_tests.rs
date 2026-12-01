@@ -1107,6 +1107,7 @@ fn mk_sock_fd(pkey: &str, pid: i64, fd: i64, sk: &str) -> KernelFdRecord {
         unlinked: None,
         superblock_address: None,
         mapping_address: None,
+        ..Default::default()
     }
 }
 
@@ -1190,6 +1191,7 @@ fn empty_report(kernel: Arc<LinuxKernel>) -> KernelAnalysisReport {
         kaslr_slide: 0,
         processes: Vec::new(),
         fds: Vec::new(),
+        pipes: Vec::new(),
         threads: Vec::new(),
         thread_activities: Vec::new(),
         syscall_buffers: Vec::new(),
@@ -1203,6 +1205,7 @@ fn empty_report(kernel: Arc<LinuxKernel>) -> KernelAnalysisReport {
         slab: SlabScanResult::default(),
         tty_buffers: Vec::new(),
         carved_artifacts: Vec::new(),
+        coverage: Vec::new(),
         scan_warnings: Vec::new(),
     }
 }

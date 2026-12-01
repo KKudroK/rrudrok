@@ -41,9 +41,9 @@ const INSERT_OBJECTS:&str = "
 INSERT INTO memory_resource_objects(fd_row_id,binding_id,object_id)
 SELECT f.fd_row_id,b.binding_id,o.object_id
 FROM memory_resource_files f JOIN kernel_fds k ON k.id=f.fd_row_id
-JOIN processes p ON p.process_key=k.process_key AND p.core_input_id=f.input_id AND p.runtime_family='go'
+JOIN processes p ON p.process_key=k.process_key AND p.core_input_id=f.input_id
 JOIN runtime_resource_bindings b ON b.process_key=p.process_key AND b.target_id=p.target_id AND b.fd_number=k.fd
-    AND b.resource_id=f.resource_id AND b.binding_kind='handle_fd_match' AND b.status='linked' AND b.confidence='HIGH'
+    AND b.resource_id=f.resource_id AND b.status='linked' AND b.confidence='HIGH'
 JOIN record_refs proof ON proof.record_id=b.record_id AND proof.input_id=f.input_id AND proof.target_id=p.target_id
 JOIN runtime_objects o ON o.object_id=b.object_id AND o.target_id=p.target_id AND o.input_id=f.input_id
     AND o.status='observed' AND o.engine='runtime'

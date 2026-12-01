@@ -441,15 +441,9 @@ fn select_comparisons(
                     .pod_namespace
                     .clone()
                     .unwrap_or_else(|| "default".into());
-                if opts.namespace.is_none() && ns == "kube-system" {
-                    continue;
-                }
-                let Some(ref pname) = p.pod_ref.pod_name else {
+                let Some(ref _pname) = p.pod_ref.pod_name else {
                     continue;
                 };
-                if is_infra_name(pname) {
-                    continue;
-                }
                 let Some(ref stem) = p.workload_stem else {
                     continue;
                 };
@@ -559,15 +553,9 @@ pub fn synthesize_diff(reader: &AnalysisReader, opts: &DiffOptions) -> Result<Di
                     continue;
                 }
                 let ns = p.pod_namespace.clone().unwrap_or_else(|| "default".into());
-                if opts.namespace.is_none() && ns == "kube-system" {
-                    continue;
-                }
                 let Some(ref pname) = p.pod_name else {
                     continue;
                 };
-                if is_infra_name(pname) {
-                    continue;
-                }
                 let Some(stem) = derive_workload_stem(pname) else {
                     continue;
                 };
@@ -607,14 +595,6 @@ pub fn synthesize_diff(reader: &AnalysisReader, opts: &DiffOptions) -> Result<Di
 fn is_dead_state(state: &str) -> bool {
     let low = state.to_ascii_lowercase();
     low.contains("dead") || low.contains("terminat") || low.contains("exit")
-}
-
-fn is_infra_name(name: &str) -> bool {
-    let low = name.to_ascii_lowercase();
-    low.starts_with("coredns-")
-        || low.starts_with("local-path-provisioner-")
-        || low.starts_with("metrics-server-")
-        || low.starts_with("svclb-")
 }
 
 /// Strip Kubernetes ReplicaSet/Pod or StatefulSet suffixes to group replicas.

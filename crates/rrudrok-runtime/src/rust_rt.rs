@@ -756,7 +756,7 @@ pub fn analyze_rust_with_progress(
     {
         let rec_id = format!("{prefix}:lib:{idx}:{}", item.kind);
         records.push(EvidenceRecordItem {
-            record_id: rec_id,
+            record_id: rec_id.clone(),
             target_id: target.target_id.clone(),
             input_id: core_input_id.clone(),
             kind: item.kind.clone(),
@@ -765,7 +765,7 @@ pub fn analyze_rust_with_progress(
             payload: item.payload,
         });
         runtime_objects.push(RuntimeObjectRecord {
-            object_id: format!("{prefix}:object:lib:{idx}:{:x}", item.address),
+            object_id: rec_id,
             target_id: target.target_id.clone(),
             input_id: core_input_id.clone(),
             address: Some(item.address),
@@ -2064,11 +2064,9 @@ fn extract_rust_artifacts(
             }
             let raw = mat.as_bytes();
             let maybe_url = crate::identify::memmem(raw, b"://").is_some();
-            let maybe_tok = crate::identify::memmem(raw, b"KKUDROK_").is_some()
-                || crate::identify::memmem(raw, b"-token-").is_some()
-                || crate::identify::memmem(raw, b"-secret-").is_some();
+            let maybe_kv = src != "bytes" && crate::identify::is_generic_kv_or_auth_string(raw);
             let maybe_ep = raw.contains(&b':') && raw.contains(&b'.');
-            if !maybe_url && !maybe_tok && !maybe_ep {
+            if !maybe_url && !maybe_kv && !maybe_ep {
                 continue;
             }
             let run_text = String::from_utf8_lossy(raw);
@@ -2097,7 +2095,7 @@ fn extract_rust_artifacts(
                     }
                 }
             }
-            if maybe_tok && seen.insert(("heap_text", run_text.to_string())) {
+            if maybe_kv && seen.insert(("heap_text", run_text.to_string())) {
                 out.push(serde_json::json!({
                     "kind": "heap_text",
                     "value": { "text": run_text.as_ref() },

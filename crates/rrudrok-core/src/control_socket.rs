@@ -29,15 +29,8 @@ pub struct ControlSocketOptions {
 impl Default for ControlSocketOptions {
     fn default() -> Self {
         Self {
-            endpoint_rules: [
-                "/run/containerd/containerd.sock",
-                "/var/run/containerd/containerd.sock",
-                "/run/crio/crio.sock",
-                "/var/run/crio/crio.sock",
-                "/run/k3s/containerd/containerd.sock",
-            ]
-            .map(String::from)
-            .to_vec(),
+            // Empty means inspect all bound/connected AF_UNIX stream sockets within budget.
+            endpoint_rules: Vec::new(),
             max_connection_bytes: 4 << 20,
             max_node_bytes: 64 << 20,
             max_queue_skbs: 64,
