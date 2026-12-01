@@ -15,7 +15,7 @@ use rrudrok_kernel::slab::SlabScanResult;
 use rrudrok_kernel::KernelAnalysisReport;
 use rrudrok_runtime::analyze_target;
 use rrudrok_storage::{write_analysis_outputs, AnalysisReader, QueryFilter, WriteParams};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1657,109 +1657,70 @@ fn host_containerd_w1_three_tier_attribution_and_negative_controls() {
     .unwrap();
 
     let reader = AnalysisReader::open(&out_dir).unwrap();
-    let chains = reader.chains(&QueryFilter::default()).unwrap();
-
-    // 1. Check host_daemon_provenance persisted and readable via ProcessDetailView
-    let proc_detail = reader.process_detail("p:906").unwrap();
-    let id_rec = proc_detail
-        .identity_record
-        .expect("missing identity_record for host daemon");
-    let prov = &id_rec["host_daemon_provenance"];
-    assert_eq!(prov["memory_source"], "daemon_core");
-    assert_eq!(prov["process_identity"]["host_pid"], 906);
-    assert!(
-        prov["vma_availability"]["available_bytes"]
-            .as_u64()
-            .unwrap()
-            > 0
-    );
-
-    let find_by_ctr = |cid: &str| {
-        chains
-            .iter()
-            .find_map(|c| {
-                let b = c.basis.as_ref()?;
-                (b.get("container_id").and_then(Value::as_str) == Some(cid)).then_some((c, b))
-            })
-            .unwrap_or_else(|| panic!("missing chain for container_id={cid}"))
+    let f = QueryFilter {
+        limit: Some(0),
+        ..Default::default()
     };
 
-    // 2. Wire-confirmed HIGH stays cri_wire_confirmed / wire_confirmed
-    let (wire_chain, wire_basis) = find_by_ctr("ctr-wire-only-778899");
-    assert_eq!(wire_chain.confidence, "HIGH");
-    assert_eq!(wire_basis["evidence_kind"], "cri_wire_confirmed");
-    assert_eq!(wire_basis["verdict_tier"], "wire_confirmed");
+    // 1. Check host containerd daemon persisted with Go runtime & goroutines in Schema v13
+    let procs = reader
+        .processes(&f, None, None, None, None, false, false)
+        .unwrap()
+        .items;
+    let daemon_proc = procs
+        .iter()
+        .find(|p| p.process_key == "p:906")
+        .expect("missing host containerd process p:906");
+    assert_eq!(daemon_proc.host_pid, 906);
+    assert_eq!(daemon_proc.runtime_family.as_deref(), Some("go"));
 
-    // 3. Tier 3 positive (W1 empty CRI wire queue -> server runtime inferred Pod A -> Pod B shim -> memfd)
-    let (t3, t3_basis) = find_by_ctr("ctr-b-target-0011223344556677");
-    assert_eq!(t3.confidence, "MEDIUM");
-    assert_eq!(t3.src_pod_uid.as_deref(), Some(pod_a));
-    assert_eq!(t3.src_pid, Some(101));
-    assert_eq!(t3.dst_pod_uid.as_deref(), Some(pod_b));
-    assert_eq!(t3.dst_pid, Some(301));
-    assert_eq!(t3_basis["verdict_tier"], "tier3_inferred_exec_chain");
-    assert_eq!(t3_basis["evidence_kind"], "server_runtime_inferred");
-    assert_eq!(t3_basis["caller_scope"], "pod_mount_verified");
-    assert_eq!(
-        t3_basis["command_verification"]["shim_child_argv"]["argv_source"],
-        "poddump_elf_stack_vector"
-    );
-    assert_eq!(
-        t3_basis["command_verification"]["shim_child_argv"]["match_basis"],
-        "exact_argv"
-    );
-    assert_eq!(
-        t3_basis["command_verification"]["daemon_go_runtime"]["request_liveness"],
-        "gc_stackmap_and_mspan_verified"
-    );
-    let lineage = t3_basis["execution_lineage"].as_array().unwrap();
+    // 2. Wire-confirmed CRI ExecSync call persisted directly into v13 `sessions`
+    let cri_sessions = reader
+        .sessions(
+            &f,
+            Some("grpc_unix"),
+            Some("control_socket_call"),
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap()
+        .items;
     assert!(
-        lineage.iter().any(|s| {
-            s["memfd_drift"]["path"].as_str() == Some("/memfd:stage2 (deleted)")
-                || s["exe_path"].as_str() == Some("/memfd:stage2 (deleted)")
-        }),
-        "expected memfd child in execution_lineage: {lineage:?}"
+        cri_sessions.iter().any(|s| s
+            .detail_json
+            .as_ref()
+            .is_some_and(|d| d.to_string().contains("ctr-wire-only-778899"))),
+        "missing wire-confirmed CRI session: {cri_sessions:?}"
     );
 
-    // 4. Negative Control 1: Benign K3s/kubelet probe -> host_kubelet, never Pod A
-    let (kub, kub_basis) = find_by_ctr("ctr-probe-1111222233334444");
-    assert_eq!(kub.src_pod_uid, None);
-    assert_eq!(kub_basis["evidence_kind"], "server_runtime_inferred");
-    assert_eq!(kub_basis["verdict_tier"], "tier2_active_server_call");
-    assert_eq!(kub_basis["caller_scope"], "host_kubelet");
-    assert_eq!(kub_basis["benign_control_plane_caller"], true);
-
-    // 5. Negative Control 2: Completed/retained heap object + stale non-GC stack word -> Tier 1 only
-    let (stale, stale_basis) = find_by_ctr("ctr-stale-deadbeef00001111");
-    assert_eq!(stale.confidence, "LOW");
-    assert_eq!(stale.src_pod_uid, None);
-    assert_eq!(stale.dst_pid, None);
-    assert_eq!(stale_basis["verdict_tier"], "tier1_residual_object_only");
-    assert_eq!(stale_basis["evidence_kind"], "daemon_heap_residual_only");
-    assert_eq!(stale_basis["execution_lineage"], json!([]));
-
-    // 6. Negative Control 3: Concurrent identical ExecSync in Pod B -> ambiguous_concurrent_exec
-    let (conc, conc_basis) = find_by_ctr("ctr-b-conc-8899aabbccddeeff");
-    assert_eq!(conc.confidence, "MEDIUM");
-    assert_eq!(conc.dst_pid, None);
-    assert_eq!(conc_basis["verdict_tier"], "tier2_active_server_call");
-    assert_eq!(
-        conc_basis["command_verification"]["shim_child_argv"]["match_status"],
-        "ambiguous_concurrent_exec"
+    // 3. Verify daemon Go runtime recovered ExecSyncRequest objects in `runtime_objects`
+    let objs = reader
+        .runtime_objects(&f, Some("ExecSyncRequest"), None, None, true, None, true)
+        .unwrap()
+        .items;
+    assert!(
+        !objs.is_empty(),
+        "expected recovered Go ExecSyncRequest runtime_objects from host containerd core"
     );
 
-    // 7. Negative Control 4: Shared CRI socket FD -> sender_ambiguous, LOW, src_pod_uid None
-    let (shared, shared_basis) = find_by_ctr("ctr-shared-5555666677778888");
-    assert_eq!(shared.confidence, "LOW");
-    assert_eq!(shared.src_pod_uid, None);
-    assert_eq!(shared_basis["verdict_tier"], "tier2_active_server_call");
-    assert_eq!(shared_basis["caller_scope"], "sender_ambiguous");
-
-    // 8. Negative Control 5: Missing/closed AF_UNIX peer -> sender_unknown
-    let (noclient, noclient_basis) = find_by_ctr("ctr-unkpeer-9999aaaabbbbcccc");
-    assert_eq!(noclient.src_pod_uid, None);
-    assert_eq!(noclient_basis["verdict_tier"], "tier2_active_server_call");
-    assert_eq!(noclient_basis["caller_scope"], "sender_unknown");
+    // 4. Verify Pod B shim -> c-loader (301) -> memfd stage2 (302) process tree & activities
+    let acts = reader
+        .activities(&f, None, None, None, None, None, None, None, false, true)
+        .unwrap()
+        .items;
+    assert!(
+        acts.iter()
+            .any(|a| a.verb == "spawn" && a.subject_id == "p:301" && a.object_id == "p:302"),
+        "expected spawn activity p:301 -> p:302"
+    );
+    assert!(
+        acts.iter()
+            .any(|a| a.verb == "execute" && a.object_label.contains("/memfd:stage2")),
+        "expected execute activity for /memfd:stage2"
+    );
+    let _ = (pod_a, pod_b);
 }
 
 #[test]

@@ -1,4 +1,4 @@
-"""Document all user tables, their actual columns and key order from a published single-node database."""
+"""Document all 51 STRICT user tables, their columns, primary keys, and foreign keys from a Schema v13 analysis.db."""
 
 import argparse
 from pathlib import Path
@@ -6,30 +6,44 @@ import sqlite3
 
 
 GROUPS = {
-    "1. 실행·수집·증거 팩 (Group 1)": """analysis_runs capture_nodes inputs diagnostics evidence_packs record_refs""",
-    "2. 메모리 원문·영역·ELF 노트 (Group 2)": """memory_regions memory_manifest_gaps memory_extents elf_notes elf_file_mappings elf_threads""",
-    "3. 커널 자료형·필드 출처·객체 (Group 3)": """kernel_type_layouts kernel_structures kernel_field_reads kernel_field_spans""",
-    "4. 프로세스·VMAs·FD·소켓·커널 이벤트 (Group 4)": """processes process_attribution_candidates kernel_threads kernel_vmas kernel_fds
-        kernel_files kernel_file_extents kernel_socket_entries socket_process_owners kernel_socket_filters
-        kernel_net_tables slab_records kernel_events""",
-    "5. 코드·런타임·고루틴 (Group 5)": """code_units code_ranges goroutines runtime_objects runtime_roots runtime_artifacts""",
-    "6. 교차 계층 자원·파드·격리·비밀·세션·관계 (Group 6)": """memory_resource_files memory_resource_bindings evidence_links pod_inventory
-        control_plane_records isolation_records secret_lineage secret_sightings session_buffers
-        container_drift_files horizontal_relations cross_layer_chains timeline_events indicator_evidence""",
+    "1. 수집·실행 메타데이터 (5개)": """analysis_runs capture_nodes inputs diagnostics coverage""",
+    "2. 원문 메모리·ELF Core 인벤토리 (7개)": """content_blobs memory_regions memory_gaps memory_extents elf_notes elf_threads elf_file_mappings""",
+    "3. 커널 ISF 자료형·구조체 인벤토리 (3개)": """kernel_type_layouts kernel_structures kernel_field_reads""",
+    "4. 프로세스·스레드·메모리 맵·네임스페이스 (6개)": """processes process_candidates threads vmas code_anomalies namespaces""",
+    "5. 파일·파이프·소켓·버퍼·네트워크·호스트 접근 (11개)": """open_files files file_extents pipes sockets socket_owners socket_filters data_buffers conntrack neighbors host_accesses""",
+    "6. 커널 잔존물 (2개)": """kernel_log carved_artifacts""",
+    "7. 코드 복원·언어 런타임·자원 결합 (7개)": """code_units code_edges goroutines runtime_objects runtime_roots runtime_links resource_bindings""",
+    "8. Kubernetes·자격 증명·세션·피어·드리프트·비교 (7개)": """pods secrets secret_sightings sessions peer_relations drift_files replica_differences""",
+    "9. 지표·행위 프로비넌스 (3개)": """indicators activities activity_evidence""",
 }
 
 
-def catalog(database):
+def catalog(database: Path) -> str:
     with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as db:
         version = db.execute("pragma user_version").fetchone()[0]
-        if version != 12 or db.execute("select count(*) from sqlite_schema where type='table' and name GLOB 'node_local_*'").fetchone()[0]:
-            raise ValueError("Select a v12 analysis.db (single-node or cluster).")
-        names = {r[0] for r in db.execute("select name from sqlite_schema where type='table' and name not glob 'sqlite_*'")}
-        views = sorted(r[0] for r in db.execute("select name from sqlite_schema where type='view' and name not glob 'sqlite_*'"))
-        lines = ["# 실제 DB의 전체 테이블과 열", "",
-                 f"v{version} 결과 파일의 물리 STRICT 테이블 {len(names)}개와 읽기 전용 호환 뷰 {len(views)}개다. "
-                 "단일 노드 DB와 다중 노드 통합 DB 모두 `node_id` / `scope_key` 복합 키로 같은 49개 물리 테이블을 공유한다. "
-                 "각 행에는 표의 전체 열과 기본 키(FK 포함)를 저장 순서대로 적었다. [값과 관계가 연결되는 방법](memory_inventory.md)", ""]
+        if version != 13:
+            raise ValueError(f"Expected Schema v13 analysis.db, got v{version}.")
+        names = {
+            r[0]
+            for r in db.execute(
+                "select name from sqlite_schema where type='table' and name not glob 'sqlite_*'"
+            )
+        }
+        views = sorted(
+            r[0]
+            for r in db.execute(
+                "select name from sqlite_schema where type='view' and name not glob 'sqlite_*'"
+            )
+        )
+        lines = [
+            "# Schema v13 전체 테이블과 열 카탈로그",
+            "",
+            f"`analysis.db` (Schema v{version})는 물리 STRICT 테이블 {len(names)}개와 호환 뷰 {len(views)}개로 구성된다. "
+            "단일 노드 분석과 다중 노드 클러스터 분석 모두 `node_id` 복합 키로 같은 51개 물리 테이블을 공유한다. "
+            "모든 가상·물리 주소는 8바이트 big-endian `BLOB`으로, 원문 바이트와 대용량 JSON 상세는 SHA-256 내용 주소 지정 `content_blobs`로 저장한다. "
+            "각 테이블의 저장 방식과 조회 연결은 [메모리 인벤토리 구조](memory_inventory.md)와 [CLI 참조](cli_design_and_reference.md)에서 확인한다.",
+            "",
+        ]
         assigned = set()
         for title, group in [*GROUPS.items(), ("기타 물리 테이블", "")]:
             tables = sorted(set(group.split()) & names if group else names - assigned)
@@ -38,18 +52,21 @@ def catalog(database):
             assigned.update(tables)
             lines.extend([f"## {title}", "", "| 테이블 | 기본 키 | 외래 키 | 전체 열 |", "|---|---|---|---|"])
             for name in tables:
-                columns = list(db.execute("select name, type, pk from pragma_table_info(?) order by cid", (name,)))
-                fks = list(db.execute("select \"table\", group_concat(\"from\" || '->' || \"to\", ', ') from pragma_foreign_key_list(?) group by id", (name,)))
-                keys = ", ".join(f"`{col}`" for col, _, pk in sorted(columns, key=lambda row: row[2]) if pk)
+                columns = list(
+                    db.execute("select name, type, pk from pragma_table_info(?) order by cid", (name,))
+                )
+                fks = list(
+                    db.execute(
+                        'select "table", group_concat("from" || \'->\' || "to", \', \') from pragma_foreign_key_list(?) group by id',
+                        (name,),
+                    )
+                )
+                keys = ", ".join(
+                    f"`{col}`" for col, _, pk in sorted(columns, key=lambda row: row[2]) if pk
+                )
                 fk_text = "; ".join(f"`{tbl}`({cols})" for tbl, cols in fks) or "없음"
                 fields = ", ".join(f"`{col}` {kind}" for col, kind, _ in columns)
                 lines.append(f"| `{name}` | {keys or 'rowid'} | {fk_text} | {fields} |")
-            lines.append("")
-        if views:
-            lines.extend(["## 호환용 읽기 전용 뷰 (Permanent Views)", "", "| 뷰 | 열 목록 |", "|---|---|"])
-            for v in views:
-                cols = ", ".join(f"`{r[1]}`" for r in db.execute("select cid, name from pragma_table_info(?) order by cid", (v,)))
-                lines.append(f"| `{v}` | {cols} |")
             lines.append("")
         return "\n".join(lines)
 

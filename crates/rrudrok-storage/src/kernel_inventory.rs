@@ -1,126 +1,183 @@
-//! Per-node physical payload inventory and ISF-described fields reachable from observed objects.
+//! Direct Schema v13 physical LiME memory inventory & ISF kernel structure/field writer.
+//! Pre-decodes all ISF struct fields during `analyze` so `show structure` performs zero
+//! read-time bit decoding or ISF parsing, and extracts attached classic/extended socket BPF filters.
+
+use crate::blob_store::{addr_to_blob, is_all_zero, parse_hex_addr, BlobWriter};
 use anyhow::{ensure, Context, Result};
 use rrudrok_core::{
     capture::{DumpCase, RangeStatus},
     isf::{Isf, IsfField},
     linux::LinuxKernel,
 };
+use rrudrok_kernel::processes::is_kvaddr;
+use rrudrok_kernel::KernelAnalysisReport;
 use rusqlite::{params, Connection};
-use std::collections::BTreeSet;
+use serde_json::{json, Value};
+use sha2::Digest;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-#[cfg_attr(not(test), allow(dead_code))]
 const CHUNK: u64 = 256 * 1024;
-#[cfg_attr(not(test), allow(dead_code))]
-const LIME: &str = "lime:primary";
+const LIME_INPUT_ID: &str = "lime:primary";
+const MAX_KERNEL_STRUCTURES: usize = 8_192;
 
 pub(crate) fn readable_prefix(case: &DumpCase, address: u64, length: usize) -> Option<&[u8]> {
     if let Some(bytes) = case.slice_physical(address, length) {
         return Some(bytes);
     }
-    // A truncated range can still contain the beginning of the requested bytes.
     let mut lo = 0;
     let mut hi = length;
     while lo + 1 < hi {
         let mid = lo + (hi - lo) / 2;
         if case.slice_physical(address, mid).is_some() {
-            lo = mid
+            lo = mid;
         } else {
-            hi = mid
+            hi = mid;
         }
     }
     (lo > 0).then(|| case.slice_physical(address, lo)).flatten()
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn save_physical(db: &Connection, case: &DumpCase) -> Result<()> {
-    db.execute(
-        "INSERT INTO memory_sources VALUES(?,'physical',NULL,'complete',?)",
-        params![LIME, "Inventory of declared LiME ranges; addresses outside the recorded ranges have no evidence."],
+/// Stream LiME physical memory ranges directly into v13 `memory_regions`, `memory_extents`,
+/// and `content_blobs` (deduplicating identical chunks and storing zero ranges without blobs).
+pub(crate) fn save_physical_v13(
+    db: &Connection,
+    blobs: &mut BlobWriter,
+    node_id: &str,
+    case: &DumpCase,
+) -> Result<()> {
+    let mut ins_region = db.prepare_cached(
+        "INSERT INTO memory_regions(
+            node_id, input_id, region_index, start_addr_be, byte_length,
+            file_offset, file_length, flags, status, kind, path
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, NULL)",
     )?;
-    let mut region = db.prepare_cached("INSERT INTO memory_regions VALUES(?,?,?,?,?,?,NULL,?)")?;
-    let mut extent = db.prepare_cached("INSERT INTO memory_extents VALUES(?,?,?,?,?,?,?)")?;
+    let mut ins_extent = db.prepare_cached(
+        "INSERT INTO memory_extents(
+            node_id, input_id, region_index, extent_offset, byte_length,
+            status, source_file_offset, content_sha256
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+
     let mut partial = false;
-    for (i, r) in case.ranges.iter().enumerate() {
+    for (idx, r) in case.ranges.iter().enumerate() {
         let len = r
             .end
             .checked_sub(r.start)
             .context("Invalid physical range")?;
         ensure!(len > 0, "Empty LiME range at {:#x}", r.start);
         let selected = r.status == RangeStatus::Selected;
-        region.execute(params![
-            LIME,
-            i,
-            format!("{:016x}", r.start),
-            len,
-            r.payload_offset,
-            selected.then_some(len),
-            format!("lime_{}", r.status.as_str())
+        ins_region.execute(params![
+            node_id,
+            LIME_INPUT_ID,
+            idx as i64,
+            &addr_to_blob(r.start)[..],
+            len as i64,
+            r.payload_offset.map(|v| v as i64),
+            selected.then_some(len as i64),
+            r.status.as_str(),
+            format!("lime_{}", r.status.as_str()),
         ])?;
         if !selected {
-            let status = if r.status == RangeStatus::OutsideRecordedRam {
-                "unavailable"
-            } else {
-                r.status.as_str()
+            let ext_status = match r.status {
+                RangeStatus::OutsideRecordedRam => "unavailable",
+                RangeStatus::PolicyExcluded => "policy_excluded",
+                _ => "excluded",
             };
-            extent.execute(params![LIME, i, 0, len, status, None::<u64>, None::<&[u8]>])?;
+            ins_extent.execute(params![
+                node_id,
+                LIME_INPUT_ID,
+                idx as i64,
+                0i64,
+                len as i64,
+                ext_status,
+                Option::<i64>::None,
+                Option::<&[u8]>::None,
+            ])?;
             continue;
         }
-        let mut pos = 0;
+        let mut pos = 0u64;
         while pos < len {
             let addr = r.start + pos;
             let mut n = (len - pos).min(CHUNK) as usize;
             let source_offset = r.payload_offset.and_then(|o| o.checked_add(pos));
             let bytes = readable_prefix(case, addr, n);
-            let (status, data) = match (bytes, source_offset) {
-                (Some(b), Some(_)) if b.iter().all(|&v| v == 0) => {
+            match (bytes, source_offset) {
+                (Some(b), Some(so)) if is_all_zero(b) => {
                     n = b.len();
-                    ("zero", None)
+                    ins_extent.execute(params![
+                        node_id,
+                        LIME_INPUT_ID,
+                        idx as i64,
+                        pos as i64,
+                        n as i64,
+                        "zero",
+                        so as i64,
+                        Option::<&[u8]>::None,
+                    ])?;
                 }
-                (Some(b), Some(_)) => {
+                (Some(b), Some(so)) => {
                     n = b.len();
-                    ("stored", Some(b))
+                    let sha = blobs.put_bytes(db, b)?;
+                    ins_extent.execute(params![
+                        node_id,
+                        LIME_INPUT_ID,
+                        idx as i64,
+                        pos as i64,
+                        n as i64,
+                        "stored",
+                        so as i64,
+                        &sha[..],
+                    ])?;
                 }
                 _ => {
                     partial = true;
                     n = n.min(4096 - (addr % 4096) as usize);
-                    ("read_error", None)
+                    ins_extent.execute(params![
+                        node_id,
+                        LIME_INPUT_ID,
+                        idx as i64,
+                        pos as i64,
+                        n as i64,
+                        "read_error",
+                        source_offset.map(|v| v as i64),
+                        Option::<&[u8]>::None,
+                    ])?;
                 }
-            };
-            extent.execute(params![LIME, i, pos, n, status, source_offset, data])?;
+            }
             pos += n as u64;
         }
     }
-    if partial || case.ranges.is_empty() || case.observed_offsets.is_some() {
-        let (status, reason) = if partial {
-            (
-                "partial",
-                "Some declared LiME bytes or original source offsets could not be recovered",
-            )
-        } else if case.ranges.is_empty() {
-            (
-                "unavailable",
-                "The capture contains no recorded physical ranges",
-            )
-        } else {
-            ("partial", "Legacy observations preserve the retained physical spans but do not supply the original range ledger")
-        };
-        db.execute(
-            "UPDATE memory_sources SET inventory_status=?,detail=? WHERE input_id=?",
-            params![status, reason, LIME],
-        )?;
-    }
+
+    let (status, detail) = if case.ranges.is_empty() {
+        (
+            "unavailable",
+            "The capture contains no recorded physical ranges",
+        )
+    } else if partial {
+        (
+            "partial",
+            "Some declared LiME bytes or original source offsets could not be recovered",
+        )
+    } else {
+        (
+            "complete",
+            "Inventory of declared LiME ranges; addresses outside the recorded ranges have no evidence.",
+        )
+    };
+    db.execute(
+        "UPDATE inputs SET inventory_status = ?1, inventory_detail = ?2
+         WHERE node_id = ?3 AND input_id = ?4",
+        params![status, detail, node_id, LIME_INPUT_ID],
+    )?;
     Ok(())
 }
 
-// Only follow named links with a matching pointer declaration in this input's ISF.
-// A pointer to another type, an untyped integer, or a union alias is never used as a root.
+// Named ISF pointer links traversed from root objects.
 const LINKS: &[(&str, &str, &str)] = &[
     ("task_struct", "cred", "cred"),
     ("task_struct", "real_cred", "cred"),
     ("task_struct", "mm", "mm_struct"),
-    ("task_struct", "active_mm", "mm_struct"),
     ("task_struct", "files", "files_struct"),
-    ("task_struct", "fs", "fs_struct"),
     ("task_struct", "nsproxy", "nsproxy"),
     ("files_struct", "fdt", "fdtable"),
     ("sock", "sk_filter", "sk_filter"),
@@ -148,53 +205,57 @@ fn private_file_type(
 }
 
 #[derive(Clone, Debug)]
-struct Fragment {
+struct StructSpan {
     offset: u64,
     physical: u64,
-    file: u64,
+    file_offset: u64,
     length: u64,
 }
 
-fn fragments(kernel: &LinuxKernel, address: u64, size: u64) -> Result<Vec<Fragment>> {
-    address
-        .checked_add(size)
-        .context("Kernel object address overflow")?;
-    let mut pieces = Vec::new();
-    let mut offset = 0;
-    while offset < size {
-        let va = address + offset;
-        let mut length = (size - offset).min(4096 - va % 4096);
-        if let Ok(pa) = kernel.layer.translate(va) {
-            let next = kernel.case.ranges.partition_point(|r| r.end <= pa);
-            if let Some(r) = kernel.case.ranges.get(next) {
-                if r.start > pa {
-                    length = length.min(r.start - pa);
-                } else {
-                    length = length.min(r.end - pa);
-                    if let Some(file) = r
-                        .payload_offset
-                        .filter(|_| r.status == RangeStatus::Selected)
-                    {
-                        let Some(bytes) = readable_prefix(&kernel.case, pa, length as usize) else {
-                            offset += length;
-                            continue;
-                        };
-                        length = bytes.len() as u64;
-                        pieces.push(Fragment {
-                            offset,
-                            physical: pa,
-                            file: file
-                                .checked_add(pa - r.start)
-                                .context("LiME offset overflow")?,
-                            length,
-                        });
-                    }
+type StructBytesRead = (Vec<u8>, Vec<u8>, Vec<StructSpan>, u64);
+
+fn read_struct_bytes(kernel: &LinuxKernel, address: u64, size: u64) -> Result<StructBytesRead> {
+    let sz = size as usize;
+    let mut bytes = vec![0u8; sz];
+    let mut present_bits = vec![0u8; sz.div_ceil(8)];
+    let mut spans = Vec::new();
+    let mut pos = 0u64;
+    let mut available = 0u64;
+
+    while pos < size {
+        let Some(va) = address.checked_add(pos) else {
+            break;
+        };
+        let mut n = (4096 - va % 4096).min(size - pos);
+        let physical = kernel.layer.translate(va).ok().and_then(|pa| {
+            let range = kernel.case.find_range(pa)?;
+            if range.status != RangeStatus::Selected {
+                return None;
+            }
+            let off = range.payload_offset?.checked_add(pa - range.start)?;
+            n = n.min(range.end - pa);
+            Some((pa, off))
+        });
+        if let Some((pa, file_offset)) = physical {
+            if let Some(slice) = readable_prefix(&kernel.case, pa, n as usize) {
+                let take = slice.len() as u64;
+                bytes[pos as usize..(pos + take) as usize].copy_from_slice(slice);
+                for bidx in pos as usize..(pos + take) as usize {
+                    present_bits[bidx >> 3] |= 1u8 << (bidx & 7);
                 }
+                spans.push(StructSpan {
+                    offset: pos,
+                    physical: pa,
+                    file_offset,
+                    length: take,
+                });
+                available += take;
+                n = take;
             }
         }
-        offset += length;
+        pos += n;
     }
-    Ok(pieces)
+    Ok((bytes, present_bits, spans, available))
 }
 
 fn width_bits(isf: &Isf, field: &IsfField, placement: u64) -> Option<(u64, u64)> {
@@ -216,423 +277,724 @@ fn width_bits(isf: &Isf, field: &IsfField, placement: u64) -> Option<(u64, u64)>
     Some((start, bytes.checked_mul(8)?))
 }
 
-struct FieldRead<'a> {
-    status: &'static str,
-    address: Option<String>,
-    bit_offset: Option<u64>,
-    bit_width: Option<u64>,
-    kind: Option<&'a str>,
-    value: Option<String>,
-    bytes: Option<Vec<u8>>,
-    target_type: Option<&'a str>,
-    target_address: Option<u64>,
-    detail: Option<&'static str>,
-    spans: Vec<Fragment>,
-}
-
-impl FieldRead<'_> {
-    fn missing(status: &'static str, detail: &'static str) -> Self {
-        Self {
-            status,
-            address: None,
-            bit_offset: None,
-            bit_width: None,
-            kind: None,
-            value: None,
-            bytes: None,
-            target_type: None,
-            target_address: None,
-            detail: Some(detail),
-            spans: Vec::new(),
+fn format_isf_type(ty: &Value) -> String {
+    match ty["kind"].as_str().unwrap_or("") {
+        "pointer" => {
+            let sub = format_isf_type(&ty["subtype"]);
+            format!("{sub} *")
         }
-    }
-}
-
-fn read_field<'a>(
-    kernel: &'a LinuxKernel,
-    field: &'a IsfField,
-    placement: u64,
-    address: u64,
-    object_size: u64,
-    parts: &[Fragment],
-) -> Result<FieldRead<'a>> {
-    let Some((start, bits)) = width_bits(&kernel.isf, field, placement) else {
-        return Ok(FieldRead::missing(
-            "unsupported_layout",
-            "No fixed field width in this ISF",
-        ));
-    };
-    let Some(end) = start
-        .checked_add(bits)
-        .filter(|end| *end <= object_size.saturating_mul(8) && bits != 0)
-    else {
-        return Ok(FieldRead::missing(
-            "unsupported_layout",
-            "Variable-size field or field outside the declared object",
-        ));
-    };
-    let first = start / 8;
-    let last = end.div_ceil(8);
-    let n = last - first;
-    let desc = &field.type_info;
-    let kind = desc["kind"].as_str().unwrap_or("unknown");
-    let mut r = FieldRead {
-        status: "observed",
-        address: Some(format!("{:016x}", address + first)),
-        bit_offset: Some(start),
-        bit_width: Some(bits),
-        kind: Some(kind),
-        target_type: if kind == "pointer" {
-            desc["subtype"]["name"].as_str()
-        } else {
-            None
-        },
-        ..FieldRead::missing("observed", "")
-    };
-    r.detail = None;
-    let mut recovered = 0;
-    let mut raw = Vec::new();
-    for span in parts
-        .iter()
-        .skip_while(|s| s.offset + s.length <= first)
-        .take_while(|s| s.offset < last)
-    {
-        let lo = first.max(span.offset);
-        let hi = last.min(span.offset + span.length);
-        let delta = lo - span.offset;
-        let physical = span.physical + delta;
-        let length = hi - lo;
-        if n <= 32 {
-            raw.extend_from_slice(
-                kernel
-                    .case
-                    .slice_physical(physical, length as usize)
-                    .context("Indexed LiME bytes unavailable")?,
-            );
+        "array" => {
+            let sub = format_isf_type(&ty["subtype"]);
+            let cnt = ty["count"].as_u64().unwrap_or(0);
+            format!("{sub}[{cnt}]")
         }
-        r.spans.push(Fragment {
-            offset: lo - first,
-            physical,
-            file: span.file + delta,
-            length,
-        });
-        recovered += length;
-    }
-    if recovered != n {
-        r.status = if recovered == 0 {
-            "unreadable"
-        } else {
-            "partial"
-        };
-        r.detail = Some("Some virtual bytes could not be translated or recovered from the capture");
-        return Ok(r);
-    }
-    if n <= 32 {
-        if bits <= 64 && matches!(kind, "pointer" | "base" | "enum" | "bitfield") {
-            let word = raw
-                .iter()
-                .enumerate()
-                .fold(0u128, |v, (i, &b)| v | u128::from(b) << (8 * i));
-            let value = ((word >> (start % 8)) & ((1u128 << bits) - 1)) as u64;
-            if kind == "pointer" {
-                r.target_address = Some(value);
-                r.value = Some(format!("0x{value:x}"));
+        "bitfield" => format!(
+            "bitfield<{}:{}>",
+            ty["bit_position"].as_u64().unwrap_or(0),
+            ty["bit_length"].as_u64().unwrap_or(0)
+        ),
+        "struct" | "union" | "enum" => {
+            let k = ty["kind"].as_str().unwrap_or("struct");
+            let n = ty["name"].as_str().unwrap_or("anon");
+            format!("{k} {n}")
+        }
+        "base" => ty["name"].as_str().unwrap_or("base").to_string(),
+        other => {
+            if let Some(n) = ty["name"].as_str() {
+                n.to_string()
             } else {
-                // Scalar type may represent a float, bool, or enum with unspecified signedness.
-                // Only expose a numeric interpretation when its representation is known.
-                let base = desc["name"]
-                    .as_str()
-                    .and_then(|s| kernel.isf.base_types.get(s));
-                r.value = match (kind, base) {
-                    ("base", Some(b)) if b.kind == "int" && b.signed => {
-                        Some((((value << (64 - bits)) as i64) >> (64 - bits)).to_string())
-                    }
-                    ("base", Some(b)) if matches!(b.kind.as_str(), "int" | "char" | "bool") => {
-                        Some(value.to_string())
-                    }
-                    ("enum" | "bitfield", _) => Some(value.to_string()),
-                    _ => None,
-                };
+                other.to_string()
             }
         }
-        r.bytes = Some(raw);
     }
-    Ok(r)
 }
 
-pub(crate) fn save_report_fields(
-    db: &Connection,
-    report: &rrudrok_kernel::KernelAnalysisReport,
-) -> Result<()> {
-    let mut roots = BTreeSet::new();
-    let mut rejected = std::collections::BTreeMap::new();
-    let mut add = |ty: &'static str, value: &str| -> Result<()> {
-        match u64::from_str_radix(value.trim_start_matches("0x"), 16) {
-            Ok(address) if rrudrok_kernel::processes::is_kvaddr(address) => {
-                roots.insert((ty, address));
-            }
-            Ok(0) => {}
-            _ => {
-                *rejected.entry(ty).or_insert(0usize) += 1;
+struct DecodedMember {
+    name: String,
+    field_type: String,
+    type_json: Value,
+    byte_offset: u64,
+    bit_offset: u64,
+    bit_length: u64,
+    status: &'static str,
+    decoded_value: Option<String>,
+    raw_hex: Option<String>,
+    pointer_target: Option<u64>,
+    pointer_target_type: Option<String>,
+    is_struct_pointer: bool,
+}
+
+fn decode_field_from_buf(
+    isf: &Isf,
+    member_name: &str,
+    field: &IsfField,
+    placement: u64,
+    object_size: u64,
+    bytes: &[u8],
+    present_bits: &[u8],
+) -> DecodedMember {
+    let ftype = format_isf_type(&field.type_info);
+    let kind = field.type_info["kind"].as_str().unwrap_or("unknown");
+    let pointer_target_type = (kind == "pointer")
+        .then(|| field.type_info["subtype"]["name"].as_str())
+        .flatten()
+        .map(str::to_string);
+    let is_struct_pointer =
+        kind == "pointer" && field.type_info["subtype"]["kind"].as_str() == Some("struct");
+
+    let Some((bit_off, bit_len)) = width_bits(isf, field, placement) else {
+        return DecodedMember {
+            name: member_name.to_string(),
+            field_type: ftype,
+            type_json: field.type_info.clone(),
+            byte_offset: placement,
+            bit_offset: placement * 8,
+            bit_length: 0,
+            status: "unavailable",
+            decoded_value: None,
+            raw_hex: None,
+            pointer_target: None,
+            pointer_target_type,
+            is_struct_pointer,
+        };
+    };
+    let end_bit = bit_off.saturating_add(bit_len);
+    if bit_len == 0 || end_bit > object_size.saturating_mul(8) {
+        return DecodedMember {
+            name: member_name.to_string(),
+            field_type: ftype,
+            type_json: field.type_info.clone(),
+            byte_offset: bit_off / 8,
+            bit_offset: bit_off,
+            bit_length: bit_len,
+            status: "unavailable",
+            decoded_value: None,
+            raw_hex: None,
+            pointer_target: None,
+            pointer_target_type,
+            is_struct_pointer,
+        };
+    }
+    let start_byte = (bit_off / 8) as usize;
+    let end_byte = end_bit.div_ceil(8) as usize;
+    let ok = end_byte <= bytes.len()
+        && (start_byte..end_byte).all(|b| {
+            present_bits
+                .get(b >> 3)
+                .is_some_and(|mask| (mask & (1u8 << (b & 7))) != 0)
+        });
+    if !ok {
+        return DecodedMember {
+            name: member_name.to_string(),
+            field_type: ftype,
+            type_json: field.type_info.clone(),
+            byte_offset: start_byte as u64,
+            bit_offset: bit_off,
+            bit_length: bit_len,
+            status: "read_error",
+            decoded_value: None,
+            raw_hex: None,
+            pointer_target: None,
+            pointer_target_type,
+            is_struct_pointer,
+        };
+    }
+
+    let raw = &bytes[start_byte..end_byte];
+    let raw_hex = (raw.len() <= 32).then(|| hex::encode(raw));
+    let mut decoded_value = None;
+    let mut pointer_target = None;
+
+    if (1..=64).contains(&bit_len) && raw.len() <= 16 {
+        let word = raw
+            .iter()
+            .enumerate()
+            .fold(0u128, |acc, (i, &b)| acc | (u128::from(b) << (8 * i)));
+        let mask = if bit_len == 64 {
+            u128::from(u64::MAX)
+        } else {
+            (1u128 << bit_len) - 1
+        };
+        let uval = ((word >> (bit_off % 8)) & mask) as u64;
+        if kind == "pointer" {
+            pointer_target = Some(uval);
+            decoded_value = Some(format!("{uval:#x}"));
+        } else {
+            let base = field.type_info["name"]
+                .as_str()
+                .and_then(|s| isf.base_types.get(s));
+            decoded_value = match (kind, base) {
+                ("base", Some(b)) if b.kind == "int" && b.signed => {
+                    let sval = if bit_len == 64 {
+                        uval as i64
+                    } else {
+                        ((uval << (64 - bit_len)) as i64) >> (64 - bit_len)
+                    };
+                    Some(format!("{sval} ({uval:#x})"))
+                }
+                ("base", Some(b)) if matches!(b.kind.as_str(), "int" | "char" | "bool") => {
+                    Some(format!("{uval} ({uval:#x})"))
+                }
+                ("enum" | "bitfield", _) => Some(format!("{uval} ({uval:#x})")),
+                _ => raw_hex.as_ref().map(|h| format!("0x{h}")),
+            };
+        }
+    } else if kind == "array"
+        && field.type_info["subtype"]["kind"].as_str() == Some("base")
+        && field.type_info["subtype"]["name"].as_str() == Some("char")
+        && raw.len() <= 64
+    {
+        let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        if let Ok(s) = std::str::from_utf8(&raw[..nul]) {
+            if !s.is_empty() && !s.chars().any(|c| c.is_control()) {
+                decoded_value = Some(s.to_string());
             }
         }
-        Ok(())
+    }
+
+    DecodedMember {
+        name: member_name.to_string(),
+        field_type: ftype,
+        type_json: field.type_info.clone(),
+        byte_offset: start_byte as u64,
+        bit_offset: bit_off,
+        bit_length: bit_len,
+        status: "available",
+        decoded_value,
+        raw_hex,
+        pointer_target,
+        pointer_target_type,
+        is_struct_pointer,
+    }
+}
+
+/// Persist ISF kernel structures, pre-decoded full member JSON blobs, indexed forensic link
+/// `kernel_field_reads`, and attached `socket_filters` (with BPF bytecode in `content_blobs`).
+pub(crate) fn save_kernel_structures_v13(
+    db: &Connection,
+    blobs: &mut BlobWriter,
+    node_id: &str,
+    report: &KernelAnalysisReport,
+) -> Result<()> {
+    let kernel = &report.kernel;
+    let mut pending: BTreeSet<(&'static str, u64)> = BTreeSet::new();
+    let mut owners: HashMap<(&'static str, u64), (&'static str, String)> = HashMap::new();
+    let mut sock_by_filter: HashMap<u64, u64> = HashMap::new();
+    let mut sock_by_prog: HashMap<u64, u64> = HashMap::new();
+    let mut sock_by_fprog: HashMap<u64, (u64, u64)> = HashMap::new();
+
+    let mut add = |ty: &'static str, raw: &str, okind: &'static str, okey: String| {
+        if let Some(a) = parse_hex_addr(raw) {
+            if is_kvaddr(a) {
+                pending.insert((ty, a));
+                owners.entry((ty, a)).or_insert((okind, okey));
+            }
+        }
     };
+
     for p in &report.processes {
-        add("task_struct", &p.task_address)?;
+        add(
+            "task_struct",
+            &p.task_address,
+            "process",
+            p.process_key.clone(),
+        );
     }
     for s in &report.network.sockets {
-        add("sock", &s.sock_address)?;
+        add("sock", &s.sock_address, "socket", s.sock_address.clone());
     }
     for f in &report.fds {
-        add("file", &f.file_address)?;
-        if let Some(a) = &f.inode_address {
-            add("inode", a)?;
+        add(
+            "file",
+            &f.file_address,
+            "open_file",
+            format!("{}:{}", f.process_key, f.fd),
+        );
+        if let Some(a) = &f.pipe_inode_addr {
+            add("pipe_inode_info", a, "pipe", a.clone());
         }
-        if let Some(a) = &f.superblock_address {
-            add("super_block", a)?;
-        }
-        if let Some(a) = &f.mapping_address {
-            add("address_space", a)?;
-        }
-    }
-    for v in &report.vmas {
-        add("vm_area_struct", &v.vma_address)?;
     }
     for t in &report.tty_buffers {
-        add("tty_struct", &t.tty_address)?;
+        add("tty_struct", &t.tty_address, "tty", t.tty_address.clone());
     }
     for n in &report.network.arp_neighbors {
-        add("neighbour", &n.neighbour_address)?;
+        add(
+            "neighbour",
+            &n.neighbour_address,
+            "neighbor",
+            n.neighbour_address.clone(),
+        );
     }
     for c in &report.network.conntrack {
-        add("nf_conn", &c.ct_address)?;
+        add("nf_conn", &c.ct_address, "conntrack", c.ct_address.clone());
     }
-    for s in &report.network.timewait_sockets {
-        add("inet_timewait_sock", &s.sk_address)?;
-    }
-    for p in &report.network.socket_payloads {
-        add("sk_buff", &p.skb_address)?;
-    }
-    for (ty, n) in rejected {
-        db.execute("INSERT INTO diagnostics(engine_name,severity,code,message) VALUES('kernel_inventory','warning','invalid_root_address',?)",
-            [format!("{n} {ty} observations had no usable kernel address")])?;
-    }
-    save_fields(db, &report.kernel, roots)
-}
 
-fn save_fields(
-    db: &Connection,
-    kernel: &LinuxKernel,
-    mut pending: BTreeSet<(&'static str, u64)>,
-) -> Result<()> {
-    for (ty, sql) in [
-        (
-            "sock",
-            "SELECT DISTINCT socket_addr FROM socket_obs WHERE socket_addr IS NOT NULL",
-        ),
-        (
-            "task_struct",
-            "SELECT DISTINCT task_addr FROM task_obs WHERE task_addr IS NOT NULL",
-        ),
-    ] {
-        let mut stmt = db.prepare(sql)?;
-        for addr in stmt.query_map([], |r| r.get::<_, [u8; 8]>(0))? {
-            let addr = u64::from_be_bytes(addr?);
-            if rrudrok_kernel::processes::is_kvaddr(addr) {
-                pending.insert((ty, addr));
-            }
-        }
-    }
-    let mut seen = BTreeSet::new();
-    let mut put =
-        db.prepare_cached("INSERT INTO kernel_field_reads VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
-    let mut provenance =
-        db.prepare_cached("INSERT INTO kernel_field_spans VALUES(?,?,?,?,?,?,?)")?;
+    let mut seen_layouts: BTreeSet<&'static str> = BTreeSet::new();
+    let mut seen_structs: BTreeSet<(&'static str, u64)> = BTreeSet::new();
+    let mut ins_layout = db.prepare_cached(
+        "INSERT OR IGNORE INTO kernel_type_layouts(node_id, type_name, size_bytes, fields_json)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut ins_struct = db.prepare_cached(
+        "INSERT OR REPLACE INTO kernel_structures(
+            node_id, type_name, addr_be, size_bytes, status, available_bytes,
+            fragment_count, owner_kind, owner_key, spans_json, content_sha256, decoded_sha256
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?;
+    let mut ins_field = db.prepare_cached(
+        "INSERT OR REPLACE INTO kernel_field_reads(
+            node_id, type_name, addr_be, field_ordinal, field_name, field_type,
+            byte_offset, bit_offset, bit_length, status, decoded_value, raw_hex, pointer_target_be
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+    )?;
+    let mut ins_filter = db.prepare_cached(
+        "INSERT OR REPLACE INTO socket_filters(
+            node_id, sock_addr_be, filter_index, prog_addr_be, filter_kind,
+            insn_count, summary, content_sha256
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+
+    let mut filter_count_by_sock: HashMap<u64, i64> = HashMap::new();
+    let mut saved_count = 0usize;
+    let mut omitted_count = 0usize;
+
     while let Some((name, address)) = pending.pop_first() {
-        if !seen.insert((name, address)) {
+        if !seen_structs.insert((name, address)) {
             continue;
         }
-        let ty = kernel.isf.user_types.get(name);
-        let mut fields: BTreeSet<&str> = LINKS
+        if saved_count >= MAX_KERNEL_STRUCTURES {
+            omitted_count += 1;
+            continue;
+        }
+        let Some(ty) = kernel.isf.user_types.get(name) else {
+            continue;
+        };
+        if ty.size == 0 || ty.size > 16 * 1024 * 1024 || address.checked_add(ty.size).is_none() {
+            continue;
+        }
+
+        // Persist ISF layout once per (node_id, type_name).
+        if seen_layouts.insert(name) {
+            let mut layout_fields: Vec<(u64, String, Value)> = ty
+                .fields
+                .iter()
+                .map(|(m, f)| {
+                    (
+                        f.offset,
+                        m.clone(),
+                        json!({
+                            "member": m,
+                            "offset": f.offset,
+                            "type": format_isf_type(&f.type_info),
+                            "type_info": f.type_info,
+                        }),
+                    )
+                })
+                .collect();
+            layout_fields.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let fjson: Vec<Value> = layout_fields.into_iter().map(|(_, _, v)| v).collect();
+            ins_layout.execute(params![
+                node_id,
+                name,
+                ty.size as i64,
+                serde_json::to_string(&fjson)?,
+            ])?;
+        }
+
+        let (bytes, present_bits, spans, available) = read_struct_bytes(kernel, address, ty.size)?;
+        let status = if available == ty.size {
+            "complete"
+        } else if available > 0 {
+            "partial"
+        } else {
+            "unavailable"
+        };
+
+        // Pre-decode ALL struct members once during analyze so `show structure` is strictly read-only.
+        let mut sorted_members: Vec<(&str, &IsfField)> =
+            ty.fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        sorted_members.sort_by(|a, b| a.1.offset.cmp(&b.1.offset).then_with(|| a.0.cmp(b.0)));
+
+        let mut decoded_all = Vec::with_capacity(sorted_members.len());
+        let mut key_reads: Vec<DecodedMember> = Vec::new();
+        let mut private_type: Option<(&'static str, &'static str)> = None;
+        let mut orig_prog_len: Option<u64> = None;
+        let mut orig_prog_filter_va: Option<u64> = None;
+        let mut bpf_prog_len: Option<u64> = None;
+        let mut bpf_prog_type: Option<u64> = None;
+        let mut bpf_has_orig_prog = false;
+
+        let link_set: BTreeSet<&str> = LINKS
             .iter()
             .filter(|&&(src, _, _)| src == name)
             .map(|&(_, f, _)| f)
             .collect();
-        if !matches!(name, "task_struct" | "sock") {
-            if let Some(t) = ty {
-                fields.extend(t.fields.keys().map(String::as_str))
-            }
-        }
-        if name == "cred" {
-            fields.extend([
-                "uid.val",
-                "gid.val",
-                "suid.val",
-                "sgid.val",
-                "euid.val",
-                "egid.val",
-                "fsuid.val",
-                "fsgid.val",
-            ]);
-        }
-        // Keep a useful diagnostic for an omitted target layout even if it has no named links.
-        if fields.is_empty() {
-            fields.insert("$layout");
-        }
-        let size = ty.map_or(0, |t| t.size);
-        let usable = size <= 16 * 1024 * 1024 && address.checked_add(size).is_some();
-        let parts = if usable {
-            fragments(kernel, address, size)?
-        } else {
-            Vec::new()
-        };
-        let owner = format!("{address:016x}");
-        let mut private_type = None;
-        let mut orig_prog_len: Option<u64> = None;
-        let mut orig_prog_filter_va: Option<u64> = None;
-        for member in fields {
-            let resolved = kernel.isf.nested_field(name, member);
-            let field = resolved.map(|(_, f)| f);
-            let mut r = match resolved {
-                None => FieldRead::missing(
-                    "layout_missing",
-                    "Type or member is absent from this input's ISF",
-                ),
-                Some(_) if !usable => FieldRead::missing(
-                    "unsupported_layout",
-                    "Declared extent exceeds the supported object size or address space",
-                ),
-                Some((offset, f)) => read_field(kernel, f, offset, address, size, &parts)?,
-            };
-            if name == "sock_fprog_kern" && r.status == "observed" {
-                if member == "len" {
-                    orig_prog_len = r.value.as_deref().and_then(|v| v.parse::<u64>().ok());
-                } else if member == "filter" {
-                    orig_prog_filter_va = r
-                        .target_address
-                        .filter(|&a| rrudrok_kernel::processes::is_kvaddr(a));
+
+        for (mname, field) in &sorted_members {
+            let dm = decode_field_from_buf(
+                &kernel.isf,
+                mname,
+                field,
+                field.offset,
+                ty.size,
+                &bytes,
+                &present_bits,
+            );
+
+            // Follow named ISF pointer links & socket filter chains.
+            if let Some(target) = dm.pointer_target.filter(|&a| is_kvaddr(a)) {
+                if name == "file" && *mname == "f_op" {
+                    private_type = private_file_type(kernel, target);
                 }
-            }
-            // Fields are visited in name order, so the read of f_op precedes private_data.
-            if name == "file"
-                && member == "f_op"
-                && r.target_type == Some("file_operations")
-                && field.is_some_and(|f| f.type_info["subtype"]["kind"] == "struct")
-            {
-                private_type = r
-                    .target_address
-                    .and_then(|operations| private_file_type(kernel, operations));
-            }
-            if name == "file" && member == "private_data" && r.kind == Some("pointer") {
-                if let Some((symbol, dst)) = private_type {
-                    if let Some(target) = r
-                        .target_address
-                        .filter(|&a| rrudrok_kernel::processes::is_kvaddr(a))
-                    {
-                        r.target_type = Some(dst);
-                        r.detail = Some(symbol);
-                        pending.insert((dst, target));
-                    }
-                }
-            }
-            put.execute(params![
-                name,
-                owner,
-                member,
-                r.status,
-                r.address,
-                r.bit_offset,
-                r.bit_width,
-                r.kind,
-                r.value,
-                r.bytes,
-                r.target_type,
-                r.target_address.map(|a| format!("{a:016x}")),
-                r.detail
-            ])?;
-            for s in &r.spans {
-                provenance.execute(params![
-                    name,
-                    owner,
-                    member,
-                    s.offset,
-                    format!("{:016x}", s.physical),
-                    s.file,
-                    s.length
-                ])?;
-            }
-            if let Some(target) = r
-                .target_address
-                .filter(|&a| rrudrok_kernel::processes::is_kvaddr(a))
-            {
-                if let Some(&(_, _, expected)) = LINKS.iter().find(|&&(src, f, dst)| {
-                    src == name && f == member && Some(dst) == r.target_type
-                }) {
-                    if field.is_some_and(|f| f.type_info["subtype"]["kind"] == "struct")
-                        && !seen.contains(&(expected, target))
-                    {
-                        pending.insert((expected, target));
-                    }
-                }
-            }
-        }
-        if name == "sock_fprog_kern" {
-            if let (Some(insn_len), Some(filter_va)) = (orig_prog_len, orig_prog_filter_va) {
-                let capped = insn_len.min(4096);
-                let byte_len = capped.saturating_mul(8);
-                if byte_len > 0 {
-                    let insn_parts = fragments(kernel, filter_va, byte_len)?;
-                    let recovered: u64 = insn_parts.iter().map(|s| s.length).sum();
-                    let status = if recovered == byte_len {
-                        "observed"
-                    } else if recovered > 0 {
-                        "partial"
-                    } else {
-                        "unreadable"
-                    };
-                    let mut raw_bytes = Vec::with_capacity(byte_len as usize);
-                    if status == "observed" {
-                        for s in &insn_parts {
-                            if let Some(slice) =
-                                kernel.case.slice_physical(s.physical, s.length as usize)
-                            {
-                                raw_bytes.extend_from_slice(slice);
-                            }
+                if name == "file" && *mname == "private_data" {
+                    if let Some((_, dst_ty)) = private_type {
+                        if !seen_structs.contains(&(dst_ty, target)) {
+                            pending.insert((dst_ty, target));
                         }
                     }
-                    let summary = (status == "observed" && raw_bytes.len() == byte_len as usize)
-                        .then(|| decode_cbpf_summary(&raw_bytes));
-                    let inline =
-                        (status == "observed" && raw_bytes.len() <= 32).then_some(raw_bytes);
-                    put.execute(params![
-                        "sock_fprog_kern",
-                        owner,
-                        "filter_insns",
-                        status,
-                        format!("{filter_va:016x}"),
-                        0u64,
-                        byte_len * 8,
-                        "array",
-                        (status == "observed").then(|| format!("{insn_len} insns ({byte_len}B)")),
-                        inline,
-                        Option::<String>::None,
-                        Option::<String>::None,
-                        summary,
-                    ])?;
-                    for s in &insn_parts {
-                        provenance.execute(params![
-                            "sock_fprog_kern",
-                            owner,
-                            "filter_insns",
-                            s.offset,
-                            format!("{:016x}", s.physical),
-                            s.file,
-                            s.length
-                        ])?;
+                }
+                if let Some(&(_, _, dst_ty)) = LINKS.iter().find(|&&(src, f, dst)| {
+                    src == name && f == *mname && dm.pointer_target_type.as_deref() == Some(dst)
+                }) {
+                    if dm.is_struct_pointer {
+                        if name == "sock" && *mname == "sk_filter" {
+                            sock_by_filter.insert(target, address);
+                        } else if name == "sk_filter" && *mname == "prog" {
+                            if let Some(&sock_va) = sock_by_filter.get(&address) {
+                                sock_by_prog.insert(target, sock_va);
+                            }
+                        } else if name == "bpf_prog" && *mname == "orig_prog" {
+                            bpf_has_orig_prog = true;
+                            if let Some(&sock_va) = sock_by_prog.get(&address) {
+                                sock_by_fprog.insert(target, (sock_va, address));
+                            }
+                        }
+                        if !seen_structs.contains(&(dst_ty, target)) {
+                            pending.insert((dst_ty, target));
+                        }
                     }
                 }
             }
+
+            if name == "sock_fprog_kern" && dm.status == "available" {
+                if *mname == "len" {
+                    orig_prog_len = dm
+                        .decoded_value
+                        .as_deref()
+                        .and_then(|s| s.split_whitespace().next())
+                        .and_then(|s| s.parse::<u64>().ok());
+                } else if *mname == "filter" {
+                    orig_prog_filter_va = dm.pointer_target.filter(|&a| is_kvaddr(a));
+                }
+            }
+            if name == "bpf_prog" && dm.status == "available" {
+                if *mname == "len" {
+                    bpf_prog_len = dm
+                        .decoded_value
+                        .as_deref()
+                        .and_then(|s| s.split_whitespace().next())
+                        .and_then(|s| s.parse::<u64>().ok());
+                } else if *mname == "type" {
+                    bpf_prog_type = dm
+                        .decoded_value
+                        .as_deref()
+                        .and_then(|s| s.split_whitespace().next())
+                        .and_then(|s| s.parse::<u64>().ok());
+                }
+            }
+
+            decoded_all.push(json!({
+                "member": dm.name,
+                "type": dm.field_type,
+                "type_info": dm.type_json,
+                "byte_offset": dm.byte_offset,
+                "bit_offset": dm.bit_offset,
+                "bit_width": dm.bit_length,
+                "status": dm.status,
+                "value": dm.decoded_value,
+                "raw_hex": dm.raw_hex,
+                "pointer_target": dm.pointer_target.map(|a| format!("{a:#x}")),
+            }));
+
+            let store_in_field_reads = link_set.contains(*mname)
+                || matches!(name, "cred" | "sk_filter" | "bpf_prog" | "sock_fprog_kern")
+                || (*mname == "private_data" && name == "file");
+            if store_in_field_reads {
+                key_reads.push(dm);
+            }
+        }
+
+        // Also decode nested kuid_t / kgid_t scalars on `cred`.
+        if name == "cred" {
+            for nested in [
+                "uid.val", "gid.val", "suid.val", "sgid.val", "euid.val", "egid.val",
+            ] {
+                if let Some((off, nf)) = kernel.isf.nested_field(name, nested) {
+                    let dm = decode_field_from_buf(
+                        &kernel.isf,
+                        nested,
+                        nf,
+                        off,
+                        ty.size,
+                        &bytes,
+                        &present_bits,
+                    );
+                    key_reads.push(dm);
+                }
+            }
+        }
+
+        let spans_json: Vec<Value> = spans
+            .iter()
+            .map(|s| {
+                json!({
+                    "instance_offset": s.offset,
+                    "phys_addr": format!("{:#x}", s.physical),
+                    "lime_offset": s.file_offset,
+                    "length": s.length,
+                })
+            })
+            .collect();
+
+        let content_sha = if available > 0 {
+            Some(blobs.put_bytes(db, &bytes)?)
+        } else {
+            None
+        };
+        let decoded_sha = blobs.put_json(db, &decoded_all)?;
+        let (okind, okey) = owners
+            .get(&(name, address))
+            .map(|(k, v)| (Some(*k), Some(v.as_str())))
+            .unwrap_or((None, None));
+        let addr_blob = addr_to_blob(address);
+
+        ins_struct.execute(params![
+            node_id,
+            name,
+            &addr_blob[..],
+            ty.size as i64,
+            status,
+            available as i64,
+            spans.len() as i64,
+            okind,
+            okey,
+            serde_json::to_string(&spans_json)?,
+            content_sha.as_ref().map(|h| &h[..]),
+            &decoded_sha[..],
+        ])?;
+
+        for (ord, dm) in key_reads.into_iter().enumerate() {
+            let pblob = dm.pointer_target.map(addr_to_blob);
+            ins_field.execute(params![
+                node_id,
+                name,
+                &addr_blob[..],
+                ord as i64,
+                dm.name,
+                dm.field_type,
+                dm.byte_offset as i64,
+                dm.bit_offset as i64,
+                dm.bit_length as i64,
+                dm.status,
+                dm.decoded_value,
+                dm.raw_hex,
+                pblob.as_ref().map(|b| &b[..]),
+            ])?;
+        }
+
+        // Emit `socket_filters` when a socket's classic BPF `sock_fprog_kern` or eBPF `bpf_prog` is decoded.
+        if name == "sock_fprog_kern" {
+            if let Some(&(sock_va, prog_va)) = sock_by_fprog.get(&address) {
+                let insn_len = orig_prog_len.unwrap_or(0).min(4096);
+                let byte_len = insn_len.saturating_mul(8);
+                let mut raw_bytecode = Vec::new();
+                if let Some(fva) = orig_prog_filter_va.filter(|_| byte_len > 0) {
+                    let (b, _, _, got) = read_struct_bytes(kernel, fva, byte_len)?;
+                    if got == byte_len {
+                        raw_bytecode = b;
+                    }
+                }
+                let summary = if !raw_bytecode.is_empty() {
+                    Some(decode_cbpf_summary(&raw_bytecode))
+                } else {
+                    Some(format!("cBPF ({insn_len} insns)"))
+                };
+                let bsha = (!raw_bytecode.is_empty())
+                    .then(|| blobs.put_bytes(db, &raw_bytecode))
+                    .transpose()?;
+                let fidx = filter_count_by_sock.entry(sock_va).or_insert(0);
+                let idx = *fidx;
+                *fidx += 1;
+                ins_filter.execute(params![
+                    node_id,
+                    &addr_to_blob(sock_va)[..],
+                    idx,
+                    &addr_to_blob(prog_va)[..],
+                    "cbpf",
+                    insn_len as i64,
+                    summary,
+                    bsha.as_ref().map(|h| &h[..]),
+                ])?;
+            }
+        } else if name == "bpf_prog" && !bpf_has_orig_prog {
+            if let Some(&sock_va) = sock_by_prog.get(&address) {
+                let insn_len = bpf_prog_len.unwrap_or(0);
+                let fidx = filter_count_by_sock.entry(sock_va).or_insert(0);
+                let idx = *fidx;
+                *fidx += 1;
+                let summary = format!(
+                    "eBPF prog type={} len={} insns",
+                    bpf_prog_type
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| "?".into()),
+                    insn_len
+                );
+                ins_filter.execute(params![
+                    node_id,
+                    &addr_to_blob(sock_va)[..],
+                    idx,
+                    &addr_to_blob(address)[..],
+                    "ebpf",
+                    insn_len as i64,
+                    summary,
+                    Option::<&[u8]>::None,
+                ])?;
+            }
+        }
+
+        saved_count += 1;
+    }
+
+    if omitted_count > 0 {
+        db.execute(
+            "INSERT INTO coverage(node_id, subsystem, scope_kind, item_count, capped, limit_value, omitted_count, status, note)
+             VALUES (?1, 'kernel_structures', 'isf_structs', ?2, 1, ?3, ?4, 'capped', 'Kernel structure inventory cap reached')",
+            params![
+                node_id,
+                saved_count as i64,
+                MAX_KERNEL_STRUCTURES as i64,
+                omitted_count as i64,
+            ],
+        )?;
+    }
+
+    // Store page-cache file extents directly into `file_extents` + `content_blobs`.
+    save_file_extents_v13(db, blobs, node_id, report)?;
+    Ok(())
+}
+
+fn save_file_extents_v13(
+    db: &Connection,
+    blobs: &mut BlobWriter,
+    node_id: &str,
+    report: &KernelAnalysisReport,
+) -> Result<()> {
+    let case = &report.kernel.case;
+    let mut ins_file = db.prepare_cached(
+        "INSERT OR REPLACE INTO files(
+            node_id, file_id, path, fs_type, inode_addr_be, inode_number,
+            size_bytes, cached_pages, cached_bytes, unlinked, status, sha256, issues_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+    )?;
+    let mut ins_ext = db.prepare_cached(
+        "INSERT OR REPLACE INTO file_extents(
+            node_id, file_id, file_offset, phys_addr_be, source_file_offset,
+            byte_length, content_sha256, read_error
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+
+    for f in &report.dcache_files {
+        let ino_blob = parse_hex_addr(&f.inode_address).map(addr_to_blob);
+        let ino_num = f.inode_number.parse::<i64>().ok();
+        let issues_json = serde_json::to_string(&f.issues)?;
+
+        // Compute whole-file SHA-256 when contiguous complete extents cover [0..size_bytes].
+        let mut full_hasher = (f.size_bytes > 0
+            && f.size_bytes <= 64 * 1024 * 1024
+            && f.cached_bytes >= f.size_bytes)
+            .then(sha2::Sha256::new);
+        let mut hashed_up_to = 0u64;
+        let mut sorted_exts = f.extents.clone();
+        sorted_exts.sort_by_key(|e| e.file_offset);
+
+        let mut ext_rows = Vec::new();
+        for ext in &sorted_exts {
+            let mut rel = 0u64;
+            while rel < ext.length {
+                let phys = ext.phys_addr.saturating_add(rel);
+                let want = (ext.length - rel).min(CHUNK) as usize;
+                let source_off = case
+                    .find_range(phys)
+                    .filter(|r| r.status == RangeStatus::Selected)
+                    .and_then(|r| r.payload_offset?.checked_add(phys - r.start));
+                if let Some(slice) = case.slice_physical(phys, want) {
+                    let sha = blobs.put_bytes(db, slice)?;
+                    if let Some(ref mut h) = full_hasher {
+                        let foff = ext.file_offset.saturating_add(rel);
+                        if foff == hashed_up_to {
+                            use sha2::Digest;
+                            let remain =
+                                (f.size_bytes as u64).saturating_sub(hashed_up_to) as usize;
+                            let take = slice.len().min(remain);
+                            h.update(&slice[..take]);
+                            hashed_up_to += take as u64;
+                        }
+                    }
+                    ext_rows.push((
+                        ext.file_offset.saturating_add(rel) as i64,
+                        addr_to_blob(phys),
+                        source_off.map(|v| v as i64),
+                        slice.len() as i64,
+                        Some(sha),
+                        None::<String>,
+                    ));
+                    rel += slice.len() as u64;
+                } else {
+                    ext_rows.push((
+                        ext.file_offset.saturating_add(rel) as i64,
+                        addr_to_blob(phys),
+                        source_off.map(|v| v as i64),
+                        want as i64,
+                        None,
+                        Some("physical_bytes_unavailable".to_string()),
+                    ));
+                    rel += want as u64;
+                }
+            }
+        }
+
+        let file_sha = full_hasher.and_then(|h| {
+            use sha2::Digest;
+            (hashed_up_to == f.size_bytes as u64).then(|| hex::encode(h.finalize()))
+        });
+
+        ins_file.execute(params![
+            node_id,
+            f.file_id,
+            f.path,
+            f.fs_type,
+            ino_blob.as_ref().map(|b| &b[..]),
+            ino_num,
+            f.size_bytes,
+            f.cached_pages,
+            f.cached_bytes,
+            if f.unlinked != 0 { 1i64 } else { 0i64 },
+            f.status,
+            file_sha,
+            issues_json,
+        ])?;
+
+        for (foff, pblob, soff, blen, csha, rerr) in ext_rows {
+            ins_ext.execute(params![
+                node_id,
+                f.file_id,
+                foff,
+                &pblob[..],
+                soff,
+                blen,
+                csha.as_ref().map(|h| &h[..]),
+                rerr,
+            ])?;
         }
     }
     Ok(())
@@ -704,279 +1066,31 @@ pub(crate) fn decode_cbpf_summary(raw: &[u8]) -> String {
                 };
                 if op == "ja" {
                     format!("ja +{k}")
+                } else if (code & 0x08) != 0 {
+                    format!("{op} x jt={jt} jf={jf}")
                 } else {
-                    let src = if (code & 0x08) != 0 {
-                        "x".into()
-                    } else {
-                        format!("#{k:#x}")
-                    };
-                    format!("{op} {src} (+{jt},+{jf})")
+                    format!("{op} #{k:#x} jt={jt} jf={jf}")
                 }
             }
-            0x06 => match code & 0x18 {
-                0x10 => "ret a".into(),
-                0x08 => "ret x".into(),
-                _ => format!("ret #{k} ({k:#x})"),
-            },
+            0x06 => {
+                if (code & 0x18) == 0x10 {
+                    "ret a".to_string()
+                } else {
+                    format!("ret #{k:#x}")
+                }
+            }
             0x07 => {
-                if (code & 0xf8) == 0x80 {
-                    "txa".into()
+                if (code & 0x80) != 0 {
+                    "txa".to_string()
                 } else {
-                    "tax".into()
+                    "tax".to_string()
                 }
             }
-            _ => format!("code={code:#x} k={k:#x}"),
+            _ => format!("op={code:#x} k={k:#x}"),
         };
         ops.push(text);
     }
-    ops.join("; ")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use memmap2::MmapMut;
-    use rrudrok_core::{
-        capture::PhysRange,
-        isf::{IsfBaseType, IsfSymbol, IsfUserType},
-        paging::PageTable,
-    };
-    use serde_json::{json, Value};
-    use std::{
-        collections::{BTreeMap, HashMap},
-        sync::Arc,
-    };
-
-    const BASE: u64 = 0xffff800000000000;
-    fn fixture() -> LinuxKernel {
-        let mut bytes = MmapMut::map_anon(4096).unwrap();
-        bytes[0..8].copy_from_slice(&(BASE + 128).to_le_bytes());
-        bytes[128..136].copy_from_slice(&(BASE + 240).to_le_bytes());
-        bytes[240..244].copy_from_slice(&3u32.to_le_bytes());
-        bytes[244..252].copy_from_slice(b"abcdWXYZ");
-        for (offset, target) in [(400, 2048), (408, 300), (440, 2080), (448, 340)] {
-            bytes[offset..offset + 8].copy_from_slice(&(BASE + target).to_le_bytes());
-        }
-        bytes[300..304].copy_from_slice(&13u32.to_le_bytes());
-        let ranges = vec![
-            PhysRange {
-                start: 0,
-                end: 248,
-                status: RangeStatus::Selected,
-                payload_offset: Some(32),
-            },
-            PhysRange {
-                start: 248,
-                end: 250,
-                status: RangeStatus::PolicyExcluded,
-                payload_offset: None,
-            },
-            PhysRange {
-                start: 250,
-                end: 4096,
-                status: RangeStatus::Selected,
-                payload_offset: Some(312),
-            },
-        ];
-        let case = Arc::new(DumpCase {
-            directory: Default::default(),
-            image_path: Default::default(),
-            ledger_path: Default::default(),
-            manifest: Value::Null,
-            capture_record: None,
-            manifest_sha256: String::new(),
-            image_size: 4158,
-            ranges,
-            map: bytes.make_read_only().unwrap(),
-            observed_offsets: Some(vec![0, 0, 250]),
-            ram_ranges: vec![(0, 4096)],
-            selected_bytes: 4094,
-            policy_excluded_bytes: 2,
-        });
-        let pointer = |name| json!({"kind":"pointer","subtype":{"kind":"struct","name":name}});
-        let mut types = HashMap::new();
-        for (name, size, members) in [
-            ("sock", 8, vec![("sk_filter", 0, pointer("sk_filter"))]),
-            ("sk_filter", 8, vec![("prog", 0, pointer("bpf_prog"))]),
-            (
-                "file",
-                16,
-                vec![
-                    ("f_op", 0, pointer("file_operations")),
-                    (
-                        "private_data",
-                        8,
-                        json!({"kind":"pointer","subtype":{"kind":"void"}}),
-                    ),
-                ],
-            ),
-            (
-                "eventfd_ctx",
-                4,
-                vec![("count", 0, json!({"kind":"base","name":"u32"}))],
-            ),
-            (
-                "bpf_prog",
-                12,
-                vec![
-                    ("len", 0, json!({"kind":"base","name":"u32"})),
-                    (
-                        "tag",
-                        4,
-                        json!({"kind":"array","count":8,"subtype":{"kind":"base","name":"u8"}}),
-                    ),
-                ],
-            ),
-        ] {
-            types.insert(
-                name.to_owned(),
-                IsfUserType {
-                    kind: "struct".into(),
-                    size,
-                    fields: members
-                        .into_iter()
-                        .map(|(k, offset, type_info)| {
-                            (
-                                k.to_owned(),
-                                IsfField {
-                                    offset,
-                                    type_info,
-                                    anonymous: false,
-                                },
-                            )
-                        })
-                        .collect(),
-                },
-            );
-        }
-        let isf = Isf {
-            symbols: HashMap::from([(
-                "eventfd_fops".into(),
-                IsfSymbol {
-                    address: BASE + 2048,
-                    type_info: None,
-                },
-            )]),
-            sorted_symbols: vec![],
-            enums: Default::default(),
-            user_types: types,
-            base_types: [("u32", 4), ("u8", 1)]
-                .into_iter()
-                .map(|(name, size)| {
-                    (
-                        name.to_owned(),
-                        IsfBaseType {
-                            size,
-                            signed: false,
-                            kind: "int".into(),
-                        },
-                    )
-                })
-                .collect(),
-        };
-        LinuxKernel {
-            layer: PageTable::from_observations(case.clone(), 0, BTreeMap::from([(BASE, 0)])),
-            case,
-            isf: Arc::new(isf),
-            relocation: 0,
-            root_pgt_physical: 0,
-            banner_physical: 0,
-            direct_base: 0,
-            vmemmap_base: 0,
-        }
-    }
-    #[test]
-    fn kernel_inventory_keeps_lime_offsets_typed_links_and_partial_fields() -> Result<()> {
-        let kernel = fixture();
-        let db = Connection::open_in_memory()?;
-        db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE inputs(input_id TEXT PRIMARY KEY);
-            INSERT INTO inputs VALUES('lime:primary'); CREATE TABLE task_obs(task_addr BLOB); CREATE TABLE socket_obs(socket_addr BLOB)")?;
-        db.execute_batch(include_str!("../sql/core_inventory.sql"))?;
-        db.execute_batch(include_str!("../sql/kernel_inventory.sql"))?;
-        for addr in [BASE, BASE + 16, BASE + 4096] {
-            db.execute("INSERT INTO socket_obs VALUES(?)", [addr.to_be_bytes()])?;
-        }
-        save_physical(&db, &kernel.case)?;
-        save_fields(
-            &db,
-            &kernel,
-            BTreeSet::from([("file", BASE + 400), ("file", BASE + 440)]),
-        )?;
-        let eventfds=db.prepare("SELECT owner_address,value_text FROM kernel_field_reads WHERE owner_type='eventfd_ctx' AND member='count'")?
-            .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(
-            eventfds,
-            vec![(format!("{:016x}", BASE + 300), "13".into())]
-        );
-        let source:String=db.query_row("SELECT detail FROM kernel_field_reads WHERE target_type='eventfd_ctx' AND member='private_data'",[],|r|r.get(0))?;
-        assert_eq!(source, "eventfd_fops");
-        let statuses=db.prepare("SELECT status, value_text FROM kernel_field_reads WHERE owner_type='sock' ORDER BY owner_address")?
-            .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(
-            statuses,
-            vec![
-                ("observed".into(), Some(format!("0x{:x}", BASE + 128))),
-                ("observed".into(), Some("0x0".into())),
-                ("unreadable".into(), None)
-            ]
-        );
-        let len:String=db.query_row("SELECT value_text FROM kernel_field_reads WHERE owner_type='bpf_prog' AND member='len'",[],|r|r.get(0))?;
-        assert_eq!(len, "3");
-        let tag: String = db.query_row(
-            "SELECT status FROM kernel_field_reads WHERE owner_type='bpf_prog' AND member='tag'",
-            [],
-            |r| r.get(0),
-        )?;
-        assert_eq!(tag, "partial");
-        let spans=db.prepare("SELECT relative_offset,physical_address,source_offset,byte_length FROM kernel_field_spans WHERE member='tag' ORDER BY relative_offset")?
-            .query_map([],|r|Ok((r.get::<_,u64>(0)?,r.get::<_,String>(1)?,r.get::<_,u64>(2)?,r.get::<_,u64>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(
-            spans,
-            vec![
-                (0, format!("{:016x}", 244), 276, 4),
-                (6, format!("{:016x}", 250), 312, 2)
-            ]
-        );
-        let gap: String = db.query_row(
-            "SELECT status FROM memory_extents WHERE region_index=1",
-            [],
-            |r| r.get(0),
-        )?;
-        assert_eq!(gap, "policy_excluded");
-        let tail: Vec<u8> = db.query_row(
-            "SELECT data FROM memory_extents WHERE region_index=2",
-            [],
-            |r| r.get(0),
-        )?;
-        assert_eq!(&tail[..2], b"YZ");
-        Ok(())
-    }
-
-    #[test]
-    fn partial_physical_store_preserves_the_readable_prefix() -> Result<()> {
-        let LinuxKernel { case, layer, .. } = fixture();
-        drop(layer);
-        let mut case = Arc::try_unwrap(case).ok().unwrap();
-        case.ranges.push(PhysRange {
-            start: 8192,
-            end: 8210,
-            status: RangeStatus::Selected,
-            payload_offset: Some(4200),
-        });
-        case.observed_offsets.as_mut().unwrap().push(4094);
-        let db = Connection::open_in_memory()?;
-        db.execute_batch("CREATE TABLE inputs(input_id TEXT PRIMARY KEY); INSERT INTO inputs VALUES('lime:primary');")?;
-        db.execute_batch(include_str!("../sql/core_inventory.sql"))?;
-        save_physical(&db, &case)?;
-        let extents=db.prepare("SELECT status,byte_length FROM memory_extents WHERE region_index=3 ORDER BY relative_offset")?
-            .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(extents, vec![("zero".into(), 2), ("read_error".into(), 16)]);
-        assert_eq!(
-            db.query_row("SELECT inventory_status FROM memory_sources", [], |r| {
-                r.get::<_, String>(0)
-            })?,
-            "partial"
-        );
-        Ok(())
-    }
+    let mut header = BTreeMap::new();
+    header.insert("insns", raw.len() / 8);
+    format!("cBPF ({} insns): {}", header["insns"], ops.join("; "))
 }

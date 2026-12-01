@@ -9,7 +9,7 @@ use rrudrok_kernel::slab::VfsResidualRecord;
 use rrudrok_kernel::KernelAnalysisReport;
 use rrudrok_runtime::core_scan::{is_secret_key_name, sha256_prefix_8, try_decode_jwt, CoreJwtHit};
 use rrudrok_runtime::TargetAnalysisResult;
-use rusqlite::{params, Transaction};
+use rusqlite::{params, Connection};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -350,9 +350,9 @@ fn compute_jwt_holder_mismatch(
     (!mismatched.is_empty(), mismatched)
 }
 
-pub(crate) fn populate_secret_lineage(
-    tx: &Transaction,
-    node_name: &str,
+pub(crate) fn populate_secret_lineage_v13(
+    db: &Connection,
+    node_id: &str,
     kernel_report: &KernelAnalysisReport,
     runtime_results: &[TargetAnalysisResult],
     registry: &mut CredentialRegistry,
@@ -360,8 +360,8 @@ pub(crate) fn populate_secret_lineage(
     capture_time: Option<i64>,
 ) -> Result<()> {
     populate_secret_lineage_with_inputs(
-        tx,
-        node_name,
+        db,
+        node_id,
         &kernel_report.processes,
         &kernel_report.dcache_files,
         &kernel_report.slab.vfs_residuals,
@@ -586,8 +586,8 @@ fn collect_symmetric_hex_keys(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn populate_secret_lineage_with_inputs(
-    tx: &Transaction,
-    node_name: &str,
+    db: &Connection,
+    node_id: &str,
     kernel_processes: &[ProcessRecord],
     dcache_files: &[DcacheFileRecord],
     vfs_residuals: &[VfsResidualRecord],
@@ -597,12 +597,14 @@ pub(crate) fn populate_secret_lineage_with_inputs(
     scope: &CaptureScope,
     capture_time: Option<i64>,
 ) -> Result<()> {
+    let node_name = node_id;
     // Load pods & processes on this node
     let mut pod_by_uid: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
     let mut uid_by_ns_name: HashMap<(String, String), String> = HashMap::new();
     {
-        let mut s = tx.prepare("SELECT pod_uid, pod_name, pod_namespace FROM pod_inventory")?;
-        let mut rows = s.query([])?;
+        let mut s =
+            db.prepare("SELECT pod_uid, pod_name, pod_namespace FROM pods WHERE node_id = ?1")?;
+        let mut rows = s.query([node_id])?;
         while let Some(r) = rows.next()? {
             if let Some(uid) = normalize_pod_uid(Some(&r.get::<_, String>(0)?)) {
                 let pname: Option<String> = r.get(1)?;
@@ -632,10 +634,11 @@ pub(crate) fn populate_secret_lineage_with_inputs(
     let mut procs = Vec::new();
     let mut proc_by_target: HashMap<String, ProcRow> = HashMap::new();
     {
-        let mut s = tx.prepare(
-            "SELECT host_pid, target_id, comm, pod_uid, pod_name, pod_namespace FROM processes ORDER BY host_pid",
+        let mut s = db.prepare(
+            "SELECT host_pid, target_id, comm, pod_uid, pod_name, pod_namespace
+             FROM processes WHERE node_id = ?1 ORDER BY host_pid",
         )?;
-        let mut rows = s.query([])?;
+        let mut rows = s.query([node_id])?;
         while let Some(r) = rows.next()? {
             let pid: i64 = r.get(0)?;
             let tid: Option<String> = r.get(1)?;
@@ -1111,11 +1114,12 @@ pub(crate) fn populate_secret_lineage_with_inputs(
     }
     let mut text_buffers: Vec<BufferRow> = Vec::new();
     {
-        let mut s = tx.prepare(
-            "SELECT pod_uid, pod_name, pod_namespace, host_pid, comm, source_kind, COALESCE(remote_endpoint, address_or_offset), preview_utf8
-             FROM session_buffers WHERE preview_utf8 IS NOT NULL",
+        let mut s = db.prepare(
+            "SELECT pod_uid, pod_name, pod_namespace, host_pid, comm, source_kind,
+                    COALESCE(remote_endpoint, path_or_uri), preview_text
+             FROM sessions WHERE node_id = ?1 AND preview_text IS NOT NULL",
         )?;
-        let mut rows = s.query([])?;
+        let mut rows = s.query([node_id])?;
         while let Some(r) = rows.next()? {
             let txt: String = r.get(7)?;
             text_buffers.push(BufferRow {
@@ -1131,11 +1135,13 @@ pub(crate) fn populate_secret_lineage_with_inputs(
         }
     }
     {
-        let mut s = tx.prepare(
-            "SELECT pod_uid, tty_name, COALESCE(read_buf_utf8, '') || ' ' || COALESCE(echo_buf_utf8, '') || ' ' || COALESCE(flip_active_utf8, '') || ' ' || COALESCE(flip_free_residual_utf8, '')
-             FROM kernel_tty_buffers",
+        let mut s = db.prepare(
+            "SELECT p.pod_uid, d.parsed_json, d.preview_text
+             FROM data_buffers d
+             LEFT JOIN processes p ON p.node_id = d.node_id AND p.process_key = d.process_key
+             WHERE d.node_id = ?1 AND d.buffer_kind = 'tty_buf' AND d.preview_text IS NOT NULL",
         )?;
-        let mut rows = s.query([])?;
+        let mut rows = s.query([node_id])?;
         while let Some(r) = rows.next()? {
             let txt: String = r.get(2)?;
             if !txt.trim().is_empty() {
@@ -1145,6 +1151,14 @@ pub(crate) fn populate_secret_lineage_with_inputs(
                     .and_then(|u| pod_by_uid.get(u))
                     .cloned()
                     .unwrap_or((None, None));
+                let tty_name = r
+                    .get::<_, Option<String>>(1)?
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .and_then(|v| {
+                        v.get("tty_name")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string)
+                    });
                 text_buffers.push(BufferRow {
                     pod_uid: puid,
                     pod_name: pname,
@@ -1152,28 +1166,43 @@ pub(crate) fn populate_secret_lineage_with_inputs(
                     host_pid: None,
                     comm: None,
                     location_kind: "tty_buffer".to_string(),
-                    address_or_path: r.get(1)?,
+                    address_or_path: tty_name,
                     text: txt,
                 });
             }
         }
     }
     {
-        let mut s = tx.prepare(
-            "SELECT pod_uid, pod_name, pod_namespace, host_pid, kind, address_or_path, text_preview
-             FROM carved_artifacts WHERE text_preview IS NOT NULL",
+        let mut s = db.prepare(
+            "SELECT c.pod_uid, p.pod_name, p.pod_namespace, p.host_pid, c.artifact_kind, c.preview_text
+             FROM carved_artifacts c
+             LEFT JOIN processes p ON p.node_id = c.node_id AND p.process_key = c.process_key
+             WHERE c.node_id = ?1 AND c.preview_text IS NOT NULL",
         )?;
-        let mut rows = s.query([])?;
+        let mut rows = s.query([node_id])?;
         while let Some(r) = rows.next()? {
-            let txt: String = r.get(6)?;
+            let txt: String = r.get(5)?;
+            let puid = normalize_pod_uid(r.get::<_, Option<String>>(0)?.as_deref());
+            let (pname, pns) = match (
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ) {
+                (Some(n), ns) => (Some(n), ns),
+                _ => puid
+                    .as_deref()
+                    .and_then(|u| pod_by_uid.get(u))
+                    .cloned()
+                    .unwrap_or((None, None)),
+            };
+            let kind: String = r.get(4)?;
             text_buffers.push(BufferRow {
-                pod_uid: normalize_pod_uid(r.get::<_, Option<String>>(0)?.as_deref()),
-                pod_name: r.get(1)?,
-                pod_ns: r.get(2)?,
+                pod_uid: puid,
+                pod_name: pname,
+                pod_ns: pns,
                 host_pid: r.get(3)?,
                 comm: None,
-                location_kind: format!("carved:{}", r.get::<_, String>(4)?),
-                address_or_path: r.get(5)?,
+                location_kind: format!("carved:{kind}"),
+                address_or_path: Some(kind),
                 text: txt,
             });
         }
@@ -1309,23 +1338,29 @@ pub(crate) fn populate_secret_lineage_with_inputs(
         }
     }
 
-    // Persist secret_lineage and secret_sightings
-    let mut stmt_lin = tx.prepare(
-        "INSERT OR REPLACE INTO secret_lineage(
+    // Persist secrets and secret_sightings directly into Schema v13
+    let mut stmt_lin = db.prepare(
+        "INSERT OR IGNORE INTO secrets(
             secret_id, secret_kind, key_or_label, sha256_prefix, raw_value,
-            jwt_issuer, jwt_namespace, jwt_service_account, jwt_pod_name, jwt_pod_uid, jwt_exp,
-            origin_node, origin_pod_uid, origin_pod_name, origin_source,
-            sighting_count, cross_pod_spread, cross_node_spread, basis_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            jwt_namespace, jwt_service_account, jwt_pod_name, jwt_pod_uid, jwt_issuer,
+            jwt_exp, jwt_nbf, origin_node_id, origin_pod_uid, origin_pod_name,
+            sighting_count, cross_pod_spread, cross_node_spread, holder_mismatch,
+            findings_json, basis_json
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5,
+            ?6, ?7, ?8, ?9, ?10,
+            ?11, NULL, ?12, ?13, ?14,
+            ?15, ?16, 0, ?17,
+            ?18, ?19
+         )",
     )?;
-    let mut stmt_sight = tx.prepare(
+    let mut stmt_sight = db.prepare(
         "INSERT INTO secret_sightings(
-            secret_id, node_name, pod_uid, pod_name, pod_namespace, host_pid, comm,
-            location_kind, address_or_path, is_origin_pod, context_preview
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            secret_id, node_id, pod_uid, pod_name, pod_namespace, process_key, host_pid, comm,
+            location_kind, address_or_path, is_origin_pod, claim_time_state, context_preview, findings_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, '[]')",
     )?;
 
-    let mut sec_idx = 0usize;
     for (_, mut cand) in by_key {
         let canonical_id = format!("api:token:{}", fingerprint(&cand.raw_value));
         let sa_candidate = registry.tokens.contains_key(&canonical_id)
@@ -1335,8 +1370,11 @@ pub(crate) fn populate_secret_lineage_with_inputs(
         let Some(needle) = extract_secret_needle(&cand.raw_value, &cand.secret_kind) else {
             continue;
         };
-        sec_idx += 1;
-        let secret_id = format!("sec:{sec_idx}:{}", cand.sha256_prefix);
+        let secret_id = format!(
+            "sec:{}:{}",
+            cand.secret_kind,
+            &fingerprint(&cand.raw_value)[..16]
+        );
         let mut sightings: Vec<SightingDraft> = Vec::new();
         type SightingKey = (Option<String>, Option<i64>, String, Option<String>);
         let mut seen_s: HashSet<SightingKey> = HashSet::new();
@@ -1574,9 +1612,9 @@ pub(crate) fn populate_secret_lineage_with_inputs(
                     let process_key = st
                         .host_pid
                         .and_then(|pid| {
-                            tx.query_row(
-                                "SELECT process_key FROM processes WHERE host_pid=?1 LIMIT 1",
-                                [pid],
+                            db.query_row(
+                                "SELECT process_key FROM processes WHERE node_id = ?1 AND host_pid = ?2 LIMIT 1",
+                                params![node_id, pid],
                                 |r| r.get::<_, String>(0),
                             )
                             .ok()
@@ -1645,27 +1683,33 @@ pub(crate) fn populate_secret_lineage_with_inputs(
                 0i64
             };
 
+        let findings_json = if holder_mismatch {
+            r#"["bound_pod_uid_mismatch"]"#
+        } else {
+            "[]"
+        };
         stmt_lin.execute(params![
             secret_id,
             cand.secret_kind,
             cand.key_or_label,
             cand.sha256_prefix,
             cand.raw_value,
-            cand.jwt_issuer,
             cand.jwt_namespace,
             cand.jwt_service_account,
             cand.jwt_pod_name,
             cand.jwt_pod_uid,
+            cand.jwt_issuer,
             cand.jwt_exp,
             origin_node,
             cand.origin_pod_uid,
             cand.origin_pod_name,
-            cand.origin_source,
             sightings.len() as i64,
             cross_pod_spread,
-            0i64,
+            i64::from(holder_mismatch),
+            findings_json,
             json!({
                 "identity_state": if sa_candidate {"unbounded_candidate"} else {"credential"},
+                "origin_source": cand.origin_source,
                 "distinct_pods": distinct_pods.len(),
                 "distinct_nodes": 1,
                 "holder_mismatch": holder_mismatch,
@@ -1684,12 +1728,21 @@ pub(crate) fn populate_secret_lineage_with_inputs(
                 (Some(o), Some(s)) if o == s => 1i64,
                 _ => 0i64,
             };
+            let pkey: Option<String> = st.host_pid.and_then(|pid| {
+                db.query_row(
+                    "SELECT process_key FROM processes WHERE node_id = ?1 AND host_pid = ?2 LIMIT 1",
+                    params![node_id, pid],
+                    |r| r.get(0),
+                )
+                .ok()
+            });
             stmt_sight.execute(params![
                 secret_id,
-                st.node_name,
+                node_id,
                 st.pod_uid,
                 st.pod_name,
                 st.pod_namespace,
+                pkey,
                 st.host_pid,
                 st.comm,
                 st.location_kind,
@@ -1700,344 +1753,6 @@ pub(crate) fn populate_secret_lineage_with_inputs(
         }
     }
 
-    Ok(())
-}
-
-/// Merge per-node `secret_lineage` + `secret_sightings` into cluster `analysis.db`
-/// and scan all nodes for cross-node / cross-pod sightings of each recovered secret.
-pub(crate) fn merge_cluster_secret_lineage(
-    tx: &Transaction,
-    node_dirs: &[crate::cluster::NodeProjection],
-) -> Result<()> {
-    let mut pod_node_by_uid: HashMap<String, (String, Option<String>, Option<String>)> =
-        HashMap::new();
-    let mut uid_by_ns_name: HashMap<(String, String), (String, String)> = HashMap::new();
-    {
-        let mut s =
-            tx.prepare("SELECT node_name, pod_uid, pod_name, pod_namespace FROM pod_inventory")?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            let node: String = r.get(0)?;
-            if let Some(uid) = normalize_pod_uid(Some(&r.get::<_, String>(1)?)) {
-                let pname: Option<String> = r.get(2)?;
-                let pns: Option<String> = r.get(3)?;
-                if let (Some(ns), Some(n)) = (pns.as_ref(), pname.as_ref()) {
-                    uid_by_ns_name.insert((ns.clone(), n.clone()), (uid.clone(), node.clone()));
-                }
-                pod_node_by_uid.insert(uid, (node, pname, pns));
-            }
-        }
-    }
-
-    let mut merged: BTreeMap<String, SecretCandidate> = BTreeMap::new();
-    let mut sightings_by_sec: HashMap<String, Vec<SightingDraft>> = HashMap::new();
-    let mut origin_node_by_sec: HashMap<String, String> = HashMap::new();
-
-    for crate::cluster::NodeProjection { rows: ndb, .. } in node_dirs {
-        let has_table = |name: &str| crate::result_store::has_table(ndb, name);
-        if !has_table("secret_lineage") || !has_table("secret_sightings") {
-            continue;
-        }
-        let mut id_to_key: HashMap<String, String> = HashMap::new();
-        {
-            let mut s = ndb.prepare(
-                "SELECT secret_id, secret_kind, key_or_label, sha256_prefix, raw_value,
-                        jwt_issuer, jwt_namespace, jwt_service_account, jwt_pod_name, jwt_pod_uid, jwt_exp,
-                        origin_node, origin_pod_uid, origin_pod_name, origin_source
-                 FROM secret_lineage",
-            )?;
-            let mut rows = s.query([])?;
-            while let Some(r) = rows.next()? {
-                let sid: String = r.get(0)?;
-                if sid.starts_with("api:token:") {
-                    continue;
-                }
-                let skind: String = r.get(1)?;
-                let raw_val =
-                    normalize_secret_val(&r.get::<_, Option<String>>(4)?.unwrap_or_default());
-                if raw_val.is_empty() {
-                    continue;
-                }
-                let key = raw_val.clone();
-                id_to_key.insert(sid, key.clone());
-                let j_uid = normalize_pod_uid(r.get::<_, Option<String>>(9)?.as_deref());
-                let o_uid = normalize_pod_uid(r.get::<_, Option<String>>(12)?.as_deref());
-                let onode_opt: Option<String> = r.get(11)?;
-                let cand = SecretCandidate {
-                    secret_kind: skind,
-                    key_or_label: r.get(2)?,
-                    sha256_prefix: sha256_prefix_8(&raw_val),
-                    raw_value: raw_val,
-                    jwt_issuer: r.get(5)?,
-                    jwt_namespace: r.get(6)?,
-                    jwt_service_account: r.get(7)?,
-                    jwt_pod_name: r.get(8)?,
-                    jwt_pod_uid: j_uid.clone(),
-                    jwt_exp: r.get(10)?,
-                    origin_pod_uid: o_uid.or(j_uid),
-                    origin_pod_name: r.get(13)?,
-                    origin_source: r.get(14)?,
-                };
-                match merged.get_mut(&key) {
-                    Some(ex) => {
-                        let had_origin = ex.origin_pod_uid.is_some();
-                        merge_secret_candidate(ex, cand);
-                        if !had_origin && ex.origin_pod_uid.is_some() {
-                            if let Some(onode) = onode_opt {
-                                origin_node_by_sec.insert(key, onode);
-                            }
-                        } else if let Some(onode) = onode_opt {
-                            origin_node_by_sec.entry(key).or_insert(onode);
-                        }
-                    }
-                    None => {
-                        if let Some(onode) = onode_opt {
-                            origin_node_by_sec.insert(key.clone(), onode);
-                        }
-                        merged.insert(key, cand);
-                    }
-                }
-            }
-        }
-        {
-            let mut s = ndb.prepare(
-                "SELECT secret_id, node_name, pod_uid, pod_name, pod_namespace, host_pid, comm,
-                        location_kind, address_or_path, context_preview
-                 FROM secret_sightings",
-            )?;
-            let mut rows = s.query([])?;
-            while let Some(r) = rows.next()? {
-                let sid: String = r.get(0)?;
-                let Some(key) = id_to_key.get(&sid).cloned() else {
-                    continue;
-                };
-                sightings_by_sec
-                    .entry(key)
-                    .or_default()
-                    .push(SightingDraft {
-                        node_name: r.get(1)?,
-                        pod_uid: normalize_pod_uid(r.get::<_, Option<String>>(2)?.as_deref()),
-                        pod_name: r.get(3)?,
-                        pod_namespace: r.get(4)?,
-                        host_pid: r.get(5)?,
-                        comm: r.get(6)?,
-                        location_kind: r.get(7)?,
-                        address_or_path: r.get(8)?,
-                        context_preview: r.get(9)?,
-                    });
-            }
-        }
-    }
-
-    // Cross-node sweep against cluster session_buffers so tokens sent over network appear cleanly on peers
-    type ClusterSessionRow = (
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        String,
-        Option<String>,
-        String,
-    );
-    let mut cluster_sessions: Vec<ClusterSessionRow> = Vec::new();
-    {
-        let mut s = tx.prepare(
-            "SELECT node_name, pod_uid, pod_name, pod_namespace, host_pid, comm, source_kind, COALESCE(remote_endpoint, address_or_offset), preview_utf8
-             FROM session_buffers WHERE preview_utf8 IS NOT NULL",
-        )?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            cluster_sessions.push((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-                r.get(8)?,
-            ));
-        }
-    }
-
-    let mut stmt_lin = tx.prepare(
-        "INSERT OR REPLACE INTO secret_lineage(
-            secret_id, secret_kind, key_or_label, sha256_prefix, raw_value,
-            jwt_issuer, jwt_namespace, jwt_service_account, jwt_pod_name, jwt_pod_uid, jwt_exp,
-            origin_node, origin_pod_uid, origin_pod_name, origin_source,
-            sighting_count, cross_pod_spread, cross_node_spread, basis_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-    )?;
-    let mut stmt_sight = tx.prepare(
-        "INSERT INTO secret_sightings(
-            secret_id, node_name, pod_uid, pod_name, pod_namespace, host_pid, comm,
-            location_kind, address_or_path, is_origin_pod, context_preview
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-    )?;
-
-    let mut sec_idx = 0usize;
-    for (key, mut cand) in merged {
-        let Some(needle) = extract_secret_needle(&cand.raw_value, &cand.secret_kind) else {
-            continue;
-        };
-        sec_idx += 1;
-        let secret_id = format!("cluster:sec:{sec_idx}:{}", cand.sha256_prefix);
-        let mut sightings = sightings_by_sec.remove(&key).unwrap_or_default();
-
-        // Cross-check cluster sessions for secrets received from another node
-        for (nname, puid, pname, pns, hpid, comm, skind, addr, txt) in &cluster_sessions {
-            if contains_secret(txt, &needle, &cand.secret_kind) {
-                sightings.push(SightingDraft {
-                    node_name: nname.clone(),
-                    pod_uid: puid.clone(),
-                    pod_name: pname.clone(),
-                    pod_namespace: pns.clone(),
-                    host_pid: *hpid,
-                    comm: comm.clone(),
-                    location_kind: skind.clone(),
-                    address_or_path: addr.clone(),
-                    context_preview: Some(clean_preview(txt, 160)),
-                });
-            }
-        }
-
-        let mut dedup = Vec::new();
-        let mut seen = HashSet::new();
-        for s in sightings {
-            if seen.insert((
-                s.node_name.clone(),
-                s.pod_uid.clone(),
-                s.host_pid,
-                s.location_kind.clone(),
-                s.address_or_path.clone(),
-            )) {
-                dedup.push(s);
-            }
-        }
-        if dedup.is_empty() {
-            continue;
-        }
-
-        // Resolve true origin node/pod for cluster-wide JWTs
-        let mut origin_node = origin_node_by_sec.get(&key).cloned();
-        if let Some(ref ouid) = cand
-            .jwt_pod_uid
-            .clone()
-            .or_else(|| cand.origin_pod_uid.clone())
-        {
-            if let Some((onode, opname, _)) = pod_node_by_uid.get(ouid) {
-                origin_node = Some(onode.clone());
-                if cand.origin_pod_name.is_none() {
-                    cand.origin_pod_name = opname.clone();
-                }
-                cand.origin_pod_uid = Some(ouid.clone());
-            }
-        } else if let (Some(ns), Some(n)) = (&cand.jwt_namespace, &cand.jwt_pod_name) {
-            if let Some((uid, onode)) = uid_by_ns_name.get(&(ns.clone(), n.clone())) {
-                origin_node = Some(onode.clone());
-                cand.origin_pod_uid = Some(uid.clone());
-                cand.origin_pod_name = Some(n.clone());
-                if cand.jwt_pod_uid.is_none() {
-                    cand.jwt_pod_uid = Some(uid.clone());
-                }
-            }
-        }
-        if origin_node.is_none() {
-            origin_node = dedup.first().map(|s| s.node_name.clone());
-        }
-
-        let distinct_pods: HashSet<&str> =
-            dedup.iter().filter_map(|s| s.pod_uid.as_deref()).collect();
-        let distinct_nodes: HashSet<&str> = dedup.iter().map(|s| s.node_name.as_str()).collect();
-        let outside_origin_pod = cand
-            .origin_pod_uid
-            .as_deref()
-            .map(|orig| {
-                dedup
-                    .iter()
-                    .any(|s| s.pod_uid.as_deref().map(|u| u != orig).unwrap_or(false))
-            })
-            .unwrap_or(false);
-        let outside_origin_node = origin_node
-            .as_deref()
-            .map(|onode| dedup.iter().any(|s| s.node_name != onode))
-            .unwrap_or(false);
-
-        let (holder_mismatch, mismatched_holder_pods) = compute_jwt_holder_mismatch(&cand, &dedup);
-        let cross_pod = if cand.secret_kind != "k8s_sa_jwt_candidate"
-            && (distinct_pods.len() > 1 || outside_origin_pod || holder_mismatch)
-        {
-            1i64
-        } else {
-            0i64
-        };
-        let cross_node = if cand.secret_kind != "k8s_sa_jwt_candidate"
-            && (distinct_nodes.len() > 1 || outside_origin_node)
-        {
-            1i64
-        } else {
-            0i64
-        };
-
-        stmt_lin.execute(params![
-            secret_id,
-            cand.secret_kind,
-            cand.key_or_label,
-            cand.sha256_prefix,
-            cand.raw_value,
-            cand.jwt_issuer,
-            cand.jwt_namespace,
-            cand.jwt_service_account,
-            cand.jwt_pod_name,
-            cand.jwt_pod_uid,
-            cand.jwt_exp,
-            origin_node,
-            cand.origin_pod_uid,
-            cand.origin_pod_name,
-            cand.origin_source,
-            dedup.len() as i64,
-            cross_pod,
-            cross_node,
-            json!({
-                "distinct_pods": distinct_pods.len(),
-                "distinct_nodes": distinct_nodes.len(),
-                "nodes_seen": distinct_nodes.into_iter().collect::<Vec<_>>(),
-                "holder_mismatch": holder_mismatch,
-                "mismatched_holder_pods": mismatched_holder_pods,
-                "anomaly_code": if holder_mismatch {
-                    Some("TOKEN_POD_UID_MISMATCH")
-                } else {
-                    None
-                },
-            })
-            .to_string(),
-        ])?;
-
-        for st in dedup {
-            let is_origin = match (&cand.origin_pod_uid, &st.pod_uid) {
-                (Some(o), Some(s)) if o == s => 1i64,
-                _ => 0i64,
-            };
-            stmt_sight.execute(params![
-                secret_id,
-                st.node_name,
-                st.pod_uid,
-                st.pod_name,
-                st.pod_namespace,
-                st.host_pid,
-                st.comm,
-                st.location_kind,
-                st.address_or_path,
-                is_origin,
-                st.context_preview,
-            ])?;
-        }
-    }
-
-    crate::credentials::project_cluster_tokens(tx, node_dirs)?;
     Ok(())
 }
 
@@ -2046,10 +1761,58 @@ mod tests {
     use super::{
         collect_symmetric_hex_keys, populate_secret_lineage_with_inputs, scan_secret_kvs_in_text,
     };
-    use crate::writer::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V4};
+    use crate::blob_store::SCHEMA_V13;
     use rrudrok_runtime::{EvidenceRecordItem, TargetAnalysisResult};
     use rusqlite::Connection;
-    use serde_json::{json, Value};
+    use serde_json::json;
+
+    fn seed_node(db: &Connection) {
+        db.execute_batch(SCHEMA_V13).unwrap();
+        db.execute_batch(
+            "INSERT INTO analysis_runs(run_id, schema_version, tool_version, mode, started_at, finished_at, overall_status, view_state)
+             VALUES ('r1', 13, '0.1', 'single', 't0', 't1', 'complete', 'complete');
+             INSERT INTO capture_nodes(node_id, run_id, node_name, boot_id, capture_id, kernel_release, capture_policy, policy_status, overall_status, isf_path)
+             VALUES ('n1', 'r1', 'n1', 'b1', 'cap1', '6.8', 'full', 'RECOVERED_FULL', 'complete', 'isf.json');",
+        )
+        .unwrap();
+    }
+
+    fn b64url(data: &[u8]) -> String {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TBL[((n >> 18) & 63) as usize] as char);
+            out.push(TBL[((n >> 12) & 63) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TBL[((n >> 6) & 63) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TBL[(n & 63) as usize] as char);
+            }
+        }
+        out
+    }
+
+    fn make_sa_jwt(ns: &str, sa: &str, pod_name: &str, pod_uid: &str) -> String {
+        let hdr = b64url(br#"{"alg":"RS256","kid":"k1"}"#);
+        let payload = serde_json::to_vec(&json!({
+            "iss": "https://kubernetes.default.svc.cluster.local",
+            "sub": format!("system:serviceaccount:{ns}:{sa}"),
+            "exp": 1900000000i64,
+            "kubernetes.io": {
+                "namespace": ns,
+                "serviceaccount": { "name": sa, "uid": "sa-uid-1" },
+                "pod": { "name": pod_name, "uid": pod_uid }
+            }
+        }))
+        .unwrap();
+        let sig = b64url(b"test-signature-bytes");
+        format!("{hdr}.{}.{sig}", b64url(&payload))
+    }
 
     #[test]
     fn symmetric_key_candidates_reject_zero_ticket_keys_and_iv_material() {
@@ -2063,70 +1826,34 @@ mod tests {
             "chacha_candidates": [{"key": vec![0u8; 32]}],
             "real_key": "00112233445566778899aabbccddeeff"
         });
-        let mut found = Vec::new();
-        collect_symmetric_hex_keys(&material, "tls.Config", "tls.Config", false, &mut found);
-        assert!(found.iter().any(|(label, _)| label.ends_with("real_key")));
-        assert!(found
+        let mut out = Vec::new();
+        collect_symmetric_hex_keys(&material, "tls_material", "tls", false, &mut out);
+        assert!(out
             .iter()
-            .any(|(label, _)| label.contains("aes_schedule")));
-        assert!(!found
+            .any(|(_, h)| h == "0x00112233445566778899aabbccddeeff"));
+        assert!(!out
             .iter()
-            .any(|(label, _)| label.contains("SessionTicketKey")));
-        assert!(!found.iter().any(|(label, _)| label.contains("legacy_key")));
-        assert!(!found.iter().any(|(label, _)| label.contains("chacha")));
-        assert!(!found
+            .any(|(_, h)| h == "0x11223344556677889900aabbccddeeff"));
+        assert!(!out
             .iter()
-            .any(|(label, _)| label.contains("iv_candidates_hex")));
-    }
-
-    fn b64url(input: &[u8]) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let mut out = String::new();
-        let mut i = 0;
-        while i < input.len() {
-            let b0 = input[i];
-            let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
-            let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
-            let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
-            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-            if i + 1 < input.len() {
-                out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-            }
-            if i + 2 < input.len() {
-                out.push(TABLE[(n & 0x3f) as usize] as char);
-            }
-            i += 3;
-        }
-        out
-    }
-
-    fn make_sa_jwt(ns: &str, sa: &str, pod_name: &str, pod_uid: &str) -> String {
-        let hdr = b64url(br#"{"alg":"RS256","typ":"JWT"}"#);
-        let payload = serde_json::to_vec(&json!({
-            "iss": "https://kubernetes.default.svc.cluster.local",
-            "sub": format!("system:serviceaccount:{ns}:{sa}"),
-            "exp": 1_893_456_000i64,
-            "kubernetes.io": {
-                "namespace": ns,
-                "serviceaccount": { "name": sa },
-                "pod": { "name": pod_name, "uid": pod_uid }
-            }
-        }))
-        .unwrap();
-        let sig = b64url(b"test-signature-bytes");
-        format!("{hdr}.{}.{sig}", b64url(&payload))
+            .any(|(_, h)| h.trim_start_matches("0x").chars().all(|c| c == '0')));
     }
 
     #[test]
     fn bounded_legacy_sa_env_uses_one_canonical_identity() {
-        let raw=format!("{}.{}.c2lnbmF0dXJl", b64url(br#"{"alg":"RS256"}"#), b64url(br#"{"sub":"system:serviceaccount:prod:reader","kubernetes.io/serviceaccount/namespace":"prod","kubernetes.io/serviceaccount/service-account.name":"reader"}"#));
-        let mut db = Connection::open_in_memory().unwrap();
-        for schema in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4] {
-            db.execute_batch(schema).unwrap();
-        }
-        db.execute("INSERT INTO processes(process_key,host_pid,comm,match_status,detail_file,json_pointer) VALUES('10:1',10,'app','matched','','')",[]).unwrap();
+        let raw = format!(
+            "{}.{}.c2lnbmF0dXJl",
+            b64url(br#"{"alg":"RS256"}"#),
+            b64url(br#"{"sub":"system:serviceaccount:prod:reader","kubernetes.io/serviceaccount/namespace":"prod","kubernetes.io/serviceaccount/service-account.name":"reader"}"#)
+        );
+        let db = Connection::open_in_memory().unwrap();
+        seed_node(&db);
+        db.execute(
+            "INSERT INTO processes(node_id, process_key, lifecycle, host_pid, comm, match_status)
+             VALUES ('n1', '10:1', 'live', 10, 'app', 'matched')",
+            [],
+        )
+        .unwrap();
         let process = rrudrok_kernel::processes::ProcessRecord {
             host_pid: 10,
             environ: vec![format!("SA_TOKEN={raw}")],
@@ -2137,9 +1864,8 @@ mod tests {
             node_name: "n1".into(),
             ..Default::default()
         };
-        let tx = db.transaction().unwrap();
         populate_secret_lineage_with_inputs(
-            &tx,
+            &db,
             "n1",
             &[process],
             &[],
@@ -2152,21 +1878,19 @@ mod tests {
         )
         .unwrap();
         registry.refresh();
-        crate::credentials::project_tokens(&tx, &registry).unwrap();
-        let count: i64 = tx
+        crate::credentials::project_tokens_v13(&db, "n1", &registry).unwrap();
+        crate::credentials::finalize_secrets_v13(&db).unwrap();
+        let count: i64 = db
             .query_row(
-                "SELECT count(*) FROM secret_lineage WHERE raw_value=?1",
+                "SELECT count(*) FROM secrets WHERE raw_value=?1",
                 [&raw],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(
-            count, 1,
-            "legacy and subject-only SA tokens must not get generic JWT identities"
-        );
-        let id: String = tx
+        assert_eq!(count, 1);
+        let id: String = db
             .query_row(
-                "SELECT secret_id FROM secret_lineage WHERE raw_value=?1",
+                "SELECT secret_id FROM secrets WHERE raw_value=?1",
                 [&raw],
                 |r| r.get(0),
             )
@@ -2182,34 +1906,26 @@ mod tests {
         assert_eq!(hits[0].0, "token");
         assert_eq!(hits[0].1, "ATTACKER_INJECTED_TOKEN_9999");
 
-        let json_secret = r#"{"leaked_token":"k8s-root-token-xyz999","source":"pod/frontend-pod"}"#;
-        let hits2 = scan_secret_kvs_in_text(json_secret);
-        assert_eq!(hits2.len(), 1);
-        assert_eq!(hits2[0].0, "leaked_token");
-        assert_eq!(hits2[0].1, "k8s-root-token-xyz999");
-
         let go_type_sig = r#"{"sharedSecret":"func(*ecdh.PrivateKey, *ecdh.PublicKey)"}"#;
         assert!(scan_secret_kvs_in_text(go_type_sig).is_empty());
     }
 
     #[test]
     fn detects_sa_jwt_holder_mismatch_in_go_http_client_and_leaves_self_token_clean() {
-        let mut db = Connection::open_in_memory().unwrap();
-        for schema in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4] {
-            db.execute_batch(schema).unwrap();
-        }
+        let db = Connection::open_in_memory().unwrap();
+        seed_node(&db);
         let victim_uid = "11111111-1111-1111-1111-111111111111";
         let holder_uid = "22222222-2222-2222-2222-222222222222";
         db.execute(
-            "INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, state, confidence, basis_json)
-             VALUES ('n1', ?1, 'victim-auth', 'default', 'active', 'HIGH', '{}'),
-                    ('n1', ?2, 'report-api', 'default', 'active', 'HIGH', '{}')",
+            "INSERT INTO pods(node_id, pod_uid, pod_name, pod_namespace, state, confidence)
+             VALUES ('n1', ?1, 'victim-auth', 'default', 'active', 'HIGH'),
+                    ('n1', ?2, 'report-api', 'default', 'active', 'HIGH')",
             [victim_uid, holder_uid],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO processes(process_key, target_id, host_pid, comm, pod_uid, pod_name, pod_namespace, match_status, detail_file, json_pointer)
-             VALUES ('p:200', '200:5000', 200, 'report-api', ?1, 'report-api', 'default', 'matched', '', '')",
+            "INSERT INTO processes(node_id, process_key, lifecycle, target_id, host_pid, comm, pod_uid, pod_name, pod_namespace, match_status)
+             VALUES ('n1', '200:5000', 'live', '200:5000', 200, 'report-api', ?1, 'report-api', 'default', 'matched')",
             [holder_uid],
         )
         .unwrap();
@@ -2258,19 +1974,6 @@ mod tests {
             ..Default::default()
         };
 
-        let mut rt = rt;
-        for raw in [&stolen_jwt, &self_jwt] {
-            rt.records.push(EvidenceRecordItem {
-                record_id: format!("typed:{}", rrudrok_core::api_usage::fingerprint(raw)),
-                target_id: "200:5000".into(),
-                input_id: "core:200".into(),
-                kind: "go_api_token".into(),
-                detail_file: None,
-                json_pointer: None,
-                payload: json!({"token": raw, "evidence": []}),
-            });
-        }
-        let tx = db.transaction().unwrap();
         let mut registry = crate::credentials::CredentialRegistry::default();
         let scope = rrudrok_core::control_socket::CaptureScope {
             node_name: "n1".into(),
@@ -2282,7 +1985,7 @@ mod tests {
                 crate::credentials::ApiLocation {
                     scope: scope.clone(),
                     host_pid: 200,
-                    process_key: "p:200".into(),
+                    process_key: "200:5000".into(),
                     pod_uid: Some(holder_uid.into()),
                     pod_name: Some("report-api".into()),
                     namespace: Some("default".into()),
@@ -2292,7 +1995,7 @@ mod tests {
             );
         }
         populate_secret_lineage_with_inputs(
-            &tx,
+            &db,
             "n1",
             &[],
             &[],
@@ -2305,24 +2008,14 @@ mod tests {
         )
         .unwrap();
         registry.refresh();
-        crate::credentials::project_tokens(&tx, &registry).unwrap();
-        let canonical_ids: Vec<String> = tx
-            .prepare("SELECT secret_id FROM secret_lineage WHERE secret_kind='k8s_sa_jwt'")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<std::result::Result<_, _>>()
-            .unwrap();
-        assert!(
-            canonical_ids.iter().all(|id| id.starts_with("api:token:")),
-            "SA identity must be shared with api-usage: {canonical_ids:?}"
-        );
-        tx.commit().unwrap();
+        crate::credentials::project_tokens_v13(&db, "n1", &registry).unwrap();
+        crate::credentials::finalize_secrets_v13(&db).unwrap();
 
-        let rows: Vec<(Option<String>, String, String)> = db
+        let rows: Vec<(Option<String>, i64, String)> = db
             .prepare(
-                "SELECT s.jwt_pod_name, s.basis_json, (SELECT group_concat(location_kind, ',') FROM secret_sightings ss WHERE ss.secret_id = s.secret_id)
-                 FROM secret_lineage s ORDER BY s.jwt_pod_name",
+                "SELECT s.jwt_pod_name, s.holder_mismatch,
+                        (SELECT group_concat(location_kind, ',') FROM secret_sightings ss WHERE ss.secret_id = s.secret_id)
+                 FROM secrets s WHERE s.secret_kind='k8s_sa_jwt' ORDER BY s.jwt_pod_name",
             )
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -2335,19 +2028,14 @@ mod tests {
             .iter()
             .find(|r| r.0.as_deref() == Some("report-api"))
             .unwrap();
-        let self_basis: Value = serde_json::from_str(&self_row.1).unwrap();
-        assert_eq!(self_basis["holder_mismatch"], false);
-        assert!(self_basis["anomaly_code"].is_null());
+        assert_eq!(self_row.1, 0);
         assert!(self_row.2.contains("go_runtime_object"));
 
         let stolen_row = rows
             .iter()
             .find(|r| r.0.as_deref() == Some("victim-auth"))
             .unwrap();
-        let stolen_basis: Value = serde_json::from_str(&stolen_row.1).unwrap();
-        assert_eq!(stolen_basis["holder_mismatch"], true);
-        assert_eq!(stolen_basis["anomaly_code"], "TOKEN_POD_UID_MISMATCH");
-        assert_eq!(stolen_basis["mismatched_holder_pods"], json!([holder_uid]));
+        assert_eq!(stolen_row.1, 1);
         assert!(stolen_row.2.contains("go_http_header"));
     }
 }

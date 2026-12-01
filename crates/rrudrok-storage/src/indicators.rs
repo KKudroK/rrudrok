@@ -1,5 +1,9 @@
+//! Local indicator materialization (`indicators` table in Schema v13).
+//! Collects locally observed IP, domain, URL, and SHA-256 values during `analyze`.
+
 use anyhow::Result;
 use rusqlite::{params, Connection};
+use serde::Serialize;
 use std::net::{IpAddr, SocketAddr};
 
 fn host_indicator(value: &str) -> Option<(&'static str, String)> {
@@ -40,38 +44,108 @@ fn host_indicator(value: &str) -> Option<(&'static str, String)> {
         && host.bytes().any(|b| b.is_ascii_alphabetic()))
     .then(|| ("domain", host.to_ascii_lowercase()))
 }
-pub(crate) fn materialize(db: &Connection) -> Result<()> {
-    db.execute_batch("UPDATE kernel_sockets SET capture_node_id=(SELECT node_id FROM capture_nodes n
-        WHERE coalesce(n.sub_output_dir,'')='' OR instr(kernel_sockets.detail_file,n.sub_output_dir||'/')=1);
-        INSERT INTO indicator_evidence(indicator_kind,indicator_value,drift_id)
-        SELECT 'sha256',lower(sha256),drift_id FROM container_drift_files
-        WHERE length(sha256)=64 AND lower(sha256) NOT GLOB '*[^0-9a-f]*' AND recovered_bytes>0;")?;
-    let mut ip_insert=db.prepare("INSERT INTO indicator_evidence(indicator_kind,indicator_value,socket_id) VALUES ('ip',?,?)")?;
-    let mut sockets =
-        db.prepare("SELECT id,dst_ip FROM kernel_sockets WHERE dst_ip IS NOT NULL")?;
-    let mut rows = sockets.query([])?;
-    while let Some(r) = rows.next()? {
-        if let Ok(ip) = r.get_ref(1)?.as_str()?.parse::<IpAddr>() {
-            if !ip.is_unspecified() {
-                ip_insert.execute(params![ip.to_string(), r.get::<_, i64>(0)?])?;
+
+/// Materialize all locally observed indicators into v13 `indicators`.
+pub(crate) fn materialize_v13(db: &Connection) -> Result<usize> {
+    let mut inserted = 0usize;
+
+    // 1. SHA-256 hashes from recovered drift files.
+    let n = db.execute(
+        "INSERT INTO indicators(
+            indicator_kind, indicator_value, node_id, pod_uid, process_key, host_pid,
+            source_table, source_key, file_path, recovered_bytes, size_bytes, hash_coverage
+         )
+         SELECT 'sha256', lower(sha256), node_id, pod_uid, process_key, host_pid,
+                'drift_files', drift_id, path, recovered_bytes, size_bytes,
+                CASE WHEN size_bytes > 0 AND recovered_bytes >= size_bytes THEN 'complete' ELSE 'partial' END
+         FROM drift_files
+         WHERE sha256 IS NOT NULL AND length(sha256) = 64
+           AND lower(sha256) NOT GLOB '*[^0-9a-f]*' AND recovered_bytes > 0",
+        [],
+    )?;
+    inserted += n;
+
+    // 2. Remote IPs from kernel sockets (joined to primary owner when available).
+    let mut ins_ip = db.prepare_cached(
+        "INSERT INTO indicators(
+            indicator_kind, indicator_value, node_id, pod_uid, process_key, host_pid,
+            source_table, source_key
+         ) VALUES ('ip', ?1, ?2, ?3, ?4, ?5, 'sockets', ?6)",
+    )?;
+    let mut sock_rows = Vec::new();
+    {
+        let mut stmt = db.prepare(
+            "SELECT s.node_id, hex(s.sock_addr_be), s.dst_ip,
+                    (SELECT so.pod_uid FROM socket_owners so WHERE so.node_id = s.node_id AND so.sock_addr_be = s.sock_addr_be LIMIT 1),
+                    (SELECT so.process_key FROM socket_owners so WHERE so.node_id = s.node_id AND so.sock_addr_be = s.sock_addr_be LIMIT 1),
+                    (SELECT so.host_pid FROM socket_owners so WHERE so.node_id = s.node_id AND so.sock_addr_be = s.sock_addr_be LIMIT 1)
+             FROM sockets s
+             WHERE s.dst_ip IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            sock_rows.push((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ));
+        }
+    }
+    for (nid, sk_hex, dst_ip, pod_uid, pkey, pid) in sock_rows {
+        if let Ok(ip) = dst_ip.parse::<IpAddr>() {
+            if !ip.is_unspecified() && !ip.is_loopback() {
+                ins_ip.execute(params![
+                    ip.to_string(),
+                    nid,
+                    pod_uid,
+                    pkey,
+                    pid,
+                    format!("0x{}", sk_hex.to_ascii_lowercase()),
+                ])?;
+                inserted += 1;
             }
         }
     }
-    let mut put = db.prepare(
-        "INSERT INTO indicator_evidence(indicator_kind,indicator_value,session_id) VALUES(?,?,?)",
+
+    // 3. Domains, IPs, and URLs from sessions (host_header, tls_sni, path_or_uri).
+    let mut ins_sess = db.prepare_cached(
+        "INSERT INTO indicators(
+            indicator_kind, indicator_value, node_id, pod_uid, process_key, host_pid,
+            source_table, source_key
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'sessions', ?7)",
     )?;
-    let mut sessions=db.prepare("SELECT session_id,host_header,path_or_uri FROM session_buffers WHERE host_header IS NOT NULL OR path_or_uri IS NOT NULL")?;
-    let mut rows = sessions.query([])?;
-    while let Some(r) = rows.next()? {
-        let id = r.get_ref(0)?.as_str()?;
-        if let Some((kind, value)) = r
-            .get::<_, Option<String>>(1)?
-            .as_deref()
-            .and_then(host_indicator)
-        {
-            put.execute(params![kind, value, id])?;
+    let mut sess_rows = Vec::new();
+    {
+        let mut stmt = db.prepare(
+            "SELECT session_id, node_id, pod_uid, process_key, host_pid, host_header, tls_sni, path_or_uri
+             FROM sessions
+             WHERE host_header IS NOT NULL OR tls_sni IS NOT NULL OR path_or_uri IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            sess_rows.push((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ));
         }
-        if let Some(url) = r.get::<_, Option<String>>(2)? {
+    }
+    for (sid, nid, pod_uid, pkey, pid, host_hdr, sni, path_uri) in sess_rows {
+        for cand in [host_hdr.as_deref(), sni.as_deref()].into_iter().flatten() {
+            if let Some((kind, val)) = host_indicator(cand) {
+                ins_sess.execute(params![kind, val, nid, pod_uid, pkey, pid, sid])?;
+                inserted += 1;
+            }
+        }
+        if let Some(url) = path_uri {
             if let Some(tail) = url
                 .strip_prefix("https://")
                 .or_else(|| url.strip_prefix("http://"))
@@ -80,70 +154,31 @@ pub(crate) fn materialize(db: &Connection) -> Result<()> {
                 if host_indicator(authority).is_some()
                     && !url.chars().any(|c| c.is_control() || c.is_whitespace())
                 {
-                    put.execute(params!["url", url, id])?;
+                    ins_sess.execute(params!["url", url, nid, pod_uid, pkey, pid, sid])?;
+                    inserted += 1;
                 }
             }
         }
     }
-    Ok(())
+
+    Ok(inserted)
 }
 
-/// One locally observed value and the exact socket, session or file that supplied it.
-#[derive(Debug, serde::Serialize)]
+/// One locally observed indicator and the exact table/row that supplied it.
+#[derive(Debug, Clone, Serialize)]
 pub struct IndicatorCandidate {
-    pub indicator_evidence_id: i64,
+    pub indicator_id: i64,
     pub indicator_kind: String,
     pub indicator_value: String,
+    pub node_id: String,
     pub node_name: Option<String>,
     pub pod_uid: Option<String>,
+    pub process_key: Option<String>,
     pub host_pid: Option<i64>,
-    pub socket_id: Option<i64>,
-    pub session_id: Option<String>,
-    pub drift_id: Option<String>,
+    pub source_table: String,
+    pub source_key: String,
     pub file_path: Option<String>,
     pub recovered_bytes: Option<i64>,
     pub size_bytes: Option<i64>,
     pub hash_coverage: Option<String>,
-}
-impl crate::AnalysisReader {
-    /// Page through local evidence, optionally selecting ip, domain, url or sha256.
-    pub fn indicator_candidates(
-        &self,
-        kind: Option<&str>,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Vec<IndicatorCandidate>> {
-        anyhow::ensure!(
-            self.caps.has_table("indicator_candidates"),
-            "This result predates stored indicator candidates"
-        );
-        let mut stmt=self.conn.prepare("SELECT indicator_evidence_id,indicator_kind,indicator_value,node_name,pod_uid,host_pid,
-            socket_id,session_id,drift_id,file_path,recovered_bytes,size_bytes,hash_coverage FROM indicator_candidates
-            WHERE ?1 IS NULL OR indicator_kind=?1 ORDER BY indicator_evidence_id LIMIT ?2 OFFSET ?3")?;
-        let rows = stmt.query_map(
-            params![
-                kind,
-                i64::try_from(limit).unwrap_or(i64::MAX),
-                i64::try_from(offset).unwrap_or(i64::MAX)
-            ],
-            |r| {
-                Ok(IndicatorCandidate {
-                    indicator_evidence_id: r.get(0)?,
-                    indicator_kind: r.get(1)?,
-                    indicator_value: r.get(2)?,
-                    node_name: r.get(3)?,
-                    pod_uid: r.get(4)?,
-                    host_pid: r.get(5)?,
-                    socket_id: r.get(6)?,
-                    session_id: r.get(7)?,
-                    drift_id: r.get(8)?,
-                    file_path: r.get(9)?,
-                    recovered_bytes: r.get(10)?,
-                    size_bytes: r.get(11)?,
-                    hash_coverage: r.get(12)?,
-                })
-            },
-        )?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
 }

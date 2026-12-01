@@ -9,16 +9,17 @@ use rrudrok_kernel::dcache::DcacheFileRecord;
 use rrudrok_kernel::processes::ProcessRecord;
 use rrudrok_kernel::KernelAnalysisReport;
 use rrudrok_runtime::{reconstruct_elf_image_with_coverage, TargetAnalysisResult};
-use rusqlite::{params, Transaction};
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
+use crate::blob_store::BlobWriter;
 use crate::net::{normalize_container_id, normalize_pod_uid, parse_pod_path};
-use crate::writer::{BinPackWriter, JsonlPackWriter};
 
 #[derive(Clone, Debug)]
 struct ProcOwnerInfo {
+    process_key: Option<String>,
     host_pid: i64,
     comm: String,
     pod_uid: Option<String>,
@@ -333,14 +334,6 @@ fn printable_preview_from_bytes(bytes: &[u8], max_chars: usize) -> Option<String
     }
 }
 
-#[derive(Clone, Debug)]
-struct PendingVmaSlice {
-    file_offset: u64,
-    bytes: Vec<u8>,
-    source_target_id: String,
-    source_host_pid: i64,
-}
-
 #[derive(Default)]
 struct HybridAssembly {
     bytes: Option<Vec<u8>>,
@@ -350,7 +343,6 @@ struct HybridAssembly {
     cow_writable_excluded_ranges: Vec<FileByteRange>,
     covered_ranges: Vec<FileByteRange>,
     missing_ranges: Vec<FileByteRange>,
-    pending_vma_slices: Vec<PendingVmaSlice>,
 }
 
 fn sum_file_ranges(ranges: &[FileByteRange]) -> u64 {
@@ -359,7 +351,6 @@ fn sum_file_ranges(ranges: &[FileByteRange]) -> u64 {
 
 #[allow(clippy::too_many_arguments)]
 fn assemble_hybrid_drift_bytes(
-    inputs: crate::observations::Inputs<'_>,
     kernel_report: &KernelAnalysisReport,
     pod_targets: &[PodTarget],
     core_cache: &mut HashMap<usize, Option<std::sync::Arc<ElfCore>>>,
@@ -415,7 +406,6 @@ fn assemble_hybrid_drift_bytes(
     let page_cache_ranges = normalize_file_byte_ranges(&pc_ranges_raw);
     let mut core_vma_raw: Vec<FileByteRange> = Vec::new();
     let mut cow_writable_raw: Vec<FileByteRange> = Vec::new();
-    let mut pending_vma_slices: Vec<PendingVmaSlice> = Vec::new();
 
     let vma_eligible = !pod_targets.is_empty()
         && (expected_bytes == 0 || expected_bytes <= MAX_ELF_BYTES)
@@ -455,7 +445,9 @@ fn assemble_hybrid_drift_bytes(
         for idx in candidate_indices {
             let core_opt = core_cache.entry(idx).or_insert_with(|| {
                 let t = &pod_targets[idx];
-                inputs.core(t).ok()
+                ElfCore::open_with_mappings(&t.core_path, &t.manifest_mappings)
+                    .ok()
+                    .map(std::sync::Arc::new)
             });
             let Some(core) = core_opt.as_ref() else {
                 continue;
@@ -501,19 +493,13 @@ fn assemble_hybrid_drift_bytes(
                     }],
                     &page_cache_ranges,
                 );
-                let src_target = &pod_targets[idx];
+                let _ = &pod_targets[idx];
                 for g in gaps {
                     let s_off = (g.start - chunk_off) as usize;
                     let len = (g.end - g.start) as usize;
-                    let slice = chunk_data[s_off..s_off + len].to_vec();
-                    buf[g.start as usize..g.end as usize].copy_from_slice(&slice);
+                    buf[g.start as usize..g.end as usize]
+                        .copy_from_slice(&chunk_data[s_off..s_off + len]);
                     core_vma_raw.push(g);
-                    pending_vma_slices.push(PendingVmaSlice {
-                        file_offset: g.start,
-                        bytes: slice,
-                        source_target_id: src_target.target_id.clone(),
-                        source_host_pid: src_target.host_pid,
-                    });
                 }
             }
             cow_writable_raw.extend(extracted.cow_writable_excluded_ranges);
@@ -554,33 +540,7 @@ fn assemble_hybrid_drift_bytes(
         cow_writable_excluded_ranges,
         covered_ranges,
         missing_ranges,
-        pending_vma_slices,
     }
-}
-
-#[allow(clippy::too_many_arguments, dead_code)]
-pub(crate) fn populate_container_drift(
-    tx: &Transaction,
-    node_name: &str,
-    kernel_report: &KernelAnalysisReport,
-    runtime_results: &[TargetAnalysisResult],
-    details_pack: &mut JsonlPackWriter,
-    blob_pack: &mut BinPackWriter,
-    record_count: &mut usize,
-    inserted_records: &mut HashSet<String>,
-) -> Result<()> {
-    populate_container_drift_with_targets(
-        crate::observations::Inputs::Capture,
-        tx,
-        node_name,
-        kernel_report,
-        &[],
-        runtime_results,
-        details_pack,
-        blob_pack,
-        record_count,
-        inserted_records,
-    )
 }
 
 fn prefer_dcache(existing: &DcacheFileRecord, cand: &DcacheFileRecord) -> bool {
@@ -612,22 +572,19 @@ fn upgrade_dcache_rec<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn populate_container_drift_with_targets(
-    inputs: crate::observations::Inputs<'_>,
-    tx: &Transaction,
-    node_name: &str,
+pub(crate) fn populate_container_drift_v13(
+    db: &Connection,
+    blobs: &mut BlobWriter,
+    node_id: &str,
     kernel_report: &KernelAnalysisReport,
     pod_targets: &[PodTarget],
     runtime_results: &[TargetAnalysisResult],
-    details_pack: &mut JsonlPackWriter,
-    blob_pack: &mut BinPackWriter,
-    record_count: &mut usize,
-    inserted_records: &mut HashSet<String>,
 ) -> Result<()> {
     let mut pod_meta_by_uid: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
     {
-        let mut s = tx.prepare("SELECT pod_uid, pod_name, pod_namespace FROM pod_inventory")?;
-        let mut rows = s.query([])?;
+        let mut s =
+            db.prepare("SELECT pod_uid, pod_name, pod_namespace FROM pods WHERE node_id = ?1")?;
+        let mut rows = s.query([node_id])?;
         while let Some(r) = rows.next()? {
             if let Some(uid) = normalize_pod_uid(Some(&r.get::<_, String>(0)?)) {
                 pod_meta_by_uid.insert(uid, (r.get(1)?, r.get(2)?));
@@ -639,14 +596,16 @@ pub(crate) fn populate_container_drift_with_targets(
     let mut proc_by_pkey: HashMap<String, ProcOwnerInfo> = HashMap::new();
     let mut proc_by_target: HashMap<String, ProcOwnerInfo> = HashMap::new();
     {
-        let mut s = tx.prepare(
-            "SELECT process_key, target_id, host_pid, comm, pod_uid, container_id FROM processes",
+        let mut s = db.prepare(
+            "SELECT process_key, target_id, host_pid, comm, pod_uid, container_id
+             FROM processes WHERE node_id = ?1",
         )?;
-        let mut rows = s.query([])?;
+        let mut rows = s.query([node_id])?;
         while let Some(r) = rows.next()? {
             let pkey: String = r.get(0)?;
             let target_id: Option<String> = r.get(1)?;
             let info = ProcOwnerInfo {
+                process_key: Some(pkey.clone()),
                 host_pid: r.get(2)?,
                 comm: r.get(3)?,
                 pod_uid: normalize_pod_uid(r.get::<_, Option<String>>(4)?.as_deref()),
@@ -839,6 +798,7 @@ pub(crate) fn populate_container_drift_with_targets(
             .cloned()
             .or_else(|| proc_by_pid.get(&t.host_tgid).cloned())
             .unwrap_or(ProcOwnerInfo {
+                process_key: Some(t.process_key.clone()),
                 host_pid: t.host_tgid,
                 comm: t.comm.clone(),
                 pod_uid: Some(puid),
@@ -897,51 +857,23 @@ pub(crate) fn populate_container_drift_with_targets(
         }
     }
 
-    let default_blob_input_id: Option<String> = tx
-        .query_row(
-            "SELECT input_id FROM inputs ORDER BY CASE WHEN input_id='lime:primary' THEN 0 WHEN input_kind='kernel_lime' THEN 1 WHEN input_kind LIKE 'kernel%' THEN 2 ELSE 3 END LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
-
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
     let mut drift_idx = 0usize;
     let mut recovered_go_mod_by_pid_path: HashMap<(Option<i64>, String), String> = HashMap::new();
     let mut core_cache: HashMap<usize, Option<std::sync::Arc<ElfCore>>> = HashMap::new();
 
-    let mut stmt_drift = tx.prepare(
-        "INSERT OR REPLACE INTO container_drift_files(
-            drift_id, node_name, pod_uid, pod_name, pod_namespace, container_id, host_pid, comm,
-            drift_kind, backing_source, path, file_id, inode_address, unlinked, is_executable,
-            elf_classification, size_bytes, recovered_bytes, sha256, reconstructed_unit_count,
+    let mut stmt_drift = db.prepare(
+        "INSERT OR REPLACE INTO drift_files(
+            drift_id, node_id, pod_uid, pod_name, pod_namespace, process_key, host_pid,
+            drift_kind, backing_source, file_id, path, fs_type, size_bytes, recovered_bytes,
+            unlinked, sha256, content_sha256, decrypted_sha256, decrypt_basis,
             preview_text, basis_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
-    )?;
-    let mut stmt_rref = tx.prepare(
-        "INSERT OR REPLACE INTO record_refs(
-            record_id, kind, engine, target_id, input_id, path, byte_offset, byte_length, sha256,
-            source_file, source_pointer, schema_version
-        ) VALUES (?1, ?2, ?3, ?4, ?5, 'records/details.jsonl', ?6, ?7, ?8, 'records/details.jsonl', ?9, 2)",
-    )?;
-    let mut stmt_blob = tx.prepare(
-        "INSERT OR REPLACE INTO blob_refs(
-            blob_id, engine, input_id, address_space, address, source_file_offset, path,
-            byte_offset, byte_length, sha256
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'blobs/captured.bin', ?7, ?8, ?9)",
-    )?;
-    let mut stmt_cu = tx.prepare(
-        "INSERT OR REPLACE INTO code_units(unit_id, engine, target_id, input_id, module_id, name, kind, record_id, source_file, source_line, dialect)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-    )?;
-    let mut stmt_cr = tx.prepare(
-        "INSERT OR REPLACE INTO code_ranges(unit_id, ordinal, address_space, start_addr, end_addr)
-         VALUES (?1, 0, 'virtual', ?2, ?3)",
-    )?;
-    let mut stmt_crep = tx.prepare(
-        "INSERT OR REPLACE INTO code_representations(
-            representation_id, unit_id, kind, producer, producer_version, status, record_id
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+            ?15, ?16, ?17, NULL, NULL,
+            ?18, ?19
+         )",
     )?;
 
     let mut persist_drift = |drift_kind: &str,
@@ -961,11 +893,11 @@ pub(crate) fn populate_container_drift_with_targets(
             .and_then(|o| o.pod_uid.clone())
             .or_else(|| path_pod.as_ref().and_then(|p| p.pod_uid.clone()));
         let host_pid = owner.map(|o| o.host_pid);
+        let process_key = owner.and_then(|o| o.process_key.clone());
         let container_id = owner.and_then(|o| o.container_id.clone());
         let comm = owner.map(|o| o.comm.clone());
 
         let assembled = assemble_hybrid_drift_bytes(
-            inputs,
             kernel_report,
             pod_targets,
             &mut core_cache,
@@ -1031,79 +963,18 @@ pub(crate) fn populate_container_drift_with_targets(
             return Ok(());
         }
         drift_idx += 1;
-        let drift_id = format!("drift:{drift_idx}");
+        let drift_id = format!("{node_id}:drift:{drift_idx}");
 
-        let mut page_cache_extent_blobs: Vec<Value> = Vec::new();
-        if let Some(ref whole_bytes) = assembled.bytes {
-            const MAX_PACKED_PAGE_CACHE_BYTES: u64 = 16 * 1024 * 1024;
-            let pc_total = sum_file_ranges(&assembled.page_cache_ranges);
-            if pc_total > 0 && pc_total <= MAX_PACKED_PAGE_CACHE_BYTES {
-                for r in &assembled.page_cache_ranges {
-                    let s = usize::try_from(r.start).unwrap_or(usize::MAX);
-                    let e = usize::try_from(r.end)
-                        .unwrap_or(usize::MAX)
-                        .min(whole_bytes.len());
-                    if s >= e {
-                        continue;
-                    }
-                    let slice = &whole_bytes[s..e];
-                    let (boff, blen, bsha) = blob_pack.append_bytes(slice)?;
-                    let blob_id = format!("blob:drift:{drift_idx}:pc:{:x}", r.start);
-                    if let Some(ref src_input_id) = default_blob_input_id {
-                        stmt_blob.execute(params![
-                            blob_id,
-                            "storage",
-                            src_input_id,
-                            "file_page_cache",
-                            r.start.to_be_bytes().as_slice(),
-                            r.start as i64,
-                            boff as i64,
-                            blen as i64,
-                            bsha,
-                        ])?;
-                    }
-                    page_cache_extent_blobs.push(json!({
-                        "file_offset": r.start,
-                        "length": slice.len() as u64,
-                        "blob_id": blob_id,
-                        "pack_offset": boff,
-                        "pack_length": blen,
-                        "sha256": bsha,
-                    }));
-                }
+        let content_sha256: Option<[u8; 32]> = if let Some(ref whole_bytes) = assembled.bytes {
+            const MAX_STORED_DRIFT_BYTES: usize = 32 * 1024 * 1024;
+            if !whole_bytes.is_empty() && whole_bytes.len() <= MAX_STORED_DRIFT_BYTES {
+                Some(blobs.put_bytes(db, whole_bytes)?)
+            } else {
+                None
             }
-        }
-
-        let mut core_vma_supplement_blobs: Vec<Value> = Vec::new();
-        for slice in &assembled.pending_vma_slices {
-            if slice.bytes.is_empty() {
-                continue;
-            }
-            let (boff, blen, bsha) = blob_pack.append_bytes(&slice.bytes)?;
-            let blob_id = format!("blob:drift:{drift_idx}:vma:{:x}", slice.file_offset);
-            let src_input_id = format!("core:{}", slice.source_target_id);
-            stmt_blob.execute(params![
-                blob_id,
-                "storage",
-                src_input_id,
-                "file_vma",
-                slice.file_offset.to_be_bytes().as_slice(),
-                slice.file_offset as i64,
-                boff as i64,
-                blen as i64,
-                bsha,
-            ])?;
-            core_vma_supplement_blobs.push(json!({
-                "file_offset": slice.file_offset,
-                "length": slice.bytes.len() as u64,
-                "blob_id": blob_id,
-                "pack_offset": boff,
-                "pack_length": blen,
-                "sha256": bsha,
-                "source_target_id": slice.source_target_id,
-                "source_pid": slice.source_host_pid,
-            }));
-        }
+        } else {
+            None
+        };
 
         let (pod_name, pod_ns) = match pod_uid.as_deref().and_then(|u| pod_meta_by_uid.get(u)) {
             Some((n, ns)) => (n.clone(), ns.clone()),
@@ -1114,14 +985,17 @@ pub(crate) fn populate_container_drift_with_targets(
         };
 
         let size_bytes = if assembled.expected_bytes > 0 {
-            Some(assembled.expected_bytes as i64)
+            assembled.expected_bytes as i64
         } else {
-            dcache_rec.map(|d| d.size_bytes).or(fallback_size)
+            dcache_rec
+                .map(|d| d.size_bytes)
+                .or(fallback_size)
+                .unwrap_or(0)
         };
         let recovered_bytes = if recovered_total > 0 {
-            Some(recovered_total as i64)
+            recovered_total as i64
         } else {
-            dcache_rec.map(|d| d.cached_bytes)
+            dcache_rec.map(|d| d.cached_bytes).unwrap_or(0)
         };
         let whole_file_complete = assembled.expected_bytes > 0
             && missing_bytes == 0
@@ -1176,11 +1050,7 @@ pub(crate) fn populate_container_drift_with_targets(
                             &assembled.covered_ranges,
                         ) {
                             code_cov_summary = Some(code_cov);
-                            let mut code_records = HashMap::new();
                             for rec in &rt.records {
-                                if !rt.code_units.is_empty() {
-                                    code_records.insert(rec.record_id.as_str(), rec);
-                                }
                                 if rec.kind == "elf_buildinfo" {
                                     elf_detail["go_buildinfo"] = rec.payload.clone();
                                     if let Some(mpath) = rec
@@ -1195,94 +1065,15 @@ pub(crate) fn populate_container_drift_with_targets(
                                         );
                                     }
                                 }
-                                let (off, len, rsha) = details_pack.append_value(&rec.payload)?;
-                                *record_count += 1;
-                                stmt_rref.execute(params![
-                                    rec.record_id,
-                                    rec.kind,
-                                    rt.engine,
-                                    rec.target_id,
-                                    "lime:primary",
-                                    off as i64,
-                                    len as i64,
-                                    rsha,
-                                    rec.json_pointer,
-                                ])?;
-                                inserted_records.insert(rec.record_id.clone());
                             }
-                            for b in &rt.blobs {
-                                if b.data.is_empty() {
-                                    continue;
-                                }
-                                let (boff, blen, bsha) = blob_pack.append_bytes(&b.data)?;
-                                stmt_blob.execute(params![
-                                    b.blob_id,
-                                    rt.engine,
-                                    "lime:primary",
-                                    b.address_space,
-                                    b.start_addr.to_be_bytes().as_slice(),
-                                    b.file_offset.unwrap_or(0) as i64,
-                                    boff as i64,
-                                    blen as i64,
-                                    bsha,
-                                ])?;
-                            }
-                            for cu in &rt.code_units {
-                                let rec_ref = inserted_records
-                                    .contains(&cu.record_id)
-                                    .then_some(cu.record_id.as_str());
-                                let fn_meta = code_records
-                                    .get(cu.record_id.as_str())
-                                    .and_then(|r| r.payload.get("function"));
-                                let source_file = fn_meta
-                                    .and_then(|f| f.get("source_file"))
-                                    .and_then(|v| v.as_str());
-                                let source_line = fn_meta
-                                    .and_then(|f| f.get("source_line"))
-                                    .and_then(|v| v.as_i64());
-                                let dialect = fn_meta
-                                    .and_then(|f| f.get("dialect"))
-                                    .and_then(|v| v.as_str());
-                                stmt_cu.execute(params![
-                                    cu.unit_id,
-                                    rt.engine,
-                                    cu.target_id,
-                                    "lime:primary",
-                                    cu.module_id,
-                                    cu.name,
-                                    cu.kind,
-                                    rec_ref,
-                                    source_file,
-                                    source_line,
-                                    dialect,
-                                ])?;
-                                let end_addr = cu.end_addr.max(cu.start_addr);
-                                stmt_cr.execute(params![
-                                    cu.unit_id,
-                                    cu.start_addr.to_be_bytes().as_slice(),
-                                    end_addr.to_be_bytes().as_slice(),
-                                ])?;
-                            }
-                            for rep in &rt.code_reps {
-                                if !inserted_records.contains(&rep.record_id) {
-                                    continue;
-                                }
-                                stmt_crep.execute(params![
-                                    rep.representation_id,
-                                    rep.unit_id,
-                                    rep.kind,
-                                    rep.producer,
-                                    rep.producer_version,
-                                    rep.status,
-                                    rep.record_id,
-                                ])?;
-                            }
-                            crate::reader::store_function_flows(tx, &rt, &code_records)?;
-                            reconstructed_unit_count =
-                                rt.code_reps
-                                    .iter()
-                                    .filter(|r| r.kind == "disassembly")
-                                    .count() as i64;
+                            let decoded = crate::code_store::store_code_units_v13(
+                                db,
+                                blobs,
+                                node_id,
+                                "lime:primary",
+                                &rt,
+                            )?;
+                            reconstructed_unit_count = decoded as i64;
                         }
                     }
                 }
@@ -1349,6 +1140,10 @@ pub(crate) fn populate_container_drift_with_targets(
 
         let basis = json!({
             "backing_source": backing_source,
+            "comm": comm,
+            "container_id": container_id,
+            "inode_address": inode_address,
+            "is_executable": is_executable != 0,
             "elf_classification": elf_classification,
             "elf_detail": elf_detail,
             "reconstructed_unit_count": reconstructed_unit_count,
@@ -1356,32 +1151,27 @@ pub(crate) fn populate_container_drift_with_targets(
             "contiguous_bytes_available": whole_file_complete,
             "zero_padded": false,
             "byte_and_code_coverage": byte_and_code_coverage,
-            "page_cache_extent_blobs": page_cache_extent_blobs,
-            "core_vma_supplement_blobs": core_vma_supplement_blobs,
             "extra": extra_basis,
         });
 
         stmt_drift.execute(params![
             drift_id,
-            node_name,
+            node_id,
             pod_uid,
             pod_name,
             pod_ns,
-            container_id,
+            process_key,
             host_pid,
-            comm,
             drift_kind,
             backing_source,
-            path,
             file_id,
-            inode_address,
-            unlinked,
-            is_executable,
-            elf_classification,
+            path,
+            dcache_rec.map(|d| d.fs_type.as_str()),
             size_bytes,
             recovered_bytes,
+            if unlinked != 0 { 1i64 } else { 0i64 },
             sha256,
-            reconstructed_unit_count,
+            content_sha256.as_ref().map(|h| &h[..]),
             preview_text,
             basis.to_string(),
         ])?;
@@ -1689,13 +1479,13 @@ pub(crate) fn populate_container_drift_with_targets(
         let already_in_dcache = dcache_by_path.contains_key(&synth_path);
         if already_in_dcache {
             if ca.artifact_kind == "cron_job_residual" {
-                tx.execute(
-                    "UPDATE container_drift_files
+                db.execute(
+                    "UPDATE drift_files
                      SET preview_text = ?1
-                     WHERE drift_kind = 'host_persistence_config'
-                       AND path = ?2
+                     WHERE node_id = ?2 AND drift_kind = 'host_persistence_config'
+                       AND path = ?3
                        AND (preview_text IS NULL OR preview_text = '')",
-                    params![ca.summary, synth_path],
+                    params![ca.summary, node_id, synth_path],
                 )?;
             }
             continue;
@@ -1723,8 +1513,9 @@ pub(crate) fn populate_container_drift_with_targets(
     // 6. Host mount exposures and process identity mismatches
     let mut pmeta_by_uid: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
     {
-        let mut s = tx.prepare("SELECT pod_uid, pod_name, pod_namespace FROM pod_inventory")?;
-        let mut rows = s.query([])?;
+        let mut s =
+            db.prepare("SELECT pod_uid, pod_name, pod_namespace FROM pods WHERE node_id = ?1")?;
+        let mut rows = s.query([node_id])?;
         while let Some(r) = rows.next()? {
             if let Some(uid) = normalize_pod_uid(Some(&r.get::<_, String>(0)?)) {
                 pmeta_by_uid.insert(uid, (r.get(1)?, r.get(2)?));
@@ -1732,8 +1523,8 @@ pub(crate) fn populate_container_drift_with_targets(
         }
     }
     populate_process_drift_findings(
-        tx,
-        node_name,
+        db,
+        node_id,
         &kernel_report.processes,
         runtime_results,
         &recovered_go_mod_by_pid_path,
@@ -1755,8 +1546,8 @@ fn path_basename(s: &str) -> String {
 }
 
 pub(crate) fn populate_process_drift_findings(
-    tx: &Transaction,
-    node_name: &str,
+    db: &Connection,
+    node_id: &str,
     processes: &[ProcessRecord],
     runtime_results: &[TargetAnalysisResult],
     recovered_go_mod_by_pid_path: &HashMap<(Option<i64>, String), String>,
@@ -1765,9 +1556,10 @@ pub(crate) fn populate_process_drift_findings(
 ) -> Result<()> {
     let mut pid_by_target: HashMap<String, i64> = HashMap::new();
     {
-        let mut s =
-            tx.prepare("SELECT target_id, host_pid FROM processes WHERE target_id IS NOT NULL")?;
-        let mut rows = s.query([])?;
+        let mut s = db.prepare(
+            "SELECT target_id, host_pid FROM processes WHERE node_id = ?1 AND target_id IS NOT NULL",
+        )?;
+        let mut rows = s.query([node_id])?;
         while let Some(r) = rows.next()? {
             pid_by_target.insert(r.get(0)?, r.get(1)?);
         }
@@ -1809,13 +1601,18 @@ pub(crate) fn populate_process_drift_findings(
         }
     }
 
-    let mut stmt_drift = tx.prepare(
-        "INSERT OR REPLACE INTO container_drift_files(
-            drift_id, node_name, pod_uid, pod_name, pod_namespace, container_id, host_pid, comm,
-            drift_kind, backing_source, path, file_id, inode_address, unlinked, is_executable,
-            elf_classification, size_bytes, recovered_bytes, sha256, reconstructed_unit_count,
+    let mut stmt_drift = db.prepare(
+        "INSERT OR REPLACE INTO drift_files(
+            drift_id, node_id, pod_uid, pod_name, pod_namespace, process_key, host_pid,
+            drift_kind, backing_source, file_id, path, fs_type, size_bytes, recovered_bytes,
+            unlinked, sha256, content_sha256, decrypted_sha256, decrypt_basis,
             preview_text, basis_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, ?12, ?13, ?14, NULL, NULL, NULL, 0, ?15, ?16)",
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            ?8, ?9, NULL, ?10, NULL, 0, 0,
+            ?11, NULL, NULL, NULL, NULL,
+            ?12, ?13
+         )",
     )?;
     let mut seen_proc_drift: HashSet<(String, i64, String)> = HashSet::new();
 
@@ -1850,7 +1647,7 @@ pub(crate) fn populate_process_drift_findings(
                     continue;
                 }
                 *drift_idx += 1;
-                let drift_id = format!("drift:{}", *drift_idx);
+                let drift_id = format!("{node_id}:drift:{}", *drift_idx);
                 let prev = format!(
                     "kind={} mountpoint={} source={} dev={}",
                     hm.exposure_kind,
@@ -1860,6 +1657,8 @@ pub(crate) fn populate_process_drift_findings(
                 );
                 let basis = json!({
                     "backing_source": "mount_namespace",
+                    "comm": kp.comm,
+                    "container_id": norm_cid,
                     "elf_classification": "mount_exposure",
                     "exposure_kind": hm.exposure_kind,
                     "mountpoint": hm.mountpoint,
@@ -1869,19 +1668,16 @@ pub(crate) fn populate_process_drift_findings(
                 });
                 stmt_drift.execute(params![
                     drift_id,
-                    node_name,
+                    node_id,
                     norm_puid,
                     pod_name,
                     pod_ns,
-                    norm_cid,
+                    kp.process_key,
                     kp.host_pid,
-                    kp.comm,
                     "host_socket_mount",
                     "mount_namespace",
                     path,
                     0i64,
-                    0i64,
-                    "mount_exposure",
                     prev,
                     basis.to_string(),
                 ])?;
@@ -1968,7 +1764,7 @@ pub(crate) fn populate_process_drift_findings(
             if seen_proc_drift.insert(("identity_mismatch".to_string(), kp.host_pid, path.clone()))
             {
                 *drift_idx += 1;
-                let drift_id = format!("drift:{}", *drift_idx);
+                let drift_id = format!("{node_id}:drift:{}", *drift_idx);
                 let prev = format!(
                     "comm={} mm_argv[0]={} stack_argv[0]={} go_mod={} reasons={}",
                     kp.comm,
@@ -1983,8 +1779,10 @@ pub(crate) fn populate_process_drift_findings(
                 );
                 let basis = json!({
                     "backing_source": "process_identity",
-                    "elf_classification": "process_masquerade_indicator",
                     "comm": kp.comm,
+                    "container_id": norm_cid,
+                    "is_executable": true,
+                    "elf_classification": "process_masquerade_indicator",
                     "mm_argv": kp.argv,
                     "stack_argv": stack_argv,
                     "exe_path": kp.exe_path,
@@ -1995,19 +1793,16 @@ pub(crate) fn populate_process_drift_findings(
                 });
                 stmt_drift.execute(params![
                     drift_id,
-                    node_name,
+                    node_id,
                     norm_puid,
                     pod_name,
                     pod_ns,
-                    norm_cid,
+                    kp.process_key,
                     kp.host_pid,
-                    kp.comm,
                     "identity_mismatch",
                     "process_identity",
                     path,
                     if kp.exe_unlinked { 1i64 } else { 0i64 },
-                    1i64,
-                    "process_masquerade_indicator",
                     prev,
                     basis.to_string(),
                 ])?;
@@ -2021,32 +1816,29 @@ pub(crate) fn populate_process_drift_findings(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::writer::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V4};
+    use crate::blob_store::SCHEMA_V13;
     use rrudrok_kernel::processes::HostMountExposure;
     use rrudrok_runtime::EvidenceRecordItem;
     use rusqlite::Connection;
 
     #[test]
     fn emits_host_socket_mount_and_identity_mismatch_drift_findings() {
-        let mut db = Connection::open_in_memory().unwrap();
-        for schema in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4] {
-            db.execute_batch(schema).unwrap();
-        }
-        db.execute(
-            "INSERT INTO pod_inventory(node_name, pod_uid, pod_name, pod_namespace, state, confidence, basis_json)
-             VALUES ('n1', 'aaaaaaaa-1111-2222-3333-444444444444', 'web-pod', 'default', 'active', 'HIGH', '{}')",
-            [],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO processes(process_key, target_id, host_pid, comm, pod_uid, pod_name, pod_namespace, match_status, detail_file, json_pointer)
-             VALUES ('p:200', '200:5000', 200, 'kworker/u4:2', 'aaaaaaaa-1111-2222-3333-444444444444', 'web-pod', 'default', 'matched', '', '')",
-            [],
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA_V13).unwrap();
+        db.execute_batch(
+            "INSERT INTO analysis_runs(run_id, schema_version, tool_version, mode, started_at, finished_at, overall_status, view_state)
+             VALUES ('r1', 13, '0.1', 'single', 't0', 't1', 'complete', 'complete');
+             INSERT INTO capture_nodes(node_id, run_id, node_name, boot_id, capture_id, kernel_release, capture_policy, policy_status, overall_status, isf_path)
+             VALUES ('n1', 'r1', 'n1', 'b1', 'cap1', '6.8', 'full', 'RECOVERED_FULL', 'complete', 'isf.json');
+             INSERT INTO pods(node_id, pod_uid, pod_name, pod_namespace, state, confidence)
+             VALUES ('n1', 'aaaaaaaa-1111-2222-3333-444444444444', 'web-pod', 'default', 'active', 'HIGH');
+             INSERT INTO processes(node_id, process_key, lifecycle, target_id, host_pid, comm, pod_uid, pod_name, pod_namespace, match_status)
+             VALUES ('n1', '200:5000', 'live', '200:5000', 200, 'kworker/u4:2', 'aaaaaaaa-1111-2222-3333-444444444444', 'web-pod', 'default', 'matched');",
         )
         .unwrap();
 
         let kp = ProcessRecord {
-            process_key: "p:200".into(),
+            process_key: "200:5000".into(),
             host_pid: 200,
             comm: "kworker/u4:2".into(),
             pod_uid: Some("aaaaaaaa-1111-2222-3333-444444444444".into()),
@@ -2098,27 +1890,16 @@ mod tests {
                     payload: json!({ "argc": 1, "argv": ["/memfd:stage2"] }),
                 },
             ],
-            observations: vec![],
-            code_units: vec![],
-            code_reps: vec![],
-            blobs: vec![],
-            runtime_objects: vec![],
-            goroutines: vec![],
-            capabilities: vec![],
-            runtime_issues: vec![],
-            core_scan: None,
-            runtime_roots: vec![],
-            runtime_links: vec![],
+            ..Default::default()
         };
 
-        let tx = db.transaction().unwrap();
         let mut idx = 0usize;
         let pod_meta = HashMap::from([(
             "aaaaaaaa-1111-2222-3333-444444444444".to_string(),
             (Some("web-pod".to_string()), Some("default".to_string())),
         )]);
         populate_process_drift_findings(
-            &tx,
+            &db,
             "n1",
             &[kp],
             &[rt],
@@ -2127,10 +1908,9 @@ mod tests {
             &mut idx,
         )
         .unwrap();
-        tx.commit().unwrap();
 
         let kinds: Vec<String> = db
-            .prepare("SELECT drift_kind FROM container_drift_files ORDER BY drift_kind")
+            .prepare("SELECT drift_kind FROM drift_files ORDER BY drift_kind")
             .unwrap()
             .query_map([], |r| r.get(0))
             .unwrap()
@@ -2140,7 +1920,7 @@ mod tests {
 
         let basis: String = db
             .query_row(
-                "SELECT basis_json FROM container_drift_files WHERE drift_kind = 'identity_mismatch'",
+                "SELECT basis_json FROM drift_files WHERE drift_kind = 'identity_mismatch'",
                 [],
                 |r| r.get(0),
             )

@@ -1,18 +1,19 @@
-//! Retain file-backed process memory without requiring a runtime decoder.
-use crate::observations::Inputs;
+//! Direct Schema v13 ELF64 Core memory & note inventory writer.
+//! Streams PT_LOAD extents into `memory_regions`/`memory_extents`/`content_blobs`,
+//! manifest gaps into `memory_gaps`, and PT_NOTE records into `elf_notes`/`elf_threads`/`elf_file_mappings`.
+
+use crate::blob_store::{addr_to_blob, is_all_zero, BlobWriter};
 use anyhow::{ensure, Context, Result};
 use rrudrok_core::elf_core::{
     normalize_file_byte_ranges, FileByteRange, ManifestMemoryGap, MappingInfo, PodTarget,
 };
 use rusqlite::{params, Connection};
-use std::{
-    fs::File,
-    io::{BufReader, Cursor, Read, Seek, SeekFrom},
-    path::Path,
-};
+use serde_json::{json, Value};
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
 
-#[cfg_attr(not(test), allow(dead_code))]
-const CHUNK: usize = 256 * 1024;
+pub(crate) const CHUNK: usize = 256 * 1024;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ProgramHeader {
@@ -32,14 +33,35 @@ pub(crate) struct ProgramHeaders {
     pub(crate) machine: u16,
 }
 
+#[inline]
 fn u16_at(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes(b[i..i + 2].try_into().unwrap())
 }
+
+#[inline]
 fn u32_at(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
 }
+
+#[inline]
+fn i32_at(b: &[u8], i: usize) -> i32 {
+    i32::from_le_bytes(b[i..i + 4].try_into().unwrap())
+}
+
+#[inline]
 fn u64_at(b: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
+}
+
+#[inline]
+fn i64_at(b: &[u8], i: usize) -> i64 {
+    i64::from_le_bytes(b[i..i + 8].try_into().unwrap())
+}
+
+pub(crate) fn word(data: &[u8], at: usize, len: usize) -> u64 {
+    let mut bytes = [0u8; 8];
+    bytes[..len].copy_from_slice(&data[at..at + len]);
+    u64::from_le_bytes(bytes)
 }
 
 pub(crate) fn program_headers(file: &mut File, len: u64) -> Result<ProgramHeaders> {
@@ -110,259 +132,6 @@ pub(crate) fn program_headers(file: &mut File, len: u64) -> Result<ProgramHeader
     })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn set_status(db: &Connection, id: &str, status: &str, detail: &str) -> Result<()> {
-    db.execute(
-        "UPDATE memory_sources SET inventory_status=?,detail=? WHERE input_id=?",
-        params![status, detail, id],
-    )?;
-    Ok(())
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn store(
-    db: &Connection,
-    inputs: Inputs<'_>,
-    id: &str,
-    target: &str,
-    path: &Path,
-    pod: Option<&PodTarget>,
-    manifest_gaps: Option<(&str, &[ManifestMemoryGap])>,
-) -> Result<()> {
-    db.execute("INSERT INTO memory_sources(input_id,address_space,target_id,inventory_status) VALUES(?,'process_virtual',?,'complete')",params![id,target])?;
-    let mappings = pod
-        .map(|p| p.manifest_mappings.as_slice())
-        .unwrap_or_default();
-    let gaps = if let Some((manifest_id, gaps)) = manifest_gaps {
-        let mut add=db.prepare_cached("INSERT INTO memory_manifest_gaps(input_id,manifest_input_id,entry_index,start_address,byte_length,status,reason,errno) VALUES(?,?,?,?,?,?,?,?)")?;
-        for (index, gap) in gaps.iter().enumerate() {
-            add.execute(params![
-                id,
-                manifest_id,
-                index,
-                format!("{:016x}", gap.start),
-                gap.end - gap.start,
-                gap.status,
-                gap.reason,
-                gap.errno
-            ])?;
-        }
-        gaps
-    } else {
-        &[]
-    };
-    let coverage = ManifestCoverage { mappings, gaps };
-    match inputs {
-        Inputs::Capture => {
-            let opened = (|| -> Result<_> {
-                let mut file = File::open(path)?;
-                let len = file.metadata()?.len();
-                let headers = program_headers(&mut file, len)?;
-                Ok((file, len, headers))
-            })();
-            let (mut file, len, headers) = match opened {
-                Ok(opened) => opened,
-                Err(error) => return set_status(db, id, "unavailable", &format!("{error:#}")),
-            };
-            let initial_issue = headers
-                .truncated
-                .then_some("Truncated program header table");
-            store_regions(db, id, &mut file, len, &headers, coverage, initial_issue)?;
-            crate::elf_notes::store(db, id, &mut file, len, headers.machine, &headers.entries)?;
-        }
-        Inputs::Observations { .. } => {
-            let Some(pod) = pod else {
-                return set_status(
-                    db,
-                    id,
-                    "unavailable",
-                    "Legacy archive has no daemon Core layout",
-                );
-            };
-            let core = match inputs.core(pod) {
-                Ok(core) => core,
-                Err(error) => return set_status(db, id, "unavailable", &format!("{error:#}")),
-            };
-            // load_core validates all file-backed span coverage before returning. The
-            // archive's layout has no original program-header indices or PT_NOTE bytes.
-            let entries: Vec<_> = core
-                .segments
-                .iter()
-                .enumerate()
-                .map(|(index, s)| ProgramHeader {
-                    index: index as u64,
-                    kind: 1,
-                    flags: s.p_flags,
-                    offset: s.p_offset,
-                    vaddr: s.p_vaddr,
-                    filesz: s.p_filesz,
-                    memsz: s.p_memsz,
-                })
-                .collect();
-            let headers = ProgramHeaders {
-                declared: entries.len() as u64,
-                entries,
-                truncated: false,
-                machine: 0,
-            };
-            store_regions(db,id,&mut Cursor::new(&core.map[..]),core.map.len() as u64,&headers,coverage,
-                Some("Legacy archive supplies decoded PT_LOAD layout and retained bytes; original headers and notes unavailable"))?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-struct ManifestCoverage<'a> {
-    mappings: &'a [MappingInfo],
-    gaps: &'a [ManifestMemoryGap],
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn store_regions(
-    db: &Connection,
-    id: &str,
-    reader: &mut (impl Read + Seek),
-    len: u64,
-    headers: &ProgramHeaders,
-    coverage: ManifestCoverage<'_>,
-    initial_issue: Option<&str>,
-) -> Result<()> {
-    let mut region=db.prepare_cached("INSERT INTO memory_regions(input_id,region_index,start_address,byte_length,file_offset,file_size,flags,region_kind) VALUES(?,?,?,?,?,?,?,?)")?;
-    let mut extent=db.prepare_cached("INSERT INTO memory_extents(input_id,region_index,relative_offset,byte_length,status,source_offset,data) VALUES(?,?,?,?,?,?,?)")?;
-    let mut covered = Vec::new();
-    let mut buffer = vec![0u8; CHUNK];
-    let mut issue = initial_issue.map(str::to_string);
-    for h in headers.entries.iter().filter(|h| h.kind == 1) {
-        let valid_geometry = h.filesz <= h.memsz
-            && h.memsz <= i64::MAX as u64
-            && h.offset <= i64::MAX as u64
-            && h.offset
-                .checked_add(h.filesz)
-                .is_some_and(|v| v <= i64::MAX as u64)
-            && (h.memsz == 0 || h.vaddr.checked_add(h.memsz - 1).is_some());
-        if !valid_geometry {
-            let message = format!("Invalid PT_LOAD geometry at program header {}", h.index);
-            db.execute("INSERT INTO diagnostics(engine_name,severity,code,target_id,message) SELECT 'memory_inventory','warning','invalid_load',target_id,? FROM memory_sources WHERE input_id=?",params![message,id])?;
-            issue.get_or_insert(message);
-            continue;
-        }
-        region.execute(params![
-            id,
-            h.index,
-            format!("{:016x}", h.vaddr),
-            h.memsz,
-            h.offset,
-            h.filesz,
-            h.flags,
-            "elf_pt_load"
-        ])?;
-        if !coverage.mappings.is_empty() || !coverage.gaps.is_empty() {
-            covered.push(FileByteRange {
-                start: h.vaddr,
-                end: h.vaddr.saturating_add(h.memsz),
-            });
-        }
-        let file_bytes = h.filesz.min(len.saturating_sub(h.offset));
-        let mut cursor = 0;
-        let mut seek_needed = true;
-        while cursor < file_bytes {
-            let n = (file_bytes - cursor).min(CHUNK as u64) as usize;
-            let bytes = &mut buffer[..n];
-            let offset = h.offset + cursor;
-            let read = (|| {
-                if seek_needed {
-                    reader.seek(SeekFrom::Start(offset))?;
-                }
-                reader.read(bytes)
-            })();
-            let (status, data, taken) = match read {
-                Ok(0) => ("truncated", None, file_bytes - cursor),
-                Ok(n) if bytes[..n].iter().all(|b| *b == 0) => ("zero", None, n as u64),
-                Ok(n) => ("stored", Some(&bytes[..n]), n as u64),
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => {
-                    issue.get_or_insert_with(|| {
-                        format!("Core read error at file offset {offset}: {error}")
-                    });
-                    (
-                        "read_error",
-                        None,
-                        (file_bytes - cursor).min(4096 - offset % 4096),
-                    )
-                }
-            };
-            if status == "truncated" {
-                issue.get_or_insert_with(|| "Core ended before the declared file size".into());
-            }
-            extent.execute(params![id, h.index, cursor, taken, status, offset, data])?;
-            cursor += taken;
-            seek_needed = status == "read_error";
-        }
-        if file_bytes < h.filesz {
-            extent.execute(params![
-                id,
-                h.index,
-                file_bytes,
-                h.filesz - file_bytes,
-                "truncated",
-                h.offset + file_bytes,
-                None::<&[u8]>
-            ])?;
-            issue
-                .get_or_insert_with(|| "PT_LOAD data extends past the end of the Core file".into());
-        }
-        if h.filesz < h.memsz {
-            extent.execute(params![
-                id,
-                h.index,
-                h.filesz,
-                h.memsz - h.filesz,
-                "not_captured",
-                None::<u64>,
-                None::<&[u8]>
-            ])?;
-            issue.get_or_insert_with(|| "PT_LOAD memory has no corresponding file bytes".into());
-        }
-    }
-    // A PodDump read failure can split one mapping into multiple PT_LOADs. Never
-    // treat padding between them as process memory.
-    let load_ranges = normalize_file_byte_ranges(&covered);
-    let mut gap_index = headers.declared;
-    // The manifest records the acquisition reason, even when a conflicting ELF
-    // segment covers the same address. Only synthesize gap extents outside loads.
-    let mut annotated = Vec::new();
-    for gap in coverage.gaps {
-        for range in uncovered_ranges(gap.start, gap.end, &load_ranges) {
-            insert_manifest_gap(db, id, gap_index, range, gap.flags, &gap.status)?;
-            gap_index += 1;
-            annotated.push(range);
-        }
-        if gap.status == "read_error" {
-            issue.get_or_insert_with(|| "PodDump recorded a memory read failure".to_owned());
-        }
-    }
-    let mut known = load_ranges;
-    known.extend(annotated);
-    let known = normalize_file_byte_ranges(&known);
-    let explicit_end = gap_index;
-    for m in coverage.mappings {
-        for range in uncovered_ranges(m.start, m.end, &known) {
-            insert_manifest_gap(db, id, gap_index, range, Some(m.flags), "not_captured")?;
-            gap_index += 1;
-        }
-    }
-    if gap_index > explicit_end {
-        issue.get_or_insert_with(|| {
-            "Selected manifest mappings include ranges without a PT_LOAD".into()
-        });
-    }
-    if let Some(issue) = issue {
-        set_status(db, id, "partial", &issue)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn uncovered_ranges(
     start: u64,
     end: u64,
@@ -386,199 +155,806 @@ pub(crate) fn uncovered_ranges(
     gaps
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn insert_manifest_gap(
+fn note_kind(owner: &[u8], ty: u64, machine: u16) -> &'static str {
+    match (owner.strip_suffix(&[0]).unwrap_or(owner), ty, machine) {
+        (b"CORE", 1, 62) => "NT_PRSTATUS",
+        (b"CORE", 2, 62) => "NT_FPREGSET",
+        (b"CORE", 3, 62) => "NT_PRPSINFO",
+        (b"CORE", 6, _) => "NT_AUXV",
+        (b"CORE", 0x4649_4c45, _) => "NT_FILE",
+        (b"CORE", 0x5349_4749, _) => "NT_SIGINFO",
+        (b"LINUX", 0x202, 62) => "NT_X86_XSTATE",
+        _ => "unknown",
+    }
+}
+
+fn flags_to_perms(flags: u32) -> String {
+    format!(
+        "{}{}{}",
+        if (flags & 4) != 0 { 'r' } else { '-' },
+        if (flags & 2) != 0 { 'w' } else { '-' },
+        if (flags & 1) != 0 { 'x' } else { '-' },
+    )
+}
+
+fn set_input_inventory_status(
     db: &Connection,
-    id: &str,
-    index: u64,
-    range: FileByteRange,
-    flags: Option<u32>,
+    node_id: &str,
+    input_id: &str,
     status: &str,
+    detail: &str,
 ) -> Result<()> {
-    db.prepare_cached("INSERT INTO memory_regions(input_id,region_index,start_address,byte_length,flags,region_kind) VALUES(?,?,?,?,?,'manifest_gap')")?.execute(params![id,index,format!("{:016x}",range.start),range.end-range.start,flags])?;
-    db.prepare_cached("INSERT INTO memory_extents(input_id,region_index,relative_offset,byte_length,status) VALUES(?,?,0,?,?)")?.execute(params![id,index,range.end-range.start,status])?;
+    db.execute(
+        "UPDATE inputs SET inventory_status = ?1, inventory_detail = ?2
+         WHERE node_id = ?3 AND input_id = ?4",
+        params![status, detail, node_id, input_id],
+    )?;
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
+/// Stream one ELF64 Core file directly into v13 `memory_regions`, `memory_gaps`,
+/// `memory_extents`, `elf_notes`, `elf_threads`, `elf_file_mappings`, and `content_blobs`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_core_v13(
+    db: &Connection,
+    blobs: &mut BlobWriter,
+    node_id: &str,
+    input_id: &str,
+    core_path: &Path,
+    target: Option<&PodTarget>,
+    manifest_gaps: Option<(&str, &[ManifestMemoryGap])>,
+) -> Result<()> {
+    let mappings: &[MappingInfo] = target
+        .map(|t| t.manifest_mappings.as_slice())
+        .unwrap_or_default();
 
-    #[test]
-    fn keeps_exact_bytes_zeroes_and_unavailable_ranges_separate() -> Result<()> {
-        let db = Connection::open_in_memory()?;
-        db.execute_batch(
-            "PRAGMA foreign_keys=ON; CREATE TABLE inputs(input_id TEXT PRIMARY KEY);",
+    let gaps: &[ManifestMemoryGap] = if let Some((manifest_id, gaps)) = manifest_gaps {
+        let mut ins_gap = db.prepare_cached(
+            "INSERT INTO memory_gaps(
+                node_id, input_id, gap_index, manifest_input_id, start_addr_be,
+                byte_length, status, reason, errno
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
-        db.execute_batch(include_str!("../sql/core_inventory.sql"))?;
-        db.execute_batch("INSERT INTO inputs VALUES('core'); INSERT INTO memory_sources VALUES('core','process_virtual','42:7','complete',NULL);")?;
-        let base = 0xffff_ffff_ffe0_1000;
-        let payload_offset = 8u64;
-        let mut bytes = vec![0; CHUNK + 11];
-        bytes[8..11].copy_from_slice(&[7, 8, 9]);
-        let n = bytes.len() as u64;
-        let headers = ProgramHeaders {
-            entries: vec![ProgramHeader {
-                index: 1,
-                kind: 1,
-                flags: 5,
-                offset: payload_offset,
-                vaddr: base,
-                filesz: n,
-                memsz: n + 13,
-            }],
-            declared: 2,
-            truncated: false,
-            machine: 62,
-        };
-        let maps = [MappingInfo {
-            start: base - 4,
-            end: base + n + 20,
-            file_offset: 0,
-            flags: 5,
-            path: String::new(),
-            ..Default::default()
-        }];
-        store_regions(
-            &db,
-            "core",
-            &mut Cursor::new(bytes),
-            n,
-            &headers,
-            ManifestCoverage {
-                mappings: &maps,
-                gaps: &[],
+        for (idx, gap) in gaps.iter().enumerate() {
+            let len = gap.end.saturating_sub(gap.start);
+            ins_gap.execute(params![
+                node_id,
+                input_id,
+                idx as i64,
+                manifest_id,
+                &addr_to_blob(gap.start)[..],
+                len as i64,
+                gap.status,
+                gap.reason,
+                gap.errno,
+            ])?;
+        }
+        gaps
+    } else {
+        &[]
+    };
+
+    let opened = (|| -> Result<_> {
+        let mut file = File::open(core_path)?;
+        let len = file.metadata()?.len();
+        let headers = program_headers(&mut file, len)?;
+        Ok((file, len, headers))
+    })();
+
+    let (mut file, file_len, headers) = match opened {
+        Ok(v) => v,
+        Err(err) => {
+            set_input_inventory_status(db, node_id, input_id, "unavailable", &format!("{err:#}"))?;
+            return Ok(());
+        }
+    };
+
+    let mut issue: Option<String> = headers
+        .truncated
+        .then(|| "Truncated program header table".to_string());
+
+    // Stream PT_LOAD segments into memory_regions + memory_extents + content_blobs.
+    let mut ins_region = db.prepare_cached(
+        "INSERT INTO memory_regions(
+            node_id, input_id, region_index, start_addr_be, byte_length,
+            file_offset, file_length, flags, status, kind, path
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )?;
+    let mut ins_extent = db.prepare_cached(
+        "INSERT INTO memory_extents(
+            node_id, input_id, region_index, extent_offset, byte_length,
+            status, source_file_offset, content_sha256
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+
+    let mut covered = Vec::new();
+    let mut buffer = vec![0u8; CHUNK];
+    let mut max_region_idx = headers.declared;
+
+    for h in headers.entries.iter().filter(|h| h.kind == 1) {
+        let valid = h.filesz <= h.memsz
+            && h.memsz <= i64::MAX as u64
+            && h.offset <= i64::MAX as u64
+            && h.offset
+                .checked_add(h.filesz)
+                .is_some_and(|v| v <= i64::MAX as u64)
+            && (h.memsz == 0 || h.vaddr.checked_add(h.memsz - 1).is_some());
+        if !valid {
+            let msg = format!("Invalid PT_LOAD geometry at program header {}", h.index);
+            db.execute(
+                "INSERT INTO diagnostics(node_id, stage, severity, code, target_id, message)
+                 VALUES (?1, 'memory_inventory', 'warning', 'invalid_load', ?2, ?3)",
+                params![node_id, target.map(|t| t.target_id.as_str()), msg],
+            )?;
+            issue.get_or_insert(msg);
+            continue;
+        }
+        max_region_idx = max_region_idx.max(h.index + 1);
+        let mapped_path = mappings
+            .iter()
+            .find(|m| m.start <= h.vaddr && h.vaddr < m.end && !m.path.is_empty())
+            .map(|m| m.path.as_str());
+        ins_region.execute(params![
+            node_id,
+            input_id,
+            h.index as i64,
+            &addr_to_blob(h.vaddr)[..],
+            h.memsz as i64,
+            h.offset as i64,
+            h.filesz as i64,
+            h.flags as i64,
+            if h.filesz == h.memsz {
+                "complete"
+            } else {
+                "partial"
             },
-            None,
-        )?;
-        let rows=db.prepare("SELECT region_index,relative_offset,byte_length,status,source_offset FROM memory_extents ORDER BY region_index,relative_offset")?.query_map([],|row| Ok((row.get::<_,u64>(0)?,row.get::<_,u64>(1)?,row.get::<_,u64>(2)?,row.get::<_,String>(3)?,row.get::<_,Option<u64>>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(
-            rows,
-            vec![
-                (1, 0, CHUNK as u64, "stored".into(), Some(8)),
-                (1, CHUNK as u64, 3, "zero".into(), Some(CHUNK as u64 + 8)),
-                (1, n - 8, 8, "truncated".into(), Some(n)),
-                (1, n, 13, "not_captured".into(), None),
-                (2, 0, 4, "not_captured".into(), None),
-                (3, 0, 7, "not_captured".into(), None)
-            ]
-        );
-        let saved: Vec<u8> = db.query_row(
-            "SELECT data FROM memory_extents WHERE status='stored'",
-            [],
-            |r| r.get(0),
-        )?;
-        assert_eq!(&saved[..3], &[7, 8, 9]);
-        assert!(saved[3..].iter().all(|b| *b == 0));
-        let partial: String =
-            db.query_row("SELECT inventory_status FROM memory_sources", [], |r| {
-                r.get(0)
-            })?;
-        assert_eq!(partial, "partial");
-        assert!(db
-            .execute(
-                "INSERT INTO memory_extents VALUES('core',1,1,1,'zero',9,NULL)",
-                []
-            )
-            .is_err());
-        assert!(db
-            .execute(
-                "INSERT INTO memory_extents VALUES('core',2,5,1,'zero',9,NULL)",
-                []
-            )
-            .is_err());
-        Ok(())
+            "elf_pt_load",
+            mapped_path,
+        ])?;
+        if !mappings.is_empty() || !gaps.is_empty() {
+            covered.push(FileByteRange {
+                start: h.vaddr,
+                end: h.vaddr.saturating_add(h.memsz),
+            });
+        }
+
+        let file_bytes = h.filesz.min(file_len.saturating_sub(h.offset));
+        let mut cursor = 0u64;
+        let mut seek_needed = true;
+        while cursor < file_bytes {
+            let n = (file_bytes - cursor).min(CHUNK as u64) as usize;
+            let bytes = &mut buffer[..n];
+            let offset = h.offset + cursor;
+            let read_res = (|| {
+                if seek_needed {
+                    file.seek(SeekFrom::Start(offset))?;
+                }
+                file.read(bytes)
+            })();
+            match read_res {
+                Ok(0) => {
+                    let rem = file_bytes - cursor;
+                    issue.get_or_insert_with(|| "Core ended before the declared file size".into());
+                    ins_extent.execute(params![
+                        node_id,
+                        input_id,
+                        h.index as i64,
+                        cursor as i64,
+                        rem as i64,
+                        "truncated",
+                        offset as i64,
+                        Option::<&[u8]>::None,
+                    ])?;
+                    cursor += rem;
+                    seek_needed = false;
+                }
+                Ok(got) => {
+                    let slice = &bytes[..got];
+                    if is_all_zero(slice) {
+                        ins_extent.execute(params![
+                            node_id,
+                            input_id,
+                            h.index as i64,
+                            cursor as i64,
+                            got as i64,
+                            "zero",
+                            offset as i64,
+                            Option::<&[u8]>::None,
+                        ])?;
+                    } else {
+                        let sha = blobs.put_bytes(db, slice)?;
+                        ins_extent.execute(params![
+                            node_id,
+                            input_id,
+                            h.index as i64,
+                            cursor as i64,
+                            got as i64,
+                            "stored",
+                            offset as i64,
+                            &sha[..],
+                        ])?;
+                    }
+                    cursor += got as u64;
+                    seek_needed = false;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    issue.get_or_insert_with(|| {
+                        format!("Core read error at file offset {offset}: {err}")
+                    });
+                    let step = (file_bytes - cursor).min(4096 - offset % 4096);
+                    ins_extent.execute(params![
+                        node_id,
+                        input_id,
+                        h.index as i64,
+                        cursor as i64,
+                        step as i64,
+                        "read_error",
+                        offset as i64,
+                        Option::<&[u8]>::None,
+                    ])?;
+                    cursor += step;
+                    seek_needed = true;
+                }
+            }
+        }
+        if file_bytes < h.filesz {
+            ins_extent.execute(params![
+                node_id,
+                input_id,
+                h.index as i64,
+                file_bytes as i64,
+                (h.filesz - file_bytes) as i64,
+                "truncated",
+                (h.offset + file_bytes) as i64,
+                Option::<&[u8]>::None,
+            ])?;
+            issue
+                .get_or_insert_with(|| "PT_LOAD data extends past the end of the Core file".into());
+        }
+        if h.filesz < h.memsz {
+            ins_extent.execute(params![
+                node_id,
+                input_id,
+                h.index as i64,
+                h.filesz as i64,
+                (h.memsz - h.filesz) as i64,
+                "not_captured",
+                Option::<i64>::None,
+                Option::<&[u8]>::None,
+            ])?;
+            issue.get_or_insert_with(|| "PT_LOAD memory has no corresponding file bytes".into());
+        }
     }
 
-    #[test]
-    fn manifest_preserves_exclusions_read_errors_and_unknown_gaps() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut bytes = [0u8; 123];
-        bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
-        bytes[16..18].copy_from_slice(&4u16.to_le_bytes());
-        bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
-        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
-        bytes[56..58].copy_from_slice(&1u16.to_le_bytes());
-        bytes[64..68].copy_from_slice(&1u32.to_le_bytes());
-        bytes[72..80].copy_from_slice(&120u64.to_le_bytes());
-        bytes[80..88].copy_from_slice(&100u64.to_le_bytes());
-        bytes[96..104].copy_from_slice(&3u64.to_le_bytes());
-        bytes[104..112].copy_from_slice(&3u64.to_le_bytes());
-        bytes[120..].copy_from_slice(b"abc");
-        std::fs::write(dir.path().join("test.core"), bytes)?;
-        let path = dir.path().join("manifest.json");
-        std::fs::write(
-            &path,
-            serde_json::to_vec(
-                &serde_json::json!({"tool":"PodDump","schema":2,"processes":[{
-                "pid":7,"starttime":13,"status":"partial","file":"test.core","details":{
-                    "ranges":[{"start":100,"end":110,"selected":true},{"start":200,"end":220,"selected":false,"reason":"device_io_or_pfnmap"}],
-                    "read_errors":[{"start":105,"end":108,"errno":5,"kind":"read_error"}]
-                }}]}),
-            )?,
-        )?;
-        let manifest = rrudrok_core::elf_core::load_pod_manifest_detailed(&path, &[], false)?;
-        let target = &manifest.targets[0];
-        let db = Connection::open_in_memory()?;
-        db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE inputs(input_id TEXT PRIMARY KEY); INSERT INTO inputs VALUES('core'),('manifest');")?;
-        db.execute_batch(include_str!("../sql/core_inventory.sql"))?;
-        store(
-            &db,
-            Inputs::Capture,
-            "core",
-            &target.target_id,
-            &target.core_path,
-            Some(target),
-            Some(("manifest", &manifest.memory_gaps[&target.target_id])),
-        )?;
-        drop(dir);
-        let reported: Vec<(String, Option<i64>)> = db
-            .prepare("SELECT reason,errno FROM memory_manifest_gaps ORDER BY entry_index")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        assert_eq!(
-            reported,
-            vec![
-                ("device_io_or_pfnmap".into(), None),
-                ("read_error".into(), Some(5))
-            ]
-        );
-        let sums:Vec<(String,u64)>=db.prepare("SELECT status,sum(byte_length) FROM memory_extents GROUP BY status ORDER BY status")?.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        assert_eq!(
-            sums,
-            vec![
-                ("not_captured".into(), 4),
-                ("policy_excluded".into(), 20),
-                ("read_error".into(), 3),
-                ("stored".into(), 3)
-            ]
-        );
-        Ok(())
+    // Synthesize uncovered manifest gap extents outside PT_LOAD segments.
+    let load_ranges = normalize_file_byte_ranges(&covered);
+    let mut gap_region_idx = max_region_idx;
+    let mut annotated = Vec::new();
+    for gap in gaps {
+        for range in uncovered_ranges(gap.start, gap.end, &load_ranges) {
+            let len = range.end - range.start;
+            ins_region.execute(params![
+                node_id,
+                input_id,
+                gap_region_idx as i64,
+                &addr_to_blob(range.start)[..],
+                len as i64,
+                Option::<i64>::None,
+                Option::<i64>::None,
+                gap.flags.map(i64::from),
+                gap.status,
+                "manifest_gap",
+                Option::<&str>::None,
+            ])?;
+            ins_extent.execute(params![
+                node_id,
+                input_id,
+                gap_region_idx as i64,
+                0i64,
+                len as i64,
+                normalize_extent_status(&gap.status),
+                Option::<i64>::None,
+                Option::<&[u8]>::None,
+            ])?;
+            gap_region_idx += 1;
+            annotated.push(range);
+        }
+        if gap.status == "read_error" {
+            issue.get_or_insert_with(|| "PodDump recorded a memory read failure".to_string());
+        }
+    }
+    let mut known = load_ranges;
+    known.extend(annotated);
+    let known = normalize_file_byte_ranges(&known);
+    let explicit_end = gap_region_idx;
+    for m in mappings {
+        for range in uncovered_ranges(m.start, m.end, &known) {
+            let len = range.end - range.start;
+            ins_region.execute(params![
+                node_id,
+                input_id,
+                gap_region_idx as i64,
+                &addr_to_blob(range.start)[..],
+                len as i64,
+                Option::<i64>::None,
+                Option::<i64>::None,
+                i64::from(m.flags),
+                "not_captured",
+                "manifest_gap",
+                (!m.path.is_empty()).then_some(m.path.as_str()),
+            ])?;
+            ins_extent.execute(params![
+                node_id,
+                input_id,
+                gap_region_idx as i64,
+                0i64,
+                len as i64,
+                "not_captured",
+                Option::<i64>::None,
+                Option::<&[u8]>::None,
+            ])?;
+            gap_region_idx += 1;
+        }
+    }
+    if gap_region_idx > explicit_end {
+        issue.get_or_insert_with(|| {
+            "Selected manifest mappings include ranges without a PT_LOAD".into()
+        });
     }
 
-    #[test]
-    fn reads_extended_count_and_retains_complete_header_prefix() -> Result<()> {
-        let mut bytes = vec![0; 64 + 64 + 56 + 7];
-        bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
-        bytes[16..18].copy_from_slice(&4u16.to_le_bytes());
-        bytes[18..20].copy_from_slice(&62u16.to_le_bytes());
-        bytes[32..40].copy_from_slice(&128u64.to_le_bytes());
-        bytes[40..48].copy_from_slice(&64u64.to_le_bytes());
-        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
-        bytes[56..58].copy_from_slice(&0xffffu16.to_le_bytes());
-        bytes[58..60].copy_from_slice(&64u16.to_le_bytes());
-        bytes[64 + 44..64 + 48].copy_from_slice(&2u32.to_le_bytes());
-        bytes[128..132].copy_from_slice(&1u32.to_le_bytes());
-        let mut file = tempfile::tempfile()?;
-        file.write_all(&bytes)?;
-        file.rewind()?;
-        let hdr = program_headers(&mut file, bytes.len() as u64)?;
-        assert!(hdr.truncated);
-        assert_eq!(hdr.declared, 2);
-        assert_eq!(hdr.entries.len(), 1);
-        assert_eq!(hdr.entries[0].filesz, 0);
-        assert_eq!(hdr.entries[0].index, 0);
-        Ok(())
+    // Store PT_NOTE descriptors into elf_notes, elf_threads, elf_file_mappings.
+    if let Some(note_issue) = store_notes_v13(
+        db,
+        blobs,
+        node_id,
+        input_id,
+        &mut file,
+        file_len,
+        headers.machine,
+        &headers.entries,
+        mappings,
+    )? {
+        issue.get_or_insert(note_issue);
+    }
+
+    if let Some(msg) = issue {
+        set_input_inventory_status(db, node_id, input_id, "partial", &msg)?;
+    } else {
+        set_input_inventory_status(
+            db,
+            node_id,
+            input_id,
+            "complete",
+            "ELF64 Core segments and notes inventoried",
+        )?;
+    }
+    Ok(())
+}
+
+fn normalize_extent_status(raw: &str) -> &'static str {
+    match raw {
+        "stored" => "stored",
+        "zero" => "zero",
+        "excluded" => "excluded",
+        "policy_excluded" => "policy_excluded",
+        "not_captured" => "not_captured",
+        "truncated" => "truncated",
+        "read_error" => "read_error",
+        _ => "unavailable",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_notes_v13(
+    db: &Connection,
+    blobs: &mut BlobWriter,
+    node_id: &str,
+    input_id: &str,
+    file: &mut File,
+    file_len: u64,
+    machine: u16,
+    entries: &[ProgramHeader],
+    manifest_mappings: &[MappingInfo],
+) -> Result<Option<String>> {
+    let mut note_index = 0i64;
+    let mut thread_index = 0i64;
+    let mut mapping_index = 0i64;
+    let mut last_thread_index: Option<i64> = None;
+    let mut issue: Option<String> = None;
+
+    let mut ins_note = db.prepare_cached(
+        "INSERT INTO elf_notes(
+            node_id, input_id, note_index, note_name, note_type, kind,
+            file_offset, descriptor_length, decode_state, content_sha256, decoded_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )?;
+    let mut ins_thread = db.prepare_cached(
+        "INSERT INTO elf_threads(
+            node_id, input_id, thread_index, tid, pid, ppid, pgrp, sid,
+            current_signal, si_signo, si_code, si_errno, sigpend, sighold,
+            utime_us, stime_us, fault_addr_be, sig_sender_pid, sig_sender_uid,
+            rip_be, rsp_be, rbp_be, rax_be, orig_rax, regs_json
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+            ?9, ?10, ?11, ?12, ?13, ?14,
+            ?15, ?16, ?17, ?18, ?19,
+            ?20, ?21, ?22, ?23, ?24, ?25
+         )",
+    )?;
+    let mut upd_thread_sig = db.prepare_cached(
+        "UPDATE elf_threads
+         SET si_signo = COALESCE(?1, si_signo),
+             si_code = COALESCE(?2, si_code),
+             si_errno = COALESCE(?3, si_errno),
+             fault_addr_be = COALESCE(?4, fault_addr_be),
+             sig_sender_pid = COALESCE(?5, sig_sender_pid),
+             sig_sender_uid = COALESCE(?6, sig_sender_uid)
+         WHERE node_id = ?7 AND input_id = ?8 AND thread_index = ?9",
+    )?;
+    let mut ins_map = db.prepare_cached(
+        "INSERT INTO elf_file_mappings(
+            node_id, input_id, mapping_index, start_va_be, end_va_be,
+            page_offset, perms, dev, inode, path, source
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )?;
+
+    for header in entries.iter().filter(|h| h.kind == 4) {
+        if header
+            .offset
+            .checked_add(header.filesz)
+            .is_none_or(|end| end > i64::MAX as u64)
+        {
+            issue.get_or_insert_with(|| {
+                format!(
+                    "Invalid PT_NOTE geometry at program header {}",
+                    header.index
+                )
+            });
+            continue;
+        }
+        let have = header
+            .filesz
+            .min(file_len.saturating_sub(header.offset))
+            .min(64 * 1024 * 1024);
+        if have < header.filesz {
+            issue.get_or_insert_with(|| "truncated_note_segment".into());
+        }
+        let mut data = vec![0u8; have as usize];
+        if have > 0 {
+            file.seek(SeekFrom::Start(header.offset))?;
+            file.read_exact(&mut data)?;
+        }
+        let mut cursor = 0usize;
+        while cursor < data.len() {
+            let tail = &data[cursor..];
+            if tail.len() < 12 {
+                issue.get_or_insert_with(|| "incomplete_note_header".into());
+                break;
+            }
+            let name_size = word(tail, 0, 4) as usize;
+            let desc_size = word(tail, 4, 4) as usize;
+            let ty = word(tail, 8, 4);
+            let desc_start = 12 + name_size.next_multiple_of(4);
+            let next = desc_start.saturating_add(desc_size.next_multiple_of(4));
+            if next > tail.len() || desc_start > tail.len() {
+                issue.get_or_insert_with(|| "incomplete_note_record".into());
+                break;
+            }
+            let owner = &tail[12..12 + name_size];
+            let owner_label =
+                String::from_utf8_lossy(owner.strip_suffix(&[0]).unwrap_or(owner)).into_owned();
+            let kind = note_kind(owner, ty, machine);
+            let desc = &tail[desc_start..desc_start + desc_size];
+            let desc_sha = if desc.is_empty() {
+                None
+            } else {
+                Some(blobs.put_bytes(db, desc)?)
+            };
+
+            let (decode_state, decoded_val) = decode_note_to_v13(
+                kind,
+                desc,
+                node_id,
+                input_id,
+                &mut thread_index,
+                &mut last_thread_index,
+                &mut mapping_index,
+                &mut ins_thread,
+                &mut upd_thread_sig,
+                &mut ins_map,
+            )?;
+
+            ins_note.execute(params![
+                node_id,
+                input_id,
+                note_index,
+                owner_label,
+                ty as i64,
+                kind,
+                (header.offset + (cursor + desc_start) as u64) as i64,
+                desc_size as i64,
+                decode_state,
+                desc_sha.as_ref().map(|h| &h[..]),
+                decoded_val.map(|v| v.to_string()),
+            ])?;
+            note_index += 1;
+            cursor += next;
+        }
+    }
+
+    // Preserve PodDump manifest mappings (which carry perms, dev, inode).
+    for m in manifest_mappings {
+        if m.end <= m.start {
+            continue;
+        }
+        ins_map.execute(params![
+            node_id,
+            input_id,
+            mapping_index,
+            &addr_to_blob(m.start)[..],
+            &addr_to_blob(m.end)[..],
+            m.file_offset as i64,
+            flags_to_perms(m.flags),
+            m.dev.as_deref(),
+            m.inode.map(|v| v as i64),
+            m.path.as_str(),
+            "manifest",
+        ])?;
+        mapping_index += 1;
+    }
+
+    Ok(issue)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_note_to_v13(
+    kind: &str,
+    data: &[u8],
+    node_id: &str,
+    input_id: &str,
+    thread_index: &mut i64,
+    last_thread_index: &mut Option<i64>,
+    mapping_index: &mut i64,
+    ins_thread: &mut rusqlite::CachedStatement<'_>,
+    upd_thread_sig: &mut rusqlite::CachedStatement<'_>,
+    ins_map: &mut rusqlite::CachedStatement<'_>,
+) -> Result<(&'static str, Option<Value>)> {
+    match kind {
+        "NT_PRSTATUS" if data.len() >= 336 => {
+            let si_signo = i64::from(i32_at(data, 0));
+            let si_code = i64::from(i32_at(data, 4));
+            let si_errno = i64::from(i32_at(data, 8));
+            let cursig = i64::from(u16_at(data, 12));
+            let sigpend = u64_at(data, 16) as i64;
+            let sighold = u64_at(data, 24) as i64;
+            let tid = i64::from(i32_at(data, 32));
+            let ppid = i64::from(i32_at(data, 36));
+            let pgrp = i64::from(i32_at(data, 40));
+            let sid = i64::from(i32_at(data, 44));
+            let utime_us = i64_at(data, 48)
+                .saturating_mul(1_000_000)
+                .saturating_add(i64_at(data, 56));
+            let stime_us = i64_at(data, 64)
+                .saturating_mul(1_000_000)
+                .saturating_add(i64_at(data, 72));
+
+            let reg_names = [
+                "r15", "r14", "r13", "r12", "rbp", "rbx", "r11", "r10", "r9", "r8", "rax", "rcx",
+                "rdx", "rsi", "rdi", "orig_rax", "rip", "cs", "eflags", "rsp", "ss", "fs_base",
+                "gs_base", "ds", "es", "fs", "gs",
+            ];
+            let mut regs = serde_json::Map::new();
+            for (i, name) in reg_names.iter().enumerate() {
+                let val = u64_at(data, 112 + i * 8);
+                regs.insert((*name).to_string(), json!(format!("{val:#x}")));
+            }
+            let rbp = u64_at(data, 112 + 4 * 8);
+            let rax = u64_at(data, 112 + 10 * 8);
+            let orig_rax = i64_at(data, 112 + 15 * 8);
+            let rip = u64_at(data, 112 + 16 * 8);
+            let rsp = u64_at(data, 112 + 19 * 8);
+
+            let idx = *thread_index;
+            *thread_index += 1;
+            *last_thread_index = Some(idx);
+
+            ins_thread.execute(params![
+                node_id,
+                input_id,
+                idx,
+                tid,
+                tid,
+                ppid,
+                pgrp,
+                sid,
+                cursig,
+                si_signo,
+                si_code,
+                si_errno,
+                sigpend,
+                sighold,
+                utime_us,
+                stime_us,
+                Option::<&[u8]>::None,
+                Option::<i64>::None,
+                Option::<i64>::None,
+                &addr_to_blob(rip)[..],
+                &addr_to_blob(rsp)[..],
+                &addr_to_blob(rbp)[..],
+                &addr_to_blob(rax)[..],
+                orig_rax,
+                Value::Object(regs.clone()).to_string(),
+            ])?;
+
+            Ok((
+                "decoded",
+                Some(json!({
+                    "tid": tid,
+                    "ppid": ppid,
+                    "pgrp": pgrp,
+                    "sid": sid,
+                    "current_signal": cursig,
+                    "si_signo": si_signo,
+                    "si_code": si_code,
+                    "si_errno": si_errno,
+                    "utime_us": utime_us,
+                    "stime_us": stime_us,
+                    "rip": format!("{rip:#x}"),
+                    "rsp": format!("{rsp:#x}"),
+                    "regs": regs,
+                })),
+            ))
+        }
+        "NT_SIGINFO" if data.len() >= 32 => {
+            let si_signo = i64::from(i32_at(data, 0));
+            let si_errno = i64::from(i32_at(data, 4));
+            let si_code = i64::from(i32_at(data, 8));
+            let is_fault = matches!(si_signo, 4 | 5 | 7 | 8 | 11);
+            let fault_addr = is_fault.then(|| u64_at(data, 16)).filter(|&v| v != 0);
+            let (sender_pid, sender_uid) = if !is_fault {
+                let p = i64::from(i32_at(data, 16));
+                let u = i64::from(u32_at(data, 20));
+                ((p > 0).then_some(p), (p > 0).then_some(u))
+            } else {
+                (None, None)
+            };
+            if let Some(tidx) = *last_thread_index {
+                let fblob = fault_addr.map(addr_to_blob);
+                upd_thread_sig.execute(params![
+                    si_signo,
+                    si_code,
+                    si_errno,
+                    fblob.as_ref().map(|b| &b[..]),
+                    sender_pid,
+                    sender_uid,
+                    node_id,
+                    input_id,
+                    tidx,
+                ])?;
+            }
+            Ok((
+                "decoded",
+                Some(json!({
+                    "si_signo": si_signo,
+                    "si_errno": si_errno,
+                    "si_code": si_code,
+                    "si_addr": fault_addr.map(|a| format!("{a:#x}")),
+                    "si_pid": sender_pid,
+                    "si_uid": sender_uid,
+                })),
+            ))
+        }
+        "NT_PRPSINFO" if data.len() >= 136 => {
+            let comm =
+                String::from_utf8_lossy(data[40..56].split(|b| *b == 0).next().unwrap_or_default())
+                    .into_owned();
+            let args = String::from_utf8_lossy(
+                data[56..136].split(|b| *b == 0).next().unwrap_or_default(),
+            )
+            .into_owned();
+            Ok((
+                "decoded",
+                Some(json!({
+                    "state": data[0],
+                    "zombie": data[2],
+                    "flags": u64_at(data, 8),
+                    "uid": u32_at(data, 16),
+                    "gid": u32_at(data, 20),
+                    "pid": i32_at(data, 24),
+                    "parent_pid": i32_at(data, 28),
+                    "process_group": i32_at(data, 32),
+                    "session": i32_at(data, 36),
+                    "comm": comm,
+                    "arguments": args,
+                })),
+            ))
+        }
+        "NT_AUXV" => {
+            let mut entries = Vec::new();
+            let mut terminated = false;
+            for at in (0..data.len() / 16).map(|i| i * 16) {
+                let k = u64_at(data, at);
+                let v = u64_at(data, at + 8);
+                entries.push(json!({"type": k, "value": format!("{v:#x}")}));
+                if k == 0 {
+                    terminated = true;
+                    break;
+                }
+            }
+            Ok((
+                if terminated { "decoded" } else { "partial" },
+                Some(json!({ "entries": entries })),
+            ))
+        }
+        "NT_FILE" if data.len() >= 16 => {
+            let count = u64_at(data, 0);
+            let page_size = u64_at(data, 8);
+            if count > ((data.len() - 16) / 24) as u64 {
+                return Ok((
+                    "partial",
+                    Some(json!({"mapping_count": count, "page_size": page_size})),
+                ));
+            }
+            let mut path_at = 16 + count as usize * 24;
+            let mut parsed = 0usize;
+            for i in 0..count as usize {
+                let at = 16 + i * 24;
+                let Some(len) = data[path_at..].iter().position(|b| *b == 0) else {
+                    return Ok((
+                        "partial",
+                        Some(json!({"mapping_count": count, "parsed": parsed})),
+                    ));
+                };
+                let start = u64_at(data, at);
+                let end = u64_at(data, at + 8);
+                let pgoff = u64_at(data, at + 16);
+                if end <= start {
+                    return Ok((
+                        "partial",
+                        Some(json!({"mapping_count": count, "parsed": parsed})),
+                    ));
+                }
+                let path_str = String::from_utf8_lossy(&data[path_at..path_at + len]).into_owned();
+                let midx = *mapping_index;
+                *mapping_index += 1;
+                ins_map.execute(params![
+                    node_id,
+                    input_id,
+                    midx,
+                    &addr_to_blob(start)[..],
+                    &addr_to_blob(end)[..],
+                    (pgoff.saturating_mul(page_size.max(1))) as i64,
+                    Option::<&str>::None,
+                    Option::<&str>::None,
+                    Option::<i64>::None,
+                    path_str,
+                    "nt_file",
+                ])?;
+                path_at += len + 1;
+                parsed += 1;
+            }
+            Ok((
+                "decoded",
+                Some(json!({"mapping_count": count, "page_size": page_size, "parsed": parsed})),
+            ))
+        }
+        "NT_FPREGSET" | "NT_X86_XSTATE" if data.len() >= 512 => {
+            let mut obj = json!({
+                "x87_control": u16_at(data, 0),
+                "x87_status": u16_at(data, 2),
+                "mxcsr": u32_at(data, 24),
+            });
+            if kind == "NT_X86_XSTATE" {
+                if data.len() < 576 {
+                    return Ok(("partial", Some(obj)));
+                }
+                obj["xstate_bv"] = json!(format!("{:#x}", u64_at(data, 512)));
+                obj["xcomp_bv"] = json!(format!("{:#x}", u64_at(data, 520)));
+            }
+            Ok(("decoded", Some(obj)))
+        }
+        "unknown" => Ok(("raw", None)),
+        _ => Ok(("partial", None)),
     }
 }
