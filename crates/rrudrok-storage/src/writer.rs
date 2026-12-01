@@ -294,16 +294,9 @@ pub(crate) fn ingest_node_into_v13(
         .filter(|r| !is_opportunistic_daemon(r))
         .collect();
     let runtime_status = if significant_rts.is_empty() {
+        // Daemons discovered only in LiME are optional, even when some heap pages survived.
         if p.pod_targets.is_empty() {
-            if p.runtime_results.is_empty()
-                || p.runtime_results
-                    .iter()
-                    .all(|r| r.status == "unavailable_by_capture_policy")
-            {
-                "not_requested"
-            } else {
-                "partial"
-            }
+            "not_requested"
         } else {
             "partial"
         }

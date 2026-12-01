@@ -1847,6 +1847,73 @@ fn raw_standalone_lime_and_resident_vma_availability_with_hole() {
 }
 
 #[test]
+fn node_status_counts_requested_targets_and_kernel_warnings() {
+    let td = TempDir::new("daemon_node_status");
+    let (_, isf_path, kernel) = build_synthetic_kernel(&td.path, &[0; 4096]);
+    for (index, (source, status, kernel_warning, expected)) in [
+        ("resident_kernel_lime", "complete", false, "complete"),
+        ("resident_kernel_lime", "partial", false, "complete"),
+        (
+            "resident_kernel_lime",
+            "unavailable_by_capture_policy",
+            false,
+            "complete",
+        ),
+        ("resident_kernel_lime", "complete", true, "partial"),
+        ("daemon_core", "partial", false, "partial"),
+        ("daemon_core", "failed", false, "partial"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut report = empty_report(Arc::clone(&kernel));
+        report.processes.push(ProcessRecord {
+            process_key: "p:906".into(),
+            host_pid: 906,
+            host_tgid: 906,
+            comm: "containerd".into(),
+            ..Default::default()
+        });
+        if kernel_warning {
+            report.scan_warnings.push("incomplete test scan".into());
+        }
+        let target_id = "daemon:containerd:906";
+        let result = rrudrok_runtime::TargetAnalysisResult {
+            target_id: target_id.into(),
+            status: status.into(),
+            records: vec![rrudrok_runtime::EvidenceRecordItem {
+                record_id: "daemon_provenance".into(),
+                target_id: target_id.into(),
+                input_id: "lime:primary".into(),
+                kind: "host_daemon_provenance".into(),
+                detail_file: None,
+                json_pointer: None,
+                payload: json!({"memory_source": source}),
+            }],
+            ..Default::default()
+        };
+        let summary = write_analysis_outputs(&WriteParams {
+            out_dir: &td.path.join(index.to_string()),
+            run_id: "daemon-status",
+            kernel_report: &report,
+            isf_path: &isf_path,
+            pod_manifests: &[],
+            pod_targets: &[],
+            pod_core_dirs: &[],
+            runtime_results: &[result],
+            verify_hashes: false,
+            started_at: "2026-12-02T00:00:00Z",
+            finished_at: "2026-12-02T00:00:01Z",
+        })
+        .unwrap();
+        assert_eq!(
+            summary.overall_status, expected,
+            "{source} {status}, kernel warning={kernel_warning}"
+        );
+    }
+}
+
+#[test]
 fn unsupported_go_version_and_corrupted_runtime_g_abi_are_gated() {
     let td = TempDir::new("abi_gate");
 
