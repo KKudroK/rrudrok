@@ -46,8 +46,7 @@ pub(crate) fn add_open_tmpfs(
     for fd in fds {
         if fd.kind != "file"
             || fd.filesystem_magic != Some(0x01021994)
-            || fd.unlinked != Some(0)
-            || !fd.path.starts_with('/')
+            || (!fd.path.starts_with('/') && !fd.path.starts_with("memfd:"))
             || fd.path == "/"
         {
             continue;
@@ -100,7 +99,7 @@ pub(crate) fn add_open_tmpfs(
             size_bytes: len,
             cached_pages: walk.cached_pages,
             cached_bytes: walk.cached_bytes,
-            unlinked: 0,
+            unlinked: fd.unlinked.unwrap_or(0),
             status: if walk.issues.is_empty() {
                 "cached"
             } else {

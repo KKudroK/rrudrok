@@ -11,11 +11,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SlabDeadTaskRecord {
     pub task_address: String,
     pub host_pid: Option<i64>,
     pub host_tgid: Option<i64>,
+    #[serde(default)]
+    pub ppid: Option<i64>,
     pub comm: Option<String>,
     pub state: String,
     pub exit_code: Option<i64>,
@@ -26,6 +28,14 @@ pub struct SlabDeadTaskRecord {
     pub live_fields_mask: i64,
     pub zeroed_fields_count: i64,
     pub start_boottime_ns: Option<i64>,
+    #[serde(default)]
+    pub uid: Option<u32>,
+    #[serde(default)]
+    pub euid: Option<u32>,
+    #[serde(default)]
+    pub cap_effective: Option<u64>,
+    #[serde(default)]
+    pub mm_address: Option<u64>,
     pub pod_uid: Option<String>,
     pub pod_name: Option<String>,
     pub container_id: Option<String>,
@@ -613,6 +623,9 @@ fn inspect_dead_task(kernel: &LinuxKernel, task_va: u64) -> Option<SlabDeadTaskR
     let mut live_fields_mask = 0i64;
     let mut zeroed_fields_count = 0i64;
     let mut sig_va_opt = None;
+    let mut cred_va_opt = None;
+    let mut real_parent_va_opt = None;
+    let mut mm_va_opt = None;
     for (idx, fname) in decay_fields.iter().enumerate() {
         let ptr = kernel
             .isf
@@ -622,14 +635,40 @@ fn inspect_dead_task(kernel: &LinuxKernel, task_va: u64) -> Option<SlabDeadTaskR
         if is_kvaddr(ptr) {
             live_fields_mask |= 1i64 << idx;
             audit_map.insert((*fname).to_string(), serde_json::json!(format!("{ptr:#x}")));
-            if *fname == "signal" {
-                sig_va_opt = Some(ptr);
+            match *fname {
+                "signal" => sig_va_opt = Some(ptr),
+                "cred" => cred_va_opt = Some(ptr),
+                "real_parent" => real_parent_va_opt = Some(ptr),
+                "mm" => mm_va_opt = Some(ptr),
+                _ => {}
             }
         } else {
             zeroed_fields_count += 1;
             audit_map.insert((*fname).to_string(), serde_json::json!("ZEROED"));
         }
     }
+    let ppid = real_parent_va_opt
+        .and_then(|rp| kernel.layer.read_i32(rp + tgid_off).ok())
+        .filter(|&p| p > 0 && p <= 4_194_304)
+        .map(|p| p as i64);
+    let uid = cred_va_opt.and_then(|cv| {
+        kernel
+            .isf
+            .field_offset("cred", "uid")
+            .and_then(|o| kernel.layer.read_u32(cv + o).ok())
+    });
+    let euid = cred_va_opt.and_then(|cv| {
+        kernel
+            .isf
+            .field_offset("cred", "euid")
+            .and_then(|o| kernel.layer.read_u32(cv + o).ok())
+    });
+    let cap_effective = cred_va_opt.and_then(|cv| {
+        kernel
+            .isf
+            .field_offset("cred", "cap_effective")
+            .and_then(|o| kernel.layer.read_u64(cv + o).ok())
+    });
     audit_map.insert(
         "cgroups".to_string(),
         serde_json::json!(if cgroup_path.is_some() {
@@ -671,6 +710,7 @@ fn inspect_dead_task(kernel: &LinuxKernel, task_va: u64) -> Option<SlabDeadTaskR
         task_address: format!("{task_va:#x}"),
         host_pid: Some(pid),
         host_tgid: Some(tgid),
+        ppid,
         comm: Some(comm),
         state: "EXIT_DEAD".to_string(),
         exit_code,
@@ -681,6 +721,10 @@ fn inspect_dead_task(kernel: &LinuxKernel, task_va: u64) -> Option<SlabDeadTaskR
         live_fields_mask,
         zeroed_fields_count,
         start_boottime_ns,
+        uid,
+        euid,
+        cap_effective,
+        mm_address: mm_va_opt,
         pod_uid,
         pod_name: None,
         container_id,

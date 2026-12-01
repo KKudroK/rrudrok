@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 760" width="1400" height="760" role="img" aria-labelledby="title desc">
 <title id="title">rrudrok 메모리 분석과 결과 조회</title>
-<desc id="desc">KernelDump와 PodDump를 analyze로 읽어 커널·런타임 근거와 노드 간 관계, 파드별 결과를 analysis.db에 저장한다. CLI, 대시보드, MCP가 AnalysisReader를 통해 결과를 읽는다.</desc>
+<desc id="desc">KernelDump와 PodDump를 analyze로 읽어 커널·런타임 근거와 노드 간 관계, ATT&amp;CK 판정을 analysis.db에 저장한다. CLI, 대시보드, MCP가 AnalysisReader를 통해 결과를 읽는다.</desc>
 <defs>
   <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M1 1l7 4-7 4" fill="none" stroke="#455b65" stroke-width="1.5"/></marker>
   <g id="chip"><rect x="-20" y="-18" width="40" height="36" rx="5" fill="#bf571e"/><rect x="-13" y="-12" width="26" height="24" rx="3" fill="#f7ab5c"/><rect x="-6" y="-6" width="12" height="12" rx="1" fill="#b54c15"/><path d="M-25 -10h5m-5 10h5m-5 10h5m40-20h5m-5 10h5m-5 10h5M-10-23v5m10-5v5m10-5v5m-20 36v5m10-5v5m10-5v5" stroke="#ad501b" stroke-width="3"/></g>
@@ -33,7 +33,7 @@
 <path class="line" d="M369 337 H391 V182 H464"/>
 <path class="line" d="M391 337 V359 H464"/>
 <use href="#link" transform="translate(760 210)" color="#bf6228"/><text x="760" y="258" text-anchor="middle" class="name">근거 연결</text><text x="760" y="284" text-anchor="middle" class="sub">Pod UID · 프로세스 · FD</text>
-<use href="#target" transform="translate(760 366)" color="#bf6228"/><text x="760" y="414" text-anchor="middle" class="name">파드별 비교</text><text x="760" y="440" text-anchor="middle" class="sub">차이 · 출처 · 수집 시각</text>
+<use href="#target" transform="translate(760 366)" color="#bf6228"/><text x="760" y="414" text-anchor="middle" class="name">ATT&amp;CK 판정</text><text x="760" y="440" text-anchor="middle" class="sub">조건별 값 · 근거 · 행동 순서</text>
 <path class="line" d="M551 181 H626 V210 H723"/>
 <path class="line" d="M551 358 H626 V210"/>
 <path class="line" d="M760 298 V330"/>
@@ -42,7 +42,7 @@
 <path class="line" d="M801 365 H948 V255"/>
 <text x="980" y="200" text-anchor="middle" class="sub">analyze가 저장</text>
 <text x="1113" y="383" text-anchor="middle" class="sub">근거 바이트 · 출처 · 관계</text>
-<text x="1113" y="410" text-anchor="middle" class="sub">파드 상태 · 비교 · 관계</text>
+<text x="1113" y="410" text-anchor="middle" class="sub">판정 · 조건 · 연결된 단계</text>
 <path class="line" d="M1112 428 V553 H532 V614"/>
 <text x="836" y="549" text-anchor="middle" class="sub">읽기 전용</text>
 <use href="#book" transform="translate(532 641)" color="#bf6228"/><text x="532" y="689" text-anchor="middle" class="mono">AnalysisReader</text><text x="532" y="715" text-anchor="middle" class="sub"></text>

@@ -1,142 +1,271 @@
-//! Capture-scoped isolation observations. A retained FD is not proof of a successful operation.
-use crate::{
-    reader::{AnalysisReader, QueryFilter},
-    writer::JsonlPackWriter,
-};
-use anyhow::Result;
-use rrudrok_core::{control_socket::ControlTrace, isolation::*};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+//! Direct Schema v13 writer for kernel namespaces (`namespaces`) and pre-classified
+//! host resource accesses (`host_accesses`). All classification finishes during `analyze`.
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct IsolationView {
-    pub feature_status: String,
-    pub reasons: Vec<String>,
-    pub scopes: Vec<IsolationSnapshot>,
-    pub tasks: Vec<TaskIsolationRecord>,
-    pub summary: BTreeMap<String, String>,
-    pub total_matched: usize,
+use crate::blob_store::addr_to_blob;
+use anyhow::Result;
+use rrudrok_core::control_socket::ControlTrace;
+use rrudrok_core::isolation::{IsolationSnapshot, TaskIsolationRecord};
+use rrudrok_kernel::processes::ProcessRecord;
+use rusqlite::{params, Connection};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+fn map_ns_kind(raw: &str) -> Option<&'static str> {
+    match raw {
+        "network" | "net" => Some("net"),
+        "mount" | "mnt" => Some("mnt"),
+        "pid" => Some("pid"),
+        "ipc" => Some("ipc"),
+        "uts" => Some("uts"),
+        "user" => Some("user"),
+        "cgroup" => Some("cgroup"),
+        _ => None,
+    }
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct HostAccessView {
-    pub feature_status: String,
-    pub reasons: Vec<String>,
-    pub scopes: Vec<IsolationSnapshot>,
-    pub tasks: Vec<TaskIsolationRecord>,
-    pub accesses: Vec<HostAccessRecord>,
-    pub total_matched: usize,
+
+fn decode_mount_flags(flags: u64) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if (flags & 0x01) != 0 {
+        out.push("MNT_READONLY");
+    }
+    if (flags & 0x02) != 0 {
+        out.push("MNT_NOSUID");
+    }
+    if (flags & 0x04) != 0 {
+        out.push("MNT_NODEV");
+    }
+    if (flags & 0x08) != 0 {
+        out.push("MNT_NOEXEC");
+    }
+    if (flags & 0x10) != 0 {
+        out.push("MNT_NOATIME");
+    }
+    if (flags & 0x20) != 0 {
+        out.push("MNT_NODIRATIME");
+    }
+    if (flags & 0x40) != 0 {
+        out.push("MNT_RELATIME");
+    }
+    if (flags & 0x1000) != 0 {
+        out.push("MNT_SHARED");
+    }
+    if (flags & 0x80000) != 0 {
+        out.push("MNT_SLAVE");
+    }
+    out
 }
-const TABLES: [&str; 4] = [
-    "isolation_scopes",
-    "isolation_tasks",
-    "isolation_mounts",
-    "host_accesses",
-];
-fn store<T: Serialize>(
-    tx: &Transaction<'_>,
-    pack: &mut JsonlPackWriter,
-    identity: (&str, &str, &str),
-    scope: &rrudrok_core::control_socket::CaptureScope,
-    task: Option<&TaskIsolationRecord>,
-    value: &T,
-) -> Result<()> {
-    let (table, id, scope_id) = identity;
-    let (offset, len, sha) = pack.append_value(&serde_json::to_value(value)?)?;
-    tx.execute(&format!("INSERT INTO {table}(id,scope_id,node_name,capture_id,boot_id,task_id,process_key,host_tid,host_tgid,pod_uid,pod_name,pod_namespace,container_id,detail_file,byte_offset,byte_length) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'records/details.jsonl',?14,?15)"),params![id,scope_id,scope.node_name,scope.capture_id,scope.boot_id,task.map(|t|&t.id),task.map(|t|&t.process_key),task.map(|t|t.host_tid),task.map(|t|t.host_tgid),task.and_then(|t|t.pod_uid.as_ref()),task.and_then(|t|t.pod_name.as_ref()),task.and_then(|t|t.namespace.as_ref()),task.and_then(|t|t.container_id.as_ref()),offset,len])?;
-    tx.execute("INSERT INTO record_refs(record_id,kind,engine,input_id,path,byte_offset,byte_length,sha256,schema_version) VALUES (?1,?2,'kernel','lime:primary','records/details.jsonl',?3,?4,?5,6)",params![id,table,offset,len,sha])?;
-    Ok(())
+
+fn decode_sb_flags(flags: u64) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if (flags & 0x01) != 0 {
+        out.push("SB_RDONLY");
+    }
+    if (flags & 0x02) != 0 {
+        out.push("SB_NOSUID");
+    }
+    if (flags & 0x04) != 0 {
+        out.push("SB_NODEV");
+    }
+    if (flags & 0x08) != 0 {
+        out.push("SB_NOEXEC");
+    }
+    out
 }
-/// Inventory enrichment and links only use existing identities in the same capture.
-pub(crate) fn persist_isolation(
-    tx: &Transaction<'_>,
+
+fn classify_access_severity(
+    resource_kind: &str,
+    mnt_flags: Option<u64>,
+    sb_flags: Option<u64>,
+) -> &'static str {
+    let ro =
+        mnt_flags.is_some_and(|f| (f & 0x01) != 0) || sb_flags.is_some_and(|f| (f & 0x01) != 0);
+    match resource_kind {
+        "runtime_socket" | "control_socket" | "host_namespace" | "block_device" | "char_device" => {
+            "high"
+        }
+        "host_mount" | "host_filesystem" if !ro => "high",
+        "host_mount" | "host_filesystem" => "medium",
+        _ if !ro => "medium",
+        _ => "low",
+    }
+}
+
+/// Persist `namespaces` and pre-classified `host_accesses` directly into Schema v13.
+pub(crate) fn persist_isolation_v13(
+    db: &Connection,
+    node_id: &str,
     snapshot: &IsolationSnapshot,
     trace: &ControlTrace,
-    pack: &mut JsonlPackWriter,
+    processes: &[ProcessRecord],
 ) -> Result<usize> {
-    let scope_id = scoped_id("isolation:scope", &snapshot.scope, &());
-    let mut tasks = snapshot.tasks.clone();
-    for task in &mut tasks {
-        anyhow::ensure!(
-            task.scope == snapshot.scope,
-            "isolation task capture scope mismatch"
-        );
-        if let Some(uid) = &task.pod_uid {
-            let mut stmt=tx.prepare("SELECT DISTINCT pod_name,pod_namespace FROM pod_inventory WHERE pod_uid=?1 AND node_name=?2 AND pod_name IS NOT NULL")?;
-            let names = stmt
-                .query_map(params![uid, task.scope.node_name], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if names.len() == 1 {
-                task.pod_name = Some(names[0].0.clone());
-                task.namespace = names[0].1.clone();
+    // 1. Collect all namespaces across host reference, isolation tasks, and live processes.
+    struct NsAgg {
+        addr: Option<u64>,
+        is_host_init: bool,
+        proc_count: i64,
+        owner_userns: Option<i64>,
+    }
+    let mut ns_map: BTreeMap<(&'static str, i64), NsAgg> = BTreeMap::new();
+
+    // Host reference from IsolationSnapshot
+    for (raw_kind, obs) in &snapshot.host.namespaces {
+        let Some(kind) = map_ns_kind(raw_kind) else {
+            continue;
+        };
+        if let Some(id) = &obs.value {
+            if let Some(inum) = id.inum.and_then(|v| i64::try_from(v).ok()) {
+                let e = ns_map.entry((kind, inum)).or_insert(NsAgg {
+                    addr: (id.address != 0).then_some(id.address),
+                    is_host_init: true,
+                    proc_count: 0,
+                    owner_userns: id.owner_userns.and_then(|v| i64::try_from(v).ok()),
+                });
+                e.is_host_init = true;
+                if e.addr.is_none() && id.address != 0 {
+                    e.addr = Some(id.address);
+                }
             }
         }
-        store(
-            tx,
-            pack,
-            ("isolation_tasks", &task.id, &scope_id),
-            &task.scope,
-            Some(task),
-            task,
-        )?;
     }
-    let mut metadata = snapshot.clone();
-    metadata.tasks.clear();
-    metadata.mounts.clear();
-    metadata.accesses.clear();
-    store(
-        tx,
-        pack,
-        ("isolation_scopes", &scope_id, &scope_id),
-        &snapshot.scope,
-        None,
-        &metadata,
+
+    // Fallback host init identification from PID 1 process if IsolationSnapshot lacked host ref.
+    let pid1 = processes.iter().find(|p| p.host_pid == 1);
+    for p in processes {
+        let is_pid1 = pid1.is_some_and(|h| h.process_key == p.process_key);
+        let pairs: [(&'static str, Option<i64>); 7] = [
+            ("net", p.netns_inum),
+            ("mnt", p.mntns_inum),
+            ("user", p.userns_inum),
+            ("pid", p.pidns_inum),
+            ("ipc", p.ipcns_inum),
+            ("uts", p.utsns_inum),
+            ("cgroup", p.cgroupns_inum),
+        ];
+        for (kind, inum_opt) in pairs {
+            if let Some(inum) = inum_opt.filter(|&v| v > 0) {
+                let e = ns_map.entry((kind, inum)).or_insert(NsAgg {
+                    addr: None,
+                    is_host_init: false,
+                    proc_count: 0,
+                    owner_userns: None,
+                });
+                e.proc_count += 1;
+                if is_pid1 {
+                    e.is_host_init = true;
+                }
+            }
+        }
+    }
+
+    // Also include namespaces observed on IsolationSnapshot tasks.
+    for task in &snapshot.tasks {
+        for (raw_kind, obs) in &task.namespaces {
+            let Some(kind) = map_ns_kind(raw_kind) else {
+                continue;
+            };
+            if let Some(id) = &obs.value {
+                if let Some(inum) = id.inum.and_then(|v| i64::try_from(v).ok()) {
+                    let e = ns_map.entry((kind, inum)).or_insert(NsAgg {
+                        addr: (id.address != 0).then_some(id.address),
+                        is_host_init: false,
+                        proc_count: 0,
+                        owner_userns: id.owner_userns.and_then(|v| i64::try_from(v).ok()),
+                    });
+                    if e.addr.is_none() && id.address != 0 {
+                        e.addr = Some(id.address);
+                    }
+                    if e.owner_userns.is_none() {
+                        e.owner_userns = id.owner_userns.and_then(|v| i64::try_from(v).ok());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ins_ns = db.prepare_cached(
+        "INSERT OR REPLACE INTO namespaces(
+            node_id, ns_kind, ns_inum, ns_addr_be, is_host_init,
+            process_count, owner_userns_inum, detail_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
-    for (feature, status) in [
-        ("share_host", &snapshot.feature_status),
-        ("host_access", &snapshot.access_status),
-    ] {
-        tx.execute("INSERT INTO capabilities(engine,feature,target_id,status,completeness) VALUES ('kernel',?1,?2,?3,?4)",params![feature,scope_id,status,serde_json::to_string(&snapshot.diagnostics)?])?;
+    for ((kind, inum), agg) in &ns_map {
+        let ablob = agg.addr.map(addr_to_blob);
+        ins_ns.execute(params![
+            node_id,
+            *kind,
+            *inum,
+            ablob.as_ref().map(|b| &b[..]),
+            i64::from(agg.is_host_init),
+            agg.proc_count,
+            agg.owner_userns,
+            Option::<&str>::None,
+        ])?;
     }
-    for mount in &snapshot.mounts {
-        anyhow::ensure!(
-            mount.scope == snapshot.scope,
-            "isolation mount capture scope mismatch"
-        );
-        store(
-            tx,
-            pack,
-            ("isolation_mounts", &mount.id, &scope_id),
-            &mount.scope,
-            None,
-            mount,
-        )?;
+
+    // 2. Lookup pod names already stored in v13 `pods` for enrichment.
+    let mut pod_meta: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    {
+        let mut stmt =
+            db.prepare("SELECT pod_uid, pod_name, pod_namespace FROM pods WHERE node_id = ?1")?;
+        let mut rows = stmt.query([node_id])?;
+        while let Some(r) = rows.next()? {
+            pod_meta.insert(r.get(0)?, (r.get(1)?, r.get(2)?));
+        }
     }
+
+    let task_by_id: HashMap<&str, &TaskIsolationRecord> =
+        snapshot.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+
+    let mut ins_acc = db.prepare_cached(
+        "INSERT OR REPLACE INTO host_accesses(
+            access_id, node_id, process_key, host_pid, host_tid,
+            pod_uid, pod_name, pod_namespace, container_id,
+            access_kind, severity, status, resource_path, host_path, devname,
+            mount_flags_json, superblock_flags_json, basis, detail_json
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5,
+            ?6, ?7, ?8, ?9,
+            ?10, ?11, ?12, ?13, ?14, ?15,
+            ?16, ?17, ?18, ?19
+         )",
+    )?;
+
+    let mut written = 0usize;
+    let mut seen_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
+
     for access in &snapshot.accesses {
-        anyhow::ensure!(
-            access.scope == snapshot.scope,
-            "host access capture scope mismatch"
-        );
-        let task = tasks.iter().find(|t| t.id == access.task_id);
-        let mut access = access.clone();
-        // Never trust imported string links: re-establish existing object/holder matches.
-        access.control_connection_ids.clear();
-        access.control_call_ids.clear();
-        if let (Some(task), Some(fd), Some(sk)) = (task, access.fd, access.sk) {
+        let task = task_by_id.get(access.task_id.as_str()).copied();
+        let pkey = task.map(|t| t.process_key.clone());
+        let host_pid = task.map(|t| t.host_tgid);
+        let host_tid = task.map(|t| t.host_tid);
+        let pod_uid = task.and_then(|t| t.pod_uid.clone());
+        let (pod_name, pod_ns) = pod_uid
+            .as_deref()
+            .and_then(|u| pod_meta.get(u))
+            .cloned()
+            .unwrap_or_else(|| {
+                (
+                    task.and_then(|t| t.pod_name.clone()),
+                    task.and_then(|t| t.namespace.clone()),
+                )
+            });
+        let container_id = task.and_then(|t| t.container_id.clone());
+
+        // Match control socket connections/calls strictly by (process_key, host_pid, sk, fd).
+        let mut conn_ids = Vec::new();
+        let mut call_ids = Vec::new();
+        if let (Some(t), Some(fd), Some(sk)) = (task, access.fd, access.sk) {
             for c in &trace.connections {
                 if c.scope == access.scope
                     && c.holders.iter().any(|h| {
-                        h.process_key == task.process_key
-                            && h.host_pid == task.host_tgid
+                        h.process_key == t.process_key
+                            && h.host_pid == t.host_tgid
                             && h.socket == sk
                             && h.fds.contains(&fd)
                     })
                 {
-                    access.control_connection_ids.push(c.id.clone());
-                    access.control_call_ids.extend(
+                    conn_ids.push(c.id.clone());
+                    call_ids.extend(
                         trace
                             .calls
                             .iter()
@@ -146,678 +275,128 @@ pub(crate) fn persist_isolation(
                 }
             }
         }
-        access.control_connection_ids.sort();
-        access.control_connection_ids.dedup();
-        access.control_call_ids.sort();
-        access.control_call_ids.dedup();
-        store(
-            tx,
-            pack,
-            ("host_accesses", &access.id, &scope_id),
-            &access.scope,
-            task,
-            &access,
-        )?;
-    }
-    Ok(1 + tasks.len() + snapshot.mounts.len() + snapshot.accesses.len())
-}
-fn rows<T: DeserializeOwned>(
-    reader: &AnalysisReader,
-    table: &str,
-    filter: &QueryFilter,
-    pod: Option<&str>,
-) -> Result<Vec<T>> {
-    let task_table = table == "isolation_tasks" || table == "host_accesses";
-    let sql = if task_table {
-        format!("SELECT detail_file,byte_offset,byte_length FROM {table} WHERE (?1 IS NULL OR node_name=?1) AND (?2 IS NULL OR pod_uid=?2) AND (?3 IS NULL OR host_tid=?3 OR host_tgid=?3) ORDER BY id")
-    } else {
-        format!("SELECT detail_file,byte_offset,byte_length FROM {table} WHERE (?1 IS NULL OR node_name=?1) ORDER BY id")
-    };
-    let mut stmt = reader.conn.prepare(&sql)?;
-    let decode = |r: &rusqlite::Row<'_>| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, u64>(1)?,
-            r.get::<_, u64>(2)?,
-        ))
-    };
-    let refs = if task_table {
-        stmt.query_map(params![filter.node, pod, filter.pid], decode)?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    } else {
-        stmt.query_map(params![filter.node], decode)?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let mut packs = crate::evidence::packs::Packs::new(&reader.conn, &reader.out_dir);
-    refs.into_iter()
-        .map(|(path, offset, len)| {
-            anyhow::ensure!(len <= 64 << 20, "isolation metadata record exceeds budget");
-            Ok(serde_json::from_value(packs.record(&path, offset, len)?)?)
-        })
-        .collect()
-}
-fn status(scopes: &[IsolationSnapshot], access: bool) -> String {
-    let statuses: Vec<_> = scopes
-        .iter()
-        .map(|s| {
-            if access {
-                s.access_status.as_str()
-            } else {
-                s.feature_status.as_str()
-            }
-        })
-        .collect();
-    if statuses.is_empty() {
-        "unavailable"
-    } else if statuses.iter().all(|s| *s == "available") {
-        "available"
-    } else if statuses.iter().all(|s| *s == "unavailable") {
-        "unavailable"
-    } else if statuses.iter().all(|s| *s == "not_analyzed") {
-        "not_analyzed"
-    } else {
-        "partial"
-    }
-    .into()
-}
-impl AnalysisReader {
-    fn isolation_pod_uid(&self, filter: &QueryFilter) -> Result<Option<String>> {
-        let Some(pod) = &filter.pod else {
-            return Ok(None);
-        };
-        let mut stmt=self.conn.prepare("SELECT DISTINCT pod_uid FROM isolation_tasks WHERE (?1 IS NULL OR node_name=?1) AND (pod_uid=?2 OR pod_name=?2 OR pod_namespace||'/'||pod_name=?2) UNION SELECT DISTINCT pod_uid FROM pod_inventory WHERE (?1 IS NULL OR node_name=?1) AND (pod_uid=?2 OR pod_name=?2 OR pod_namespace||'/'||pod_name=?2)")?;
-        let uids = stmt
-            .query_map(params![filter.node, pod], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        anyhow::ensure!(
-            uids.len() <= 1,
-            "Ambiguous Pod selector '{pod}'; use an exact Pod UID and --node"
+        conn_ids.sort();
+        conn_ids.dedup();
+        call_ids.sort();
+        call_ids.dedup();
+
+        let mnt_flags_decoded = access.mount_flags.value.map(decode_mount_flags);
+        let sb_flags_decoded = access.superblock_flags.value.map(decode_sb_flags);
+        let severity = classify_access_severity(
+            &access.resource_kind,
+            access.mount_flags.value,
+            access.superblock_flags.value,
         );
-        Ok(Some(uids.into_iter().next().unwrap_or_else(|| pod.clone())))
-    }
-    fn no_matching_task_reasons(
-        &self,
-        filter: &QueryFilter,
-        scopes: &[IsolationSnapshot],
-    ) -> Result<Vec<String>> {
-        let mut reasons = vec!["no_matching_retained_task".into()];
-        if let Some(pid) = filter.pid {
-            if !scopes.is_empty()
-                && scopes.iter().all(|s| {
-                    !s.requested_host_pids.is_empty() && !s.requested_host_pids.contains(&pid)
-                })
-            {
-                reasons.push("outside_analyzed_selection".into());
-            } else if scopes.iter().any(|s| s.requested_host_pids.contains(&pid)) {
-                reasons.push("selected_task_not_recovered".into());
-            } else {
-                reasons.push("task_not_recovered_or_unknown".into());
-            }
+        let resource_path = access.container_path.value.clone();
+        let host_path = access.host_paths.first().cloned();
+        let status = if access.reasons.is_empty() {
+            "observed"
         } else {
-            reasons.push("task_not_recovered_or_unknown".into());
+            "partial"
+        };
+        let detail = json!({
+            "fd": access.fd,
+            "file": access.file.map(|a| format!("{a:#x}")),
+            "sk": access.sk.map(|a| format!("{a:#x}")),
+            "inode": access.inode.map(|a| format!("{a:#x}")),
+            "host_paths": access.host_paths,
+            "filesystem": access.filesystem.value,
+            "namespace_kind": access.namespace_kind.value,
+            "namespace_target": access.namespace_target.value,
+            "facts": access.facts,
+            "reasons": access.reasons,
+            "control_connection_ids": conn_ids,
+            "control_call_ids": call_ids,
+        });
+
+        let access_id = format!("{node_id}:{}", access.id);
+        ins_acc.execute(params![
+            access_id,
+            node_id,
+            pkey.as_deref(),
+            host_pid,
+            host_tid,
+            pod_uid.as_deref(),
+            pod_name.as_deref(),
+            pod_ns.as_deref(),
+            container_id.as_deref(),
+            access.resource_kind,
+            severity,
+            status,
+            resource_path.as_deref(),
+            host_path.as_deref(),
+            access.filesystem.value.as_deref(),
+            mnt_flags_decoded
+                .as_ref()
+                .map(|v| serde_json::to_string(v).unwrap_or_default()),
+            sb_flags_decoded
+                .as_ref()
+                .map(|v| serde_json::to_string(v).unwrap_or_default()),
+            "kernel_isolation_snapshot",
+            detail.to_string(),
+        ])?;
+        if let Some(pk) = &pkey {
+            seen_keys.insert((
+                pk.clone(),
+                resource_path.unwrap_or_default(),
+                host_path.unwrap_or_default(),
+            ));
         }
-        if let Some(pod) = &filter.pod {
-            let present: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pod_inventory WHERE (?1 IS NULL OR node_name=?1) AND (pod_uid=?2 OR pod_name=?2 OR pod_namespace||'/'||pod_name=?2))",
-                params![filter.node,pod], |r| r.get(0))?;
-            if !present {
-                reasons.push("not_in_retained_inventory".into());
-            }
-        }
-        Ok(reasons)
+        written += 1;
     }
-    pub fn isolation(&self, filter: &QueryFilter) -> Result<IsolationView> {
-        let target = self.resolve_target_filter(filter)?;
-        if !self.caps.has_table("isolation_scopes") {
-            return Ok(IsolationView {
-                feature_status: "unavailable".into(),
-                reasons: vec!["not_preserved".into()],
-                ..Default::default()
-            });
-        }
-        let pod = self.isolation_pod_uid(filter)?;
-        let mut scopes: Vec<IsolationSnapshot> = rows(self, "isolation_scopes", filter, None)?;
-        let mut tasks: Vec<TaskIsolationRecord> =
-            rows(self, "isolation_tasks", filter, pod.as_deref())?;
-        if let Some(target) = &target {
-            tasks.retain(|t| target.matches_process(&t.scope, &t.process_key));
-        }
-        // Scope metadata covers the scan even when a selector matches no retained task.
-        if !tasks.is_empty() {
-            scopes.retain(|s| tasks.iter().any(|t| t.scope == s.scope));
-        }
-        let mut feature_status = status(&scopes, false);
-        let mut reasons: Vec<String> = scopes.iter().flat_map(|s| s.diagnostics.clone()).collect();
-        if scopes.is_empty() {
-            reasons.push("not_preserved".into());
-        }
-        if tasks.is_empty() {
-            reasons.extend(self.no_matching_task_reasons(filter, &scopes)?);
-            if feature_status == "available" {
-                feature_status = "partial".into();
-            }
-        }
-        let mut summary = BTreeMap::new();
-        let kinds: BTreeSet<_> = [
-            "pid",
-            "pid_for_children",
-            "mount",
-            "network",
-            "ipc",
-            "uts",
-            "user",
-        ]
-        .into_iter()
-        .map(String::from)
-        .chain(
-            scopes
-                .iter()
-                .flat_map(|s| s.host.namespaces.keys().cloned()),
-        )
-        .chain(
-            tasks
-                .iter()
-                .flat_map(|t| t.comparisons.iter().map(|c| c.namespace.clone())),
-        )
-        .collect();
-        for kind in kinds {
-            let states: BTreeSet<_> = tasks
-                .iter()
-                .map(|t| {
-                    t.comparisons
-                        .iter()
-                        .find(|c| c.namespace == kind)
-                        .map(|c| c.state.as_str())
-                        .unwrap_or("unknown")
-                })
-                .collect();
-            summary.insert(
-                kind,
-                if states.len() > 1 {
-                    "mixed"
-                } else {
-                    states.first().copied().unwrap_or("unknown")
-                }
-                .into(),
-            );
-        }
-        let total_matched = tasks.len();
-        tasks = tasks
-            .into_iter()
-            .skip(filter.offset)
-            .take(filter.effective_limit())
-            .collect();
-        for s in &mut scopes {
-            s.tasks.clear();
-            s.accesses.clear();
-        }
-        reasons.sort();
-        reasons.dedup();
-        Ok(IsolationView {
-            feature_status,
-            reasons,
-            scopes,
-            tasks,
-            summary,
-            total_matched,
-        })
-    }
-    pub fn host_access(&self, filter: &QueryFilter) -> Result<HostAccessView> {
-        let mut isolation = self.isolation(&QueryFilter {
-            offset: 0,
-            all: true,
-            ..filter.clone()
-        })?;
-        if !self.caps.has_table("host_accesses") {
-            return Ok(HostAccessView {
-                feature_status: "unavailable".into(),
-                reasons: vec!["not_preserved".into()],
-                ..Default::default()
-            });
-        }
-        // Task IDs and capture scope are indexed metadata. Decode only the requested
-        // page; a single capture can contain hundreds of MB of access details.
-        let tasks: BTreeSet<_> = isolation
-            .tasks
-            .iter()
-            .filter(|t| isolation.scopes.iter().any(|s| s.scope == t.scope))
-            .map(|t| {
-                (
-                    t.id.as_str(),
-                    t.scope.node_name.as_str(),
-                    t.scope.capture_id.as_str(),
-                    t.scope.boot_id.as_str(),
-                )
-            })
-            .collect();
-        let mut stmt = self.conn.prepare(
-            "SELECT task_id,node_name,capture_id,boot_id,detail_file,byte_offset,byte_length
-            FROM host_accesses WHERE task_id IS NOT NULL AND (?1 IS NULL OR node_name=?1)
-            AND (?2 IS NULL OR host_tid=?2 OR host_tgid=?2) ORDER BY id",
-        )?;
-        let mut rows = stmt.query(params![filter.node, filter.pid])?;
-        let mut packs = crate::evidence::packs::Packs::new(&self.conn, &self.out_dir);
-        let mut total_matched = 0;
-        let mut accesses: Vec<HostAccessRecord> = Vec::new();
-        while let Some(r) = rows.next()? {
-            if !tasks.contains(&(
-                r.get_ref(0)?.as_str()?,
-                r.get_ref(1)?.as_str()?,
-                r.get_ref(2)?.as_str()?,
-                r.get_ref(3)?.as_str()?,
-            )) {
-                continue;
-            }
-            total_matched += 1;
-            if total_matched <= filter.offset || accesses.len() >= filter.effective_limit() {
-                continue;
-            }
-            let len: u64 = r.get(6)?;
-            anyhow::ensure!(len <= 64 << 20, "isolation metadata record exceeds budget");
-            accesses.push(serde_json::from_value(packs.record(
-                r.get_ref(4)?.as_str()?,
-                r.get(5)?,
-                len,
-            )?)?);
-        }
-        let task_ids: BTreeSet<_> = accesses.iter().map(|a| a.task_id.as_str()).collect();
-        isolation.tasks.retain(|t| task_ids.contains(t.id.as_str()));
-        let mut feature_status = status(&isolation.scopes, true);
-        if isolation
-            .reasons
-            .iter()
-            .any(|reason| reason == "no_matching_retained_task")
-            && feature_status == "available"
-        {
-            feature_status = "partial".into();
-        }
-        Ok(HostAccessView {
-            feature_status,
-            reasons: isolation.reasons,
-            scopes: isolation.scopes,
-            tasks: isolation.tasks,
-            accesses,
-            total_matched,
-        })
-    }
-    pub fn inspect_isolation(&self, id: &str) -> Result<Value> {
-        for table in TABLES {
-            if !self.caps.has_table(table) {
-                continue;
-            }
-            let result = self
-                .conn
-                .query_row(
-                    &format!("SELECT detail_file,byte_offset,byte_length FROM {table} WHERE id=?1"),
-                    [id],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, u64>(1)?,
-                            r.get::<_, u64>(2)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            if let Some((p, o, l)) = result {
-                return crate::evidence::packs::Packs::new(&self.conn, &self.out_dir)
-                    .record(&p, o, l);
-            }
-        }
-        anyhow::bail!("No isolation record matching '{id}'")
-    }
-}
-pub(crate) fn merge_isolation_tables(
-    tx: &Transaction<'_>,
-    source: &Connection,
-    prefix: &str,
-) -> Result<()> {
-    for table in TABLES {
-        let exists: bool = source.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",
-            [table],
-            |r| r.get(0),
-        )?;
-        if !exists {
+
+    // 3. Also materialize process-level host mounts not already emitted by IsolationSnapshot.
+    for p in processes {
+        if p.host_mounts.is_empty() {
             continue;
         }
-        let mut stmt=source.prepare(&format!("SELECT id,scope_id,node_name,capture_id,boot_id,task_id,process_key,host_tid,host_tgid,pod_uid,pod_name,pod_namespace,container_id,detail_file,byte_offset,byte_length FROM {table}"))?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            tx.execute(&format!("INSERT INTO {table} VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"),params![r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,Option<i64>>(7)?,r.get::<_,Option<i64>>(8)?,r.get::<_,Option<String>>(9)?,r.get::<_,Option<String>>(10)?,r.get::<_,Option<String>>(11)?,r.get::<_,Option<String>>(12)?,format!("{prefix}/{}",r.get::<_,String>(13)?),r.get::<_,i64>(14)?,r.get::<_,i64>(15)?])?;
-        }
-    }
-    let has_refs: bool = source.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='record_refs')",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_refs {
-        let mut stmt=source.prepare("SELECT record_id,kind,engine,target_id,input_id,path,byte_offset,byte_length,sha256,source_file,source_pointer,schema_version FROM record_refs WHERE kind IN ('isolation_scopes','isolation_tasks','isolation_mounts','host_accesses')")?;
-        let mut rows = stmt.query([])?;
-        let slug = prefix.strip_prefix("nodes/").unwrap_or(prefix);
-        while let Some(r) = rows.next()? {
-            tx.execute("INSERT INTO record_refs(record_id,kind,engine,target_id,input_id,path,byte_offset,byte_length,sha256,source_file,source_pointer,schema_version) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",params![r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?.map(|id|format!("{slug}:{id}")),format!("{prefix}/{}",r.get::<_,String>(5)?),r.get::<_,i64>(6)?,r.get::<_,i64>(7)?,r.get::<_,String>(8)?,r.get::<_,Option<String>>(9)?.map(|path|format!("{prefix}/{path}")),r.get::<_,Option<String>>(10)?,r.get::<_,i64>(11)?])?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::writer::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6};
-    use rrudrok_core::control_socket::*;
-    use std::path::Path;
-    fn fixture(dir: &Path, node: &str, capture: &str) -> String {
-        let mut db = Connection::open(dir.join("analysis.db")).unwrap();
-        for schema in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6] {
-            db.execute_batch(schema).unwrap();
-        }
-        db.execute_batch("INSERT INTO analysis_runs(run_id,started_at,overall_status,boot_id,node_name) VALUES ('r','now','complete','boot','node'); INSERT INTO inputs(input_id,run_id,input_kind,file_path,sha256,size_bytes,capture_status) VALUES ('lime:primary','r','lime','memory','sha',0,'complete');").unwrap();
-        db.execute("INSERT INTO pod_inventory(node_name,pod_uid,pod_name,pod_namespace,state,confidence,basis_json) VALUES (?1,'uid','app','demo','live','high','{}')",[node]).unwrap();
-        let scope = CaptureScope {
-            node_name: node.into(),
-            capture_id: capture.into(),
-            boot_id: "boot".into(),
-        };
-        let task = TaskIsolationRecord {
-            id: task_id(&scope, 0x1000, 12, Some(3)),
-            scope: scope.clone(),
-            host_tid: 12,
-            host_tgid: 12,
-            process_key: "12:3".into(),
-            pod_uid: Some("uid".into()),
-            comparisons: vec![NamespaceComparison {
-                namespace: "net".into(),
-                state: "host_shared".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let mut other = task.clone();
-        other.id = task_id(&scope, 0x1100, 13, Some(3));
-        other.host_tid = 13;
-        other.comparisons[0].state = "distinct".into();
-        let access_id = scoped_id("host-access", &scope, &(12, 4));
-        let access = HostAccessRecord {
-            id: access_id.clone(),
-            scope: scope.clone(),
-            task_id: task.id.clone(),
-            fd: Some(4),
-            sk: Some(0x2000),
-            resource_kind: "fd_held".into(),
-            fd_flags: Observed::observed(0),
-            control_connection_ids: vec!["forged".into()],
-            ..Default::default()
-        };
-        let connection = ControlConnection {
-            id: scope.connection_id(0x2000, None),
-            scope: scope.clone(),
-            status: "partial".into(),
-            holders: vec![SocketHolder {
-                socket: 0x2000,
-                host_pid: 12,
-                process_key: "12:3".into(),
-                fds: vec![4],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let mut decoy = connection.clone();
-        decoy.id = "decoy-wrong-capture".into();
-        decoy.scope.capture_id = "other".into();
-        let mut wrongfd = connection.clone();
-        wrongfd.id = "decoy-wrong-fd".into();
-        wrongfd.holders[0].fds = vec![5];
-        let mut wrongpid = connection.clone();
-        wrongpid.id = "decoy-wrong-pid".into();
-        wrongpid.holders[0].host_pid = 99;
-        let trace = ControlTrace {
-            scope: scope.clone(),
-            connections: vec![connection.clone(), decoy, wrongfd, wrongpid],
-            calls: vec![ControlCall {
-                id: "call:exit7".into(),
-                connection_id: connection.id.clone(),
-                grpc_status: Some(0),
-                exit_code: Some(7),
-                status: "command_failed".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let snapshot = IsolationSnapshot {
-            scope,
-            tasks: vec![task, other],
-            accesses: vec![access],
-            feature_status: "partial".into(),
-            access_status: "partial".into(),
-            diagnostics: vec!["task_scan_budget".into()],
-            ..Default::default()
-        };
-        let mut pack = JsonlPackWriter::create(dir, "records/details.jsonl").unwrap();
-        let mut blobs = crate::writer::BinPackWriter::create(dir, "blobs/captured.bin").unwrap();
-        let tx = db.transaction().unwrap();
-        crate::control_socket::persist_control_trace(&tx, &trace, &mut pack, &mut blobs).unwrap();
-        persist_isolation(&tx, &snapshot, &trace, &mut pack).unwrap();
-        tx.commit().unwrap();
-        pack.finish().unwrap();
-        blobs.finish().unwrap();
-        access_id
-    }
-    #[test]
-    fn holder_links_match_scope_process_pid_fd_socket_and_keep_inventory_and_mixed_state() {
-        let d = tempfile::tempdir().unwrap();
-        let id = fixture(d.path(), "node", "r");
-        let r = AnalysisReader::open(d.path()).unwrap();
-        let v = r
-            .isolation(&QueryFilter {
-                pod: Some("demo/app".into()),
-                all: true,
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(v.tasks.len(), 2);
-        assert_eq!(v.summary["net"], "mixed");
-        assert_eq!(v.tasks[0].pod_name.as_deref(), Some("app"));
-        let a = r.inspect_isolation(&id).unwrap();
-        assert_eq!(a["control_connection_ids"].as_array().unwrap().len(), 1);
-        assert_eq!(a["control_call_ids"], serde_json::json!(["call:exit7"]));
-        assert_eq!(a["fd_flags"]["value"], 0);
-        let call = r.inspect_control("call:exit7").unwrap();
-        assert_eq!(call["grpc_status"], 0);
-        assert_eq!(call["exit_code"], 7);
-        assert_eq!(call["status"], "command_failed");
-        assert!(a.get("success").is_none());
-        let db = Connection::open(d.path().join("analysis.db")).unwrap();
-        assert_eq!(
-            db.query_row(
-                "SELECT COUNT(*) FROM record_refs WHERE schema_version=6",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            4
-        );
-    }
-    #[test]
-    fn cluster_merge_keeps_captures_distinct_and_prefixes_record_refs() {
-        let d = tempfile::tempdir().unwrap();
-        let a = d.path().join("nodes/a");
-        let b = d.path().join("nodes/b");
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
-        let ia = fixture(&a, "a", "capture-a");
-        let ib = fixture(&b, "b", "capture-b");
-        assert_ne!(ia, ib);
-        let mut db = Connection::open(d.path().join("analysis.db")).unwrap();
-        for s in [SCHEMA_V1, SCHEMA_V2, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6] {
-            db.execute_batch(s).unwrap();
-        }
-        db.execute_batch("INSERT INTO analysis_runs(run_id,started_at,overall_status,boot_id,node_name) VALUES ('cluster','now','complete','multi','cluster'); INSERT INTO inputs(input_id,run_id,input_kind,file_path,sha256,size_bytes,capture_status) VALUES ('a:lime:primary','cluster','lime','memory','sha',0,'complete'),('b:lime:primary','cluster','lime','memory','sha',0,'complete');").unwrap();
-        let tx = db.transaction().unwrap();
-        for (p, prefix) in [(&a, "nodes/a"), (&b, "nodes/b")] {
-            merge_isolation_tables(
-                &tx,
-                &Connection::open(p.join("analysis.db")).unwrap(),
-                prefix,
-            )
-            .unwrap();
-        }
-        tx.commit().unwrap();
-        let r = AnalysisReader::open(d.path()).unwrap();
-        let v = r
-            .host_access(&QueryFilter {
-                all: true,
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(v.accesses.len(), 2);
-        let v = r
-            .host_access(&QueryFilter {
-                node: Some("a".into()),
-                limit: 1,
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(v.accesses.len(), 1);
-        assert_eq!(v.accesses[0].scope.node_name, "a");
-        assert_eq!(v.scopes.len(), 1);
-        let path: String = db
-            .query_row(
-                "SELECT path FROM record_refs WHERE record_id=?1",
-                [ia],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(path.starts_with("nodes/a/"));
-    }
-    #[test]
-    fn duplicate_pod_names_require_uid_and_task_pagination_keeps_full_summary() {
-        use std::io::Write;
-        let d = tempfile::tempdir().unwrap();
-        fixture(d.path(), "node", "r");
-        let reader = AnalysisReader::open(d.path()).unwrap();
-        let page = reader
-            .isolation(&QueryFilter {
-                limit: 1,
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(page.tasks.len(), 1);
-        assert_eq!(page.total_matched, 2);
-        assert_eq!(page.summary["net"], "mixed");
-        let mut task = page.tasks[0].clone();
-        task.id = "isolation:task:replacement".into();
-        task.pod_uid = Some("new-uid".into());
-        let bytes = serde_json::to_vec(&task).unwrap();
-        let path = d.path().join("records/details.jsonl");
-        let offset = std::fs::metadata(&path).unwrap().len();
-        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
-        file.write_all(&bytes).unwrap();
-        file.write_all(b"\n").unwrap();
-        drop(file);
-        let db = Connection::open(d.path().join("analysis.db")).unwrap();
-        db.execute("INSERT INTO isolation_tasks(id,scope_id,node_name,capture_id,boot_id,task_id,process_key,host_tid,host_tgid,pod_uid,pod_name,pod_namespace,detail_file,byte_offset,byte_length) SELECT ?1,scope_id,node_name,capture_id,boot_id,?1,process_key,host_tid,host_tgid,'new-uid',pod_name,pod_namespace,detail_file,?2,?3 FROM isolation_tasks LIMIT 1",params![task.id,offset,bytes.len() as u64]).unwrap();
-        assert!(reader
-            .isolation(&QueryFilter {
-                pod: Some("demo/app".into()),
-                ..Default::default()
-            })
-            .unwrap_err()
-            .to_string()
-            .contains("Ambiguous"));
-        let exact = reader
-            .isolation(&QueryFilter {
-                pod: Some("new-uid".into()),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(exact.total_matched, 1);
-        assert_eq!(exact.tasks[0].pod_uid.as_deref(), Some("new-uid"));
-    }
-    fn available_filtered_fixture(dir: &Path) -> AnalysisReader {
-        use std::io::Write;
-        fixture(dir, "node", "r");
-        let reader = AnalysisReader::open(dir).unwrap();
-        let scope = reader
-            .isolation(&QueryFilter::default())
-            .unwrap()
-            .scopes
-            .remove(0);
-        let mut metadata = serde_json::to_value(scope).unwrap();
-        metadata["requested_host_pids"] = serde_json::json!([12, 99]);
-        metadata["feature_status"] = "available".into();
-        metadata["access_status"] = "available".into();
-        metadata["diagnostics"] = serde_json::json!([]);
-        let bytes = serde_json::to_vec(&metadata).unwrap();
-        let path = dir.join("records/details.jsonl");
-        let offset = std::fs::metadata(&path).unwrap().len();
-        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
-        f.write_all(&bytes).unwrap();
-        f.write_all(b"\n").unwrap();
-        drop(f);
-        let db = Connection::open(dir.join("analysis.db")).unwrap();
-        db.execute(
-            "UPDATE isolation_scopes SET byte_offset=?1,byte_length=?2",
-            params![offset, bytes.len() as u64],
-        )
-        .unwrap();
-        reader
-    }
-    #[test]
-    fn negative_pid_queries_distinguish_outside_selection_and_unrecovered_target() {
-        let d = tempfile::tempdir().unwrap();
-        let r = available_filtered_fixture(d.path());
-        for (pid, reason) in [
-            (999999, "outside_analyzed_selection"),
-            (99, "selected_task_not_recovered"),
-        ] {
-            let f = QueryFilter {
-                pid: Some(pid),
-                ..Default::default()
-            };
-            let v = r.isolation(&f).unwrap();
-            assert_eq!(v.total_matched, 0);
-            assert_eq!(v.feature_status, "partial");
-            assert!(v.reasons.contains(&"no_matching_retained_task".into()));
-            assert!(v.reasons.contains(&reason.into()), "{:?}", v.reasons);
-            assert_eq!(v.scopes[0].feature_status, "available");
-            assert_eq!(
-                serde_json::to_value(&v.scopes[0]).unwrap()["requested_host_pids"],
-                serde_json::json!([12, 99])
+        let (pod_name, pod_ns) = p
+            .pod_uid
+            .as_deref()
+            .and_then(|u| pod_meta.get(u))
+            .cloned()
+            .unwrap_or((None, None));
+        for (idx, hm) in p.host_mounts.iter().enumerate() {
+            let dedup_key = (
+                p.process_key.clone(),
+                hm.mountpoint.clone(),
+                hm.source_path.clone(),
             );
-            let a = r.host_access(&f).unwrap();
-            assert_eq!(a.feature_status, "partial");
-            assert!(a.reasons.contains(&reason.into()));
-            assert_eq!(a.scopes[0].access_status, "available");
+            if !seen_keys.insert(dedup_key) {
+                continue;
+            }
+            let aid = format!("{node_id}:mnt:{}:{idx}", p.process_key);
+            let sev = classify_access_severity(&hm.exposure_kind, None, None);
+            ins_acc.execute(params![
+                aid,
+                node_id,
+                p.process_key,
+                p.host_pid,
+                p.host_pid,
+                p.pod_uid.as_deref(),
+                pod_name.as_deref(),
+                pod_ns.as_deref(),
+                p.container_id.as_deref(),
+                hm.exposure_kind,
+                sev,
+                "observed",
+                hm.mountpoint,
+                hm.source_path,
+                hm.devname.as_deref(),
+                Option::<&str>::None,
+                Option::<&str>::None,
+                "mount_namespace_host_bind",
+                json!({
+                    "mountpoint": hm.mountpoint,
+                    "source_path": hm.source_path,
+                    "devname": hm.devname,
+                    "exposure_kind": hm.exposure_kind,
+                })
+                .to_string(),
+            ])?;
+            written += 1;
         }
-        assert_eq!(
-            r.isolation(&QueryFilter {
-                pid: Some(12),
-                ..Default::default()
-            })
-            .unwrap()
-            .feature_status,
-            "available"
-        );
     }
-    #[test]
-    fn missing_pod_query_reports_retained_inventory_absence() {
-        let d = tempfile::tempdir().unwrap();
-        let r = available_filtered_fixture(d.path());
-        let f = QueryFilter {
-            pod: Some("demo/missing".into()),
-            ..Default::default()
-        };
-        let v = r.isolation(&f).unwrap();
-        assert_eq!(v.total_matched, 0);
-        assert_eq!(v.feature_status, "partial");
-        assert!(v.reasons.contains(&"not_in_retained_inventory".into()));
-        assert!(r
-            .host_access(&f)
-            .unwrap()
-            .reasons
-            .contains(&"not_in_retained_inventory".into()));
-    }
+
+    Ok(written)
 }

@@ -92,3 +92,26 @@ pub fn selected_functions(ctx: &ElfAnalysisContext, seeds: &[u64], limit: usize)
     }
     selected
 }
+
+/// Defined named functions in the captured application. Prefer its plain exported
+/// entry points when link-time inclusion of Rust libraries yields many mangled names.
+pub(crate) fn named_main_functions(ctx: &ElfAnalysisContext, main: Option<&str>) -> Vec<u64> {
+    let Some(main) = main else { return Vec::new() };
+    let main = main.strip_suffix(" (deleted)").unwrap_or(main);
+    let mut symbols: Vec<_> = ctx
+        .symbols_by_addr
+        .values()
+        .filter(|symbol| {
+            symbol.is_func
+                && !symbol.is_plt
+                && !symbol.raw_name.is_empty()
+                && symbol
+                    .image_path
+                    .strip_suffix(" (deleted)")
+                    .unwrap_or(&symbol.image_path)
+                    == main
+        })
+        .collect();
+    symbols.sort_by_key(|symbol| (symbol.raw_name.starts_with('_'), symbol.addr));
+    symbols.into_iter().map(|symbol| symbol.addr).collect()
+}

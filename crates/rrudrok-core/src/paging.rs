@@ -1,10 +1,9 @@
 use crate::capture::DumpCase;
 use anyhow::{bail, Result};
 use lru::LruCache;
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const MASK_48: u64 = (1 << 48) - 1;
 const PHYS_MASK: u64 = ((1 << 52) - 1) & !4095;
@@ -19,7 +18,7 @@ pub struct PageTable {
     pub case: Arc<DumpCase>,
     pub dtb: u64,
     observed: Option<BTreeMap<u64, u64>>,
-    cache: RefCell<LruCache<u64, PageMapResult>>,
+    cache: Mutex<LruCache<u64, PageMapResult>>,
 }
 
 impl PageTable {
@@ -28,7 +27,7 @@ impl PageTable {
             case,
             dtb: dtb & PHYS_MASK,
             observed: None,
-            cache: RefCell::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
+            cache: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
         }
     }
 
@@ -71,11 +70,15 @@ impl PageTable {
                 None => PageMapResult::Unmapped { step_size: 4096 },
             });
         }
-        if let Some(&cached) = self.cache.borrow_mut().get(&page_va) {
-            return Ok(cached);
+        if let Ok(mut guard) = self.cache.lock() {
+            if let Some(&cached) = guard.get(&page_va) {
+                return Ok(cached);
+            }
         }
         let res = self.walk_4level(page_va)?;
-        self.cache.borrow_mut().put(page_va, res);
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.put(page_va, res);
+        }
         Ok(res)
     }
 

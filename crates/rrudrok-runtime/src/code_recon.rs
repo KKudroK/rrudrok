@@ -1,14 +1,17 @@
 //! x86-64 machine-code disassembly, CFG construction, SysV/Rust lifting, and pseudocode rendering.
 
 use iced_x86::{
-    Decoder, DecoderOptions, FlowControl, Formatter, Instruction, IntelFormatter, Mnemonic, OpKind,
-    Register,
+    Decoder, DecoderOptions, FlowControl, Formatter, Instruction, InstructionInfoFactory,
+    IntelFormatter, Mnemonic, OpAccess, OpKind, Register,
 };
 use rayon::prelude::*;
 use rrudrok_core::elf_core::ElfCore;
 use rrudrok_core::elf_image::{demangle_symbol, ElfAnalysisContext, SymbolInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+pub use crate::call_evidence::{CallArgument, CallArgumentSource, CallEvidence};
+pub use crate::call_inputs::InputUse;
 
 pub const MAX_PSEUDOCODE_INSTRUCTIONS: usize = 4000;
 pub const MAX_INLINE_EXPR_LEN: usize = 256;
@@ -51,6 +54,10 @@ pub struct CallSite {
     pub target_name: Option<String>,
     pub args: Vec<String>,
     pub tail: bool,
+    #[serde(flatten)]
+    pub evidence: CallEvidence,
+    #[serde(skip)]
+    pub(crate) input_candidates: Vec<CallArgument>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -382,6 +389,29 @@ pub fn reconstruct_code_with_full_context(
     extra_seed_pcs: &[u64],
     selected_starts: Option<&HashSet<u64>>,
 ) -> CodeReport {
+    let mut report = reconstruct_code_batch(
+        core,
+        ctx,
+        dialect,
+        go_ctx,
+        native_ctx,
+        extra_seed_pcs,
+        selected_starts,
+    );
+    crate::call_inputs::resolve(&mut report);
+    report
+}
+
+// Rust can recover another batch after seeing the direct targets of the first.
+pub(crate) fn reconstruct_code_batch(
+    core: &ElfCore,
+    ctx: &ElfAnalysisContext,
+    dialect: RuntimeDialect,
+    go_ctx: Option<&GoCodeContext>,
+    native_ctx: Option<&NativeCodeContext>,
+    extra_seed_pcs: &[u64],
+    selected_starts: Option<&HashSet<u64>>,
+) -> CodeReport {
     let main_path = core.main_image_path().unwrap_or("");
     let main_base = main_path.strip_suffix(" (deleted)").unwrap_or(main_path);
     let rust_abi = dialect == RuntimeDialect::Rust;
@@ -531,6 +561,9 @@ pub fn reconstruct_code_with_full_context(
     }
     worklist.truncate(MAX_DECODED_FUNCTIONS);
 
+    let process_main = (dialect != RuntimeDialect::Go)
+        .then(|| crate::call_evidence::prove_process_main(core, ctx))
+        .flatten();
     let mut functions: Vec<ReconstructedFunction> = worklist
         .par_iter()
         .map(|(start, end, raw_name, img_path, boundary, name_source)| {
@@ -548,16 +581,12 @@ pub fn reconstruct_code_with_full_context(
                 go_ctx,
                 native_ctx,
                 rust_output_for_function(rust_abi, main_base, img_path, raw_name, ctx, *start),
+                process_main.as_ref(),
             )
         })
         .collect();
 
     functions.sort_by_key(|f| f.start);
-
-    let mut all_calls = Vec::new();
-    for f in &functions {
-        all_calls.extend(f.calls.clone());
-    }
 
     let mut issues = Vec::new();
     if functions.is_empty() {
@@ -574,7 +603,7 @@ pub fn reconstruct_code_with_full_context(
     CodeReport {
         status,
         functions,
-        all_calls,
+        all_calls: Vec::new(),
         issues,
     }
 }
@@ -1029,60 +1058,47 @@ fn reconstruct_one(
     go_ctx: Option<&GoCodeContext>,
     native_ctx: Option<&NativeCodeContext>,
     rust_source: bool,
+    process_main: Option<&crate::call_evidence::ProcessMainProof>,
 ) -> ReconstructedFunction {
     let span = ((end - start) as usize).min(MAX_FUNCTION_SPAN);
-    let bytes_opt = core.read_virt(start, span);
+    let examined_end = start + span as u64;
+    let pieces: Vec<_> = core.pieces_with_offsets(start, examined_end).collect();
     let mut issues = Vec::new();
     let mut gaps = Vec::new();
-    let raw_bytes = if let Some(full) = bytes_opt {
-        full
-    } else if let Some(seg) = core.segment_at(start) {
-        let avail = seg
-            .p_vaddr
-            .saturating_add(seg.p_filesz)
-            .saturating_sub(start)
-            .min(span as u64) as usize;
-        if avail > 0 && avail < span {
-            if let Some(prefix) = core.read_virt(start, avail) {
-                gaps.push(serde_json::json!({
-                    "start": format!("{:#x}", start.saturating_add(avail as u64)),
-                    "size": span - avail,
-                    "reason": "unmapped_or_uncaptured"
-                }));
-                issues.push(
-                    "partial function code bytes recovered; trailing gap excluded".to_string(),
-                );
-                prefix
-            } else {
-                gaps.push(serde_json::json!({
-                    "start": format!("{start:#x}"),
-                    "size": span,
-                    "reason": "unmapped_or_uncaptured"
-                }));
-                issues.push("function code bytes unavailable".to_string());
-                Vec::new()
-            }
-        } else {
-            gaps.push(serde_json::json!({
-                "start": format!("{start:#x}"),
-                "size": span,
-                "reason": "unmapped_or_uncaptured"
-            }));
-            issues.push("function code bytes unavailable".to_string());
-            Vec::new()
+    let mut covered_end = start;
+    let mut prefix_end = examined_end;
+    for &(va, _, bytes) in &pieces {
+        if va > covered_end {
+            gaps.push(serde_json::json!({"start":format!("{covered_end:#x}"),"size":va-covered_end,"reason":"unmapped_or_uncaptured"}));
+            prefix_end = prefix_end.min(covered_end);
+        } else if va < covered_end {
+            prefix_end = prefix_end.min(va);
+            issues.push(format!("overlapping code mappings at {va:#x}"));
         }
-    } else {
-        gaps.push(serde_json::json!({
-            "start": format!("{start:#x}"),
-            "size": span,
-            "reason": "unmapped_or_uncaptured"
-        }));
-        issues.push("function code bytes unavailable".to_string());
-        Vec::new()
+        covered_end = covered_end.max(va + bytes.len() as u64);
+    }
+    if covered_end < examined_end {
+        gaps.push(serde_json::json!({"start":format!("{covered_end:#x}"),"size":examined_end-covered_end,"reason":"unmapped_or_uncaptured"}));
+        prefix_end = prefix_end.min(covered_end);
+    }
+    if !gaps.is_empty() {
+        issues.push("incomplete code bytes; decoding stops at the first gap".to_string());
+    }
+    // x86 instruction boundaries after a hole may be unknown. Preserve those bytes
+    // for inspection without continuing the decoder at a guessed alignment.
+    let prefix_len = (prefix_end - start) as usize;
+    let raw_bytes = match pieces.first() {
+        Some(&(va, _, bytes)) if va == start && bytes.len() >= prefix_len => {
+            std::borrow::Cow::Borrowed(&bytes[..prefix_len])
+        }
+        _ => {
+            let mut prefix = Vec::with_capacity(prefix_len);
+            for &(va, _, bytes) in pieces.iter().take_while(|p| p.0 < prefix_end) {
+                prefix.extend_from_slice(&bytes[..bytes.len().min((prefix_end - va) as usize)]);
+            }
+            std::borrow::Cow::Owned(prefix)
+        }
     };
-    let file_offset = core
-        .segment_at(start)
-        .map(|s| s.p_offset + (start - s.p_vaddr));
 
     let module_name = img_path
         .strip_suffix(" (deleted)")
@@ -1141,7 +1157,7 @@ fn reconstruct_one(
             comment
         ));
 
-        let insn_file_off = file_offset.map(|f| f + (insn.ip() - start));
+        let insn_file_off = instruction_file_offset(&pieces, insn.ip(), insn.next_ip());
         decoded.push(DecodedInsn {
             pc: format!("{:#x}", insn.ip()),
             raw: hex_raw,
@@ -1180,7 +1196,7 @@ fn reconstruct_one(
     } else {
         dialect
     };
-    let (pseudocode, calls, literals) = if raw_insns.is_empty() {
+    let (mut pseudocode, legacy_calls, literals) = if raw_insns.is_empty() {
         (None, Vec::new(), Vec::new())
     } else if rust_source {
         if raw_insns.len() > MAX_PSEUDOCODE_INSTRUCTIONS {
@@ -1243,12 +1259,37 @@ fn reconstruct_one(
         )
     };
 
+    let decoded_end = raw_insns.last().map_or(start, Instruction::next_ip);
+    if decoded_end < start.saturating_add(raw_bytes.len() as u64) {
+        issues.push("instruction decoding ended before the end of the captured bytes".to_string());
+    }
+    if span as u64 != end.saturating_sub(start) {
+        issues.push("function exceeds the maximum byte span".to_string());
+    }
+    if let Some(pseudo) = &mut pseudocode {
+        if !issues.is_empty() || decoded_end < end || !cfg_closed {
+            pseudo.complete = false;
+            pseudo
+                .issues
+                .push("incomplete function bytes or control flow".to_string());
+        }
+    }
+    let calls = crate::call_evidence::extract_calls(
+        core,
+        ctx,
+        &raw_insns,
+        &blocks,
+        fn_dialect,
+        go_ctx,
+        end,
+        legacy_calls,
+        process_main,
+    );
     let complete = !decoded.is_empty() && gaps.is_empty() && issues.is_empty();
-    let fragments = if !raw_bytes.is_empty() {
-        vec![(start, file_offset, raw_bytes)]
-    } else {
-        Vec::new()
-    };
+    let fragments = pieces
+        .into_iter()
+        .map(|(va, off, bytes)| (va, Some(off), bytes.to_vec()))
+        .collect();
 
     let rust_view = rust_source.then(|| {
         crate::rust_view::render(
@@ -1285,6 +1326,26 @@ fn reconstruct_one(
         issues,
         fragments,
     }
+}
+
+// A single offset identifies an entire instruction only if its file bytes
+// are contiguous even when its virtual bytes straddle two ELF segments.
+fn instruction_file_offset(pieces: &[(u64, u64, &[u8])], pc: u64, end: u64) -> Option<u64> {
+    let index = pieces.partition_point(|p| p.0 <= pc).checked_sub(1)?;
+    let (start, offset, _) = pieces[index];
+    let first = offset.checked_add(pc - start)?;
+    let mut at = pc;
+    for &(va, off, bytes) in &pieces[index..] {
+        let delta = at.checked_sub(va)?;
+        if delta >= bytes.len() as u64 || off.checked_add(delta)? != first.checked_add(at - pc)? {
+            return None;
+        }
+        at = va + bytes.len() as u64;
+        if at >= end {
+            return Some(first);
+        }
+    }
+    None
 }
 
 fn resolve_insn_target(
@@ -1324,7 +1385,7 @@ fn resolve_insn_target(
     }
 }
 
-fn clean_symbol_display(raw: &str) -> String {
+pub(crate) fn clean_symbol_display(raw: &str) -> String {
     let no_plt = raw.strip_suffix("@plt").unwrap_or(raw);
     let no_ver = no_plt.split('@').next().unwrap_or(no_plt);
     demangle_symbol(no_ver)
@@ -1503,6 +1564,8 @@ fn extract_basic_calls(
                 target_name: t_name,
                 args: Vec::new(),
                 tail: false,
+                evidence: Default::default(),
+                input_candidates: Vec::new(),
             });
         }
     }
@@ -1627,7 +1690,7 @@ impl CanonReg {
     }
 }
 
-fn syscall_name(nr: i64) -> &'static str {
+pub(crate) fn syscall_name(nr: i64) -> &'static str {
     match nr {
         0 => "read",
         1 => "write",
@@ -1665,10 +1728,10 @@ fn syscall_name(nr: i64) -> &'static str {
 
 fn read_rodata_literal(core: &ElfCore, addr: u64) -> Option<(bool, String)> {
     let m = core.find_mapping(addr)?;
-    if m.is_executable() {
+    if m.is_executable() || m.is_writable() {
         return None;
     }
-    let slice = core.read_virt(addr, 512)?;
+    let slice = core.read_virt(addr, (m.end.saturating_sub(addr)).min(512) as usize)?;
     if let Some(nul) = slice.iter().position(|&b| b == 0) {
         let prefix = &slice[..nul];
         if !prefix.is_empty() {
@@ -1692,7 +1755,7 @@ fn read_rodata_literal(core: &ElfCore, addr: u64) -> Option<(bool, String)> {
             let mut take = 0usize;
             let mut chars = 0usize;
             for ch in valid_str.chars() {
-                if !ch.is_control() || matches!(ch, '\n' | '\t') {
+                if (!ch.is_control() || matches!(ch, '\n' | '\t')) && take + ch.len_utf8() <= 256 {
                     take += ch.len_utf8();
                     chars += 1;
                 } else {
@@ -1700,7 +1763,7 @@ fn read_rodata_literal(core: &ElfCore, addr: u64) -> Option<(bool, String)> {
                 }
             }
             if chars >= 4 {
-                return Some((false, valid_str[..take.min(256)].to_string()));
+                return Some((false, valid_str[..take].to_string()));
             }
         }
     }
@@ -1883,7 +1946,10 @@ impl<'a> LiftState<'a> {
         if !uses_flag {
             return;
         }
-        let snap = format!("prev_{target_reg_name}");
+        let mut snap = format!("prev_{target_reg_name}");
+        if self.declared_vars.contains(&snap) {
+            snap = format!("{snap}_{pc:x}");
+        }
         if self.declared_vars.insert(snap.clone()) {
             let s = self.semi();
             let line = match self.dialect {
@@ -1931,6 +1997,15 @@ impl<'a> LiftState<'a> {
             e.vtable_of = self.reg_vtable_of.get(&reg).cloned();
         }
         e
+    }
+
+    fn forget_reg(&mut self, reg: &CanonReg) {
+        self.env.remove(reg);
+        self.reg_go_types.remove(reg);
+        self.reg_cpp_types.remove(reg);
+        self.reg_vtable_of.remove(reg);
+        self.reg_error_role.remove(reg);
+        self.assigned.remove(reg);
     }
 
     fn set_reg(
@@ -2100,12 +2175,7 @@ impl<'a> LiftState<'a> {
             ]
         };
         for r in volatile {
-            self.env.remove(r);
-            self.reg_go_types.remove(r);
-            self.reg_cpp_types.remove(r);
-            self.reg_vtable_of.remove(r);
-            self.reg_error_role.remove(r);
-            self.assigned.remove(r);
+            self.forget_reg(r);
         }
         self.flags = None;
     }
@@ -2163,17 +2233,26 @@ impl<'a> LiftState<'a> {
                 return (Some(clean), e);
             }
             if let Some((is_c, text)) = read_rodata_literal(self.core, va) {
-                let kind = if is_c { "string" } else { "text" };
+                let exact = is_c
+                    && matches!(
+                        self.dialect,
+                        RuntimeDialect::NativeC | RuntimeDialect::NativeCpp
+                    );
+                let kind = if exact { "string" } else { "text_candidate" };
                 self.literals.push(LiteralRef {
                     pc: format!("{pc:#x}"),
                     address: format!("{va:#x}"),
                     kind: kind.to_string(),
                     text: text.clone(),
                 });
-                let quoted = serde_json::to_string(&text).unwrap_or_else(|_| format!("{va:#x}"));
+                let quoted = if exact {
+                    serde_json::to_string(&text).unwrap_or_else(|_| format!("{va:#x}"))
+                } else {
+                    format!("{va:#x}")
+                };
                 let mut e = Expr::atom(quoted);
                 e.value = Some(va as i64);
-                if !is_c || matches!(self.dialect, RuntimeDialect::Rust | RuntimeDialect::Go) {
+                if !exact {
                     e.literal = Some(text);
                 }
                 return (None, e);
@@ -2412,10 +2491,21 @@ impl<'a> LiftState<'a> {
         let mut i = 0usize;
         while i < exprs.len() {
             let e = &exprs[i];
-            if let Some(ref lit) = e.literal {
+            if let Some(lit) = e
+                .literal
+                .as_ref()
+                // Rust's older call preview presents an adjacent pointer/length
+                // candidate. The qualified call arguments never use this heuristic.
+                .filter(|_| {
+                    self.dialect == RuntimeDialect::Rust || e.go_type.as_deref() == Some("string")
+                })
+            {
                 if let Some(len) = exprs.get(i + 1).and_then(|n| n.value) {
-                    if len > 0 && (len as usize) <= lit.len() {
-                        let sub = &lit[..len as usize];
+                    if let Some(sub) = usize::try_from(len)
+                        .ok()
+                        .filter(|&len| len > 0)
+                        .and_then(|len| lit.get(..len))
+                    {
                         let q = serde_json::to_string(sub).unwrap_or_else(|_| e.text.clone());
                         out.push((q, None));
                         i += 2;
@@ -2883,6 +2973,8 @@ impl<'a> LiftState<'a> {
             target_name: target_name.or(resolved_indirect),
             args: arg_texts,
             tail,
+            evidence: Default::default(),
+            input_candidates: Vec::new(),
         });
         if self.emit_text && !stmt.is_empty() {
             lines.push((stmt, vec![pc]));
@@ -3169,6 +3261,8 @@ fn lift_and_render(
         var_seq: 0,
         pending_alloc: None,
     };
+    let mut instruction_info = InstructionInfoFactory::new();
+    let mut unsupported = BTreeSet::new();
 
     let tag = match dialect {
         RuntimeDialect::Go => DialectTag::Go,
@@ -3313,7 +3407,7 @@ fn lift_and_render(
                     }
                     break;
                 }
-                FlowControl::UnconditionalBranch => {
+                FlowControl::UnconditionalBranch | FlowControl::IndirectBranch => {
                     if matches!(
                         insn.op0_kind(),
                         OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
@@ -3403,6 +3497,9 @@ fn lift_and_render(
                 }
                 Mnemonic::Pop => {
                     state.rsp_delta += 8;
+                    if let Some((reg, _, _)) = CanonReg::from_iced(insn.op0_register()) {
+                        state.forget_reg(&reg);
+                    }
                 }
                 Mnemonic::Sub
                     if insn.op0_kind() == OpKind::Register
@@ -3638,24 +3735,6 @@ fn lift_and_render(
                         &mut stmts,
                     );
                 }
-                Mnemonic::Cdq | Mnemonic::Cqo => {
-                    state.flags = None;
-                }
-                Mnemonic::Idiv | Mnemonic::Div => {
-                    if insn.op_count() >= 1 {
-                        let rhs = state.eval_op(insn, 0, pc);
-                        let lhs = state.read_reg(CanonReg::Rax);
-                        let res = Expr::op(
-                            format!("{} / {}", lhs.paren(2), rhs.paren(2)),
-                            lhs.value
-                                .zip(rhs.value)
-                                .and_then(|(x, y)| (y != 0).then(|| x / y)),
-                            2,
-                        );
-                        state.set_reg(CanonReg::Rax, res, pc, &mut stmts);
-                    }
-                    state.flags = None;
-                }
                 Mnemonic::Xchg => {
                     if insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Register {
                         if let (Some((r0, _, _)), Some((r1, _, _))) = (
@@ -3705,7 +3784,35 @@ fn lift_and_render(
                         state.set_reg(dreg.clone(), Expr::atom(dreg.name()), pc, &mut stmts);
                     }
                 }
-                _ => {}
+                _ => {
+                    let mnemonic = insn.mnemonic();
+                    if mnemonic == Mnemonic::Int3 {
+                        continue;
+                    }
+                    unsupported.insert(format!("{mnemonic:?}"));
+                    state.flush_assigned(pc, &mut stmts);
+                    let info = instruction_info.info(insn);
+                    for used in info.used_registers() {
+                        if matches!(
+                            used.access(),
+                            OpAccess::Write
+                                | OpAccess::CondWrite
+                                | OpAccess::ReadWrite
+                                | OpAccess::ReadCondWrite
+                        ) {
+                            if let Some((reg, _, _)) = CanonReg::from_iced(used.register()) {
+                                state.forget_reg(&reg);
+                            }
+                        }
+                    }
+                    if insn.rflags_modified() != 0 {
+                        state.flags = None;
+                    }
+                    stmts.push((
+                        format!("// instruction effect unresolved ({mnemonic:?})"),
+                        vec![pc],
+                    ));
+                }
             }
         }
 
@@ -3798,8 +3905,11 @@ fn lift_and_render(
         text: lines.join("\n"),
         line_map,
         mode: "structured".to_string(),
-        complete: true,
-        issues: Vec::new(),
+        complete: unsupported.is_empty(),
+        issues: unsupported
+            .into_iter()
+            .map(|m| format!("instruction effect unresolved: {m}"))
+            .collect(),
     };
     (Some(pseudo), state.calls, state.literals)
 }
@@ -4406,6 +4516,576 @@ fn format_condition(m: Mnemonic, flags: &Option<(String, Expr, Expr)>) -> String
 mod tests {
     use super::*;
 
+    fn call_fixture(
+        code: &[u8],
+        symbols: &[(u64, &str)],
+        dialect: RuntimeDialect,
+    ) -> ReconstructedFunction {
+        call_fixture_with_metadata(code, symbols, dialect, None, None)
+    }
+
+    fn call_fixture_with_metadata(
+        code: &[u8],
+        symbols: &[(u64, &str)],
+        dialect: RuntimeDialect,
+        dwarf_index: Option<rrudrok_core::dwarf::DwarfIndex>,
+        go_context: Option<&GoCodeContext>,
+    ) -> ReconstructedFunction {
+        let (_fixture, core) = write_test_elf_core(&[
+            (0x1000, 5, code),
+            (0x2000, 5, &[0xc3; 32]),
+            (0x3000, 4, b"tcpdemo.example:443neighbor"),
+        ]);
+        let symbols_by_addr = symbols
+            .iter()
+            .map(|&(addr, name)| {
+                (
+                    addr,
+                    SymbolInfo {
+                        addr,
+                        size: 1,
+                        raw_name: name.to_string(),
+                        name: name.to_string(),
+                        image_path: "fixture".to_string(),
+                        is_plt: true,
+                        is_func: true,
+                    },
+                )
+            })
+            .collect();
+        let ctx = ElfAnalysisContext {
+            images: Vec::new(),
+            symbols_by_addr,
+            got_slots: HashMap::new(),
+            functions: Vec::new(),
+            object_symbols: Vec::new(),
+            dwarf_index,
+        };
+        reconstruct_one(
+            &core,
+            &ctx,
+            0x1000,
+            0x1000 + code.len() as u64,
+            "fixture",
+            "fixture",
+            "fixture",
+            "test",
+            "test",
+            dialect,
+            go_context,
+            None,
+            false,
+            None,
+        )
+    }
+
+    fn relative_call(code: &mut Vec<u8>, target: u64) {
+        let next_pc = 0x1000 + code.len() as u64 + 5;
+        code.push(0xe8);
+        code.extend_from_slice(&((target as i64 - next_pc as i64) as i32).to_le_bytes());
+    }
+
+    fn process_argv_fixture(
+        argument: &[u8],
+        import: &str,
+        bound_symbol: &str,
+        duplicate_entry: bool,
+    ) -> ReconstructedFunction {
+        use rrudrok_core::elf_image::LoadedImage;
+        let mut executable = [0u8; 64];
+        executable[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        executable[16..18].copy_from_slice(&2u16.to_le_bytes());
+        executable[18..20].copy_from_slice(&62u16.to_le_bytes());
+        executable[24..32].copy_from_slice(&0x1100u64.to_le_bytes());
+        let mut start = vec![0xbf, 0, 0x12, 0, 0, 0xff, 0x15]; // mov edi,0x1200; call [rip+disp]
+        start.extend_from_slice(&(0x3000i32 - 0x110b).to_le_bytes());
+        let mut main = argument.to_vec();
+        let next = 0x1200 + main.len() as i32 + 5;
+        main.push(0xe8);
+        main.extend_from_slice(&(0x1900i32 - next).to_le_bytes());
+        main.push(0xc3);
+        let (_fixture, mut core) = write_test_elf_core(&[
+            (0x1000, 4, &executable),
+            (0x1100, 5, &start),
+            (0x1200, 5, &main),
+            (0x1900, 5, &[0xc3]),
+            (0x3000, 4, &0x5000u64.to_le_bytes()),
+            (0x5000, 5, &[0xc3]),
+        ]);
+        core.auxv.push((9, 0x1100));
+        if duplicate_entry {
+            core.auxv.push((9, 0x1100));
+        }
+        let libc = "/lib/x86_64-linux-gnu/libc.so.6";
+        let app = "/app/fixture";
+        let ctx = ElfAnalysisContext {
+            images: vec![
+                LoadedImage {
+                    path: app.to_string(),
+                    base_vaddr: 0x1000,
+                    load_bias: 0,
+                    text_start: 0x1100,
+                    text_end: 0x2000,
+                    load_ranges: vec![
+                        (0x1000, 0x1100, 4),
+                        (0x1100, 0x2000, 5),
+                        (0x3000, 0x3008, 4),
+                    ],
+                    eh_frame_hdr: None,
+                    dynamic_va: None,
+                    eh_table: None,
+                },
+                LoadedImage {
+                    path: libc.to_string(),
+                    base_vaddr: 0x5000,
+                    load_bias: 0,
+                    text_start: 0x5000,
+                    text_end: 0x5001,
+                    load_ranges: vec![(0x5000, 0x5001, 5)],
+                    eh_frame_hdr: None,
+                    dynamic_va: None,
+                    eh_table: None,
+                },
+            ],
+            symbols_by_addr: BTreeMap::from([
+                (
+                    0x1900,
+                    SymbolInfo {
+                        addr: 0x1900,
+                        size: 1,
+                        raw_name: "open".into(),
+                        name: "open".into(),
+                        image_path: app.into(),
+                        is_plt: true,
+                        is_func: true,
+                    },
+                ),
+                (
+                    0x5000,
+                    SymbolInfo {
+                        addr: 0x5000,
+                        size: 1,
+                        raw_name: bound_symbol.into(),
+                        name: bound_symbol.into(),
+                        image_path: libc.into(),
+                        is_plt: false,
+                        is_func: true,
+                    },
+                ),
+            ]),
+            got_slots: HashMap::from([(0x3000, import.to_string())]),
+            functions: Vec::new(),
+            object_symbols: Vec::new(),
+            dwarf_index: None,
+        };
+        let proof = crate::call_evidence::prove_process_main(&core, &ctx);
+        reconstruct_one(
+            &core,
+            &ctx,
+            0x1200,
+            0x1200 + main.len() as u64,
+            "renamed_main",
+            app,
+            app,
+            "test",
+            "test",
+            RuntimeDialect::NativeC,
+            None,
+            None,
+            false,
+            proof.as_ref(),
+        )
+    }
+
+    #[test]
+    fn lifted_calls_verify_process_argv_from_capture_binding_and_exact_pointer_load() {
+        let function = process_argv_fixture(
+            &[0x48, 0x89, 0xf3, 0x48, 0x8b, 0x7b, 8], // mov rbx,rsi; mov rdi,[rbx+8]
+            "__libc_start_main",
+            "__libc_start_main",
+            false,
+        );
+        let argument = &function.calls[0].evidence.arguments[0];
+        let source = argument.source.as_ref().expect("argv source");
+        assert_eq!(source.kind, "process_argv_element");
+        assert_eq!(source.argv_index, Some(1));
+        assert_eq!(argument.value.as_deref(), Some("argv[1]"));
+        assert_eq!(argument.captured_text, None);
+        assert_eq!(source.pc.as_deref(), Some("0x1203"));
+        assert_eq!(source.startup_proof_pcs, ["0x1100", "0x1105"]);
+        assert_eq!(argument.origin_pcs, ["0x1200", "0x1203"]);
+    }
+
+    #[test]
+    fn lifted_calls_do_not_prove_argv_from_names_offsets_or_partial_loads() {
+        let direct = &[0x48, 0x89, 0xf3, 0x48, 0x8b, 0x7b, 8];
+        for (code, import, bound, duplicate) in [
+            (direct.as_slice(), "fake_start", "__libc_start_main", false),
+            (
+                direct.as_slice(),
+                "__libc_start_main",
+                "unrelated_libc_symbol",
+                false,
+            ),
+            (
+                direct.as_slice(),
+                "__libc_start_main",
+                "__libc_start_main",
+                true,
+            ),
+            (
+                &[0x48, 0x8b, 0x7e, 7],
+                "__libc_start_main",
+                "__libc_start_main",
+                false,
+            ),
+            (
+                &[0x8b, 0x7e, 8],
+                "__libc_start_main",
+                "__libc_start_main",
+                false,
+            ),
+            (
+                &[0x64, 0x48, 0x8b, 0x7e, 8],
+                "__libc_start_main",
+                "__libc_start_main",
+                false,
+            ),
+            (
+                &[0x48, 0x8b, 0x3c, 0xc6],
+                "__libc_start_main",
+                "__libc_start_main",
+                false,
+            ),
+        ] {
+            let function = process_argv_fixture(code, import, bound, duplicate);
+            let argument = &function.calls[0].evidence.arguments[0];
+            assert!(!argument
+                .source
+                .as_ref()
+                .is_some_and(|source| source.kind == "process_argv_element"));
+        }
+    }
+
+    #[test]
+    fn lifted_calls_follow_returns_and_omit_unused_variadic_registers() {
+        let mut code = vec![0x49, 0x89, 0xf4, 0x49, 0x89, 0xd5, 0xbe, 0, 0, 8, 0];
+        relative_call(&mut code, 0x2000);
+        code.extend_from_slice(&[0x85, 0xc0, 0x78, 0]);
+        let displacement_index = code.len() - 1;
+        code.extend_from_slice(&[0x89, 0xc3, 0x89, 0xc7, 0x4c, 0x89, 0xe6, 0x4c, 0x89, 0xea]);
+        relative_call(&mut code, 0x2008);
+        code.extend_from_slice(&[0x89, 0xdf]);
+        relative_call(&mut code, 0x2010);
+        code.push(0xc3);
+        code[displacement_index] = (code.len() - displacement_index - 1) as u8;
+        code.push(0xc3);
+        for dialect in [
+            RuntimeDialect::NativeC,
+            RuntimeDialect::NativeCpp,
+            RuntimeDialect::Rust,
+        ] {
+            let function = call_fixture(
+                &code,
+                &[(0x2000, "open"), (0x2008, "read"), (0x2010, "close")],
+                dialect,
+            );
+            let calls = &function.calls;
+            assert_eq!(calls.len(), 3);
+            let args = &calls[0].evidence.arguments;
+            assert_eq!(
+                args.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+                ["pathname", "flags"]
+            );
+            assert_eq!(args[1].value.as_deref(), Some("0x80000"));
+            assert_eq!(args[1].origin_pcs, ["0x1006"]);
+            let entry = args[0].source.as_ref().expect("entry source");
+            assert_eq!(entry.kind, "abi_integer_slot");
+            assert_eq!(entry.ordinal, Some(1));
+            assert_eq!(entry.name, None);
+            assert_eq!(args[0].value_class.as_deref(), Some("string"));
+            let read = &calls[1].evidence.arguments;
+            assert_eq!(calls[1].evidence.arguments[0].status, "prior_call_return");
+            let source = read[0].source.as_ref().expect("call source");
+            assert_eq!(source.kind, "call_return");
+            assert_eq!(source.name.as_deref(), Some("open"));
+            assert_eq!(source.pc.as_deref(), Some(calls[0].pc.as_str()));
+            assert_eq!(read[0].width_bits, Some(32));
+            assert!(read[0].whole_return);
+            assert_eq!(read[1].source.as_ref().and_then(|s| s.ordinal), Some(2));
+            assert_eq!(read[2].source.as_ref().and_then(|s| s.ordinal), Some(3));
+            assert_eq!(
+                calls[2].evidence.arguments[0].value,
+                calls[1].evidence.arguments[0].value
+            );
+            assert!(function.edges.iter().any(|e| e.kind == "branch_true"));
+        }
+    }
+
+    #[test]
+    fn lifted_calls_keep_only_values_agreed_on_at_branch_joins() {
+        for (immediate, expected) in [(1, Some("0x1")), (2, None)] {
+            let mut code = vec![
+                0x85, 0xc0, // test eax,eax
+                0x74, 0x07, // je other path
+                0xbf, 1, 0, 0, 0, // mov edi,1
+                0xeb, 0x05, // jmp join
+                0xbf, immediate, 0, 0, 0, // other path
+            ];
+            relative_call(&mut code, 0x2000);
+            code.push(0xc3);
+            let function = call_fixture(&code, &[(0x2000, "close")], RuntimeDialect::NativeC);
+            let arg = &function.calls[0].evidence.arguments[0];
+            assert_eq!(arg.value.as_deref(), expected);
+            if immediate == 1 {
+                assert_eq!(arg.origin_pcs, ["0x1004", "0x100b"]);
+            }
+        }
+    }
+
+    #[test]
+    fn lifted_calls_report_indirect_edges_and_leave_unknown_signatures_unresolved() {
+        let mut code = vec![0x48, 0xb8];
+        code.extend_from_slice(&0x2000u64.to_le_bytes());
+        code.extend_from_slice(&[0xff, 0xd0]); // call rax
+        code.extend_from_slice(&[0x48, 0xb8]);
+        code.extend_from_slice(&0x2008u64.to_le_bytes());
+        code.extend_from_slice(&[0xff, 0xe0]); // jmp rax
+        let function = call_fixture(
+            &code,
+            &[(0x2000, "custom"), (0x2008, "close")],
+            RuntimeDialect::NativeC,
+        );
+        assert_eq!(function.calls[0].evidence.kind, "indirect");
+        assert_eq!(function.calls[0].target.as_deref(), Some("0x2000"));
+        assert_eq!(function.calls[0].evidence.arg_status, "unknown_signature");
+        assert!(function.calls[0].evidence.arguments.is_empty());
+        assert_eq!(function.calls[1].evidence.kind, "tail_indirect");
+        assert_eq!(function.calls[1].evidence.arguments[0].status, "unknown");
+    }
+
+    #[test]
+    fn lifted_calls_separate_go_internal_and_syscall_register_layouts() {
+        let mut code = vec![0x48, 0xc7, 0xc7, 4, 0, 0, 0]; // mov rdi,4
+        relative_call(&mut code, 0x2000);
+        code.extend_from_slice(&[0xb8, 1, 0, 0, 0, 0xbf, 2, 0, 0, 0, 0x0f, 0x05, 0xc3]);
+        let function = call_fixture(
+            &code,
+            &[(0x2000, "runtime.mapaccess2_faststr")],
+            RuntimeDialect::Go,
+        );
+        let go = &function.calls[0].evidence.arguments;
+        assert_eq!(go[2].name, "key");
+        assert_eq!(go[2].location, "rcx, rdi");
+        assert!(go[2]
+            .value
+            .as_deref()
+            .is_some_and(|v| v.ends_with("length 4")));
+        let syscall = &function.calls[1];
+        assert_eq!(syscall.target_name.as_deref(), Some("syscall.write"));
+        assert_eq!(syscall.evidence.arguments[0].value.as_deref(), Some("0x2"));
+    }
+
+    #[test]
+    fn lifted_calls_group_go_strings_and_slices_using_exact_argument_sizes() {
+        let mut code = vec![0x48, 0x8d, 0x05];
+        code.extend_from_slice(&(0x3000i32 - 0x1007).to_le_bytes()); // lea rax,[tcp]
+        code.extend_from_slice(&[0xbb, 3, 0, 0, 0, 0x48, 0x8d, 0x0d]); // mov ebx,3; lea rcx,...
+        code.extend_from_slice(&(0x3003i32 - 0x1013).to_le_bytes()); // lea rcx,[address]
+        code.extend_from_slice(&[0xbf, 16, 0, 0, 0, 0x31, 0xf6]); // mov edi,16; xor esi,esi
+        relative_call(&mut code, 0x2000);
+        code.extend_from_slice(&[
+            0x48, 0x8d, 0x5c, 0x24, 8, // lea rbx,[rsp+8]
+            0xb9, 3, 0, 0, 0, // mov ecx,3
+            0xbf, 8, 0, 0, 0, // mov edi,8
+        ]);
+        relative_call(&mut code, 0x2008);
+        code.push(0xc3);
+        let function = call_fixture(
+            &code,
+            &[
+                (0x2000, "crypto/tls.Dial"),
+                (0x2008, "crypto/tls.(*Conn).Write"),
+            ],
+            RuntimeDialect::Go,
+        );
+        let dial = &function.calls[0].evidence.arguments;
+        assert_eq!(dial.len(), 3);
+        assert_eq!(dial[0].captured_text.as_deref(), Some("tcp"));
+        assert_eq!(dial[1].captured_text.as_deref(), Some("demo.example:443"));
+        let write = &function.calls[1].evidence.arguments;
+        assert_eq!(write[0].status, "prior_call_return");
+        assert_eq!(write[1].name, "buffer");
+        assert_eq!(
+            write[1].value.as_deref(),
+            Some("pointer entry rsp +8, length 3, capacity 8")
+        );
+        assert_eq!(write[1].captured_text, None);
+        assert_eq!(write[1].value_class.as_deref(), Some("buffer"));
+        assert_eq!(write[1].length, Some(3));
+        assert_eq!(write[1].capacity, Some(8));
+    }
+
+    #[test]
+    fn lifted_calls_attach_dwarf_formals_and_keep_unverified_native_slots_neutral() {
+        use rrudrok_core::dwarf::{DwarfIndex, DwarfSubprogram, DwarfVarInfo};
+        let dwarf = DwarfIndex {
+            subprograms: vec![DwarfSubprogram {
+                name: "process_file".to_string(),
+                linkage_name: None,
+                low_pc: 0x1000,
+                high_pc: 0x1010,
+                decl_file: None,
+                decl_line: None,
+                ret_type: Some("int".to_string()),
+                vars: vec![DwarfVarInfo {
+                    name: "report_path".to_string(),
+                    type_name: "*const char".to_string(),
+                    byte_size: Some(8),
+                    fbreg_offset: Some(-16),
+                    reg: None,
+                    is_param: true,
+                }],
+            }],
+            ..Default::default()
+        };
+        let mut code = vec![0x31, 0xf6]; // xor esi,esi
+        relative_call(&mut code, 0x2000);
+        code.push(0xc3);
+        let function = call_fixture_with_metadata(
+            &code,
+            &[(0x2000, "open")],
+            RuntimeDialect::NativeC,
+            Some(dwarf),
+            None,
+        );
+        let arg = &function.calls[0].evidence.arguments[0];
+        let source = arg.source.as_ref().expect("metadata-backed parameter");
+        assert_eq!(source.kind, "function_parameter");
+        assert_eq!(source.name.as_deref(), Some("report_path"));
+        assert_eq!(source.ordinal, Some(1));
+        assert_eq!(arg.value.as_deref(), Some("entry rdi"));
+    }
+
+    #[test]
+    fn lifted_calls_group_go_formal_pieces_without_promoting_generated_names() {
+        let mut context = GoCodeContext::default();
+        context.func_signatures.insert(
+            0x1000,
+            GoFuncSig {
+                receiver: None,
+                params: vec![("arg0".to_string(), "string".to_string())],
+                returns: Vec::new(),
+                variadic: false,
+            },
+        );
+        let mut code = Vec::new();
+        relative_call(&mut code, 0x2000);
+        code.push(0xc3);
+        let function = call_fixture_with_metadata(
+            &code,
+            &[(0x2000, "os.Open")],
+            RuntimeDialect::Go,
+            None,
+            Some(&context),
+        );
+        let path = &function.calls[0].evidence.arguments[0];
+        let source = path.source.as_ref().expect("typed input");
+        assert_eq!(source.kind, "function_parameter");
+        assert_eq!(source.name, None);
+        assert_eq!(source.ordinal, Some(1));
+        assert_eq!(path.value_class.as_deref(), Some("string"));
+        assert_eq!(path.length, None);
+    }
+
+    #[test]
+    fn lifted_calls_mark_open_mode_conditional_when_flags_are_unresolved() {
+        let mut code = Vec::new();
+        relative_call(&mut code, 0x2000);
+        code.push(0xc3);
+        let function = call_fixture(&code, &[(0x2000, "open")], RuntimeDialect::NativeC);
+        let evidence = &function.calls[0].evidence;
+        assert_eq!(evidence.arg_status, "partial");
+        assert_eq!(evidence.arguments[2].name, "mode");
+        assert_eq!(evidence.arguments[2].status, "conditional");
+        assert_eq!(evidence.arguments[2].value, None);
+    }
+
+    #[test]
+    fn lifted_calls_preserve_go_entry_values_through_compiler_stack_growth_spills() {
+        let mut code = vec![0x49, 0x3b, 0x66, 0x10, 0x76, 6]; // cmp rsp,[r14+16]; jbe spill
+        relative_call(&mut code, 0x2000);
+        code.push(0xc3);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 8, 0x48, 0x89, 0x5c, 0x24, 16]);
+        relative_call(&mut code, 0x2008);
+        code.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 8, 0x48, 0x8b, 0x5c, 0x24, 16]);
+        let jump = (-(code.len() as i16 + 2)) as i8;
+        code.extend_from_slice(&[0xeb, jump as u8]);
+        let function = call_fixture(
+            &code,
+            &[(0x2000, "os.Open"), (0x2008, "runtime.morestack_noctxt")],
+            RuntimeDialect::Go,
+        );
+        let path = &function.calls[0].evidence.arguments[0];
+        assert_eq!(path.name, "path");
+        assert_eq!(
+            path.value.as_deref(),
+            Some("pointer entry rax, length entry rbx")
+        );
+        assert_eq!(path.origin_pcs.len(), 4);
+    }
+
+    #[test]
+    fn lifted_calls_forget_register_values_after_unmodeled_writes() {
+        let mut code = vec![0xb8, 1, 0, 0, 0, 0x0f, 0xa2, 0x89, 0xc7]; // mov eax,1; cpuid; mov edi,eax
+        relative_call(&mut code, 0x2000);
+        code.push(0xc3);
+        let function = call_fixture(&code, &[(0x2000, "close")], RuntimeDialect::NativeC);
+        assert_eq!(function.calls[0].evidence.arguments[0].status, "unknown");
+        let pseudo = function.pseudocode.expect("pseudocode");
+        assert!(!pseudo.complete);
+        assert!(pseudo.issues.iter().any(|issue| issue.contains("Cpuid")));
+    }
+
+    #[test]
+    fn lifted_calls_record_truncation_in_argument_provenance() {
+        let mut code = vec![0x89, 0xfe]; // mov esi,edi
+        relative_call(&mut code, 0x2000);
+        code.push(0xc3);
+        let function = call_fixture(&code, &[(0x2000, "write")], RuntimeDialect::NativeC);
+        let buffer = &function.calls[0].evidence.arguments[1];
+        assert_eq!(buffer.value.as_deref(), Some("low32(entry rdi)"));
+        assert_eq!(buffer.origin_pcs, ["0x1000"]);
+        assert_eq!(buffer.width_bits, Some(32));
+    }
+
+    #[test]
+    fn lifted_calls_keep_wide_return_projections_visible() {
+        for (mut code, expected) in [
+            (Vec::new(), "read"),
+            (vec![0xb8, 2, 0, 0, 0, 0x0f, 0x05], "syscall.open"),
+        ] {
+            if code.is_empty() {
+                relative_call(&mut code, 0x2000);
+            }
+            code.extend_from_slice(&[0x89, 0xc7]); // mov edi,eax
+            relative_call(&mut code, 0x2008);
+            code.push(0xc3);
+            let function = call_fixture(
+                &code,
+                &[(0x2000, "read"), (0x2008, "close")],
+                RuntimeDialect::NativeC,
+            );
+            let arg = &function.calls[1].evidence.arguments[0];
+            assert_eq!(
+                arg.source.as_ref().and_then(|s| s.name.as_deref()),
+                Some(expected)
+            );
+            assert_eq!(arg.width_bits, Some(32));
+            assert!(!arg.whole_return);
+        }
+    }
+
     #[test]
     fn condition_formatting_handles_js_jns_and_non_destructive_cmp() {
         let cmp_flags = Some(("cmp".to_string(), Expr::atom("rdi"), Expr::imm(10)));
@@ -4511,6 +5191,103 @@ mod tests {
         };
         add_sym(&mut ctx, fn_start, fn_end - fn_start, name);
         ctx
+    }
+
+    #[test]
+    fn direct_caller_pairs_only_forwarded_inputs_with_values_at_its_call_site() {
+        let start = 0x400000;
+        let helper = start + 0x40;
+        let read = start + 0x80;
+        let mut bytes = vec![
+            0x48, 0x8b, 0x3f, // mov rdi, [rdi]: first input is unknown
+            0x48, 0x8d, 0x74, 0x24, 0xf0, // lea rsi, [rsp-16]
+            0xba, 16, 0, 0, 0, // mov edx, 16
+            0xe8, 0x2e, 0, 0, 0, 0xc3, // call helper; ret
+        ];
+        let caller_end = start + bytes.len() as u64;
+        bytes.resize(0x40, 0x90);
+        bytes.extend([0xe8, 0x3b, 0, 0, 0, 0xc3]); // helper calls read; ret
+        let (_file, core) = write_test_elf_core(&[(start, 5, &bytes)]);
+        let mut ctx = base_test_ctx(start, caller_end, "caller");
+        ctx.functions
+            .push((helper, helper + 6, "wrapper".into(), "/app/bin".into()));
+        add_sym(&mut ctx, helper, 6, "wrapper");
+        add_sym(&mut ctx, read, 8, "read");
+        ctx.symbols_by_addr.get_mut(&read).unwrap().is_plt = true;
+        let selected = [start, helper].into_iter().collect();
+        let report = reconstruct_code_with_dialect(
+            &core,
+            &ctx,
+            RuntimeDialect::NativeC,
+            None,
+            &[start, helper],
+            Some(&selected),
+        );
+        let call = &report
+            .functions
+            .iter()
+            .find(|f| f.start == start)
+            .unwrap()
+            .calls[0];
+        assert_eq!(
+            call.evidence.signature_basis.as_deref(),
+            Some("observed_callee_input_uses")
+        );
+        assert_eq!(call.evidence.arg_status, "partial");
+        let args = &call.evidence.arguments;
+        assert_eq!(
+            args.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            ["fd", "buf", "count"]
+        );
+        assert_eq!(args[0].status, "unknown");
+        assert_eq!(args[1].source.as_ref().unwrap().kind, "stack_local");
+        assert_eq!(args[2].value.as_deref(), Some("0x10"));
+        let proof = args[2].input_use.as_ref().unwrap();
+        assert_eq!(
+            (proof.slot, proof.pc.as_str(), proof.callee.as_str()),
+            (3, "0x400040", "read")
+        );
+        assert!(report
+            .all_calls
+            .iter()
+            .all(|site| site.input_candidates.is_empty()));
+    }
+
+    #[test]
+    fn split_code_preserves_core_offsets_and_bytes_beyond_holes() {
+        let start = 0x400000;
+        // The call crosses adjacent virtual ranges that are separated in the
+        // Core file. The trailing return is captured beyond a missing byte.
+        let (_file, core) = write_test_elf_core(&[
+            (start, 5, &[0xe8, 0]),
+            (start + 7, 5, &[0xc3]),
+            (start + 2, 5, &[0, 0, 0, 0x90]),
+        ]);
+        let ctx = base_test_ctx(start, start + 8, "example");
+        let result = reconstruct_one(
+            &core,
+            &ctx,
+            start,
+            start + 8,
+            "example",
+            "/app/bin",
+            "/app/bin",
+            "symbol",
+            "dynsym",
+            RuntimeDialect::NativeC,
+            None,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(result.instructions.len(), 2);
+        assert_eq!(result.instructions[0].file_offset, None);
+        assert_eq!(result.instructions[1].file_offset, Some(0x1006));
+        assert_eq!(result.gaps.len(), 1);
+        assert_eq!(result.gaps[0]["start"], "0x400006");
+        assert_eq!(result.gaps[0]["size"], 1);
+        assert_eq!(result.fragments[2], (start + 7, Some(0x1002), vec![0xc3]));
+        assert!(!result.complete);
     }
 
     #[test]

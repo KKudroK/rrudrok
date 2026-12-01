@@ -768,7 +768,7 @@ fn build_native_result(
     {
         let rec_id = format!("{prefix}:lib:{idx}:{}", item.kind);
         records.push(EvidenceRecordItem {
-            record_id: rec_id,
+            record_id: rec_id.clone(),
             target_id: target.target_id.clone(),
             input_id: core_input_id.to_string(),
             kind: item.kind.clone(),
@@ -777,7 +777,7 @@ fn build_native_result(
             payload: item.payload,
         });
         runtime_objects.push(RuntimeObjectRecord {
-            object_id: format!("{prefix}:object:lib:{idx}:{:x}", item.address),
+            object_id: rec_id,
             target_id: target.target_id.clone(),
             input_id: core_input_id.to_string(),
             address: Some(item.address),
@@ -1579,7 +1579,7 @@ fn extract_native_artifacts(
         }
     }
 
-    // 3. Scan RW/RODATA segments for URLs and KKUDROK_ tokens not in heap.
+    // 3. Scan RW/RODATA segments generically for URLs and key=value / bearer strings not in heap.
     let marker_re = BytesRegex::new(r"[ -~]{4,1024}").unwrap();
     for m in &core.mappings {
         if artifacts.len() >= 3000 {
@@ -1598,11 +1598,8 @@ fn extract_native_artifacts(
             }
             let raw = mat.as_bytes();
             let has_url = crate::identify::memmem(raw, b"://").is_some();
-            let has_env = crate::identify::memmem(raw, b"KKUDROK_").is_some()
-                || crate::identify::memmem(raw, b"-probe-").is_some()
-                || crate::identify::memmem(raw, b"-secret-").is_some()
-                || crate::identify::memmem(raw, b"-token-").is_some();
-            if !has_url && !has_env {
+            let has_kv = m.is_writable() && crate::identify::is_generic_kv_or_auth_string(raw);
+            if !has_url && !has_kv {
                 continue;
             }
             let s = String::from_utf8_lossy(raw).to_string();
@@ -1620,7 +1617,7 @@ fn extract_native_artifacts(
                     }));
                 }
             }
-            if has_env && seen_art.insert(("string_candidate", s.clone())) {
+            if has_kv && seen_art.insert(("string_candidate", s.clone())) {
                 artifacts.push(serde_json::json!({
                     "id": format!("artifact_{}", artifacts.len()),
                     "kind": "string_candidate",
@@ -1765,6 +1762,7 @@ mod tests {
                 file_offset: 0,
                 flags: 6,
                 path: "[stack]".to_string(),
+                ..Default::default()
             }],
         )
         .unwrap();

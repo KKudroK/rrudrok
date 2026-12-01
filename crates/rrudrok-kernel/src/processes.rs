@@ -18,6 +18,32 @@ pub struct HostMountExposure {
     pub exposure_kind: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CoverageRecord {
+    pub scope: String,
+    pub subject: String,
+    pub status: String,
+    pub observed_count: i64,
+    pub skipped_count: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KernelPipeRecord {
+    pub pipe_inode_addr: String,
+    pub readers: Option<u32>,
+    pub writers: Option<u32>,
+    pub files: Option<u32>,
+    pub ring_size: Option<u32>,
+    pub head: Option<u32>,
+    pub tail: Option<u32>,
+    pub holder_pids: Vec<i64>,
+    #[serde(skip)]
+    pub unread_bytes: Vec<u8>,
+    #[serde(skip)]
+    pub residual_bytes: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProcessRecord {
     pub process_key: String,
@@ -25,6 +51,10 @@ pub struct ProcessRecord {
     pub host_pid: i64,
     pub host_tgid: i64,
     pub ppid: i64,
+    #[serde(default)]
+    pub ns_pid: Option<i64>,
+    #[serde(default)]
+    pub tracer_pid: Option<i64>,
     pub comm: String,
     pub starttime_ticks: i64,
     pub cgroup_path: Option<String>,
@@ -41,6 +71,54 @@ pub struct ProcessRecord {
     pub uts_nodename: Option<String>,
     pub netns_inum: Option<i64>,
     pub mntns_inum: Option<i64>,
+    #[serde(default)]
+    pub userns_inum: Option<i64>,
+    #[serde(default)]
+    pub pidns_inum: Option<i64>,
+    #[serde(default)]
+    pub ipcns_inum: Option<i64>,
+    #[serde(default)]
+    pub utsns_inum: Option<i64>,
+    #[serde(default)]
+    pub cgroupns_inum: Option<i64>,
+    #[serde(default)]
+    pub cred_address: Option<String>,
+    #[serde(default)]
+    pub real_cred_address: Option<String>,
+    #[serde(default)]
+    pub cred_differs: bool,
+    #[serde(default)]
+    pub uid: Option<u32>,
+    #[serde(default)]
+    pub euid: Option<u32>,
+    #[serde(default)]
+    pub suid: Option<u32>,
+    #[serde(default)]
+    pub gid: Option<u32>,
+    #[serde(default)]
+    pub egid: Option<u32>,
+    #[serde(default)]
+    pub cap_effective: Option<u64>,
+    #[serde(default)]
+    pub cap_permitted: Option<u64>,
+    #[serde(default)]
+    pub cap_bounding: Option<u64>,
+    #[serde(default)]
+    pub loginuid: Option<u32>,
+    #[serde(default)]
+    pub sessionid: Option<u32>,
+    #[serde(default)]
+    pub task_state: Option<u32>,
+    #[serde(default)]
+    pub exit_state: Option<u32>,
+    #[serde(default)]
+    pub task_flags: Option<u32>,
+    #[serde(default)]
+    pub utime_ns: Option<u64>,
+    #[serde(default)]
+    pub stime_ns: Option<u64>,
+    #[serde(default)]
+    pub sum_exec_runtime_ns: Option<u64>,
     pub parent_comm: Option<String>,
     pub is_shim_exec_child: bool,
     pub delta_ticks_after_sandbox: Option<i64>,
@@ -53,6 +131,26 @@ pub struct KernelThreadActivityRecord {
     pub tid: i64,
     pub syscall_nr: Option<i64>,
     pub syscall_name: Option<String>,
+    #[serde(default)]
+    pub ret_ax: Option<i64>,
+    #[serde(default)]
+    pub arg0: Option<u64>,
+    #[serde(default)]
+    pub arg1: Option<u64>,
+    #[serde(default)]
+    pub arg2: Option<u64>,
+    #[serde(default)]
+    pub arg3: Option<u64>,
+    #[serde(default)]
+    pub arg4: Option<u64>,
+    #[serde(default)]
+    pub arg5: Option<u64>,
+    #[serde(default)]
+    pub path_arg: Option<String>,
+    #[serde(default)]
+    pub argv_args: Vec<String>,
+    #[serde(default)]
+    pub sockaddr_arg: Option<String>,
     pub wait_channel: Option<String>,
     pub fd_hint: Option<i64>,
     pub vma_path: Option<String>,
@@ -71,14 +169,18 @@ pub struct KernelSyscallBufferRecord {
     pub syscall_nr: i64,
     pub direction: String,
     pub fd: Option<i64>,
+    #[serde(default)]
+    pub buffer_va: Option<u64>,
     pub requested_bytes: i64,
     pub preview_text: String,
     pub data_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_hex: Option<String>,
+    #[serde(skip)]
+    pub raw_bytes: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KernelFdRecord {
     pub process_key: String,
     pub host_pid: i64,
@@ -93,9 +195,21 @@ pub struct KernelFdRecord {
     pub unlinked: Option<i64>,
     pub superblock_address: Option<String>,
     pub mapping_address: Option<String>,
+    #[serde(default)]
+    pub f_pos: Option<u64>,
+    #[serde(default)]
+    pub f_flags: Option<u32>,
+    #[serde(default)]
+    pub f_mode: Option<u32>,
+    #[serde(default)]
+    pub f_cred_uid: Option<u32>,
+    #[serde(default)]
+    pub close_on_exec: Option<bool>,
+    #[serde(default)]
+    pub pipe_inode_addr: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KernelThreadRecord {
     pub process_key: String,
     pub tid: i64,
@@ -104,6 +218,22 @@ pub struct KernelThreadRecord {
     pub rip: Option<String>,
     pub rsp: Option<String>,
     pub rbp: Option<String>,
+    #[serde(default)]
+    pub ax: Option<u64>,
+    #[serde(default)]
+    pub orig_ax: Option<i64>,
+    #[serde(default)]
+    pub di: Option<u64>,
+    #[serde(default)]
+    pub si: Option<u64>,
+    #[serde(default)]
+    pub dx: Option<u64>,
+    #[serde(default)]
+    pub r10: Option<u64>,
+    #[serde(default)]
+    pub r8: Option<u64>,
+    #[serde(default)]
+    pub r9: Option<u64>,
 }
 
 pub struct ProcessScanResult {
@@ -113,8 +243,10 @@ pub struct ProcessScanResult {
     pub threads: Vec<KernelThreadRecord>,
     pub thread_activities: Vec<KernelThreadActivityRecord>,
     pub syscall_buffers: Vec<KernelSyscallBufferRecord>,
+    pub pipes: Vec<KernelPipeRecord>,
     pub vmas: Vec<KernelVmaEntry>,
     pub code_anomalies: Vec<KernelCodeAnomalyRecord>,
+    pub coverage: Vec<CoverageRecord>,
     pub live_task_addrs: HashSet<u64>,
     pub live_nsproxy_addrs: HashSet<u64>,
 }
@@ -129,6 +261,41 @@ pub fn scan_processes(
     let tgid_off = kernel.field_off("task_struct", "tgid")?;
     let comm_off = kernel.field_off("task_struct", "comm")?;
     let real_parent_off = kernel.field_off("task_struct", "real_parent").ok();
+    let parent_off = kernel.field_off("task_struct", "parent").ok();
+    let cred_off = kernel.field_off("task_struct", "cred").ok();
+    let real_cred_off = kernel.field_off("task_struct", "real_cred").ok();
+    let loginuid_off = kernel.field_off("task_struct", "loginuid").ok();
+    let sessionid_off = kernel.field_off("task_struct", "sessionid").ok();
+    let task_state_off = kernel
+        .field_off("task_struct", "__state")
+        .or_else(|_| kernel.field_off("task_struct", "state"))
+        .ok();
+    let exit_state_off = kernel.field_off("task_struct", "exit_state").ok();
+    let task_flags_off = kernel.field_off("task_struct", "flags").ok();
+    let utime_off = kernel.field_off("task_struct", "utime").ok();
+    let stime_off = kernel.field_off("task_struct", "stime").ok();
+    let se_exec_off = kernel
+        .isf
+        .nested_offset("task_struct", "se.sum_exec_runtime");
+    let thread_pid_off = kernel.field_off("task_struct", "thread_pid").ok();
+    let pid_level_off = kernel.isf.field_offset("pid", "level");
+    let pid_numbers_off = kernel.isf.field_offset("pid", "numbers");
+    let upid_size = kernel.isf.type_size("upid").unwrap_or(16);
+    let upid_nr_off = kernel.isf.field_offset("upid", "nr").unwrap_or(0);
+    let upid_ns_off = kernel.isf.field_offset("upid", "ns").unwrap_or(8);
+    let pidns_inum_off = kernel.isf.nested_offset("pid_namespace", "ns.inum");
+
+    let cred_uid_off = kernel.isf.field_offset("cred", "uid");
+    let cred_euid_off = kernel.isf.field_offset("cred", "euid");
+    let cred_suid_off = kernel.isf.field_offset("cred", "suid");
+    let cred_gid_off = kernel.isf.field_offset("cred", "gid");
+    let cred_egid_off = kernel.isf.field_offset("cred", "egid");
+    let cred_cap_eff_off = kernel.isf.field_offset("cred", "cap_effective");
+    let cred_cap_perm_off = kernel.isf.field_offset("cred", "cap_permitted");
+    let cred_cap_bset_off = kernel.isf.field_offset("cred", "cap_bset");
+    let cred_userns_off = kernel.isf.field_offset("cred", "user_ns");
+    let userns_inum_off = kernel.isf.nested_offset("user_namespace", "ns.inum");
+
     let start_boot_off = kernel
         .field_off("task_struct", "start_boottime")
         .or_else(|_| kernel.field_off("task_struct", "real_start_time"))
@@ -147,6 +314,11 @@ pub fn scan_processes(
 
     let uts_off = kernel.isf.field_offset("nsproxy", "uts_ns");
     let uts_nodename_off = kernel.isf.nested_offset("uts_namespace", "name.nodename");
+    let uts_inum_off = kernel.isf.nested_offset("uts_namespace", "ns.inum");
+    let ns_ipc_off = kernel.isf.field_offset("nsproxy", "ipc_ns");
+    let ipc_inum_off = kernel.isf.nested_offset("ipc_namespace", "ns.inum");
+    let ns_cgroup_off = kernel.isf.field_offset("nsproxy", "cgroup_ns");
+    let cgroup_inum_off = kernel.isf.nested_offset("cgroup_namespace", "ns.inum");
     let ns_net_off = kernel.isf.field_offset("nsproxy", "net_ns");
     let ns_mnt_off = kernel.isf.field_offset("nsproxy", "mnt_ns");
     let net_inum_off = kernel.isf.nested_offset("net", "ns.inum");
@@ -164,17 +336,25 @@ pub fn scan_processes(
     let f_inode_off = kernel.isf.field_offset("file", "f_inode");
     let i_nlink_off = kernel.isf.field_offset("inode", "i_nlink");
 
+    let syscall_table = build_syscall_table(kernel);
+
+    const MAX_TOTAL_LIVE_FDS: usize = 65_536;
+    const MAX_TOTAL_LIVE_THREADS: usize = 16_384;
+
     let mut processes = Vec::new();
     let mut fds = Vec::new();
-    let mut workload_socket_fds = Vec::new();
+    let workload_socket_fds = Vec::new();
     let mut threads = Vec::new();
     let mut thread_activities = Vec::new();
     let mut syscall_buffers = Vec::new();
     let mut all_vmas = Vec::new();
     let mut code_anomalies = Vec::new();
+    let mut coverage = Vec::new();
     let mut live_task_addrs = HashSet::new();
     let mut live_nsproxy_addrs = HashSet::new();
     let mut pod_mount_cache: HashMap<i64, Vec<HostMountExposure>> = HashMap::new();
+    let mut skipped_fd_procs = 0i64;
+    let mut skipped_thread_procs = 0i64;
 
     let mut seen = HashSet::new();
     let mut cur = init_va;
@@ -209,11 +389,103 @@ pub fn scan_processes(
                 thread_group_off,
                 &mut live_task_addrs,
             );
-            let ppid = real_parent_off
+            let real_parent_va = real_parent_off
                 .and_then(|o| kernel.layer.read_u64(cur + o).ok())
-                .filter(|&p| is_kvaddr(p))
+                .filter(|&p| is_kvaddr(p));
+            let ppid = real_parent_va
                 .and_then(|p| kernel.layer.read_i32(p + tgid_off).ok())
                 .unwrap_or(0) as i64;
+            let parent_va = parent_off
+                .and_then(|o| kernel.layer.read_u64(cur + o).ok())
+                .filter(|&p| is_kvaddr(p));
+            let tracer_pid = match (parent_va, real_parent_va) {
+                (Some(pv), Some(rpv)) if pv != rpv => kernel
+                    .layer
+                    .read_i32(pv + tgid_off)
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .map(|p| p as i64),
+                _ => None,
+            };
+
+            let cred_va = cred_off
+                .and_then(|o| kernel.layer.read_u64(cur + o).ok())
+                .filter(|&p| is_kvaddr(p));
+            let real_cred_va = real_cred_off
+                .and_then(|o| kernel.layer.read_u64(cur + o).ok())
+                .filter(|&p| is_kvaddr(p));
+            let cred_differs = matches!((cred_va, real_cred_va), (Some(c), Some(rc)) if c != rc);
+            let uid = cred_va
+                .zip(cred_uid_off)
+                .and_then(|(cv, o)| kernel.layer.read_u32(cv + o).ok());
+            let euid = cred_va
+                .zip(cred_euid_off)
+                .and_then(|(cv, o)| kernel.layer.read_u32(cv + o).ok());
+            let suid = cred_va
+                .zip(cred_suid_off)
+                .and_then(|(cv, o)| kernel.layer.read_u32(cv + o).ok());
+            let gid = cred_va
+                .zip(cred_gid_off)
+                .and_then(|(cv, o)| kernel.layer.read_u32(cv + o).ok());
+            let egid = cred_va
+                .zip(cred_egid_off)
+                .and_then(|(cv, o)| kernel.layer.read_u32(cv + o).ok());
+            let cap_effective = cred_va
+                .zip(cred_cap_eff_off)
+                .and_then(|(cv, o)| kernel.layer.read_u64(cv + o).ok());
+            let cap_permitted = cred_va
+                .zip(cred_cap_perm_off)
+                .and_then(|(cv, o)| kernel.layer.read_u64(cv + o).ok());
+            let cap_bounding = cred_va
+                .zip(cred_cap_bset_off)
+                .and_then(|(cv, o)| kernel.layer.read_u64(cv + o).ok());
+            let userns_inum = cred_va
+                .zip(cred_userns_off)
+                .and_then(|(cv, o)| kernel.layer.read_u64(cv + o).ok())
+                .filter(|&u| is_kvaddr(u))
+                .and_then(|u| userns_inum_off.and_then(|io| kernel.layer.read_u32(u + io).ok()))
+                .map(|v| v as i64);
+
+            let loginuid = loginuid_off
+                .and_then(|o| kernel.layer.read_u32(cur + o).ok())
+                .filter(|&v| v != u32::MAX);
+            let sessionid = sessionid_off
+                .and_then(|o| kernel.layer.read_u32(cur + o).ok())
+                .filter(|&v| v != u32::MAX);
+            let task_state = task_state_off.and_then(|o| kernel.layer.read_u32(cur + o).ok());
+            let exit_state = exit_state_off.and_then(|o| kernel.layer.read_u32(cur + o).ok());
+            let task_flags = task_flags_off.and_then(|o| kernel.layer.read_u32(cur + o).ok());
+            let utime_ns = utime_off.and_then(|o| kernel.layer.read_u64(cur + o).ok());
+            let stime_ns = stime_off.and_then(|o| kernel.layer.read_u64(cur + o).ok());
+            let sum_exec_runtime_ns = se_exec_off.and_then(|o| kernel.layer.read_u64(cur + o).ok());
+
+            let (ns_pid, pidns_inum) = thread_pid_off
+                .and_then(|o| kernel.layer.read_u64(cur + o).ok())
+                .filter(|&pva| is_kvaddr(pva))
+                .and_then(|pva| {
+                    let level = pid_level_off.and_then(|o| kernel.layer.read_u32(pva + o).ok())?;
+                    let nums = pid_numbers_off?;
+                    if level > 8 {
+                        return None;
+                    }
+                    let upid_va = pva + nums + (level as u64) * upid_size;
+                    let nr = kernel
+                        .layer
+                        .read_i32(upid_va + upid_nr_off)
+                        .ok()
+                        .map(|v| v as i64);
+                    let ns_inum = kernel
+                        .layer
+                        .read_u64(upid_va + upid_ns_off)
+                        .ok()
+                        .filter(|&n| is_kvaddr(n))
+                        .and_then(|n| {
+                            pidns_inum_off.and_then(|io| kernel.layer.read_u32(n + io).ok())
+                        })
+                        .map(|v| v as i64);
+                    Some((nr, ns_inum))
+                })
+                .unwrap_or((None, None));
 
             let starttime_ns = start_boot_off
                 .and_then(|o| kernel.layer.read_u64(cur + o).ok())
@@ -234,13 +506,27 @@ pub fn scan_processes(
                 .as_deref()
                 .and_then(extract_container_id_from_cgroup);
 
-            let uts_nodename = ns_va
+            let uts_ns_va = ns_va
                 .and_then(|nv| uts_off.and_then(|o| kernel.layer.read_u64(nv + o).ok()))
-                .filter(|&uv| is_kvaddr(uv))
+                .filter(|&uv| is_kvaddr(uv));
+            let uts_nodename = uts_ns_va
                 .and_then(|uv| {
                     uts_nodename_off.and_then(|o| kernel.layer.read_cstring(uv + o, 65).ok())
                 })
                 .filter(|s| !s.is_empty());
+            let utsns_inum = uts_ns_va
+                .and_then(|uv| uts_inum_off.and_then(|o| kernel.layer.read_u32(uv + o).ok()))
+                .map(|v| v as i64);
+            let ipcns_inum = ns_va
+                .and_then(|nv| ns_ipc_off.and_then(|o| kernel.layer.read_u64(nv + o).ok()))
+                .filter(|&v| is_kvaddr(v))
+                .and_then(|v| ipc_inum_off.and_then(|o| kernel.layer.read_u32(v + o).ok()))
+                .map(|v| v as i64);
+            let cgroupns_inum = ns_va
+                .and_then(|nv| ns_cgroup_off.and_then(|o| kernel.layer.read_u64(nv + o).ok()))
+                .filter(|&v| is_kvaddr(v))
+                .and_then(|v| cgroup_inum_off.and_then(|o| kernel.layer.read_u32(v + o).ok()))
+                .map(|v| v as i64);
             let netns_inum = ns_va
                 .and_then(|nv| ns_net_off.and_then(|o| kernel.layer.read_u64(nv + o).ok()))
                 .filter(|&v| is_kvaddr(v))
@@ -330,8 +616,7 @@ pub fn scan_processes(
 
             let process_key = format!("{pid}:{starttime_ticks}");
             let is_target = target_pids.is_empty() || target_pids.contains(&pid);
-            let is_daemon =
-                is_host_cri_daemon_candidate(pod_uid.as_deref(), &comm, exe_path.as_deref());
+            let is_userspace = is_kvaddr(mm_address);
             let spoofed_comm = is_comm_spoofed(&comm, exe_path.as_deref(), &argv, mm_address);
             let mut host_mounts = if pod_uid.is_some() && comm != "pause" {
                 if let (Some(inum), Some(mns_va)) = (mntns_inum, mnt_ns_va) {
@@ -346,89 +631,103 @@ pub fn scan_processes(
                 Vec::new()
             };
 
-            if is_target || is_daemon {
+            if is_target || is_userspace {
                 let mut proc_fds = Vec::new();
-                if let Some(f_off) = files_off {
-                    if let Ok(files_va) = kernel.layer.read_u64(cur + f_off) {
-                        if is_kvaddr(files_va) {
-                            collect_process_fds(kernel, &process_key, pid, files_va, &mut proc_fds);
+                if fds.len() < MAX_TOTAL_LIVE_FDS {
+                    if let Some(f_off) = files_off {
+                        if let Ok(files_va) = kernel.layer.read_u64(cur + f_off) {
+                            if is_kvaddr(files_va) {
+                                let fd_cap =
+                                    if is_target || is_journal_executable(exe_path.as_deref()) {
+                                        PROCESS_FD_LIMIT
+                                    } else {
+                                        512
+                                    };
+                                let remaining = MAX_TOTAL_LIVE_FDS.saturating_sub(fds.len());
+                                collect_process_fds_capped(
+                                    kernel,
+                                    &process_key,
+                                    pid,
+                                    files_va,
+                                    fd_cap.min(remaining),
+                                    &mut proc_fds,
+                                );
+                            }
                         }
                     }
-                }
-                if is_target {
-                    collect_pipe_buffers(
-                        kernel,
-                        &process_key,
-                        pid,
-                        &proc_fds,
-                        &mut syscall_buffers,
-                    );
+                } else {
+                    skipped_fd_procs += 1;
                 }
 
-                let proc_vmas = if is_kvaddr(mm_address) {
+                let proc_vmas = if is_target && is_userspace {
                     let vmas = walk_mm_vmas(kernel, &process_key, pid, mm_address);
-                    if is_target {
-                        let mut anomalies =
-                            inspect_exec_vmas(kernel, &process_key, pid, &comm, mm_pgd_phys, &vmas);
-                        if exe_unlinked
-                            && !anomalies
-                                .iter()
-                                .any(|a| a.anomaly_kind == "UNLINKED_EXEC_ACTIVE")
-                        {
-                            anomalies.push(KernelCodeAnomalyRecord {
-                                process_key: process_key.clone(),
-                                host_pid: pid,
-                                comm: comm.clone(),
-                                anomaly_kind: "UNLINKED_EXEC_ACTIVE".to_string(),
-                                vm_start: 0,
-                                vm_end: 0,
-                                perms: "r-xp".to_string(),
-                                path: exe_path.clone().unwrap_or_default(),
-                                page_va: None,
-                                page_sha256: None,
-                                preview_hex: None,
-                                note: "Process mm_exe_file refers to an unlinked/memfd inode"
-                                    .to_string(),
-                            });
-                        }
-                        code_anomalies.extend(anomalies);
+                    let mut anomalies =
+                        inspect_exec_vmas(kernel, &process_key, pid, &comm, mm_pgd_phys, &vmas);
+                    if exe_unlinked
+                        && !anomalies
+                            .iter()
+                            .any(|a| a.anomaly_kind == "UNLINKED_EXEC_ACTIVE")
+                    {
+                        anomalies.push(KernelCodeAnomalyRecord {
+                            process_key: process_key.clone(),
+                            host_pid: pid,
+                            comm: comm.clone(),
+                            anomaly_kind: "UNLINKED_EXEC_ACTIVE".to_string(),
+                            vm_start: 0,
+                            vm_end: 0,
+                            perms: "r-xp".to_string(),
+                            path: exe_path.clone().unwrap_or_default(),
+                            page_va: None,
+                            page_sha256: None,
+                            preview_hex: None,
+                            note: "Process mm_exe_file refers to an unlinked/memfd inode"
+                                .to_string(),
+                        });
                     }
+                    code_anomalies.extend(anomalies);
                     vmas
                 } else {
                     Vec::new()
                 };
 
-                if let Some(tg_off) = thread_group_off {
-                    let sig_head = signal_off.zip(sig_thread_head_off).and_then(|(so, tho)| {
-                        kernel
-                            .layer
-                            .read_u64(cur + so)
-                            .ok()
-                            .filter(|&sv| is_kvaddr(sv))
-                            .map(|sv| sv + tho)
-                    });
-                    collect_process_threads(
-                        kernel,
-                        &process_key,
-                        cur,
-                        pid,
-                        &comm,
-                        sig_head,
-                        tg_off,
-                        pid_off,
-                        tgid_off,
-                        comm_off,
-                        stack_off,
-                        mm_pgd_phys,
-                        &proc_fds,
-                        &proc_vmas,
-                        &mut threads,
-                        &mut thread_activities,
-                        &mut syscall_buffers,
-                    );
+                if threads.len() < MAX_TOTAL_LIVE_THREADS {
+                    if let Some(tg_off) = thread_group_off {
+                        let sig_head = signal_off.zip(sig_thread_head_off).and_then(|(so, tho)| {
+                            kernel
+                                .layer
+                                .read_u64(cur + so)
+                                .ok()
+                                .filter(|&sv| is_kvaddr(sv))
+                                .map(|sv| sv + tho)
+                        });
+                        let thread_cap = if is_target { 512 } else { 64 };
+                        collect_process_threads(
+                            kernel,
+                            &syscall_table,
+                            &process_key,
+                            cur,
+                            pid,
+                            &comm,
+                            sig_head,
+                            tg_off,
+                            pid_off,
+                            tgid_off,
+                            comm_off,
+                            stack_off,
+                            mm_pgd_phys,
+                            &proc_fds,
+                            &proc_vmas,
+                            thread_cap.min(MAX_TOTAL_LIVE_THREADS.saturating_sub(threads.len())),
+                            &mut threads,
+                            &mut thread_activities,
+                            &mut syscall_buffers,
+                        );
+                    }
+                } else {
+                    skipped_thread_procs += 1;
                 }
 
-                if is_target && pod_uid.is_some() {
+                if pod_uid.is_some() {
                     for fd_rec in &proc_fds {
                         if crate::cri_wire::is_cri_socket_path(Some(&fd_rec.path))
                             && !host_mounts.iter().any(|hm| hm.mountpoint == fd_rec.path)
@@ -444,56 +743,6 @@ pub fn scan_processes(
                 }
                 fds.extend(proc_fds);
                 all_vmas.extend(proc_vmas);
-            } else if pod_uid.is_some() && container_id.is_some() {
-                if let Some(files_va) = files_off
-                    .and_then(|off| kernel.layer.read_u64(cur + off).ok())
-                    .filter(|&addr| is_kvaddr(addr))
-                {
-                    collect_process_fds_with_scope(
-                        kernel,
-                        &process_key,
-                        pid,
-                        files_va,
-                        PROCESS_FD_LIMIT,
-                        FdScanScope::Sockets,
-                        &mut workload_socket_fds,
-                    );
-                }
-            } else if is_kvaddr(mm_address) && pod_uid.is_none() {
-                let cmd_path = exe_path
-                    .as_deref()
-                    .or_else(|| argv.first().map(String::as_str));
-                let is_cron = matches!(comm.as_str(), "cron" | "crond" | "hsflowd");
-                let is_non_distro_bin = crate::is_non_distro_exec_path(cmd_path);
-                let is_non_distro_service = cgroup_path
-                    .as_deref()
-                    .is_some_and(|cg| cg.contains("/system.slice/"))
-                    && !crate::is_standard_distro_service_bin(
-                        cmd_path,
-                        &comm,
-                        cgroup_path.as_deref(),
-                    );
-                let log_writer = is_journal_executable(exe_path.as_deref())
-                    || matches!(
-                        exe_path.as_deref(),
-                        Some("/usr/sbin/auditd" | "/sbin/auditd")
-                    );
-                if log_writer || is_cron || is_non_distro_bin || is_non_distro_service {
-                    if let Some(f_off) = files_off {
-                        if let Ok(files_va) = kernel.layer.read_u64(cur + f_off) {
-                            if is_kvaddr(files_va) {
-                                collect_process_fds_capped(
-                                    kernel,
-                                    &process_key,
-                                    pid,
-                                    files_va,
-                                    if log_writer { 4096 } else { 64 },
-                                    &mut fds,
-                                );
-                            }
-                        }
-                    }
-                }
             }
 
             processes.push(ProcessRecord {
@@ -502,6 +751,8 @@ pub fn scan_processes(
                 host_pid: pid,
                 host_tgid: tgid,
                 ppid,
+                ns_pid,
+                tracer_pid,
                 comm,
                 starttime_ticks,
                 cgroup_path,
@@ -518,6 +769,30 @@ pub fn scan_processes(
                 uts_nodename,
                 netns_inum,
                 mntns_inum,
+                userns_inum,
+                pidns_inum,
+                ipcns_inum,
+                utsns_inum,
+                cgroupns_inum,
+                cred_address: cred_va.map(|v| format!("{v:#x}")),
+                real_cred_address: real_cred_va.map(|v| format!("{v:#x}")),
+                cred_differs,
+                uid,
+                euid,
+                suid,
+                gid,
+                egid,
+                cap_effective,
+                cap_permitted,
+                cap_bounding,
+                loginuid,
+                sessionid,
+                task_state,
+                exit_state,
+                task_flags,
+                utime_ns,
+                stime_ns,
+                sum_exec_runtime_ns,
                 parent_comm: None,
                 is_shim_exec_child: false,
                 delta_ticks_after_sandbox: None,
@@ -536,6 +811,29 @@ pub fn scan_processes(
         cur = next_task;
     }
 
+    // Collect pipe metadata & full ring buffers across ALL observed live processes.
+    let pipes = collect_all_pipe_buffers(kernel, &fds, &mut syscall_buffers, &mut coverage);
+    if skipped_fd_procs > 0 {
+        coverage.push(CoverageRecord {
+            scope: "kernel_fds".to_string(),
+            subject: "live_processes".to_string(),
+            status: "budget_exceeded".to_string(),
+            observed_count: fds.len() as i64,
+            skipped_count: skipped_fd_procs,
+            reason: format!("MAX_TOTAL_LIVE_FDS={MAX_TOTAL_LIVE_FDS}"),
+        });
+    }
+    if skipped_thread_procs > 0 {
+        coverage.push(CoverageRecord {
+            scope: "kernel_threads".to_string(),
+            subject: "live_processes".to_string(),
+            status: "budget_exceeded".to_string(),
+            observed_count: threads.len() as i64,
+            skipped_count: skipped_thread_procs,
+            reason: format!("MAX_TOTAL_LIVE_THREADS={MAX_TOTAL_LIVE_THREADS}"),
+        });
+    }
+
     finalize_process_lineage(&mut processes);
 
     Ok(ProcessScanResult {
@@ -545,8 +843,10 @@ pub fn scan_processes(
         threads,
         thread_activities,
         syscall_buffers,
+        pipes,
         vmas: all_vmas,
         code_anomalies,
+        coverage,
         live_task_addrs,
         live_nsproxy_addrs,
     })
@@ -559,33 +859,43 @@ pub fn is_journal_executable(path: Option<&str>) -> bool {
     )
 }
 
-fn is_host_cri_daemon_candidate(pod_uid: Option<&str>, comm: &str, exe_path: Option<&str>) -> bool {
-    if pod_uid.is_some() {
-        return false;
+fn strip_syscall_symbol_prefix(sym: &str) -> Option<String> {
+    let trimmed = sym
+        .strip_prefix("__x64_sys_")
+        .or_else(|| sym.strip_prefix("__ia32_sys_"))
+        .or_else(|| sym.strip_prefix("__arm64_sys_"))
+        .or_else(|| sym.strip_prefix("sys_"))?;
+    if trimmed.is_empty() || trimmed == "ni_syscall" {
+        return None;
     }
-    let comm_base = comm.rsplit('/').next().unwrap_or(comm).to_ascii_lowercase();
-    let exe_base = exe_path
-        .and_then(|p| p.rsplit('/').next())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if comm_base.contains("shim") || exe_base.contains("shim") {
-        return false;
-    }
-    let is_name = |n: &str| {
-        matches!(
-            n,
-            "containerd"
-                | "k3s"
-                | "k3s-server"
-                | "k3s-agent"
-                | "kubelet"
-                | "kube-apiserver"
-                | "crio"
-                | "cri-o"
-                | "dockerd"
-        )
+    Some(trimmed.to_string())
+}
+
+fn build_syscall_table(kernel: &LinuxKernel) -> HashMap<i64, String> {
+    let mut table = HashMap::new();
+    let Some(sct_va) = kernel.symbol_va("sys_call_table") else {
+        return table;
     };
-    is_name(&comm_base) || (!exe_base.is_empty() && is_name(&exe_base))
+    let Ok(raw) = kernel.layer.read(sct_va, 512 * 8) else {
+        return table;
+    };
+    let sorted = &kernel.isf.sorted_symbols;
+    for (nr, chunk) in raw.chunks_exact(8).enumerate() {
+        let ptr = u64::from_le_bytes(chunk.try_into().unwrap());
+        if !is_kvaddr(ptr) {
+            continue;
+        }
+        let unreloc = ptr.wrapping_sub(kernel.relocation);
+        let idx = sorted.partition_point(|(addr, _)| *addr < unreloc);
+        if let Some((addr, name)) = sorted.get(idx) {
+            if *addr == unreloc {
+                if let Some(sc) = strip_syscall_symbol_prefix(name) {
+                    table.insert(nr as i64, sc);
+                }
+            }
+        }
+    }
+    table
 }
 
 fn read_nul_strings(pt: &PageTable, start: u64, end: u64, cap: usize) -> Vec<String> {
@@ -636,17 +946,63 @@ fn syscall_name_x64(nr: i64) -> Option<&'static str> {
 }
 
 pub fn read_cgroup_path(kernel: &LinuxKernel, css_set_va: u64) -> Option<String> {
-    let dfl_off = kernel.isf.field_offset("css_set", "dfl_cgrp")?;
-    let cgrp_va = kernel.layer.read_u64(css_set_va + dfl_off).ok()?;
-    if !is_kvaddr(cgrp_va) {
-        return None;
-    }
     let kn_off = kernel.isf.field_offset("cgroup", "kn")?;
-    let kn_va = kernel.layer.read_u64(cgrp_va + kn_off).ok()?;
-    if !is_kvaddr(kn_va) {
-        return None;
+    let v2_path = kernel
+        .isf
+        .field_offset("css_set", "dfl_cgrp")
+        .and_then(|off| kernel.layer.read_u64(css_set_va + off).ok())
+        .filter(|&v| is_kvaddr(v))
+        .and_then(|cgrp_va| kernel.layer.read_u64(cgrp_va + kn_off).ok())
+        .filter(|&v| is_kvaddr(v))
+        .and_then(|kn_va| read_kernfs_path(kernel, kn_va));
+
+    if let Some(ref p) = v2_path {
+        if extract_pod_uid_from_cgroup(p).is_some() || extract_container_id_from_cgroup(p).is_some()
+        {
+            return v2_path;
+        }
     }
-    read_kernfs_path(kernel, kn_va)
+
+    // Fallback to cgroup v1 subsystem controllers (`css_set.subsys[]->cgroup->kn`)
+    if let (Some(subsys_off), Some(css_cgrp_off)) = (
+        kernel.isf.field_offset("css_set", "subsys"),
+        kernel.isf.field_offset("cgroup_subsys_state", "cgroup"),
+    ) {
+        let mut best = v2_path.clone();
+        for idx in 0..12u64 {
+            let Ok(css_va) = kernel.layer.read_u64(css_set_va + subsys_off + idx * 8) else {
+                continue;
+            };
+            if !is_kvaddr(css_va) {
+                continue;
+            }
+            let Ok(cgrp_va) = kernel.layer.read_u64(css_va + css_cgrp_off) else {
+                continue;
+            };
+            if !is_kvaddr(cgrp_va) {
+                continue;
+            }
+            let Ok(kn_va) = kernel.layer.read_u64(cgrp_va + kn_off) else {
+                continue;
+            };
+            if !is_kvaddr(kn_va) {
+                continue;
+            }
+            if let Some(p) = read_kernfs_path(kernel, kn_va) {
+                if extract_pod_uid_from_cgroup(&p).is_some()
+                    || extract_container_id_from_cgroup(&p).is_some()
+                {
+                    return Some(p);
+                }
+                if best.as_ref().is_none_or(|b| p.len() > b.len()) {
+                    best = Some(p);
+                }
+            }
+        }
+        return best;
+    }
+
+    v2_path
 }
 
 pub fn read_kernfs_path(kernel: &LinuxKernel, mut kn_va: u64) -> Option<String> {
@@ -769,7 +1125,14 @@ pub(crate) fn collect_process_fds(
     files_va: u64,
     out: &mut Vec<KernelFdRecord>,
 ) {
-    collect_process_fds_capped(kernel, process_key, host_pid, files_va, PROCESS_FD_LIMIT, out);
+    collect_process_fds_capped(
+        kernel,
+        process_key,
+        host_pid,
+        files_va,
+        PROCESS_FD_LIMIT,
+        out,
+    );
 }
 
 pub(crate) fn collect_process_fds_capped(
@@ -830,6 +1193,12 @@ fn collect_process_fds_with_scope(
     } else {
         None
     };
+    let close_on_exec_bits = kernel
+        .isf
+        .field_offset("fdtable", "close_on_exec")
+        .and_then(|off| kernel.layer.read_u64(fdt_va + off).ok())
+        .filter(|&addr| is_kvaddr(addr))
+        .and_then(|addr| kernel.layer.read(addr, max_fds.div_ceil(8)).ok());
 
     let f_path_off = kernel.isf.field_offset("file", "f_path");
     let f_path_dentry_off = kernel.isf.nested_offset("file", "f_path.dentry");
@@ -838,8 +1207,13 @@ fn collect_process_fds_with_scope(
     let inode_mode_off = kernel.isf.field_offset("inode", "i_mode");
     let f_mapping_off = kernel.isf.field_offset("file", "f_mapping");
     let f_priv_off = kernel.isf.field_offset("file", "private_data");
+    let f_pos_off = kernel.isf.field_offset("file", "f_pos");
+    let f_flags_off = kernel.isf.field_offset("file", "f_flags");
+    let f_mode_off = kernel.isf.field_offset("file", "f_mode");
+    let f_cred_off = kernel.isf.field_offset("file", "f_cred");
+    let cred_uid_off = kernel.isf.field_offset("cred", "uid");
 
-    let mut dentry_cache: HashMap<u64, String> = HashMap::new();
+    let mut dentry_cache: HashMap<(u64, Option<u64>), String> = HashMap::new();
 
     for (fd, chunk) in ptrs_bytes.chunks_exact(8).enumerate() {
         if open_fds
@@ -856,10 +1230,11 @@ fn collect_process_fds_with_scope(
         let inode_va = f_inode_off
             .and_then(|o| kernel.layer.read_u64(file_va + o).ok())
             .filter(|&v| is_kvaddr(v));
-        let socket_inode = inode_va
+        let inode_mode = inode_va
             .zip(inode_mode_off)
-            .and_then(|(inode, off)| kernel.layer.read_u16(inode + off).ok())
-            .map(|mode| (mode & 0o170000) == 0o140000);
+            .and_then(|(inode, off)| kernel.layer.read_u16(inode + off).ok());
+        let socket_inode = inode_mode.map(|mode| (mode & 0o170000) == 0o140000);
+        let pipe_inode = inode_mode.map(|mode| (mode & 0o170000) == 0o010000);
         if scope == FdScanScope::Sockets && socket_inode == Some(false) {
             continue;
         }
@@ -872,11 +1247,12 @@ fn collect_process_fds_with_scope(
         );
 
         let path = if let Some(d_va) = dentry_va {
-            if let Some(cached) = dentry_cache.get(&d_va) {
+            let key = (d_va, mnt_va);
+            if let Some(cached) = dentry_cache.get(&key) {
                 cached.clone()
             } else {
                 let p = resolve_dentry_path(kernel, d_va, mnt_va);
-                dentry_cache.insert(d_va, p.clone());
+                dentry_cache.insert(key, p.clone());
                 p
             }
         } else {
@@ -884,6 +1260,7 @@ fn collect_process_fds_with_scope(
         };
 
         let is_sock = socket_inode.unwrap_or(false) || path.starts_with("socket:[");
+        let is_pipe = pipe_inode.unwrap_or(false) || path.starts_with("pipe:[");
         let sk_address = if is_sock {
             f_priv_off
                 .and_then(|o| kernel.layer.read_u64(file_va + o).ok())
@@ -903,6 +1280,14 @@ fn collect_process_fds_with_scope(
         if scope == FdScanScope::Sockets && sk_address.is_none() {
             continue;
         }
+        let pipe_inode_addr = if is_pipe {
+            f_priv_off
+                .and_then(|o| kernel.layer.read_u64(file_va + o).ok())
+                .filter(|&p| is_kvaddr(p))
+                .map(|p| format!("{p:#x}"))
+        } else {
+            None
+        };
 
         let (inode_number, i_nlink, sb_va, s_magic) = if let Some(ino_va) = inode_va {
             let ino = kernel
@@ -931,7 +1316,7 @@ fn collect_process_fds_with_scope(
 
         let kind = if is_sock {
             "socket"
-        } else if path.starts_with("pipe:[") {
+        } else if is_pipe {
             "pipe"
         } else if path.starts_with("anon_inode:") {
             "anon_inode"
@@ -943,6 +1328,17 @@ fn collect_process_fds_with_scope(
         let mapping_va = f_mapping_off
             .and_then(|o| kernel.layer.read_u64(file_va + o).ok())
             .filter(|&v| is_kvaddr(v));
+        let f_pos = f_pos_off.and_then(|o| kernel.layer.read_u64(file_va + o).ok());
+        let f_flags = f_flags_off.and_then(|o| kernel.layer.read_u32(file_va + o).ok());
+        let f_mode = f_mode_off.and_then(|o| kernel.layer.read_u32(file_va + o).ok());
+        let f_cred_uid = f_cred_off
+            .and_then(|o| kernel.layer.read_u64(file_va + o).ok())
+            .filter(|&cv| is_kvaddr(cv))
+            .and_then(|cv| cred_uid_off.and_then(|uo| kernel.layer.read_u32(cv + uo).ok()));
+        let close_on_exec = close_on_exec_bits
+            .as_ref()
+            .and_then(|bits| bits.get(fd / 8))
+            .map(|&byte| (byte & (1 << (fd % 8))) != 0);
 
         out.push(KernelFdRecord {
             process_key: process_key.to_string(),
@@ -958,6 +1354,12 @@ fn collect_process_fds_with_scope(
             unlinked: i_nlink.map(|n| if n == 0 { 1 } else { 0 }),
             superblock_address: sb_va.map(|v| format!("{v:#x}")),
             mapping_address: mapping_va.map(|v| format!("{v:#x}")),
+            f_pos,
+            f_flags,
+            f_mode,
+            f_cred_uid,
+            close_on_exec,
+            pipe_inode_addr,
         });
     }
 }
@@ -965,7 +1367,7 @@ fn collect_process_fds_with_scope(
 pub fn resolve_dentry_path(
     kernel: &LinuxKernel,
     mut dentry_va: u64,
-    mnt_va: Option<u64>,
+    mut mnt_va: Option<u64>,
 ) -> String {
     if let Some(special) = crate::file_path::special_dentry(kernel, dentry_va, mnt_va) {
         return special.unwrap_or_else(|e| format!("[special_path_unrendered: {e}]"));
@@ -978,14 +1380,55 @@ pub fn resolve_dentry_path(
         Some(o) => o,
         None => return String::new(),
     };
+    let mount_mnt_off = kernel.isf.field_offset("mount", "mnt");
+    let mount_parent_off = kernel.isf.field_offset("mount", "mnt_parent");
+    let mount_mp_off = kernel.isf.field_offset("mount", "mnt_mountpoint");
+    let vfsmnt_root_off = kernel.isf.field_offset("vfsmount", "mnt_root");
 
     let mut parts = Vec::new();
-    let mut seen = HashSet::new();
-    for _ in 0..64 {
-        if !is_kvaddr(dentry_va) || !seen.insert(dentry_va) {
+    let mut seen: HashSet<(u64, Option<u64>)> = HashSet::new();
+    for _ in 0..96 {
+        if !is_kvaddr(dentry_va) || !seen.insert((dentry_va, mnt_va)) {
             break;
         }
+        let mnt_root = mnt_va
+            .zip(vfsmnt_root_off)
+            .and_then(|(mv, off)| kernel.layer.read_u64(mv + off).ok())
+            .filter(|&r| is_kvaddr(r));
         let parent = kernel.layer.read_u64(dentry_va + d_parent_off).unwrap_or(0);
+        let at_mount_root =
+            mnt_root == Some(dentry_va) || parent == dentry_va || !is_kvaddr(parent);
+
+        if at_mount_root {
+            if let (Some(mv), Some(m_off), Some(p_off), Some(mp_off)) =
+                (mnt_va, mount_mnt_off, mount_parent_off, mount_mp_off)
+            {
+                if let Some(mount_va) = mv.checked_sub(m_off).filter(|&v| is_kvaddr(v)) {
+                    let parent_mount = kernel.layer.read_u64(mount_va + p_off).unwrap_or(0);
+                    let mountpoint = kernel.layer.read_u64(mount_va + mp_off).unwrap_or(0);
+                    if is_kvaddr(parent_mount) && parent_mount != mount_va && is_kvaddr(mountpoint)
+                    {
+                        dentry_va = mountpoint;
+                        mnt_va = Some(parent_mount.saturating_add(m_off));
+                        continue;
+                    }
+                }
+            }
+            let name_ptr = kernel
+                .layer
+                .read_u64(dentry_va + d_name_name_off)
+                .unwrap_or(0);
+            let name = if is_kvaddr(name_ptr) {
+                kernel.layer.read_cstring(name_ptr, 256).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if !name.is_empty() && name != "/" {
+                parts.push(name);
+            }
+            break;
+        }
+
         let name_ptr = kernel
             .layer
             .read_u64(dentry_va + d_name_name_off)
@@ -995,18 +1438,11 @@ pub fn resolve_dentry_path(
         } else {
             String::new()
         };
-        if parent == dentry_va || !is_kvaddr(parent) {
-            if !name.is_empty() && name != "/" {
-                parts.push(name);
-            }
-            break;
-        }
         if !name.is_empty() && name != "/" {
             parts.push(name);
         }
         dentry_va = parent;
     }
-    let _ = mnt_va;
     if parts.is_empty() {
         return "/".to_string();
     }
@@ -1097,6 +1533,7 @@ fn unwind_kernel_frames(
 #[allow(clippy::too_many_arguments)]
 fn collect_process_threads(
     kernel: &LinuxKernel,
+    syscall_table: &HashMap<i64, String>,
     process_key: &str,
     leader_va: u64,
     leader_pid: i64,
@@ -1110,6 +1547,7 @@ fn collect_process_threads(
     mm_pgd_phys: Option<u64>,
     proc_fds: &[KernelFdRecord],
     proc_vmas: &[KernelVmaEntry],
+    max_threads: usize,
     out: &mut Vec<KernelThreadRecord>,
     activities: &mut Vec<KernelThreadActivityRecord>,
     syscall_buffers: &mut Vec<KernelSyscallBufferRecord>,
@@ -1118,10 +1556,14 @@ fn collect_process_threads(
     let rip_off = kernel.isf.field_offset("pt_regs", "ip").unwrap_or(128);
     let rsp_off = kernel.isf.field_offset("pt_regs", "sp").unwrap_or(152);
     let rbp_off = kernel.isf.field_offset("pt_regs", "bp").unwrap_or(32);
+    let ax_off = kernel.isf.field_offset("pt_regs", "ax").unwrap_or(80);
     let orig_ax_off = kernel.isf.field_offset("pt_regs", "orig_ax").unwrap_or(120);
     let di_off = kernel.isf.field_offset("pt_regs", "di").unwrap_or(112);
     let si_off = kernel.isf.field_offset("pt_regs", "si").unwrap_or(104);
     let dx_off = kernel.isf.field_offset("pt_regs", "dx").unwrap_or(96);
+    let r10_off = kernel.isf.field_offset("pt_regs", "r10").unwrap_or(56);
+    let r8_off = kernel.isf.field_offset("pt_regs", "r8").unwrap_or(72);
+    let r9_off = kernel.isf.field_offset("pt_regs", "r9").unwrap_or(64);
     let cs_off = kernel.isf.field_offset("pt_regs", "cs").unwrap_or(136);
     let text_bounds = kernel.text_bounds();
 
@@ -1130,7 +1572,7 @@ fn collect_process_threads(
 
     let mut seen = HashSet::new();
     let mut cur = leader_va;
-    for _ in 0..512 {
+    for _ in 0..max_threads.min(512) {
         if !seen.insert(cur) {
             break;
         }
@@ -1144,19 +1586,38 @@ fn collect_process_threads(
             .read_cstring(cur + comm_off, 16)
             .unwrap_or_else(|_| leader_comm.to_string());
 
-        let (rip, rsp, rbp) = if let Some(s_off) = stack_off {
+        let mut rip = None;
+        let mut rsp = None;
+        let mut rbp = None;
+        let mut ax_opt = None;
+        let mut orig_ax_opt = None;
+        let mut di_opt = None;
+        let mut si_opt = None;
+        let mut dx_opt = None;
+        let mut r10_opt = None;
+        let mut r8_opt = None;
+        let mut r9_opt = None;
+
+        if let Some(s_off) = stack_off {
             if let Ok(stack_va) = kernel.layer.read_u64(cur + s_off) {
                 if is_kvaddr(stack_va) {
                     let regs_va = stack_va + regs_off;
                     let rip_u = kernel.layer.read_u64(regs_va + rip_off).ok();
                     let rsp_u = kernel.layer.read_u64(regs_va + rsp_off).ok();
                     let rbp_u = kernel.layer.read_u64(regs_va + rbp_off).ok();
+                    ax_opt = kernel.layer.read_u64(regs_va + ax_off).ok();
                     let cs = kernel.layer.read_u64(regs_va + cs_off).unwrap_or(0);
-                    let orig_ax = kernel
+                    orig_ax_opt = kernel
                         .layer
                         .read_u64(regs_va + orig_ax_off)
                         .ok()
                         .map(|v| v as i64);
+                    di_opt = kernel.layer.read_u64(regs_va + di_off).ok();
+                    si_opt = kernel.layer.read_u64(regs_va + si_off).ok();
+                    dx_opt = kernel.layer.read_u64(regs_va + dx_off).ok();
+                    r10_opt = kernel.layer.read_u64(regs_va + r10_off).ok();
+                    r8_opt = kernel.layer.read_u64(regs_va + r8_off).ok();
+                    r9_opt = kernel.layer.read_u64(regs_va + r9_off).ok();
 
                     let (vma_path, vma_perms, is_anonymous_exec) = rip_u
                         .and_then(|r| vma_containing(proc_vmas, r))
@@ -1181,13 +1642,25 @@ fn collect_process_threads(
                     let is_user_regs = (cs & 0xffff) == 0x33
                         && rip_u.is_some_and(|v| v > 0x1000 && v < 0x8000_0000_0000);
                     if is_user_regs {
-                        if let Some(nr) = orig_ax.filter(|&n| (0..=512).contains(&n)) {
-                            let di = kernel.layer.read_u64(regs_va + di_off).unwrap_or(0);
-                            let si = kernel.layer.read_u64(regs_va + si_off).unwrap_or(0);
-                            let dx = kernel.layer.read_u64(regs_va + dx_off).unwrap_or(0);
-                            let sc_name = syscall_name_x64(nr).map(str::to_string);
-                            let fd_hint = match nr {
-                                0 | 1 | 3 | 16 | 17 | 18 | 19 | 20 | 42..=47 | 288 | 295 | 296
+                        if let Some(nr) = orig_ax_opt.filter(|&n| (0..=512).contains(&n)) {
+                            let di = di_opt.unwrap_or(0);
+                            let si = si_opt.unwrap_or(0);
+                            let dx = dx_opt.unwrap_or(0);
+                            let r10 = r10_opt.unwrap_or(0);
+                            let r8 = r8_opt.unwrap_or(0);
+                            let r9 = r9_opt.unwrap_or(0);
+                            let sc_name = syscall_table
+                                .get(&nr)
+                                .cloned()
+                                .or_else(|| syscall_name_x64(nr).map(str::to_string));
+                            let sc_str = sc_name.as_deref().unwrap_or("");
+                            let fd_hint = match sc_str {
+                                "read" | "write" | "close" | "ioctl" | "pread64" | "pwrite64"
+                                | "readv" | "writev" | "preadv" | "pwritev" | "preadv2"
+                                | "pwritev2" | "connect" | "accept" | "accept4" | "bind"
+                                | "listen" | "sendto" | "recvfrom" | "sendmsg" | "recvmsg"
+                                | "openat" | "openat2" | "unlinkat" | "newfstatat" | "fstat"
+                                | "execveat" | "fchmodat" | "fchownat"
                                     if (di as i64) >= 0 && di < 65536 =>
                                 {
                                     Some(di as i64)
@@ -1195,49 +1668,81 @@ fn collect_process_threads(
                                 _ => None,
                             };
                             let target_fd_rec = fd_hint.and_then(|fd| fd_map.get(&fd).copied());
-                            activities.push(KernelThreadActivityRecord {
-                                process_key: process_key.to_string(),
-                                tid,
-                                syscall_nr: Some(nr),
-                                syscall_name: sc_name,
-                                wait_channel,
-                                fd_hint,
-                                vma_path,
-                                vma_perms,
-                                is_anonymous_exec,
-                                target_fd: fd_hint,
-                                target_file_address: target_fd_rec.map(|f| f.file_address.clone()),
-                                target_path: target_fd_rec.map(|f| f.path.clone()),
-                                kernel_frames,
-                            });
 
+                            let mut path_arg = None;
+                            let mut argv_args = Vec::new();
+                            let mut sockaddr_arg = None;
                             if let Some(ref pt) = pt_opt {
-                                if matches!(nr, 0 | 1 | 17 | 18 | 44 | 45)
-                                    && si > 0x1000
+                                match sc_str {
+                                    "open" | "unlink" | "chmod" | "chown" | "stat" | "lstat"
+                                    | "access" | "chdir" | "mkdir" | "rmdir" | "truncate"
+                                    | "readlink" => {
+                                        path_arg = read_user_cstring(pt, di, 512);
+                                    }
+                                    "openat" | "openat2" | "unlinkat" | "newfstatat"
+                                    | "faccessat" | "faccessat2" | "fchmodat" | "fchownat"
+                                    | "mkdirat" | "readlinkat" => {
+                                        path_arg = read_user_cstring(pt, si, 512);
+                                    }
+                                    "execve" => {
+                                        path_arg = read_user_cstring(pt, di, 512);
+                                        argv_args = read_user_argv(pt, si, 16);
+                                    }
+                                    "execveat" => {
+                                        path_arg = read_user_cstring(pt, si, 512);
+                                        argv_args = read_user_argv(pt, dx, 16);
+                                    }
+                                    "connect" | "bind" => {
+                                        sockaddr_arg = read_user_sockaddr(pt, si, dx);
+                                    }
+                                    "sendto" => {
+                                        sockaddr_arg = read_user_sockaddr(pt, r8, r9);
+                                    }
+                                    _ => {}
+                                }
+
+                                if matches!(
+                                    sc_str,
+                                    "read"
+                                        | "write"
+                                        | "pread64"
+                                        | "pwrite64"
+                                        | "sendto"
+                                        | "recvfrom"
+                                ) && si > 0x1000
                                     && dx > 0
                                     && dx <= 16 * 1024 * 1024
                                 {
-                                    if let Ok(bytes) = pt.read(si, (dx as usize).min(4096)) {
+                                    if let Ok(bytes) = pt.read(si, (dx as usize).min(65_536)) {
                                         push_syscall_buf(
                                             syscall_buffers,
                                             process_key,
                                             tid,
                                             nr,
-                                            if matches!(nr, 1 | 18 | 44) {
+                                            if matches!(sc_str, "write" | "pwrite64" | "sendto") {
                                                 "write"
                                             } else {
                                                 "read"
                                             },
                                             fd_hint,
+                                            Some(si),
                                             dx as i64,
                                             &bytes,
                                         );
                                     }
-                                } else if matches!(nr, 19 | 20 | 295 | 296)
-                                    && si > 0x1000
+                                } else if matches!(
+                                    sc_str,
+                                    "readv"
+                                        | "writev"
+                                        | "preadv"
+                                        | "pwritev"
+                                        | "preadv2"
+                                        | "pwritev2"
+                                ) && si > 0x1000
                                     && (1..=64).contains(&dx)
                                 {
-                                    let dir = if matches!(nr, 20 | 296) {
+                                    let dir = if matches!(sc_str, "writev" | "pwritev" | "pwritev2")
+                                    {
                                         "write"
                                     } else {
                                         "read"
@@ -1253,8 +1758,8 @@ fn collect_process_threads(
                                         dx as usize,
                                         syscall_buffers,
                                     );
-                                } else if matches!(nr, 46 | 47) && si > 0x1000 {
-                                    let dir = if nr == 46 { "write" } else { "read" };
+                                } else if matches!(sc_str, "sendmsg" | "recvmsg") && si > 0x1000 {
+                                    let dir = if sc_str == "sendmsg" { "write" } else { "read" };
                                     capture_msghdr_buffers(
                                         pt,
                                         process_key,
@@ -1267,22 +1772,40 @@ fn collect_process_threads(
                                     );
                                 }
                             }
+
+                            activities.push(KernelThreadActivityRecord {
+                                process_key: process_key.to_string(),
+                                tid,
+                                syscall_nr: Some(nr),
+                                syscall_name: sc_name,
+                                ret_ax: ax_opt.map(|v| v as i64),
+                                arg0: Some(di),
+                                arg1: Some(si),
+                                arg2: Some(dx),
+                                arg3: Some(r10),
+                                arg4: Some(r8),
+                                arg5: Some(r9),
+                                path_arg,
+                                argv_args,
+                                sockaddr_arg,
+                                wait_channel,
+                                fd_hint,
+                                vma_path,
+                                vma_perms,
+                                is_anonymous_exec,
+                                target_fd: fd_hint,
+                                target_file_address: target_fd_rec.map(|f| f.file_address.clone()),
+                                target_path: target_fd_rec.map(|f| f.path.clone()),
+                                kernel_frames,
+                            });
                         }
                     }
-                    (
-                        rip_u.map(|v| format!("{v:#x}")),
-                        rsp_u.map(|v| format!("{v:#x}")),
-                        rbp_u.map(|v| format!("{v:#x}")),
-                    )
-                } else {
-                    (None, None, None)
+                    rip = rip_u.map(|v| format!("{v:#x}"));
+                    rsp = rsp_u.map(|v| format!("{v:#x}"));
+                    rbp = rbp_u.map(|v| format!("{v:#x}"));
                 }
-            } else {
-                (None, None, None)
             }
-        } else {
-            (None, None, None)
-        };
+        }
 
         out.push(KernelThreadRecord {
             process_key: process_key.to_string(),
@@ -1292,6 +1815,14 @@ fn collect_process_threads(
             rip,
             rsp,
             rbp,
+            ax: ax_opt,
+            orig_ax: orig_ax_opt,
+            di: di_opt,
+            si: si_opt,
+            dx: dx_opt,
+            r10: r10_opt,
+            r8: r8_opt,
+            r9: r9_opt,
         });
 
         let next_tg = match kernel.layer.read_u64(cur + tg_off) {
@@ -1311,6 +1842,92 @@ fn collect_process_threads(
     }
 }
 
+fn read_user_cstring(pt: &PageTable, va: u64, cap: usize) -> Option<String> {
+    if va <= 0x1000 || va >= 0x8000_0000_0000 {
+        return None;
+    }
+    let bytes = pt.read(va, cap).ok()?;
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    if end == 0 {
+        return None;
+    }
+    let slice = &bytes[..end];
+    if slice.iter().any(|&b| b < 0x09 || (b > 0x0d && b < 0x20)) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+fn read_user_argv(pt: &PageTable, argv_va: u64, max_args: usize) -> Vec<String> {
+    if argv_va <= 0x1000 || argv_va >= 0x8000_0000_0000 {
+        return Vec::new();
+    }
+    let Ok(ptrs) = pt.read(argv_va, max_args * 8) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for chunk in ptrs.chunks_exact(8) {
+        let p = u64::from_le_bytes(chunk.try_into().unwrap());
+        if p == 0 {
+            break;
+        }
+        if let Some(s) = read_user_cstring(pt, p, 512) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn parse_sockaddr_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let family = u16::from_le_bytes([bytes[0], bytes[1]]);
+    match family {
+        1 => {
+            // AF_UNIX: sun_path starts at offset 2
+            let path = &bytes[2..bytes.len().min(110)];
+            if path.is_empty() {
+                return None;
+            }
+            if path[0] == 0 {
+                let rest = &path[1..];
+                let nul = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                (nul > 0).then(|| format!("unix:@{}", String::from_utf8_lossy(&rest[..nul])))
+            } else {
+                let nul = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+                (nul > 0).then(|| format!("unix:{}", String::from_utf8_lossy(&path[..nul])))
+            }
+        }
+        2 if bytes.len() >= 8 => {
+            // AF_INET: port at +2..4 BE, ip at +4..8
+            let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+            let ip = std::net::Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]);
+            Some(format!("{ip}:{port}"))
+        }
+        10 if bytes.len() >= 24 => {
+            // AF_INET6: port at +2..4 BE, ip at +8..24
+            let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+            let raw: [u8; 16] = bytes[8..24].try_into().ok()?;
+            let ip = std::net::Ipv6Addr::from(raw);
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                Some(format!("{v4}:{port}"))
+            } else {
+                Some(format!("[{ip}]:{port}"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn read_user_sockaddr(pt: &PageTable, addr_va: u64, addrlen: u64) -> Option<String> {
+    if addr_va <= 0x1000 || addr_va >= 0x8000_0000_0000 || !(2..=256).contains(&addrlen) {
+        return None;
+    }
+    let bytes = pt.read(addr_va, addrlen as usize).ok()?;
+    parse_sockaddr_bytes(&bytes)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_syscall_buf(
     out: &mut Vec<KernelSyscallBufferRecord>,
@@ -1319,6 +1936,7 @@ fn push_syscall_buf(
     syscall_nr: i64,
     direction: &str,
     fd: Option<i64>,
+    buffer_va: Option<u64>,
     requested_bytes: i64,
     bytes: &[u8],
 ) {
@@ -1334,10 +1952,12 @@ fn push_syscall_buf(
         syscall_nr,
         direction: direction.to_string(),
         fd,
+        buffer_va,
         requested_bytes,
         preview_text: preview,
         data_sha256: digest,
         raw_hex,
+        raw_bytes: bytes[..bytes.len().min(65_536)].to_vec(),
     });
 }
 
@@ -1359,14 +1979,18 @@ fn capture_iovec_buffers(
     };
     let mut combined = Vec::new();
     let mut total_req = 0i64;
+    let mut first_base = None;
     for pair in raw.chunks_exact(16) {
         let base = u64::from_le_bytes(pair[0..8].try_into().unwrap());
         let len = u64::from_le_bytes(pair[8..16].try_into().unwrap());
         if base <= 0x1000 || len == 0 || len > 1024 * 1024 {
             continue;
         }
+        if first_base.is_none() {
+            first_base = Some(base);
+        }
         total_req = total_req.saturating_add(len as i64);
-        let need = (4096usize.saturating_sub(combined.len())).min(len as usize);
+        let need = (65_536usize.saturating_sub(combined.len())).min(len as usize);
         if need == 0 {
             break;
         }
@@ -1375,7 +1999,17 @@ fn capture_iovec_buffers(
         }
     }
     if !combined.is_empty() {
-        push_syscall_buf(out, process_key, tid, nr, dir, fd, total_req, &combined);
+        push_syscall_buf(
+            out,
+            process_key,
+            tid,
+            nr,
+            dir,
+            fd,
+            first_base,
+            total_req,
+            &combined,
+        );
     }
 }
 
@@ -1411,20 +2045,19 @@ fn capture_msghdr_buffers(
     }
 }
 
-fn collect_pipe_buffers(
+fn collect_all_pipe_buffers(
     kernel: &LinuxKernel,
-    process_key: &str,
-    host_pid: i64,
-    proc_fds: &[KernelFdRecord],
-    out: &mut Vec<KernelSyscallBufferRecord>,
-) {
+    all_fds: &[KernelFdRecord],
+    out_syscall_bufs: &mut Vec<KernelSyscallBufferRecord>,
+    coverage: &mut Vec<CoverageRecord>,
+) -> Vec<KernelPipeRecord> {
     let f_priv_off = match kernel.isf.field_offset("file", "private_data") {
         Some(o) => o,
-        None => return,
+        None => return Vec::new(),
     };
     let head_off = match kernel.isf.field_offset("pipe_inode_info", "head") {
         Some(o) => o,
-        None => return,
+        None => return Vec::new(),
     };
     let tail_off = kernel
         .isf
@@ -1434,9 +2067,12 @@ fn collect_pipe_buffers(
         .isf
         .field_offset("pipe_inode_info", "ring_size")
         .unwrap_or(tail_off + 8);
+    let readers_off = kernel.isf.field_offset("pipe_inode_info", "readers");
+    let writers_off = kernel.isf.field_offset("pipe_inode_info", "writers");
+    let files_off = kernel.isf.field_offset("pipe_inode_info", "files");
     let bufs_off = match kernel.isf.field_offset("pipe_inode_info", "bufs") {
         Some(o) => o,
-        None => return,
+        None => return Vec::new(),
     };
     let pbuf_size = kernel.isf.type_size("pipe_buffer").unwrap_or(40);
     let pb_page_off = kernel.isf.field_offset("pipe_buffer", "page").unwrap_or(0);
@@ -1448,99 +2084,147 @@ fn collect_pipe_buffers(
     let page_struct_size = kernel.isf.type_size("page").unwrap_or(64).max(64);
     let mask = (1u64 << 57) - 1;
 
-    let mut pipe_cache: HashMap<u64, (Vec<u8>, Vec<u8>)> = HashMap::new();
-    for fd_rec in proc_fds {
+    const MAX_BYTES_PER_PIPE: usize = 1024 * 1024;
+    const MAX_TOTAL_PIPE_BYTES: usize = 16 * 1024 * 1024;
+
+    let mut pipes_by_va: HashMap<u64, KernelPipeRecord> = HashMap::new();
+    let mut total_pipe_bytes = 0usize;
+    let mut budget_truncated = 0i64;
+
+    for fd_rec in all_fds {
         if fd_rec.kind != "pipe" {
             continue;
         }
-        let Ok(file_va) = u64::from_str_radix(fd_rec.file_address.trim_start_matches("0x"), 16)
-        else {
+        let pipe_va = fd_rec
+            .pipe_inode_addr
+            .as_deref()
+            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+            .or_else(|| {
+                let file_va =
+                    u64::from_str_radix(fd_rec.file_address.trim_start_matches("0x"), 16).ok()?;
+                kernel.layer.read_u64(file_va + f_priv_off).ok()
+            })
+            .filter(|&v| is_kvaddr(v));
+        let Some(pipe_va) = pipe_va else {
             continue;
         };
-        let Ok(pipe_va) = kernel.layer.read_u64(file_va + f_priv_off) else {
-            continue;
-        };
-        if !is_kvaddr(pipe_va) {
-            continue;
-        }
-        let (unread, residual) = if let Some(cached) = pipe_cache.get(&pipe_va) {
-            cached.clone()
-        } else {
-            let head = kernel.layer.read_u32(pipe_va + head_off).unwrap_or(0);
-            let tail = kernel.layer.read_u32(pipe_va + tail_off).unwrap_or(0);
-            let ring_size = kernel.layer.read_u32(pipe_va + rsz_off).unwrap_or(0);
+
+        let rec = pipes_by_va.entry(pipe_va).or_insert_with(|| {
+            let head = kernel.layer.read_u32(pipe_va + head_off).ok();
+            let tail = kernel.layer.read_u32(pipe_va + tail_off).ok();
+            let ring_size = kernel.layer.read_u32(pipe_va + rsz_off).ok();
+            let readers = readers_off.and_then(|o| kernel.layer.read_u32(pipe_va + o).ok());
+            let writers = writers_off.and_then(|o| kernel.layer.read_u32(pipe_va + o).ok());
+            let files = files_off.and_then(|o| kernel.layer.read_u32(pipe_va + o).ok());
             let bufs_va = kernel.layer.read_u64(pipe_va + bufs_off).unwrap_or(0);
-            if ring_size == 0
-                || !ring_size.is_power_of_two()
-                || ring_size > 256
-                || !is_kvaddr(bufs_va)
-            {
-                pipe_cache.insert(pipe_va, (Vec::new(), Vec::new()));
-                continue;
-            }
 
             let mut unread = Vec::new();
             let mut residual = Vec::new();
-            let used_slots = head.wrapping_sub(tail).min(ring_size);
 
-            for step in 0..ring_size {
-                let slot = tail.wrapping_add(step) & (ring_size - 1);
-                let pb_va = bufs_va + (slot as u64) * pbuf_size;
-                let page_va = kernel.layer.read_u64(pb_va + pb_page_off).unwrap_or(0);
-                let off = kernel.layer.read_u32(pb_va + pb_off_off).unwrap_or(0);
-                let len = kernel.layer.read_u32(pb_va + pb_len_off).unwrap_or(0);
-                if !is_kvaddr(page_va) || len == 0 || off.saturating_add(len) > 4096 {
-                    continue;
-                }
-                let Some(delta) = (page_va & mask).checked_sub(kernel.vmemmap_base & mask) else {
-                    continue;
-                };
-                if delta % page_struct_size != 0 {
-                    continue;
-                }
-                let phys = (delta / page_struct_size) * 4096 + off as u64;
-                let Some(slice) = kernel.case.slice_physical(phys, len as usize) else {
-                    continue;
-                };
-                if step < used_slots {
-                    if unread.len() < 4096 {
-                        let take = slice.len().min(4096 - unread.len());
-                        unread.extend_from_slice(&slice[..take]);
+            if let (Some(h), Some(t), Some(rsz)) = (head, tail, ring_size) {
+                if rsz > 0 && rsz.is_power_of_two() && rsz <= 256 && is_kvaddr(bufs_va) {
+                    let used_slots = h.wrapping_sub(t).min(rsz);
+                    for step in 0..rsz {
+                        if total_pipe_bytes >= MAX_TOTAL_PIPE_BYTES {
+                            budget_truncated += 1;
+                            break;
+                        }
+                        let slot = t.wrapping_add(step) & (rsz - 1);
+                        let pb_va = bufs_va + (slot as u64) * pbuf_size;
+                        let page_va = kernel.layer.read_u64(pb_va + pb_page_off).unwrap_or(0);
+                        let off = kernel.layer.read_u32(pb_va + pb_off_off).unwrap_or(0);
+                        let len = kernel.layer.read_u32(pb_va + pb_len_off).unwrap_or(0);
+                        if !is_kvaddr(page_va) || len == 0 || len > 1024 * 1024 {
+                            continue;
+                        }
+                        let Some(delta) = (page_va & mask).checked_sub(kernel.vmemmap_base & mask)
+                        else {
+                            continue;
+                        };
+                        if delta % page_struct_size != 0 {
+                            continue;
+                        }
+                        let phys = (delta / page_struct_size) * 4096 + off as u64;
+                        let target_vec = if step < used_slots {
+                            &mut unread
+                        } else {
+                            &mut residual
+                        };
+                        let avail = MAX_BYTES_PER_PIPE
+                            .saturating_sub(target_vec.len())
+                            .min(MAX_TOTAL_PIPE_BYTES.saturating_sub(total_pipe_bytes))
+                            .min(len as usize);
+                        if avail == 0 {
+                            continue;
+                        }
+                        if let Ok(bytes) = kernel.case.read_physical(phys, avail) {
+                            total_pipe_bytes += bytes.len();
+                            target_vec.extend_from_slice(&bytes);
+                        }
                     }
-                } else if residual.len() < 4096 {
-                    let take = slice.len().min(4096 - residual.len());
-                    residual.extend_from_slice(&slice[..take]);
                 }
             }
-            pipe_cache.insert(pipe_va, (unread.clone(), residual.clone()));
-            (unread, residual)
-        };
 
-        if !unread.is_empty() {
+            KernelPipeRecord {
+                pipe_inode_addr: format!("{pipe_va:#x}"),
+                readers,
+                writers,
+                files,
+                ring_size,
+                head,
+                tail,
+                holder_pids: Vec::new(),
+                unread_bytes: unread,
+                residual_bytes: residual,
+            }
+        });
+
+        if !rec.holder_pids.contains(&fd_rec.host_pid) {
+            rec.holder_pids.push(fd_rec.host_pid);
+        }
+
+        if !rec.unread_bytes.is_empty() {
             push_syscall_buf(
-                out,
-                process_key,
-                host_pid,
+                out_syscall_bufs,
+                &fd_rec.process_key,
+                fd_rec.host_pid,
                 -1,
                 "pipe_unread",
                 Some(fd_rec.fd),
-                unread.len() as i64,
-                &unread,
+                Some(pipe_va),
+                rec.unread_bytes.len() as i64,
+                &rec.unread_bytes,
             );
         }
-        if !residual.is_empty() {
+        if !rec.residual_bytes.is_empty() {
             push_syscall_buf(
-                out,
-                process_key,
-                host_pid,
+                out_syscall_bufs,
+                &fd_rec.process_key,
+                fd_rec.host_pid,
                 -1,
                 "pipe_residual",
                 Some(fd_rec.fd),
-                residual.len() as i64,
-                &residual,
+                Some(pipe_va),
+                rec.residual_bytes.len() as i64,
+                &rec.residual_bytes,
             );
         }
     }
+
+    if budget_truncated > 0 {
+        coverage.push(CoverageRecord {
+            scope: "kernel_pipes".to_string(),
+            subject: "pipe_ring_buffers".to_string(),
+            status: "budget_exceeded".to_string(),
+            observed_count: pipes_by_va.len() as i64,
+            skipped_count: budget_truncated,
+            reason: format!("MAX_TOTAL_PIPE_BYTES={MAX_TOTAL_PIPE_BYTES}"),
+        });
+    }
+
+    let mut pipes: Vec<KernelPipeRecord> = pipes_by_va.into_values().collect();
+    pipes.sort_by(|a, b| a.pipe_inode_addr.cmp(&b.pipe_inode_addr));
+    pipes
 }
 
 pub fn extract_container_id_from_cgroup(cg: &str) -> Option<String> {
@@ -1971,6 +2655,57 @@ mod tests {
                 Some("tmpfs")
             ),
             None
+        );
+    }
+
+    #[test]
+    fn syscall_symbol_prefix_and_sockaddr_decoders() {
+        assert_eq!(
+            strip_syscall_symbol_prefix("__x64_sys_openat").as_deref(),
+            Some("openat")
+        );
+        assert_eq!(
+            strip_syscall_symbol_prefix("__ia32_sys_execve").as_deref(),
+            Some("execve")
+        );
+        assert_eq!(strip_syscall_symbol_prefix("__x64_sys_ni_syscall"), None);
+
+        // AF_INET 192.0.2.10:8443
+        let mut inet = vec![0u8; 16];
+        inet[0..2].copy_from_slice(&2u16.to_le_bytes());
+        inet[2..4].copy_from_slice(&8443u16.to_be_bytes());
+        inet[4..8].copy_from_slice(&[192, 0, 2, 10]);
+        assert_eq!(
+            parse_sockaddr_bytes(&inet).as_deref(),
+            Some("192.0.2.10:8443")
+        );
+
+        // AF_INET6 ::ffff:198.51.100.7:443
+        let mut inet6 = vec![0u8; 28];
+        inet6[0..2].copy_from_slice(&10u16.to_le_bytes());
+        inet6[2..4].copy_from_slice(&443u16.to_be_bytes());
+        inet6[18..20].copy_from_slice(&[0xff, 0xff]);
+        inet6[20..24].copy_from_slice(&[198, 51, 100, 7]);
+        assert_eq!(
+            parse_sockaddr_bytes(&inet6).as_deref(),
+            Some("198.51.100.7:443")
+        );
+
+        // AF_UNIX pathname and abstract
+        let mut unix_path = vec![0u8; 32];
+        unix_path[0..2].copy_from_slice(&1u16.to_le_bytes());
+        unix_path[2..16].copy_from_slice(b"/tmp/test.sock");
+        assert_eq!(
+            parse_sockaddr_bytes(&unix_path).as_deref(),
+            Some("unix:/tmp/test.sock")
+        );
+        let mut unix_abs = vec![0u8; 16];
+        unix_abs[0..2].copy_from_slice(&1u16.to_le_bytes());
+        unix_abs[2] = 0;
+        unix_abs[3..10].copy_from_slice(b"service");
+        assert_eq!(
+            parse_sockaddr_bytes(&unix_abs).as_deref(),
+            Some("unix:@service")
         );
     }
 }

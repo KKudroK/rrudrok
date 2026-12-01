@@ -1,47 +1,62 @@
-//! Storage, multi-node cluster orchestration, Schema v4/v2 queries, and file recovery.
+//! Schema v13 storage, single-pass cluster orchestration, 17-verb provenance activity
+//! materialization, strictly read-only queries (`AnalysisReader`), and standalone file recovery.
 
-pub mod account_chain;
+pub mod activities;
 pub mod api_usage;
-mod attribution;
-mod captured_file;
+pub mod blob_store;
 pub mod cluster;
+pub mod code_store;
 pub mod control_socket;
+mod core_inventory;
 pub mod credentials;
-mod evidence;
-mod host_journal;
-pub mod image_flow;
-pub(crate) mod image_identity;
-pub mod isolation;
-pub mod observations;
-mod pod_discovery;
-pub use isolation::{HostAccessView, IsolationView};
-pub(crate) mod cross_layer;
 pub mod diff;
 pub(crate) mod drift;
+pub(crate) mod image_identity;
+mod indicators;
+pub mod isolation;
+mod kernel_inventory;
 pub(crate) mod lineage;
+mod lz4_block;
 pub mod net;
 pub mod pod_inventory;
 pub mod reader;
 pub mod recovery;
-pub(crate) mod target_filter;
+pub(crate) mod sessions;
 pub mod writer;
 
+pub use blob_store::{
+    addr_to_blob, blob_compression_enabled, blob_to_addr, blob_to_hex, parse_hex_addr,
+    read_blob_by_hex, read_blob_bytes, set_blob_compression, SCHEMA_V13, SCHEMA_VERSION,
+};
 pub use cluster::{
     analyze_and_write_cluster, analyze_and_write_cluster_with_progress, analyze_single_node,
     analyze_single_node_with_progress, correlate_existing_node_dirs, correlate_nodes,
     ClusterWriteSummary, ConntrackRow, CorrelatedRelation, NodeInputSpec, NodeNetworkEvidence,
     NodeRunSummary, PodRow, SocketRow, TimewaitRow,
 };
+pub use code_store::{
+    is_runtime_boilerplate_object, FunctionFlowArgument, FunctionFlowArgumentSource,
+    FunctionFlowBlock, FunctionFlowCall, FunctionFlowEdge, FunctionFlowEvidence,
+    FunctionFlowInputUse, StoredFunctionFlow,
+};
+pub use indicators::IndicatorCandidate;
 pub use reader::{
-    is_runtime_boilerplate_object, materialize_schema_v9_views, AnalysisReader, BetweenView,
-    ChainView, DriftFileView, PodCaseView, QueryFilter, SecretLineageView, SecretSightingView,
-    SessionBufferView, SummaryView,
+    build_capabilities_catalog, ActivityEvidenceView, ActivityView, AnalysisReader, BytesReadView,
+    CallFlowNodeView, CallFlowView, CapabilitiesCatalog, CaptureNodeView, CarvedArtifactView,
+    CodeAnomalyView, CodeEdgeView, CodeUnitDetailView, CodeUnitView, ConntrackView,
+    ContentBlobMetaView, CoverageView, DataBufferView, DiagnosticCounts, DiagnosticView,
+    DriftFileView, ElfFileMappingView, ElfNoteView, ElfThreadView, EntityDetailView,
+    FileExtentView, FileView, FindHitView, GoroutineView, HostAccessView, IndicatorView, InputView,
+    KernelFieldReadView, KernelLogView, KernelStructureDetailView, KernelStructureView,
+    KernelTypeLayoutView, MemoryExtentView, MemoryGapView, MemoryRegionView, NamespaceView,
+    NeighborView, OpenFileView, Page, PeerRelationView, PipeView, PodDossierView, PodView,
+    ProcessCandidateView, ProcessView, QueryFilter, RelatedBlobRef, ReplicaDifferenceView,
+    ResourceBindingView, RunSummaryView, RuntimeLinkView, RuntimeObjectView, RuntimeRootView,
+    SecretSightingView, SecretView, SessionView, ShowCommandCapability, SocketFilterView,
+    SocketOwnerView, SocketView, TableCountSummary, ThreadView, TimelineEntryView, VmaView,
+    DEFAULT_READER_LIMIT,
 };
 pub use recovery::{save_file, save_file_with_limit, SaveFileResult};
 pub use writer::{
     new_run_id, resolve_isf_for_kernel, write_analysis_outputs, SingleNodeWriteSummary, WriteParams,
 };
-
-mod indicators;
-mod result_store;
-pub use indicators::IndicatorCandidate;

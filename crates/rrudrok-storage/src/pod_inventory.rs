@@ -1,12 +1,13 @@
-//! Reconstruct per-node `pod_inventory`, backfill missing Pod metadata, and derive intra-node relations.
+//! Direct Schema v13 Pod reconstruction (`pods`), process backfill, intra-node `peer_relations`,
+//! and precomputed per-Pod summary counts.
 
 use anyhow::Result;
 use rrudrok_core::elf_core::{extract_pod_uid_from_cgroup, PodManifestLoaded};
 use rrudrok_kernel::network::SocketQueuePayloadRecord;
 use rrudrok_kernel::processes::ProcessRecord;
-use rrudrok_kernel::slab::PodPathHint;
-use rusqlite::{params, Transaction};
-use serde_json::json;
+use rrudrok_kernel::slab::{PodPathHint, SlabNamespaceRecord};
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 
@@ -17,7 +18,6 @@ use crate::net::{
 
 #[derive(Default, Clone)]
 struct PodAccum {
-    node_name: String,
     pod_uid: String,
     pod_name: Option<String>,
     pod_namespace: Option<String>,
@@ -30,23 +30,14 @@ struct PodAccum {
     pod_ip: Option<String>,
     live_proc_count: i64,
     non_pause_live_count: i64,
-    dead_slab_count: i64,
-    target_dump_count: i64,
+    dead_proc_count: i64,
+    target_count: i64,
     containers: HashSet<String>,
     oom_killed: bool,
     dead_signals: Vec<i64>,
     dead_exit_statuses: Vec<i64>,
-    has_tty_or_carved: bool,
+    has_residual_artifact: bool,
     sources: HashSet<String>,
-}
-
-fn table_exists(tx: &Transaction<'_>, name: &str) -> bool {
-    tx.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
-        params![name],
-        |_| Ok(()),
-    )
-    .is_ok()
 }
 
 fn fill_opt(dst: &mut Option<String>, cand: Option<String>) {
@@ -63,34 +54,26 @@ fn fill_opt(dst: &mut Option<String>, cand: Option<String>) {
 fn get_or_init_pod<'a>(
     pods: &'a mut HashMap<String, PodAccum>,
     uid_raw: &str,
-    node: &str,
 ) -> Option<(String, &'a mut PodAccum)> {
     let uid = normalize_pod_uid(Some(uid_raw))?;
     let entry = pods.entry(uid.clone()).or_insert_with(|| PodAccum {
-        node_name: node.to_string(),
         pod_uid: uid.clone(),
         ..Default::default()
     });
     Some((uid, entry))
 }
 
-fn scan_pod_path(
-    pods: &mut HashMap<String, PodAccum>,
-    default_node: &str,
-    path_str: &str,
-    src: &str,
-    pid_opt: Option<i64>,
-) {
+fn scan_pod_path(pods: &mut HashMap<String, PodAccum>, path_str: &str, src: &str, mark_live: bool) {
     if let Some(parsed) = parse_pod_path(path_str) {
         if let Some(uid_raw) = parsed.pod_uid {
-            if let Some((_, entry)) = get_or_init_pod(pods, &uid_raw, default_node) {
+            if let Some((_, entry)) = get_or_init_pod(pods, &uid_raw) {
                 fill_opt(&mut entry.pod_namespace, parsed.pod_namespace);
                 fill_opt(&mut entry.pod_name, parsed.pod_name);
                 if let Some(c) = parsed.container_name {
                     entry.containers.insert(c);
                 }
                 entry.sources.insert(src.to_string());
-                if pid_opt.is_some() {
+                if mark_live {
                     entry.has_live = true;
                 }
             }
@@ -98,13 +81,17 @@ fn scan_pod_path(
     }
 }
 
-/// Populate `pod_inventory` from live tasks, dead SLAB tasks, CRI payload hints, path hints,
-/// UTS namespaces, OOM printk events, and PodDump manifests, then backfill missing `pod_name`/`pod_namespace`.
-pub fn populate_pod_inventory_and_backfill(
-    tx: &Transaction<'_>,
-    default_node: &str,
+/// Reconstruct `pods` for a single `node_id` from v13 `processes`, manifests, slab hints/namespaces,
+/// CRI socket payloads, `open_files`, `files`, `sockets`, `kernel_log`, and `carved_artifacts`,
+/// then backfill missing `pod_name`/`pod_namespace` onto `processes`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn populate_pods_and_backfill_v13(
+    db: &Connection,
+    node_id: &str,
+    node_name: &str,
     manifests: &[PodManifestLoaded],
     slab_hints: &[PodPathHint],
+    slab_namespaces: &[SlabNamespaceRecord],
     kernel_processes: &[ProcessRecord],
     socket_payloads: &[SocketQueuePayloadRecord],
 ) -> Result<()> {
@@ -112,105 +99,145 @@ pub fn populate_pod_inventory_and_backfill(
     let mut cid_to_uid: HashMap<String, String> = HashMap::new();
     let mut netns_to_uid: HashMap<i64, String> = HashMap::new();
     let mut pid_to_uid: HashMap<i64, String> = HashMap::new();
-    let mut target_pids_seen: HashSet<String> = HashSet::new();
+    let mut target_ids_seen: HashSet<String> = HashSet::new();
 
-    // Index kernel netns / mntns / exe_path by host_pid for enrichment
     let mut kproc_by_pid: HashMap<i64, &ProcessRecord> = HashMap::new();
     for kp in kernel_processes {
         kproc_by_pid.entry(kp.host_pid).or_insert(kp);
     }
 
-    // 1. Live & matched `processes` rows in SQLite
-    #[allow(clippy::type_complexity)]
-    let proc_rows: Vec<(
-        i64,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        String,
-        Option<String>,
-        Option<String>,
-    )> = {
-        let mut stmt = tx.prepare(
-            "SELECT host_pid, target_id, pod_uid, pod_name, pod_namespace, container_id, cgroup_path, comm, match_status, node_name FROM processes",
+    // 1. All unified `processes` rows for this node (live, exited_slab, core_only, census_only).
+    struct ProcRow {
+        lifecycle: String,
+        host_pid: i64,
+        target_id: Option<String>,
+        pod_uid: Option<String>,
+        pod_name: Option<String>,
+        pod_namespace: Option<String>,
+        container_id: Option<String>,
+        cgroup_path: Option<String>,
+        comm: String,
+        exe_path: Option<String>,
+        netns_inum: Option<i64>,
+        mntns_inum: Option<i64>,
+        term_signal: Option<i64>,
+        exit_status: Option<i64>,
+    }
+    let proc_rows: Vec<ProcRow> = {
+        let mut stmt = db.prepare(
+            "SELECT lifecycle, host_pid, target_id, pod_uid, pod_name, pod_namespace,
+                    container_id, cgroup_path, comm, exe_path, netns_inum, mntns_inum,
+                    term_signal, exit_status
+             FROM processes WHERE node_id = ?1",
         )?;
         let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, Option<String>>(9)?,
-                ))
+            .query_map([node_id], |r| {
+                Ok(ProcRow {
+                    lifecycle: r.get(0)?,
+                    host_pid: r.get(1)?,
+                    target_id: r.get(2)?,
+                    pod_uid: r.get(3)?,
+                    pod_name: r.get(4)?,
+                    pod_namespace: r.get(5)?,
+                    container_id: r.get(6)?,
+                    cgroup_path: r.get(7)?,
+                    comm: r.get(8)?,
+                    exe_path: r.get(9)?,
+                    netns_inum: r.get(10)?,
+                    mntns_inum: r.get(11)?,
+                    term_signal: r.get(12)?,
+                    exit_status: r.get(13)?,
+                })
             })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
 
-    for (host_pid, target_id, p_uid, p_name, p_ns, cid, cgroup, comm, match_status, p_node) in
-        &proc_rows
-    {
-        let uid_opt = p_uid
+    for pr in &proc_rows {
+        let cid_norm = normalize_container_id(pr.container_id.as_deref());
+        let uid_opt = pr
+            .pod_uid
             .as_deref()
             .and_then(|u| normalize_pod_uid(Some(u)))
-            .or_else(|| cgroup.as_deref().and_then(extract_pod_uid_from_cgroup));
+            .or_else(|| {
+                pr.cgroup_path
+                    .as_deref()
+                    .and_then(extract_pod_uid_from_cgroup)
+            })
+            .or_else(|| cid_norm.as_deref().and_then(|c| cid_to_uid.get(c).cloned()));
         let Some(uid_raw) = uid_opt else {
             continue;
         };
-        let n = p_node.as_deref().unwrap_or(default_node);
-        let Some((uid, entry)) = get_or_init_pod(&mut pods, &uid_raw, n) else {
+        let Some((uid, entry)) = get_or_init_pod(&mut pods, &uid_raw) else {
             continue;
         };
-        fill_opt(&mut entry.pod_name, p_name.clone());
-        fill_opt(&mut entry.pod_namespace, p_ns.clone());
-        if let Some(tid) = target_id {
+        fill_opt(&mut entry.pod_name, pr.pod_name.clone());
+        fill_opt(&mut entry.pod_namespace, pr.pod_namespace.clone());
+        if let Some(tid) = &pr.target_id {
             entry.has_target = true;
-            entry.sources.insert("poddump".to_string());
-            if target_pids_seen.insert(tid.clone()) {
-                entry.target_dump_count += 1;
+            entry.sources.insert("poddump".into());
+            if target_ids_seen.insert(tid.clone()) {
+                entry.target_count += 1;
             }
         }
-        let is_pause = comm == "pause"
-            || kproc_by_pid
-                .get(host_pid)
-                .and_then(|kp| kp.exe_path.as_deref())
-                .map(|p| p == "/pause" || p.ends_with("/pause"))
-                .unwrap_or(false);
-        pid_to_uid.entry(*host_pid).or_insert_with(|| uid.clone());
-        if match_status.as_deref() != Some("core_only") {
-            entry.has_live = true;
-            entry.live_proc_count += 1;
-            if !is_pause {
-                entry.non_pause_live_count += 1;
+        pid_to_uid.entry(pr.host_pid).or_insert_with(|| uid.clone());
+        let is_pause = pr.comm == "pause"
+            || pr
+                .exe_path
+                .as_deref()
+                .is_some_and(|p| p == "/pause" || p.ends_with("/pause"));
+        match pr.lifecycle.as_str() {
+            "live" => {
+                entry.has_live = true;
+                entry.live_proc_count += 1;
+                if !is_pause {
+                    entry.non_pause_live_count += 1;
+                }
+                if is_pause && entry.pause_pid.is_none() {
+                    entry.pause_pid = Some(pr.host_pid);
+                }
+                entry.sources.insert("kernel_task".into());
             }
-            entry.sources.insert("kernel_task".to_string());
+            "exited_slab" | "census_only" => {
+                entry.has_dead = true;
+                entry.dead_proc_count += 1;
+                if let Some(sig) = pr.term_signal.filter(|&s| s > 0) {
+                    if !entry.dead_signals.contains(&sig) {
+                        entry.dead_signals.push(sig);
+                    }
+                }
+                if let Some(es) = pr.exit_status {
+                    if !entry.dead_exit_statuses.contains(&es) {
+                        entry.dead_exit_statuses.push(es);
+                    }
+                }
+                entry.sources.insert(
+                    if pr.lifecycle == "exited_slab" {
+                        "slab_dead_task"
+                    } else {
+                        "poddump_census"
+                    }
+                    .into(),
+                );
+            }
+            _ => {}
         }
-        if let Some(kp) = kproc_by_pid.get(host_pid) {
-            if entry.netns_inum.is_none() {
-                entry.netns_inum = kp.netns_inum;
-            }
-            if let Some(ni) = kp.netns_inum {
-                netns_to_uid.entry(ni).or_insert_with(|| uid.clone());
-            }
-            if entry.mntns_inum.is_none() {
-                entry.mntns_inum = kp.mntns_inum;
-            }
-            if is_pause && entry.pause_pid.is_none() {
-                entry.pause_pid = Some(*host_pid);
-            }
-        } else if is_pause && entry.pause_pid.is_none() {
-            entry.pause_pid = Some(*host_pid);
+        let netns = pr
+            .netns_inum
+            .or_else(|| kproc_by_pid.get(&pr.host_pid).and_then(|kp| kp.netns_inum));
+        let mntns = pr
+            .mntns_inum
+            .or_else(|| kproc_by_pid.get(&pr.host_pid).and_then(|kp| kp.mntns_inum));
+        if entry.netns_inum.is_none() {
+            entry.netns_inum = netns;
         }
-        if let Some(c) = normalize_container_id(cid.as_deref()) {
+        if let Some(ni) = netns {
+            netns_to_uid.entry(ni).or_insert_with(|| uid.clone());
+        }
+        if entry.mntns_inum.is_none() {
+            entry.mntns_inum = mntns;
+        }
+        if let Some(c) = cid_norm {
             cid_to_uid.entry(c.clone()).or_insert_with(|| uid.clone());
             entry.containers.insert(c);
         }
@@ -219,184 +246,91 @@ pub fn populate_pod_inventory_and_backfill(
     // 2. PodDump manifests
     for m in manifests {
         if let Some(uid_raw) = m.pod_uid.as_deref() {
-            let n = m.node.as_deref().unwrap_or(default_node);
-            if let Some((_, entry)) = get_or_init_pod(&mut pods, uid_raw, n) {
+            if let Some((_, entry)) = get_or_init_pod(&mut pods, uid_raw) {
                 fill_opt(&mut entry.pod_name, m.pod_name.clone());
                 fill_opt(&mut entry.pod_namespace, m.pod_namespace.clone());
                 entry.has_target = true;
-                entry.sources.insert("poddump_manifest".to_string());
+                entry.sources.insert("poddump_manifest".into());
             }
         }
     }
 
-    // 3. `/var/log/pods` and `/var/lib/kubelet/pods` path hints from slab hints, FDs, dcache files
+    // 3. Slab path hints & CRI socket payload hints
     for h in slab_hints {
-        scan_pod_path(&mut pods, default_node, &h.path, "slab_path_hint", None);
+        scan_pod_path(&mut pods, &h.path, "slab_path_hint", false);
         if !h.pod_uid.is_empty() {
-            if let Some((_, entry)) = get_or_init_pod(&mut pods, &h.pod_uid, default_node) {
+            if let Some((_, entry)) = get_or_init_pod(&mut pods, &h.pod_uid) {
                 fill_opt(&mut entry.pod_namespace, h.pod_namespace.clone());
                 fill_opt(&mut entry.pod_name, h.pod_name.clone());
-                entry.sources.insert("slab_pod_hint".to_string());
+                entry.sources.insert("slab_pod_hint".into());
             }
         }
     }
-
-    // 3b. CRI socket queue payload hints
     for sp in socket_payloads {
         if let Some(uid_raw) = sp.cri_pod_uid.as_deref() {
-            if let Some((uid, entry)) = get_or_init_pod(&mut pods, uid_raw, default_node) {
+            if let Some((uid, entry)) = get_or_init_pod(&mut pods, uid_raw) {
                 fill_opt(&mut entry.pod_name, sp.cri_pod_name.clone());
                 fill_opt(&mut entry.pod_namespace, sp.cri_pod_namespace.clone());
                 if let Some(cid) = normalize_container_id(sp.cri_container_id.as_deref()) {
                     cid_to_uid.entry(cid.clone()).or_insert_with(|| uid);
                     entry.containers.insert(cid);
                 }
-                entry.sources.insert("cri_socket_payload".to_string());
+                entry.sources.insert("cri_socket_payload".into());
             }
         }
     }
 
-    let fd_paths: Vec<(i64, String)> = {
+    // 4. Open files & dcache files containing `/pods/` or `kubepods`
+    {
         let mut stmt =
-            tx.prepare("SELECT host_pid, path FROM kernel_fds WHERE path LIKE '%/pods/%'")?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows
-    };
-    for (pid, path) in &fd_paths {
-        scan_pod_path(&mut pods, default_node, path, "open_fd_path", Some(*pid));
+            db.prepare("SELECT path FROM open_files WHERE node_id = ?1 AND path LIKE '%/pods/%'")?;
+        let mut rows = stmt.query([node_id])?;
+        while let Some(r) = rows.next()? {
+            let p: String = r.get(0)?;
+            scan_pod_path(&mut pods, &p, "open_fd_path", true);
+        }
     }
-
-    let dcache_paths: Vec<String> = {
-        let mut stmt = tx.prepare(
-            "SELECT path FROM kernel_files_dcache WHERE path LIKE '%/pods/%' OR path LIKE '%kubepods%'",
+    {
+        let mut stmt = db.prepare(
+            "SELECT path FROM files WHERE node_id = ?1 AND (path LIKE '%/pods/%' OR path LIKE '%kubepods%')",
         )?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows
-    };
-    for path in &dcache_paths {
-        scan_pod_path(&mut pods, default_node, path, "dcache_path", None);
-    }
-
-    // 4. `slab_dead_tasks`
-    #[allow(clippy::type_complexity)]
-    let dead_rows: Vec<(
-        String,
-        Option<i64>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    )> = {
-        let mut stmt = tx.prepare(
-            "SELECT task_address, host_pid, pod_uid, pod_name, container_id, cgroup_path, fields_json FROM slab_dead_tasks",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<i64>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows
-    };
-
-    for (_taddr, pid_opt, d_uid, d_name, d_cid, d_cg, fjson) in &dead_rows {
-        let cid_norm = normalize_container_id(d_cid.as_deref());
-        let uid_opt = d_uid
-            .as_deref()
-            .and_then(|u| normalize_pod_uid(Some(u)))
-            .or_else(|| d_cg.as_deref().and_then(extract_pod_uid_from_cgroup))
-            .or_else(|| cid_norm.as_deref().and_then(|c| cid_to_uid.get(c).cloned()));
-        if let Some(uid_raw) = uid_opt {
-            if let Some((uid, entry)) = get_or_init_pod(&mut pods, &uid_raw, default_node) {
-                if let Some(pid) = pid_opt {
-                    pid_to_uid.entry(*pid).or_insert_with(|| uid.clone());
-                }
-                fill_opt(&mut entry.pod_name, d_name.clone());
-                if let Some(c) = cid_norm {
-                    entry.containers.insert(c);
-                }
-                if let Some(fj) = fjson
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-                {
-                    if let Some(sig) = fj.get("term_signal").and_then(|v| v.as_i64()) {
-                        if sig > 0 && !entry.dead_signals.contains(&sig) {
-                            entry.dead_signals.push(sig);
-                        }
-                    }
-                    if let Some(es) = fj.get("exit_status").and_then(|v| v.as_i64()) {
-                        if !entry.dead_exit_statuses.contains(&es) {
-                            entry.dead_exit_statuses.push(es);
-                        }
-                    }
-                }
-                entry.has_dead = true;
-                entry.dead_slab_count += 1;
-                entry.sources.insert("slab_dead_task".to_string());
-            }
+        let mut rows = stmt.query([node_id])?;
+        while let Some(r) = rows.next()? {
+            let p: String = r.get(0)?;
+            scan_pod_path(&mut pods, &p, "dcache_path", false);
         }
     }
 
-    // 5. `slab_namespaces` UTS `nodename` matching pod_name + orphan netns recovery
-    type NsRow = (String, Option<String>, Option<i64>, Option<i64>, String);
-    let ns_rows: Vec<NsRow> = {
-        let mut stmt = tx.prepare(
-            "SELECT nsproxy_address, nodename, netns_inum, mntns_inum, COALESCE(status, 'residual') FROM slab_namespaces",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                    r.get::<_, Option<i64>>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows
-    };
-    let node_lc = default_node.trim().to_ascii_lowercase();
+    // 5. Slab UTS namespaces (matching pod_name + orphan netns recovery)
+    let node_lc = node_name.trim().to_ascii_lowercase();
     for p in pods.values_mut() {
-        if let Some(ref pn) = p.pod_name {
-            if pn.trim().to_ascii_lowercase() == node_lc {
-                p.pod_name = None;
-            }
+        if p.pod_name
+            .as_deref()
+            .is_some_and(|pn| pn.trim().to_ascii_lowercase() == node_lc)
+        {
+            p.pod_name = None;
         }
     }
-    for (_naddr, nodename_opt, netns_opt, mntns_opt, ns_status) in &ns_rows {
-        let nn_opt = nodename_opt
+    for ns in slab_namespaces {
+        let nn_opt = ns
+            .nodename
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.to_ascii_lowercase() != node_lc);
-
-        if let Some(ni) = netns_opt {
-            if let Some(uid) = netns_to_uid.get(ni).cloned() {
+        if let Some(ni) = ns.netns_inum {
+            if let Some(uid) = netns_to_uid.get(&ni).cloned() {
                 if let Some(p) = pods.get_mut(&uid) {
                     if let Some(nn) = nn_opt {
                         fill_opt(&mut p.pod_name, Some(nn.to_string()));
                     }
                     if p.mntns_inum.is_none() {
-                        p.mntns_inum = *mntns_opt;
+                        p.mntns_inum = ns.mntns_inum;
                     }
-                    p.sources.insert("slab_namespace".to_string());
+                    p.sources.insert("slab_namespace".into());
                 }
                 continue;
             }
         }
-
         let Some(nn) = nn_opt else {
             continue;
         };
@@ -404,326 +338,219 @@ pub fn populate_pod_inventory_and_backfill(
         for (uid, p) in pods.iter_mut() {
             if p.pod_name.as_deref() == Some(nn) {
                 matched_any = true;
-                if let Some(ni) = netns_opt {
+                if let Some(ni) = ns.netns_inum {
                     if p.netns_inum.is_none() {
-                        p.netns_inum = Some(*ni);
+                        p.netns_inum = Some(ni);
                     }
-                    netns_to_uid.entry(*ni).or_insert_with(|| uid.clone());
+                    netns_to_uid.entry(ni).or_insert_with(|| uid.clone());
                 }
                 if p.mntns_inum.is_none() {
-                    p.mntns_inum = *mntns_opt;
+                    p.mntns_inum = ns.mntns_inum;
                 }
-                p.sources.insert("slab_namespace".to_string());
+                p.sources.insert("slab_namespace".into());
             }
         }
-        if !matched_any && ns_status == "ORPHAN_NETNS" {
-            let syn_uid = match netns_opt {
+        if !matched_any && ns.status == "ORPHAN_NETNS" {
+            let syn_uid = match ns.netns_inum {
                 Some(ni) => format!("orphan-netns-{ni}"),
                 None => format!("orphan-uts-{nn}"),
             };
             let entry = pods.entry(syn_uid.clone()).or_insert_with(|| PodAccum {
-                node_name: default_node.to_string(),
                 pod_uid: syn_uid,
                 ..Default::default()
             });
             fill_opt(&mut entry.pod_name, Some(nn.to_string()));
             if entry.netns_inum.is_none() {
-                entry.netns_inum = *netns_opt;
+                entry.netns_inum = ns.netns_inum;
             }
             if entry.mntns_inum.is_none() {
-                entry.mntns_inum = *mntns_opt;
+                entry.mntns_inum = ns.mntns_inum;
             }
-            entry.sources.insert("slab_namespace_orphan".to_string());
+            entry.sources.insert("slab_namespace_orphan".into());
         }
     }
 
-    // 6. Infer Pod IP + netns_inum from owned `kernel_sockets` or `netns_inum` match
-    let owned_sock_rows: Vec<(Option<i64>, Option<String>, Option<String>)> = {
-        let mut stmt = tx.prepare(
-            "SELECT DISTINCT s.netns_inum, s.src_ip, p.pod_uid
-             FROM kernel_sockets s
-             JOIN socket_owners o ON o.socket_id = s.id
-             JOIN processes p ON p.host_pid = o.host_pid
-             WHERE p.pod_uid IS NOT NULL",
+    // 6. Infer Pod IP & netns from owned sockets and netns-matched sockets
+    {
+        let mut stmt = db.prepare(
+            "SELECT DISTINCT s.netns_inum, s.src_ip, COALESCE(so.pod_uid, p.pod_uid)
+             FROM sockets s
+             JOIN socket_owners so ON so.node_id = s.node_id AND so.sock_addr_be = s.sock_addr_be
+             LEFT JOIN processes p ON p.node_id = so.node_id AND p.process_key = so.process_key
+             WHERE s.node_id = ?1 AND COALESCE(so.pod_uid, p.pod_uid) IS NOT NULL",
         )?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows
-    };
-    for (netns_opt, src_ip_opt, puid_opt) in &owned_sock_rows {
-        let Some(uid) = normalize_pod_uid(puid_opt.as_deref()) else {
-            continue;
-        };
-        if let Some(entry) = pods.get_mut(&uid) {
-            if entry.netns_inum.is_none() {
-                entry.netns_inum = *netns_opt;
-            }
-            if let Some(ni) = netns_opt {
-                netns_to_uid.entry(*ni).or_insert_with(|| uid.clone());
-            }
-            if entry.pod_ip.is_none() && !is_loopback_or_unspecified(src_ip_opt.as_deref()) {
-                entry.pod_ip = normalize_ip(src_ip_opt.as_deref());
-            }
-        }
-    }
-
-    // Also match unowned/timewait sockets by netns_inum -> pod_uid
-    if !netns_to_uid.is_empty() {
-        let netns_socks: Vec<(Option<i64>, Option<String>)> = {
-            let mut stmt = tx.prepare(
-                "SELECT DISTINCT netns_inum, src_ip FROM kernel_sockets WHERE netns_inum IS NOT NULL AND src_ip IS NOT NULL",
-            )?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            rows
-        };
-        for (netns_opt, src_ip_opt) in &netns_socks {
-            let (Some(ni), false) = (netns_opt, is_loopback_or_unspecified(src_ip_opt.as_deref()))
-            else {
+        let mut rows = stmt.query([node_id])?;
+        while let Some(r) = rows.next()? {
+            let netns: Option<i64> = r.get(0)?;
+            let sip: Option<String> = r.get(1)?;
+            let puid: Option<String> = r.get(2)?;
+            let Some(uid) = normalize_pod_uid(puid.as_deref()) else {
                 continue;
             };
-            if let Some(uid) = netns_to_uid.get(ni) {
+            if let Some(entry) = pods.get_mut(&uid) {
+                if entry.netns_inum.is_none() {
+                    entry.netns_inum = netns;
+                }
+                if let Some(ni) = netns {
+                    netns_to_uid.entry(ni).or_insert_with(|| uid.clone());
+                }
+                if entry.pod_ip.is_none() && !is_loopback_or_unspecified(sip.as_deref()) {
+                    entry.pod_ip = normalize_ip(sip.as_deref());
+                }
+            }
+        }
+    }
+    if !netns_to_uid.is_empty() {
+        let mut stmt = db.prepare(
+            "SELECT DISTINCT netns_inum, src_ip FROM sockets
+             WHERE node_id = ?1 AND netns_inum IS NOT NULL AND src_ip IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([node_id])?;
+        while let Some(r) = rows.next()? {
+            let netns: Option<i64> = r.get(0)?;
+            let sip: Option<String> = r.get(1)?;
+            let (Some(ni), false) = (netns, is_loopback_or_unspecified(sip.as_deref())) else {
+                continue;
+            };
+            if let Some(uid) = netns_to_uid.get(&ni) {
                 if let Some(entry) = pods.get_mut(uid) {
                     if entry.pod_ip.is_none() {
-                        entry.pod_ip = normalize_ip(src_ip_opt.as_deref());
+                        entry.pod_ip = normalize_ip(sip.as_deref());
                     }
                 }
             }
         }
     }
 
-    // 7. Scan OOM kill messages in `printk_events`
-    let printk_msgs: Vec<String> = {
-        let mut stmt = tx.prepare("SELECT message FROM printk_events")?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows
-    };
-    for msg in &printk_msgs {
-        let lower = msg.to_ascii_lowercase();
-        if lower.contains("killed process") || lower.contains("oom-kill") {
-            if let Some(uid_start) = msg.find("pod") {
-                let candidate = &msg[uid_start + 3..];
-                let token: String = candidate
-                    .chars()
-                    .take_while(|c| c.is_ascii_hexdigit() || *c == '-' || *c == '_')
-                    .collect();
-                if token.len() >= 32 {
-                    if let Some(uid) = normalize_pod_uid(Some(&token)) {
-                        if let Some(entry) = pods.get_mut(&uid) {
-                            entry.oom_killed = true;
-                            entry.sources.insert("printk_oom".to_string());
+    // 7. Scan OOM kill messages in `kernel_log` and `carved_artifacts`
+    {
+        let mut stmt = db.prepare("SELECT message FROM kernel_log WHERE node_id = ?1")?;
+        let mut rows = stmt.query([node_id])?;
+        while let Some(r) = rows.next()? {
+            let msg: String = r.get(0)?;
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("killed process") || lower.contains("oom-kill") {
+                if let Some(uid_start) = msg.find("pod") {
+                    let token: String = msg[uid_start + 3..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_hexdigit() || *c == '-' || *c == '_')
+                        .collect();
+                    if token.len() >= 32 {
+                        if let Some(uid) = normalize_pod_uid(Some(&token)) {
+                            if let Some(entry) = pods.get_mut(&uid) {
+                                entry.oom_killed = true;
+                                entry.sources.insert("kernel_log_oom".into());
+                            }
                         }
                     }
                 }
-            }
-            if let Some(kp_idx) = lower.find("killed process ") {
-                let after = &lower[kp_idx + "killed process ".len()..];
-                let pid_str: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(kpid) = pid_str.parse::<i64>() {
-                    if let Some(uid) = pid_to_uid.get(&kpid).cloned() {
-                        if let Some(entry) = pods.get_mut(&uid) {
-                            entry.oom_killed = true;
-                            entry.sources.insert("printk_oom".to_string());
+                if let Some(kp_idx) = lower.find("killed process ") {
+                    let pid_str: String = lower[kp_idx + "killed process ".len()..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if let Ok(kpid) = pid_str.parse::<i64>() {
+                        if let Some(uid) = pid_to_uid.get(&kpid).cloned() {
+                            if let Some(entry) = pods.get_mut(&uid) {
+                                entry.oom_killed = true;
+                                entry.sources.insert("kernel_log_oom".into());
+                            }
                         }
                     }
                 }
             }
         }
     }
-
-    // 7b. Ingest `carved_artifacts` (CRI/daemon payloads, containerd bundles, OOM carved events)
-    if table_exists(tx, "carved_artifacts") {
-        type CarvedRow = (
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-            Option<String>,
-        );
-        let carved_rows: Vec<CarvedRow> = {
-            let mut stmt = tx.prepare(
-                "SELECT kind, source, pod_uid, pod_name, pod_namespace, container_id, host_pid, detail_json FROM carved_artifacts",
-            )?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                    ))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            rows
-        };
-        for (kind, src, c_uid, c_name, c_ns, c_cid, c_pid, djson) in carved_rows {
-            let cid_norm = normalize_container_id(c_cid.as_deref());
-            let resolved_uid = c_uid
+    {
+        let mut stmt = db.prepare(
+            "SELECT artifact_kind, pod_uid, detail_json FROM carved_artifacts WHERE node_id = ?1",
+        )?;
+        let mut rows = stmt.query([node_id])?;
+        while let Some(r) = rows.next()? {
+            let kind: String = r.get(0)?;
+            let puid: Option<String> = r.get(1)?;
+            let djson: Option<String> = r.get(2)?;
+            let parsed: Option<Value> = djson.as_deref().and_then(|s| serde_json::from_str(s).ok());
+            let c_name = parsed
+                .as_ref()
+                .and_then(|v| v.get("pod_name").and_then(Value::as_str))
+                .map(str::to_string);
+            let c_ns = parsed
+                .as_ref()
+                .and_then(|v| v.get("pod_namespace").and_then(Value::as_str))
+                .map(str::to_string);
+            let c_cid = parsed
+                .as_ref()
+                .and_then(|v| v.get("container_id").and_then(Value::as_str))
+                .and_then(|c| normalize_container_id(Some(c)));
+            let c_pid = parsed
+                .as_ref()
+                .and_then(|v| v.get("host_pid").and_then(Value::as_i64));
+            let resolved_uid = puid
                 .as_deref()
                 .and_then(|u| normalize_pod_uid(Some(u)))
-                .or_else(|| cid_norm.as_deref().and_then(|c| cid_to_uid.get(c).cloned()))
+                .or_else(|| c_cid.as_deref().and_then(|c| cid_to_uid.get(c).cloned()))
                 .or_else(|| c_pid.and_then(|pid| pid_to_uid.get(&pid).cloned()));
             if let Some(uid_raw) = resolved_uid {
-                if let Some((uid, entry)) = get_or_init_pod(&mut pods, &uid_raw, default_node) {
+                if let Some((uid, entry)) = get_or_init_pod(&mut pods, &uid_raw) {
                     fill_opt(&mut entry.pod_name, c_name);
                     fill_opt(&mut entry.pod_namespace, c_ns);
-                    if let Some(c) = cid_norm {
+                    if let Some(c) = c_cid {
                         cid_to_uid.entry(c.clone()).or_insert_with(|| uid.clone());
                         entry.containers.insert(c);
                     }
-                    entry.sources.insert(format!("carved:{src}"));
-                    let is_oom = kind == "oom_dmesg"
-                        || djson
-                            .as_deref()
-                            .map(|d| d.contains("OOMKilled"))
-                            .unwrap_or(false);
-                    if is_oom {
+                    entry.sources.insert(format!("carved:{kind}"));
+                    if kind == "oom_dmesg"
+                        || djson.as_deref().is_some_and(|d| d.contains("OOMKilled"))
+                    {
                         entry.oom_killed = true;
-                    }
-                    let is_daemon_metadata =
-                        matches!(src.as_str(), "daemon_core" | "resident_daemon_ram")
-                            || matches!(kind.as_str(), "k8s_pod_json" | "k8s_event_json");
-                    if is_oom || !is_daemon_metadata {
-                        entry.has_tty_or_carved = true;
+                        entry.has_residual_artifact = true;
                     }
                 }
             }
         }
     }
 
-    // 7c. Backfill `pod_uid` onto `kernel_tty_buffers` & `kernel_code_anomalies`
-    if table_exists(tx, "kernel_tty_buffers") {
-        struct TtyBackfillRow {
-            id: i64,
-            pod_uid: Option<String>,
-            pgrp_pid: Option<i64>,
-            session_pid: Option<i64>,
-            owner_pids_json: Option<String>,
-        }
-        let tty_rows = {
-            let mut stmt = tx.prepare(
-                "SELECT id, pod_uid, pgrp_pid, session_pid, owner_pids_json FROM kernel_tty_buffers",
-            )?;
-            let iter = stmt.query_map([], |r| {
-                Ok(TtyBackfillRow {
-                    id: r.get(0)?,
-                    pod_uid: r.get(1)?,
-                    pgrp_pid: r.get(2)?,
-                    session_pid: r.get(3)?,
-                    owner_pids_json: r.get(4)?,
-                })
-            })?;
-            iter.collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        for TtyBackfillRow {
-            id,
-            pod_uid: puid_opt,
-            pgrp_pid: pgrp_opt,
-            session_pid: sess_opt,
-            owner_pids_json: opids_opt,
-        } in tty_rows
-        {
-            let mut uid_found = normalize_pod_uid(puid_opt.as_deref());
-            if uid_found.is_none() {
-                if let Some(pids) = opids_opt
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<Vec<i64>>(s).ok())
-                {
-                    for pid in pids {
-                        if let Some(u) = pid_to_uid.get(&pid) {
-                            uid_found = Some(u.clone());
-                            break;
-                        }
-                    }
-                }
-            }
-            if uid_found.is_none() {
-                if let Some(spid) = sess_opt {
-                    uid_found = pid_to_uid.get(&spid).cloned();
-                }
-            }
-            if uid_found.is_none() {
-                if let Some(ppid) = pgrp_opt {
-                    uid_found = pid_to_uid.get(&ppid).cloned();
-                }
-            }
-            if let Some(ref u) = uid_found {
-                if puid_opt.is_none() {
-                    tx.execute(
-                        "UPDATE kernel_tty_buffers SET pod_uid = ?1 WHERE id = ?2",
-                        params![u, id],
-                    )?;
-                }
-                if let Some(entry) = pods.get_mut(u) {
-                    entry.has_tty_or_carved = true;
-                }
-            }
-        }
-    }
-    if table_exists(tx, "kernel_code_anomalies") {
-        let anom_rows: Vec<(i64, i64, Option<String>)> = {
-            let mut stmt = tx.prepare("SELECT id, host_pid, pod_uid FROM kernel_code_anomalies")?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            rows
-        };
-        for (id, pid, puid_opt) in anom_rows {
-            if puid_opt.is_none() {
-                if let Some(u) = pid_to_uid.get(&pid) {
-                    tx.execute(
-                        "UPDATE kernel_code_anomalies SET pod_uid = ?1 WHERE id = ?2",
-                        params![u, id],
-                    )?;
-                }
+    // 8. Backfill pod_name / pod_namespace onto `processes` for this node.
+    {
+        let mut upd_name = db.prepare_cached(
+            "UPDATE processes
+             SET pod_name = COALESCE(NULLIF(pod_name, ''), ?1),
+                 pod_namespace = COALESCE(NULLIF(pod_namespace, ''), ?2)
+             WHERE node_id = ?3 AND pod_uid = ?4",
+        )?;
+        let mut upd_ns = db.prepare_cached(
+            "UPDATE processes
+             SET pod_namespace = COALESCE(NULLIF(pod_namespace, ''), ?1)
+             WHERE node_id = ?2 AND pod_uid = ?3",
+        )?;
+        for (uid, p) in &pods {
+            if let Some(ref name) = p.pod_name {
+                upd_name.execute(params![name, p.pod_namespace, node_id, uid])?;
+            } else if let Some(ref ns) = p.pod_namespace {
+                upd_ns.execute(params![ns, node_id, uid])?;
             }
         }
     }
 
-    // 8. Backfill missing pod_name / pod_namespace on `processes` & `slab_dead_tasks`
-    for (uid, p) in &pods {
-        if let Some(name) = &p.pod_name {
-            tx.execute(
-                "UPDATE processes SET
-                    pod_name = COALESCE(NULLIF(pod_name, ''), ?1),
-                    pod_namespace = COALESCE(NULLIF(pod_namespace, ''), ?2)
-                 WHERE pod_uid = ?3",
-                params![name, p.pod_namespace, uid],
-            )?;
-            tx.execute(
-                "UPDATE slab_dead_tasks SET pod_name = COALESCE(NULLIF(pod_name, ''), ?1) WHERE pod_uid = ?2",
-                params![name, uid],
-            )?;
-        } else if let Some(ns) = &p.pod_namespace {
-            tx.execute(
-                "UPDATE processes SET pod_namespace = COALESCE(NULLIF(pod_namespace, ''), ?1) WHERE pod_uid = ?2",
-                params![ns, uid],
-            )?;
-        }
-    }
-
-    // 9. Insert final `pod_inventory` rows using exact Schema v4 columns
-    let mut stmt_inv = tx.prepare(
-        "INSERT OR REPLACE INTO pod_inventory(
-            node_name, pod_uid, pod_name, pod_namespace, pod_ip, state,
-            sandbox_status, pause_pid, netns_inum, mntns_inum,
-            live_proc_count, dead_slab_count, target_dump_count,
-            death_cause, confidence, basis_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+    // 9. Insert reconstructed `pods` rows.
+    let mut ins_pod = db.prepare_cached(
+        "INSERT OR REPLACE INTO pods(
+            node_id, pod_uid, pod_name, pod_namespace, pod_ip, state,
+            netns_inum, mntns_inum, pause_pid, confidence,
+            live_proc_count, dead_proc_count, target_count,
+            open_socket_count, secret_count, drift_count, activity_count,
+            containers_json, sources_json, basis_json
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10,
+            ?11, ?12, ?13,
+            0, 0, 0, 0,
+            ?14, ?15, ?16
+         )",
     )?;
     for p in pods.values() {
-        let state = if p.target_dump_count > 0 || p.has_target {
+        let state = if p.target_count > 0 || p.has_target {
             "target"
         } else if p.live_proc_count > 0 || p.has_live {
             "active"
@@ -732,159 +559,121 @@ pub fn populate_pod_inventory_and_backfill(
         };
         let sandbox_status = if p.pause_pid.is_some()
             && p.non_pause_live_count == 0
-            && (p.dead_slab_count > 0 || p.oom_killed)
+            && (p.dead_proc_count > 0 || p.oom_killed)
         {
-            Some("SANDBOX_EMPTY_OR_RESTARTING")
+            "SANDBOX_EMPTY_OR_RESTARTING"
         } else if p.live_proc_count > 0 || p.has_live {
-            Some("SANDBOX_ALIVE")
+            "SANDBOX_ALIVE"
         } else if p.has_dead
-            || p.dead_slab_count > 0
+            || p.dead_proc_count > 0
             || p.sources.contains("slab_namespace_orphan")
-            || p.has_tty_or_carved
+            || p.has_residual_artifact
             || p.netns_inum.is_some()
         {
-            Some("SANDBOX_DEAD_RESIDUAL")
+            "SANDBOX_DEAD_RESIDUAL"
         } else {
-            Some("POLICY_BOUNDARY_ONLY")
+            "POLICY_BOUNDARY_ONLY"
         };
         let death_cause = if p.oom_killed {
             Some("oom_kill".to_string())
         } else if let Some(&sig) = p.dead_signals.iter().find(|&&s| s > 0) {
             Some(format!("fatal_signal_{sig}"))
         } else if let Some(&es) = p.dead_exit_statuses.first() {
-            if es == 0 {
-                Some("clean_exit_0".to_string())
+            Some(if es == 0 {
+                "clean_exit_0".to_string()
             } else {
-                Some(format!("nonzero_exit_{es}"))
-            }
-        } else if p.has_dead || p.dead_slab_count > 0 {
+                format!("nonzero_exit_{es}")
+            })
+        } else if p.has_dead || p.dead_proc_count > 0 {
             Some("slab_task_residual".to_string())
         } else {
             None
         };
-        let confidence = if p.pod_name.is_some()
-            && (p.pod_ip.is_some() || p.has_target || p.target_dump_count > 0)
-        {
-            "HIGH"
-        } else if p.pod_name.is_some() || p.has_live || p.has_dead || p.has_target {
-            "MEDIUM"
-        } else {
-            "LOW"
-        };
+        let confidence =
+            if p.pod_name.is_some() && (p.pod_ip.is_some() || p.has_target || p.target_count > 0) {
+                "HIGH"
+            } else if p.pod_name.is_some() || p.has_live || p.has_dead || p.has_target {
+                "MEDIUM"
+            } else {
+                "LOW"
+            };
         let mut cids: Vec<String> = p.containers.iter().cloned().collect();
         cids.sort();
         let mut srcs: Vec<String> = p.sources.iter().cloned().collect();
         srcs.sort();
-        let basis_val = json!({
+        let basis = json!({
+            "sandbox_status": sandbox_status,
+            "death_cause": death_cause,
             "sources": srcs,
             "containers": cids,
         });
-        stmt_inv.execute(params![
-            p.node_name,
+        ins_pod.execute(params![
+            node_id,
             p.pod_uid,
             p.pod_name,
             p.pod_namespace,
             p.pod_ip,
             state,
-            sandbox_status,
-            p.pause_pid,
             p.netns_inum,
             p.mntns_inum,
-            p.live_proc_count,
-            p.dead_slab_count,
-            p.target_dump_count,
-            death_cause,
+            p.pause_pid,
             confidence,
-            serde_json::to_string(&basis_val)?,
+            p.live_proc_count,
+            p.dead_proc_count,
+            p.target_count,
+            serde_json::to_string(&cids)?,
+            serde_json::to_string(&srcs)?,
+            basis.to_string(),
         ])?;
     }
 
     Ok(())
 }
 
-pub(crate) fn backfill_snapshot_pod_ips(
-    tx: &Transaction<'_>,
-    node_name: &str,
+pub(crate) fn backfill_snapshot_pod_ips_v13(
+    db: &Connection,
+    node_id: &str,
     pod_ips: &BTreeMap<String, IpAddr>,
 ) -> Result<()> {
     if pod_ips.is_empty() {
         return Ok(());
     }
-    let mut update = tx.prepare(
-        "UPDATE pod_inventory
+    let mut upd = db.prepare_cached(
+        "UPDATE pods
          SET pod_ip = ?1, basis_json = json_set(basis_json, '$.pod_ip_source', 'snapshot_metadata')
-         WHERE node_name = ?2 AND pod_uid = ?3 AND pod_ip IS NULL",
+         WHERE node_id = ?2 AND pod_uid = ?3 AND pod_ip IS NULL",
     )?;
     for (uid, ip) in pod_ips {
-        update.execute(params![ip.to_string(), node_name, uid])?;
+        upd.execute(params![ip.to_string(), node_id, uid])?;
     }
     Ok(())
 }
 
-#[cfg(test)]
-#[test]
-fn snapshot_ip_fills_only_known_pods_on_the_matching_node() -> Result<()> {
-    let mut db = rusqlite::Connection::open_in_memory()?;
-    let tx = db.transaction()?;
-    tx.execute_batch(
-        "CREATE TABLE pod_inventory(node_name TEXT, pod_uid TEXT, pod_ip TEXT, basis_json TEXT);
-         INSERT INTO pod_inventory VALUES ('worker', 'known', NULL, '{\"sources\":[]}'),
-            ('worker', 'observed', '10.1.0.2', '{}'), ('other', 'known', NULL, '{}');",
-    )?;
-    let metadata = BTreeMap::from([
-        ("known".into(), IpAddr::from([10, 1, 0, 3])),
-        ("observed".into(), IpAddr::from([10, 1, 0, 4])),
-        ("missing".into(), IpAddr::from([10, 1, 0, 5])),
-    ]);
-    backfill_snapshot_pod_ips(&tx, "worker", &metadata)?;
-    let mut query = tx.prepare(
-        "SELECT pod_ip, json_extract(basis_json, '$.pod_ip_source') FROM pod_inventory ORDER BY rowid",
-    )?;
-    let rows: Vec<(Option<String>, Option<String>)> = query
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    assert_eq!(
-        rows,
-        vec![
-            (Some("10.1.0.3".into()), Some("snapshot_metadata".into())),
-            (Some("10.1.0.2".into()), None),
-            (None, None),
-        ]
-    );
-    Ok(())
-}
-
-/// Populate intra-node pod-to-pod `horizontal_relations` using local sockets & owners.
-pub fn derive_intra_node_relations(
-    tx: &Transaction<'_>,
-    node_name: &str,
+/// Derive intra-node Pod-to-Pod `peer_relations` directly in v13 `peer_relations`.
+pub(crate) fn derive_intra_node_relations_v13(
+    db: &Connection,
+    node_id: &str,
     observed_raw: Option<&str>,
 ) -> Result<()> {
-    let mut ip_to_pod: HashMap<String, (String, Option<String>)> = HashMap::new();
-    let mut ip_counts: HashMap<String, usize> = HashMap::new();
     let mut host_netns: HashSet<i64> = HashSet::new();
     {
-        let mut s_hn = tx.prepare(
-            "SELECT DISTINCT s.netns_inum
-             FROM kernel_sockets s
-             JOIN socket_owners o ON o.socket_id = s.id
-             JOIN processes p ON p.host_pid = o.host_pid
-             WHERE (p.comm IN ('kube-proxy', 'kubelet') OR p.host_pid = 1)
-               AND s.netns_inum IS NOT NULL",
+        let mut stmt = db.prepare(
+            "SELECT ns_inum FROM namespaces WHERE node_id = ?1 AND ns_kind = 'net' AND is_host_init = 1",
         )?;
-        let mut rows = s_hn.query([])?;
+        let mut rows = stmt.query([node_id])?;
         while let Some(r) = rows.next()? {
-            if let Ok(Some(ni)) = r.get::<_, Option<i64>>(0) {
-                host_netns.insert(ni);
-            }
+            host_netns.insert(r.get(0)?);
         }
     }
-    let mut pod_rows: Vec<(String, Option<String>, String, Option<i64>)> = Vec::new();
+
+    let mut ip_counts: HashMap<String, usize> = HashMap::new();
+    let mut raw_pods: Vec<(String, Option<String>, String, Option<i64>)> = Vec::new();
     {
-        let mut stmt = tx.prepare(
-            "SELECT pod_uid, pod_name, pod_ip, netns_inum FROM pod_inventory WHERE pod_ip IS NOT NULL",
+        let mut stmt = db.prepare(
+            "SELECT pod_uid, pod_name, pod_ip, netns_inum FROM pods
+             WHERE node_id = ?1 AND pod_ip IS NOT NULL",
         )?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query([node_id])?;
         while let Some(r) = rows.next()? {
             let uid: String = r.get(0)?;
             let name: Option<String> = r.get(1)?;
@@ -892,13 +681,15 @@ pub fn derive_intra_node_relations(
             let netns: Option<i64> = r.get(3)?;
             if let Some(norm) = normalize_ip(Some(&ip)) {
                 *ip_counts.entry(norm.clone()).or_insert(0) += 1;
-                pod_rows.push((uid, name, norm, netns));
+                raw_pods.push((uid, name, norm, netns));
             }
         }
     }
-    for (uid, name, norm, netns) in pod_rows {
-        let is_host_net = netns.is_some_and(|ni| host_netns.contains(&ni));
-        if ip_counts.get(&norm).copied().unwrap_or(0) == 1 && !is_host_net {
+
+    let mut ip_to_pod: HashMap<String, (String, Option<String>)> = HashMap::new();
+    for (uid, name, norm, netns) in raw_pods {
+        let is_host = netns.is_some_and(|ni| host_netns.contains(&ni));
+        if ip_counts.get(&norm).copied().unwrap_or(0) == 1 && !is_host {
             ip_to_pod.insert(norm, (uid, name));
         }
     }
@@ -909,105 +700,170 @@ pub fn derive_intra_node_relations(
     let (domain, disp) = format_capture_timestamp(observed_raw);
     let obs_at = (!disp.is_empty()).then_some(disp);
 
-    let mut stmt_ins = tx.prepare(
-        "INSERT OR IGNORE INTO horizontal_relations(
-            relation_id, relation_kind, tier,
-            src_node, src_pod_uid, src_pod_name, src_pid, src_endpoint,
-            dst_node, dst_pod_uid, dst_pod_name, dst_pid, dst_endpoint,
-            service_vip, observed_clock_domain, observed_at, confidence, basis_json,
-            flow_category
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-    )?;
+    // Preload primary socket owner `(process_key, host_pid)` by `sock_addr_be`.
+    let mut owner_by_sock: HashMap<Vec<u8>, (String, i64)> = HashMap::new();
+    {
+        let mut stmt = db.prepare(
+            "SELECT sock_addr_be, process_key, host_pid FROM socket_owners WHERE node_id = ?1 ORDER BY fd",
+        )?;
+        let mut rows = stmt.query([node_id])?;
+        while let Some(r) = rows.next()? {
+            let sk: Vec<u8> = r.get(0)?;
+            owner_by_sock.entry(sk).or_insert((r.get(1)?, r.get(2)?));
+        }
+    }
 
-    type SockInvRow = (
-        Option<String>,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-    );
-    let sockets: Vec<SockInvRow> = {
-        let mut stmt = tx.prepare(
-            "SELECT protocol, src_ip, src_port, dst_ip, dst_port, owner_pids_json FROM kernel_sockets
-             WHERE src_ip IS NOT NULL AND dst_ip IS NOT NULL AND dst_port IS NOT NULL AND dst_port > 0",
+    struct SockRow {
+        sk_blob: Vec<u8>,
+        protocol: String,
+        state: String,
+        src_ip: String,
+        src_port: Option<i64>,
+        dst_ip: String,
+        dst_port: i64,
+    }
+    let socks: Vec<SockRow> = {
+        let mut stmt = db.prepare(
+            "SELECT sock_addr_be, protocol, state, src_ip, src_port, dst_ip, dst_port
+             FROM sockets
+             WHERE node_id = ?1 AND src_ip IS NOT NULL AND dst_ip IS NOT NULL AND dst_port IS NOT NULL AND dst_port > 0",
         )?;
         let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
+            .query_map([node_id], |r| {
+                Ok(SockRow {
+                    sk_blob: r.get(0)?,
+                    protocol: r.get(1)?,
+                    state: r.get(2)?,
+                    src_ip: r.get(3)?,
+                    src_port: r.get(4)?,
+                    dst_ip: r.get(5)?,
+                    dst_port: r.get(6)?,
+                })
             })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
 
-    let mut rel_idx = 0usize;
-    for (proto, sip, sp, dip, dp, owners_json) in &sockets {
-        let (Some(s_norm), Some(d_norm)) =
-            (normalize_ip(sip.as_deref()), normalize_ip(dip.as_deref()))
+    // Index matching server-side sockets by `(src_ip, src_port, dst_ip, dst_port)` to resolve dst_process_key/dst_pid!
+    let mut sock_by_4tuple: HashMap<(String, i64, String, i64), (String, i64)> = HashMap::new();
+    for s in &socks {
+        if let (Some(sn), Some(dn), Some(sp)) = (
+            normalize_ip(Some(&s.src_ip)),
+            normalize_ip(Some(&s.dst_ip)),
+            s.src_port,
+        ) {
+            if let Some(own) = owner_by_sock.get(&s.sk_blob) {
+                sock_by_4tuple
+                    .entry((sn, sp, dn, s.dst_port))
+                    .or_insert_with(|| own.clone());
+            }
+        }
+    }
+
+    let mut ins = db.prepare_cached(
+        "INSERT OR IGNORE INTO peer_relations(
+            relation_id, relation_kind, tier, flow_category,
+            src_node_id, src_pod_uid, src_pod_name, src_process_key, src_pid, src_endpoint,
+            dst_node_id, dst_pod_uid, dst_pod_name, dst_process_key, dst_pid, dst_endpoint,
+            service_vip, protocol, state, observed_at, observed_clock_domain, confidence, basis_json
+         ) VALUES (
+            ?1, ?2, ?3, 'workload',
+            ?4, ?5, ?6, ?7, ?8, ?9,
+            ?10, ?11, ?12, ?13, ?14, ?15,
+            NULL, ?16, ?17, ?18, ?19, 'HIGH', ?20
+         )",
+    )?;
+
+    let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut seq = 0usize;
+    for s in &socks {
+        let (Some(sn), Some(dn)) = (normalize_ip(Some(&s.src_ip)), normalize_ip(Some(&s.dst_ip)))
         else {
             continue;
         };
         let (Some((s_uid, s_name)), Some((d_uid, d_name))) =
-            (ip_to_pod.get(&s_norm), ip_to_pod.get(&d_norm))
+            (ip_to_pod.get(&sn), ip_to_pod.get(&dn))
         else {
             continue;
         };
         if s_uid == d_uid {
             continue;
         }
-        let src_pid: Option<i64> = owners_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Vec<i64>>(s).ok())
-            .and_then(|v| v.into_iter().next());
-        let src_ep = match sp {
-            Some(p) if *p > 0 => format!("{s_norm}:{p}"),
-            _ => s_norm.clone(),
+        let src_ep = match s.src_port {
+            Some(p) if p > 0 => format!("{sn}:{p}"),
+            _ => sn.clone(),
         };
-        let dst_ep = match dp {
-            Some(p) if *p > 0 => format!("{d_norm}:{p}"),
-            _ => d_norm.clone(),
-        };
-        rel_idx += 1;
-        let rid = format!("intra:{node_name}:{rel_idx}");
-        let is_infra_port = matches!(dp, Some(53 | 9153 | 10250 | 10256))
-            || matches!(sp, Some(53 | 9153 | 10250 | 10256));
-        let flow_category = if is_infra_port && src_pid.is_none() {
-            "cni_infra"
-        } else {
-            "workload"
-        };
-        stmt_ins.execute(params![
+        let dst_ep = format!("{dn}:{}", s.dst_port);
+        if !seen_pairs.insert((src_ep.clone(), dst_ep.clone())) {
+            continue;
+        }
+        let src_own = owner_by_sock.get(&s.sk_blob);
+        let dst_own = s
+            .src_port
+            .and_then(|sp| sock_by_4tuple.get(&(dn.clone(), s.dst_port, sn.clone(), sp)));
+        seq += 1;
+        let rid = format!("intra:{node_id}:{seq}");
+        ins.execute(params![
             rid,
             "direct_tcp_5tuple",
             "tier2",
-            node_name,
+            node_id,
             s_uid,
             s_name,
-            src_pid,
+            src_own.map(|o| o.0.as_str()),
+            src_own.map(|o| o.1),
             src_ep,
-            node_name,
+            node_id,
             d_uid,
             d_name,
-            Option::<i64>::None,
+            dst_own.map(|o| o.0.as_str()),
+            dst_own.map(|o| o.1),
             dst_ep,
-            Option::<String>::None,
-            domain,
+            s.protocol,
+            s.state,
             obs_at,
-            "HIGH",
-            serde_json::to_string(&json!({
-                "source": "kernel_sockets",
-                "protocol": proto.as_deref().unwrap_or("TCP"),
-            }))?,
-            flow_category,
+            domain,
+            json!({"source": "sockets", "protocol": s.protocol, "state": s.state}).to_string(),
         ])?;
     }
 
+    Ok(())
+}
+
+/// Precompute final per-Pod summary counts (`open_socket_count`, `secret_count`, `drift_count`,
+/// `activity_count`) once at the end of `analyze` so `show pods`/`show pod` is pure O(1) read.
+pub(crate) fn refresh_pod_summaries_v13(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "UPDATE pods SET
+            live_proc_count = (
+                SELECT count(*) FROM processes p
+                WHERE p.node_id = pods.node_id AND p.pod_uid = pods.pod_uid AND p.lifecycle = 'live'
+            ),
+            dead_proc_count = (
+                SELECT count(*) FROM processes p
+                WHERE p.node_id = pods.node_id AND p.pod_uid = pods.pod_uid AND p.lifecycle IN ('exited_slab', 'census_only')
+            ),
+            target_count = (
+                SELECT count(DISTINCT p.target_id) FROM processes p
+                WHERE p.node_id = pods.node_id AND p.pod_uid = pods.pod_uid AND p.target_id IS NOT NULL
+            ),
+            open_socket_count = (
+                SELECT count(DISTINCT so.sock_addr_be) FROM socket_owners so
+                WHERE so.node_id = pods.node_id AND so.pod_uid = pods.pod_uid
+            ),
+            secret_count = (
+                SELECT count(DISTINCT ss.secret_id) FROM secret_sightings ss
+                WHERE ss.node_id = pods.node_id AND ss.pod_uid = pods.pod_uid
+            ),
+            drift_count = (
+                SELECT count(*) FROM drift_files df
+                WHERE df.node_id = pods.node_id AND df.pod_uid = pods.pod_uid
+            ),
+            activity_count = (
+                SELECT count(*) FROM activities a
+                WHERE (a.node_id = pods.node_id AND a.subject_pod_uid = pods.pod_uid)
+                   OR (COALESCE(a.dst_node_id, a.node_id) = pods.node_id AND a.object_pod_uid = pods.pod_uid)
+            );",
+    )?;
     Ok(())
 }

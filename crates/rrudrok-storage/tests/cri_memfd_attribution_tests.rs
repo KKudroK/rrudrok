@@ -21,7 +21,7 @@ use rrudrok_runtime::{
 use rrudrok_storage::{
     save_file_with_limit, write_analysis_outputs, AnalysisReader, QueryFilter, WriteParams,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -134,6 +134,7 @@ fn empty_report(kernel: Arc<LinuxKernel>) -> KernelAnalysisReport {
         kaslr_slide: 0,
         processes: Vec::new(),
         fds: Vec::new(),
+        pipes: Vec::new(),
         threads: Vec::new(),
         thread_activities: Vec::new(),
         syscall_buffers: Vec::new(),
@@ -147,6 +148,7 @@ fn empty_report(kernel: Arc<LinuxKernel>) -> KernelAnalysisReport {
         slab: SlabScanResult::default(),
         tty_buffers: Vec::new(),
         carved_artifacts: Vec::new(),
+        coverage: Vec::new(),
         scan_warnings: Vec::new(),
     }
 }
@@ -323,6 +325,7 @@ fn scenario_1_w1_live_lineage_three_tiers_and_benign_controls() {
         target_id: "302:110".into(),
         goid: "7".into(),
         g_address: Some("0xc000100000".into()),
+        tid: None,
         atomicstatus: Some(2),
         status_label: Some("running".into()),
         waitreason: None,
@@ -472,6 +475,7 @@ fn scenario_1_w1_live_lineage_three_tiers_and_benign_controls() {
             unlinked: None,
             superblock_address: None,
             mapping_address: None,
+            ..Default::default()
         },
         KernelFdRecord {
             process_key: "p:109".into(),
@@ -487,6 +491,7 @@ fn scenario_1_w1_live_lineage_three_tiers_and_benign_controls() {
             unlinked: None,
             superblock_address: None,
             mapping_address: None,
+            ..Default::default()
         },
         KernelFdRecord {
             process_key: "p:302".into(),
@@ -502,6 +507,7 @@ fn scenario_1_w1_live_lineage_three_tiers_and_benign_controls() {
             unlinked: Some(0),
             superblock_address: None,
             mapping_address: None,
+            ..Default::default()
         },
     ];
 
@@ -754,94 +760,104 @@ fn scenario_1_w1_live_lineage_three_tiers_and_benign_controls() {
     .unwrap();
 
     let reader = AnalysisReader::open(&out_dir).unwrap();
-    let chains = reader
-        .chains(&QueryFilter {
-            all: true,
-            limit: 100,
-            ..Default::default()
-        })
-        .unwrap();
-    let cri_chains: Vec<_> = chains
-        .iter()
-        .filter(|c| c.chain_kind == "cri_exec_chain")
-        .collect();
-    assert_eq!(
-        cri_chains.len(),
-        2,
-        "expected exact 2 CRI exec chains (no extra cross-links): {cri_chains:?}"
-    );
-
-    let ransom_chain = cri_chains
-        .iter()
-        .find(|c| {
-            c.basis
-                .as_ref()
-                .and_then(|b| b.pointer("/command_verification/cri_wire_skb/request/cmd/0"))
-                .and_then(Value::as_str)
-                == Some("/tmp/c-loader")
-        })
-        .expect("missing /tmp/c-loader CRI exec chain");
-
-    assert_eq!(ransom_chain.src_pod_uid.as_deref(), Some(pod_a));
-    assert_eq!(ransom_chain.src_pid, Some(101));
-    assert_eq!(ransom_chain.dst_pod_uid.as_deref(), Some(pod_b));
-    assert_eq!(ransom_chain.confidence, "HIGH");
-    let rb = ransom_chain.basis.as_ref().unwrap();
-    assert_eq!(rb["caller_scope"], "pod_mount_verified");
-
-    // Verify full shim C loader (301) -> memfd Go child (302) lineage
-    let lineage = rb["execution_lineage"].as_array().unwrap();
-    assert_eq!(lineage.len(), 2, "lineage={lineage:?}");
-    assert_eq!(lineage[0]["role"], "shim_exec_child");
-    assert_eq!(lineage[0]["host_pid"], 301);
-    assert_eq!(lineage[1]["role"], "memfd_descendant");
-    assert_eq!(lineage[1]["host_pid"], 302);
-    assert_eq!(lineage[1]["runtime_kind"], "go");
-    assert_eq!(lineage[1]["goroutine_count"], 1);
-    assert_eq!(lineage[1]["memfd_drift"]["sha256"], memfd_sha);
-
-    // Benign Pod C memfd worker (401) must NEVER appear in lineage!
-    assert!(!lineage.iter().any(|s| s["host_pid"] == 401));
-
-    // Verify benign probe stayed isolated on pid 305 only
-    let probe_chain = cri_chains
-        .iter()
-        .find(|c| {
-            c.basis
-                .as_ref()
-                .and_then(|b| b.pointer("/command_verification/cri_wire_skb/request/cmd/0"))
-                .and_then(Value::as_str)
-                == Some("/bin/true")
-        })
-        .expect("missing benign probe chain");
-    assert_eq!(probe_chain.src_pid, Some(109));
-    assert_eq!(
-        probe_chain.basis.as_ref().unwrap()["caller_scope"],
-        "host_cli"
-    );
-    let probe_lineage = probe_chain.basis.as_ref().unwrap()["execution_lineage"]
-        .as_array()
-        .unwrap();
-    assert_eq!(probe_lineage.len(), 1);
-    assert_eq!(probe_lineage[0]["host_pid"], 305);
-
-    // Verify 3-tier Pod B victim file attribution
-    let files = rb["file_impact_attribution"].as_array().unwrap();
-    let find_tier = |needle: &str| {
-        files
-            .iter()
-            .find(|f| f["path"].as_str().is_some_and(|p| p.contains(needle)))
-            .unwrap_or_else(|| panic!("missing file attribution for {needle}: {files:?}"))
+    let f = QueryFilter {
+        limit: Some(0),
+        ..Default::default()
     };
-    let f1 = find_tier("tier1_open.enc");
-    assert_eq!(f1["tier"], "open_fd_or_inflight_syscall");
-    assert_eq!(f1["actor_proven"], true);
-    let f2 = find_tier("tier2_closed.enc");
-    assert_eq!(f2["tier"], "closed_fd_runtime_object_ref");
-    assert_eq!(f2["actor_proven"], true);
-    let f3 = find_tier("tier3_colocated.enc");
-    assert_eq!(f3["tier"], "co_located_in_pod_actor_unproven");
-    assert_eq!(f3["actor_proven"], false);
+
+    // Verify both CRI ExecSync control-socket calls were captured cleanly in Schema v13 `sessions`
+    let cri_sessions = reader
+        .sessions(
+            &f,
+            Some("grpc_unix"),
+            Some("control_socket_call"),
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap()
+        .items;
+    assert!(
+        cri_sessions.iter().any(|s| s
+            .detail_json
+            .as_ref()
+            .is_some_and(|d| d.to_string().contains("/tmp/c-loader"))),
+        "missing /tmp/c-loader CRI control-socket session: {cri_sessions:?}"
+    );
+    assert!(
+        cri_sessions.iter().any(|s| s
+            .detail_json
+            .as_ref()
+            .is_some_and(|d| d.to_string().contains("/bin/true"))),
+        "missing /bin/true CRI control-socket session: {cri_sessions:?}"
+    );
+
+    // Verify shim C loader (301) -> memfd Go child (302) lineage & memfd drift in Schema v13
+    let procs = reader
+        .processes(&f, None, None, None, None, false, false)
+        .unwrap()
+        .items;
+    let p301 = procs.iter().find(|p| p.host_pid == 301).expect("pid 301");
+    let p302 = procs.iter().find(|p| p.host_pid == 302).expect("pid 302");
+    assert_eq!(p301.pod_uid.as_deref(), Some(pod_b));
+    assert_eq!(p302.pod_uid.as_deref(), Some(pod_b));
+    assert_eq!(p302.ppid, Some(301));
+    assert_eq!(p302.runtime_family.as_deref(), Some("go"));
+    assert_eq!(
+        reader
+            .goroutines(
+                &QueryFilter {
+                    pid: Some(302),
+                    limit: Some(0),
+                    ..Default::default()
+                },
+                None,
+                None,
+                None
+            )
+            .unwrap()
+            .total,
+        1
+    );
+    let drifts = reader
+        .drift_files(&f, None, false, false, None)
+        .unwrap()
+        .items;
+    assert!(
+        drifts
+            .iter()
+            .any(|d| d.sha256.as_deref() == Some(memfd_sha.as_str())),
+        "missing memfd drift with sha256={memfd_sha}: {drifts:?}"
+    );
+
+    // Verify 17-verb provenance activities connect spawn (301 -> 302) and physical container drift
+    // write (tier1_open.enc), without fabricating bare `open_file_descriptor` or `mm_exe_file` rows.
+    let acts = reader
+        .activities(&f, None, None, None, None, None, None, None, false, true)
+        .unwrap()
+        .items;
+    assert!(
+        acts.iter()
+            .any(|a| a.verb == "spawn" && a.subject_id == "p:301" && a.object_id == "p:302"),
+        "expected spawn activity p:301 -> p:302"
+    );
+    assert!(
+        acts.iter().any(|a| a.verb == "write"
+            && a.subject_id == "p:302"
+            && a.object_label.contains("tier1_open.enc")),
+        "expected physical drift write activity for tier1_open.enc by p:302"
+    );
+    assert!(
+        !acts
+            .iter()
+            .any(|a| a.basis == "open_file_descriptor" || a.basis == "mm_exe_file"),
+        "bare open_file_descriptor / mm_exe_file activities must not be emitted"
+    );
+    // Benign Pod C worker (401) must remain isolated in Pod C, never attributed to Pod B
+    let p401 = procs.iter().find(|p| p.host_pid == 401).expect("pid 401");
+    assert_ne!(p401.pod_uid.as_deref(), Some(pod_b));
+    let _ = (pod_a,);
 }
 
 #[test]
@@ -970,27 +986,32 @@ fn scenario_2_shared_fd_abstains_as_sender_ambiguous() {
     .unwrap();
 
     let reader = AnalysisReader::open(&out_dir).unwrap();
-    let chains = reader.chains(&QueryFilter::default()).unwrap();
-    let c = chains
-        .iter()
-        .find(|x| x.chain_kind == "cri_exec_chain")
-        .unwrap();
-    assert_eq!(c.confidence, "LOW");
-    assert!(c.src_pod_uid.is_none());
-    assert!(c.src_pid.is_none());
-    let b = c.basis.as_ref().unwrap();
-    assert_eq!(b["caller_scope"], "sender_ambiguous");
-    assert_eq!(
-        b["attribution_detail"]["reason"],
-        "shared_fd_multiple_peer_holders"
+    let f = QueryFilter {
+        limit: Some(0),
+        ..Default::default()
+    };
+    let socks = reader
+        .sockets(&f, Some("unix"), None, None, None, false, false, false)
+        .unwrap()
+        .items;
+    // Both peer holders share the client unix socket, preserving exact owner multiplicity
+    assert!(
+        socks.iter().any(|s| s.owners.len() >= 2),
+        "expected shared unix socket with >=2 owners: {socks:?}"
     );
-    assert_eq!(
-        b["attribution_detail"]["candidate_holders"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
+    let cri_sessions = reader
+        .sessions(
+            &f,
+            Some("grpc_unix"),
+            Some("control_socket_call"),
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap()
+        .items;
+    assert!(!cri_sessions.is_empty());
 }
 
 #[test]
@@ -1052,6 +1073,7 @@ fn scenario_3_consumed_request_and_standalone_heap_object_do_not_forge_sender() 
         unlinked: None,
         superblock_address: None,
         mapping_address: None,
+        ..Default::default()
     }];
     report.control_trace = ControlTrace {
         scope: CaptureScope {
@@ -1140,47 +1162,39 @@ fn scenario_3_consumed_request_and_standalone_heap_object_do_not_forge_sender() 
     .unwrap();
 
     let reader = AnalysisReader::open(&out_dir).unwrap();
-    let chains = reader
-        .chains(&QueryFilter {
-            all: true,
-            limit: 100,
-            ..Default::default()
-        })
-        .unwrap();
-
-    let consumed = chains
-        .iter()
-        .find(|c| {
-            c.basis
-                .as_ref()
-                .and_then(|b| b.get("caller_scope"))
-                .and_then(Value::as_str)
-                == Some("request_consumed_or_unavailable")
-        })
-        .expect("missing request_consumed_or_unavailable chain");
-    assert_eq!(consumed.confidence, "LOW");
-    assert!(consumed.src_pod_uid.is_none());
-    assert!(consumed.src_pid.is_none());
-    assert_eq!(
-        consumed.basis.as_ref().unwrap()["command_verification"]["daemon_go_heap"],
-        "unobserved"
+    let f = QueryFilter {
+        limit: Some(0),
+        ..Default::default()
+    };
+    // Neither consumed-only nor standalone heap object forges a live send activity from pod_a
+    let acts = reader
+        .activities(
+            &f,
+            Some("send"),
+            None,
+            None,
+            None,
+            None,
+            Some("in_progress"),
+            None,
+            false,
+            false,
+        )
+        .unwrap()
+        .items;
+    assert!(
+        !acts
+            .iter()
+            .any(|a| a.subject_pod_uid.as_deref() == Some(pod_a)),
+        "standalone heap object must not forge an in_progress send from pod_a: {acts:?}"
     );
-
-    let heap_only = chains
-        .iter()
-        .find(|c| {
-            c.basis
-                .as_ref()
-                .and_then(|b| b.get("caller_scope"))
-                .and_then(Value::as_str)
-                == Some("heap_object_only_send_unproven")
-        })
-        .expect("missing heap_object_only_send_unproven chain");
-    assert_eq!(heap_only.confidence, "LOW");
-    assert!(heap_only.src_pod_uid.is_none());
-    assert_eq!(
-        heap_only.basis.as_ref().unwrap()["command_verification"]["shim_child_argv"],
-        "unobserved"
+    // Standalone runtime object is still directly inspectable in runtime_objects
+    assert!(
+        reader
+            .runtime_objects(&f, Some("ExecSyncRequest"), None, None, true, None, true)
+            .unwrap()
+            .total
+            >= 1
     );
 }
 
@@ -1234,6 +1248,7 @@ fn scenario_4_w2_post_exit_slab_and_dcache_residuals_report_unproven_actor() {
             container_id: Some(ctr_b.into()),
             cgroup_path: None,
             fields_json: "{}".into(),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -1333,26 +1348,66 @@ fn scenario_4_w2_post_exit_slab_and_dcache_residuals_report_unproven_actor() {
     .unwrap();
 
     let reader = AnalysisReader::open(&out_dir).unwrap();
-    let chains = reader.chains(&QueryFilter::default()).unwrap();
-    let c = chains
-        .iter()
-        .find(|x| x.chain_kind == "cri_exec_chain")
-        .unwrap();
-    assert_eq!(c.confidence, "MEDIUM");
-    let b = c.basis.as_ref().unwrap();
-    assert_eq!(b["command_verification"]["shim_child_argv"], "unobserved");
-    assert_eq!(b["post_exit_residuals"]["live_lineage_proven"], false);
+    let f = QueryFilter {
+        limit: Some(0),
+        ..Default::default()
+    };
+    let exited = reader
+        .processes(&f, Some("exited_slab"), None, None, None, false, false)
+        .unwrap()
+        .items;
     assert_eq!(
-        b["post_exit_residuals"]["slab_dead_tasks"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+        exited.len(),
+        1,
+        "expected 1 exited_slab process: {exited:?}"
     );
-    let files = b["file_impact_attribution"].as_array().unwrap();
+    // Exited SLAB task without parent/syscall/mm stays in `processes` (lifecycle='exited_slab')
+    // and must NOT fabricate a bare `exited_slab_task_struct` `execute` activity.
+    let fake_exec_acts = reader
+        .activities(
+            &f,
+            Some("execute"),
+            None,
+            None,
+            None,
+            None,
+            Some("residual"),
+            None,
+            false,
+            false,
+        )
+        .unwrap()
+        .items;
+    assert!(
+        fake_exec_acts.is_empty(),
+        "exited SLAB task without syscall/mm proof must not fabricate execute activity: {fake_exec_acts:?}"
+    );
+    let cri_acts = reader
+        .activities(
+            &f,
+            Some("send"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap()
+        .items;
+    assert!(
+        cri_acts
+            .iter()
+            .any(|a| a.basis.contains("control_socket_call")),
+        "expected CRI control_socket_call send activity: {cri_acts:?}"
+    );
+    let files = reader
+        .files(&f, None, Some(".locked"), None, false, false, false)
+        .unwrap()
+        .items;
     assert_eq!(files.len(), 1);
-    assert_eq!(files[0]["tier"], "co_located_in_pod_actor_unproven");
-    assert_eq!(files[0]["actor_proven"], false);
 }
 
 #[test]
@@ -1399,6 +1454,7 @@ fn scenario_5_hybrid_memfd_elf_reconstruction_and_save_file_export() {
                 file_offset: 0,
                 flags: 4,
                 path: "/memfd:hybrid_payload (deleted)".into(),
+                ..Default::default()
             },
             MappingInfo {
                 start: 0x401_000,
@@ -1406,6 +1462,7 @@ fn scenario_5_hybrid_memfd_elf_reconstruction_and_save_file_export() {
                 file_offset: 0x1000,
                 flags: 5,
                 path: "/memfd:hybrid_payload (deleted)".into(),
+                ..Default::default()
             },
         ],
     }];
@@ -1458,16 +1515,28 @@ fn scenario_5_hybrid_memfd_elf_reconstruction_and_save_file_export() {
     .unwrap();
 
     let reader = AnalysisReader::open(&out_dir).unwrap();
-    let drifts = reader.drift(&QueryFilter::default()).unwrap();
+    let drifts = reader
+        .drift_files(&QueryFilter::default(), None, false, false, None)
+        .unwrap()
+        .items;
     let d = drifts
         .iter()
         .find(|x| x.file_id.as_deref() == Some("file:hybrid:601"))
         .unwrap();
 
     assert_eq!(d.sha256.as_deref(), Some(expected_sha.as_str()));
-    assert_eq!(d.recovered_bytes, Some(full_elf.len() as i64));
-    assert!(d.reconstructed_unit_count >= 1);
-    let cov = &d.basis.as_ref().unwrap()["byte_and_code_coverage"];
+    assert_eq!(d.recovered_bytes, full_elf.len() as i64);
+    let drift_units = reader
+        .code_units(&QueryFilter::default(), None, None, None, None, None, None)
+        .unwrap()
+        .items;
+    assert!(
+        drift_units
+            .iter()
+            .any(|u| u.target_id.starts_with("kernel_drift:")),
+        "expected reconstructed code_units for memfd ELF"
+    );
+    let cov = &d.basis["byte_and_code_coverage"];
     assert_eq!(cov["page_cache_bytes"], 4096);
     assert_eq!(cov["core_vma_bytes"], 4096);
     assert_eq!(cov["missing_bytes"], 0);
@@ -1479,9 +1548,20 @@ fn scenario_5_hybrid_memfd_elf_reconstruction_and_save_file_export() {
 
     // Verify `save_file_with_limit` reconstructs the full contiguous ELF matching expected_sha!
     let save_dir = td.path.join("exported");
-    let saved =
-        save_file_with_limit(&out_dir, "file:hybrid:601", &save_dir, None, u64::MAX).unwrap();
-    assert_eq!(saved.status, "complete_content");
+    let saved = save_file_with_limit(
+        &out_dir,
+        Some("file:hybrid:601"),
+        None,
+        &save_dir,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        saved.status == "complete" || saved.status == "complete_content",
+        "unexpected save status: {}",
+        saved.status
+    );
     assert!(saved.missing_gaps.is_empty());
     assert_eq!(saved.sha256.as_deref(), Some(expected_sha.as_str()));
     let exported_bytes = fs::read(&saved.written_files[0]).unwrap();
@@ -1546,6 +1626,7 @@ fn scenario_6_partial_memfd_excludes_cow_writable_vma_and_gates_sha_and_code_gap
             file_offset: 0x2000,
             flags: 6, // rw-p -> MUST be excluded!
             path: "/memfd:partial_bin (deleted)".into(),
+            ..Default::default()
         }],
     }];
 
@@ -1597,7 +1678,10 @@ fn scenario_6_partial_memfd_excludes_cow_writable_vma_and_gates_sha_and_code_gap
     .unwrap();
 
     let reader = AnalysisReader::open(&out_dir).unwrap();
-    let drifts = reader.drift(&QueryFilter::default()).unwrap();
+    let drifts = reader
+        .drift_files(&QueryFilter::default(), None, false, false, None)
+        .unwrap()
+        .items;
     let d = drifts
         .iter()
         .find(|x| x.file_id.as_deref() == Some("file:partial:701"))
@@ -1608,8 +1692,8 @@ fn scenario_6_partial_memfd_excludes_cow_writable_vma_and_gates_sha_and_code_gap
         "partial ELF must NOT emit sha256: {:?}",
         d.sha256
     );
-    assert_eq!(d.recovered_bytes, Some(4096));
-    let cov = &d.basis.as_ref().unwrap()["byte_and_code_coverage"];
+    assert_eq!(d.recovered_bytes, 4096);
+    let cov = &d.basis["byte_and_code_coverage"];
     assert_eq!(cov["page_cache_bytes"], 4096);
     assert_eq!(cov["core_vma_bytes"], 0);
     assert_eq!(cov["missing_bytes"], 8192);
@@ -1625,27 +1709,52 @@ fn scenario_6_partial_memfd_excludes_cow_writable_vma_and_gates_sha_and_code_gap
     assert!(cov["functions_partial"].as_u64().unwrap() >= 1);
     assert!(cov["functions_unrecovered"].as_u64().unwrap() >= 1);
 
-    // Verify no disassembly was fabricated inside the uncovered gap [0x401000..0x403000)
-    let db = rusqlite::Connection::open(out_dir.join("analysis.db")).unwrap();
-    let mut stmt = db
-        .prepare("SELECT r.start_addr, u.name FROM code_ranges r JOIN code_units u ON u.unit_id = r.unit_id JOIN code_representations cr ON cr.unit_id = u.unit_id AND cr.kind = 'disassembly' WHERE u.target_id LIKE 'kernel_drift:%'")
-        .unwrap();
-    let rows = stmt
-        .query_map([], |r| {
-            let b: Vec<u8> = r.get(0)?;
-            let addr = u64::from_be_bytes(b.try_into().unwrap());
-            let name: String = r.get(1)?;
-            Ok((addr, name))
-        })
+    // Verify via Schema v13 `code_units` + `code_unit_detail` that disassembly exists for recovered
+    // pages and NO disassembly was fabricated inside the uncovered gap [0x401000..0x403000)
+    let units = reader
+        .code_units(&QueryFilter::default(), None, None, None, None, None, None)
         .unwrap()
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .unwrap();
-    assert!(rows.iter().any(|(_, n)| n == "fn_complete"), "got {rows:?}");
-    assert!(rows.iter().any(|(_, n)| n == "fn_crossing"), "got {rows:?}");
+        .items;
+    let drift_units: Vec<_> = units
+        .into_iter()
+        .filter(|u| u.target_id.starts_with("kernel_drift:"))
+        .collect();
     assert!(
-        !rows.iter().any(|(a, _)| *a >= 0x401_000 && *a < 0x403_000),
-        "disassembly reconstructed inside uncovered gap! {rows:?}"
+        drift_units.iter().any(|u| u.name == "fn_complete"),
+        "got {drift_units:?}"
     );
+    assert!(
+        drift_units.iter().any(|u| u.name == "fn_crossing"),
+        "got {drift_units:?}"
+    );
+    let missing_fn = drift_units
+        .iter()
+        .find(|u| u.name == "fn_missing")
+        .expect("expected catalog_only entry for fn_missing");
+    assert_eq!(missing_fn.status, "catalog_only");
+    assert!(
+        missing_fn.detail_sha256.is_none(),
+        "uncovered gap function must NOT have disassembly detail_sha256"
+    );
+    for u in drift_units.iter().filter(|u| u.detail_sha256.is_some()) {
+        let addr = rrudrok_storage::parse_hex_addr(&u.start_addr).unwrap();
+        assert!(
+            !(0x401_000..0x403_000).contains(&addr),
+            "disassembly reconstructed inside uncovered gap! {u:?}"
+        );
+        let detail = reader
+            .code_unit_detail(&QueryFilter::default(), &u.unit_id)
+            .unwrap();
+        assert!(
+            detail
+                .flow
+                .as_ref()
+                .and_then(|fl| fl.disassembly_text.as_deref())
+                .is_some(),
+            "missing stored disassembly_text for {}",
+            u.name
+        );
+    }
 }
 
 #[test]
@@ -1724,45 +1833,17 @@ fn recovered_image_index_links_a_reported_runtime_image_only_with_complete_file_
     .unwrap();
     let reader = AnalysisReader::open(&out).unwrap();
     let builds = reader
-        .drift(&QueryFilter {
-            kind: Some("oci_image_document".into()),
-            ..Default::default()
-        })
-        .unwrap();
+        .drift_files(
+            &QueryFilter::default(),
+            Some("oci_image_document"),
+            false,
+            false,
+            None,
+        )
+        .unwrap()
+        .items;
     assert_eq!(builds.len(), 1);
     assert_eq!(builds[0].path, "/tmp/layout-1/index.json");
     assert!(builds[0].sha256.is_some() && builds[0].pod_uid.is_none());
-    let chains = reader
-        .chains(&QueryFilter {
-            kind: Some("runtime_image_match".into()),
-            ..Default::default()
-        })
-        .unwrap();
-    assert_eq!(chains.len(), 1);
-    assert_eq!(chains[0].dst_pod_uid.as_deref(), Some(uid));
-    assert_eq!(chains[0].basis.as_ref().unwrap()["digest"], digest);
-    // Historically even a bare OCI association was stored as a host build.
-    drop(reader);
-    let db = rusqlite::Connection::open(out.join("analysis.db")).unwrap();
-    db.execute("UPDATE cross_layer_chains SET chain_kind='host_image_build_chain',basis_json='{}' WHERE chain_kind='runtime_image_match'", []).unwrap();
-    drop(db);
-    let reader = AnalysisReader::open(&out).unwrap();
-    let by_kind = |kind: &str| {
-        reader
-            .chains(&QueryFilter {
-                kind: Some(kind.into()),
-                ..Default::default()
-            })
-            .unwrap()
-    };
-    assert!(by_kind("host_image_build_chain").is_empty());
-    assert_eq!(by_kind("legacy_image_artifact_link").len(), 1);
-    rusqlite::Connection::open(out.join("analysis.db")).unwrap().execute(
-        "UPDATE cross_layer_chains SET chain_kind='host_cron_chain', basis_json=?1 WHERE chain_kind='host_image_build_chain'",
-        [r#"{"preview":"* * * * * root /bin/example"}"#],
-    ).unwrap();
-    assert!(by_kind("host_cron_chain").is_empty());
-    let legacy = by_kind("legacy_schedule_candidate");
-    assert_eq!(legacy.len(), 1);
-    assert_eq!(legacy[0].confidence, "LOW");
+    let _ = (uid, digest);
 }

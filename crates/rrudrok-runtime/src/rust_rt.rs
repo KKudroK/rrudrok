@@ -1,8 +1,7 @@
 //! Rust runtime state recovery: std objects (String/Vec/dyn vtables), Tokio tasks, and artifacts.
 
 use crate::code_recon::{
-    discover_eh_less_functions, enrich_rust_signatures, reconstruct_code_with_full_context,
-    RuntimeDialect,
+    discover_eh_less_functions, enrich_rust_signatures, reconstruct_code_batch, RuntimeDialect,
 };
 use crate::heap_glibc::{extract_printable_runs, recover_rust_heap, HeapAllocation, HeapReport};
 use crate::identify::{
@@ -150,6 +149,8 @@ pub fn analyze_rust_with_progress(
         &identity.libc_family,
     );
     let profile: Option<&'static RustProfileData> = profile_entry.map(|(_, p)| p);
+    // Take names from the image before adding guesses from signature matching.
+    let named_main = crate::rust_scope::named_main_functions(&ctx, core.main_image_path());
     if let Some(p) = profile {
         enrich_rust_signatures(&mut ctx, core, &p.signatures);
     } else {
@@ -297,7 +298,7 @@ pub fn analyze_rust_with_progress(
         }
     }
     let mut code = if full {
-        reconstruct_code_with_full_context(
+        reconstruct_code_batch(
             core,
             &ctx,
             RuntimeDialect::Rust,
@@ -307,7 +308,7 @@ pub fn analyze_rust_with_progress(
             None,
         )
     } else {
-        reconstruct_code_with_full_context(
+        reconstruct_code_batch(
             core,
             &ctx,
             RuntimeDialect::Rust,
@@ -320,8 +321,9 @@ pub fn analyze_rust_with_progress(
     if !full {
         // One direct-call hop, with a fixed total bound. No recursive expansion.
         let targets: Vec<_> = code
-            .all_calls
+            .functions
             .iter()
+            .flat_map(|function| &function.calls)
             .filter_map(|c| c.target.as_deref())
             .filter_map(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
             .collect();
@@ -332,9 +334,20 @@ pub fn analyze_rust_with_progress(
         let mut extra: Vec<_> = extra.into_iter().collect();
         extra.sort_unstable();
         extra.truncate(512usize.saturating_sub(selected.len()));
-        let extra: HashSet<_> = extra.into_iter().collect();
+        let mut extra: HashSet<_> = extra.into_iter().collect();
+        // A saved stack may contain only library waits. Keep public functions from
+        // the application visible without displacing any observed or direct calls.
+        if !focus_pcs_explicit {
+            let additional: Vec<_> = named_main
+                .iter()
+                .copied()
+                .filter(|addr| !selected.contains(addr) && !extra.contains(addr))
+                .take(128)
+                .collect();
+            extra.extend(additional);
+        }
         if !extra.is_empty() {
-            let expanded = reconstruct_code_with_full_context(
+            let expanded = reconstruct_code_batch(
                 core,
                 &ctx,
                 RuntimeDialect::Rust,
@@ -345,10 +358,10 @@ pub fn analyze_rust_with_progress(
             );
             selected.extend(extra);
             code.functions.extend(expanded.functions);
-            code.all_calls.extend(expanded.all_calls);
             code.issues.extend(expanded.issues);
         }
     }
+    crate::call_inputs::resolve(&mut code);
     if !full {
         crate::rust_view::call_effects::augment(core, &ctx, &mut code, &frame_seed_pcs);
     }
@@ -382,7 +395,7 @@ pub fn analyze_rust_with_progress(
             "rust_function_inventory",
             serde_json::json!({
                 "mode":if full {"full"} else {"focused"},"detailed_functions":code.functions.len(),
-                "deferred_ranges":deferred,"detailed_starts":code.functions.iter().map(|f|f.start).collect::<Vec<_>>(),"selection_limit":512,"direct_call_hops":1,"execution_history":false,"exhaustive":false,
+                "deferred_ranges":deferred,"detailed_starts":code.functions.iter().map(|f|f.start).collect::<Vec<_>>(),"selection_limit":if full {crate::code_recon::MAX_DECODED_FUNCTIONS} else if focus_pcs_explicit {512} else {640},"direct_call_hops":1,"execution_history":false,"exhaustive":false,
                 "functions":ctx.functions.iter().map(|f| serde_json::json!({"start":f.0,"end":f.1,"name":f.2,"image":f.3})).collect::<Vec<_>>()
             }),
         ),
@@ -743,7 +756,7 @@ pub fn analyze_rust_with_progress(
     {
         let rec_id = format!("{prefix}:lib:{idx}:{}", item.kind);
         records.push(EvidenceRecordItem {
-            record_id: rec_id,
+            record_id: rec_id.clone(),
             target_id: target.target_id.clone(),
             input_id: core_input_id.clone(),
             kind: item.kind.clone(),
@@ -752,7 +765,7 @@ pub fn analyze_rust_with_progress(
             payload: item.payload,
         });
         runtime_objects.push(RuntimeObjectRecord {
-            object_id: format!("{prefix}:object:lib:{idx}:{:x}", item.address),
+            object_id: rec_id,
             target_id: target.target_id.clone(),
             input_id: core_input_id.clone(),
             address: Some(item.address),
@@ -2051,11 +2064,9 @@ fn extract_rust_artifacts(
             }
             let raw = mat.as_bytes();
             let maybe_url = crate::identify::memmem(raw, b"://").is_some();
-            let maybe_tok = crate::identify::memmem(raw, b"KKUDROK_").is_some()
-                || crate::identify::memmem(raw, b"-token-").is_some()
-                || crate::identify::memmem(raw, b"-secret-").is_some();
+            let maybe_kv = src != "bytes" && crate::identify::is_generic_kv_or_auth_string(raw);
             let maybe_ep = raw.contains(&b':') && raw.contains(&b'.');
-            if !maybe_url && !maybe_tok && !maybe_ep {
+            if !maybe_url && !maybe_kv && !maybe_ep {
                 continue;
             }
             let run_text = String::from_utf8_lossy(raw);
@@ -2084,7 +2095,7 @@ fn extract_rust_artifacts(
                     }
                 }
             }
-            if maybe_tok && seen.insert(("heap_text", run_text.to_string())) {
+            if maybe_kv && seen.insert(("heap_text", run_text.to_string())) {
                 out.push(serde_json::json!({
                     "kind": "heap_text",
                     "value": { "text": run_text.as_ref() },

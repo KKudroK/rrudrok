@@ -1,122 +1,153 @@
-# rrudrok CLI 설계 기준과 명령어 명세
+# rrudrok CLI 설계 기준과 명령어 명세 (Schema v13)
 
-`rrudrok`은 수집된 커널 메모리(`LiME` + `ISF`)와 프로세스 메모리(`PodDump` ELF Core + `manifest.json`)에서 **쿠버네티스(Kubernetes) 환경 특화 분석 결과**를 얻는 데 필요한 명령만 제공합니다. 커널 단독 원자료 조회나 런타임 단독 리버싱 조회, 내부 저장 오프셋 확인 명령은 CLI에서 제외했습니다.
-
----
-
-분석과 판정은 `analyze`에서 끝납니다. `show`는 저장된 결과를 선택하고 정렬해 출력합니다. 오래된 결과에 필요한 분석값이 없으면 새 출력 폴더에서 `analyze`를 실행합니다.
-
-## 1. CLI 설계 기준
-
-### 1.1 포함 대상과 제외 대상
-
-- **포함 대상 (최상위 4개 + `show` 14개)**:
-  - 수집 입력 묶음 생성·검증 및 분석 실행(`init`, `analyze`, `use`)
-  - 클러스터·파드 현황과 레플리카 비교(`show summary`, `nodes`, `pods`, `diff`, `pod`)
-  - K8s 제어 평면·자격증명·컨테이너 격리(`show secrets`, `control-sockets`, `share-host`)
-  - 교차 계층 파드 통신·요청·세션 복호화·컨테이너 변조 복구·타임라인(`show between`, `chains`, `requests`, `sessions`, `drift`, `timeline`)
-- **제외 대상 (단독 커널·단독 런타임 조회 16개 명령)**:
-  - **커널 단독 원자료 조회**: `fds`, `threads`, `printk`, `slab`, `vfs`, `files`, `net`, `processes`, `process` (내부 커널 엔진은 계속 동작해 K8s 교차 분석의 근거로 쓰이지만, 일반 OS 목록 조회 명령은 노출하지 않음. 파일 추출은 `show drift --save-to`로 일원화)
-  - **런타임·리버싱·원시 메모리 단독 조회**: `code`, `goroutines`, `objects`, `read-memory`, `inspect` (내부 런타임 엔진이 추출한 고루틴·객체·키 정보는 `chains`·`requests`·`sessions`·`secrets`·`diff`의 근거로만 사용)
-  - **혼합·중복 호환 명령**: `find`, `cases`(`show pod --all`과 중복)
-- 분석 범위 일부가 제한된 경우(`partial`)에는 `show summary`(상세 내용은 `--detail`)와 `show pod`의 `[10] gaps` 섹션에서 그 이유를 바로 안내합니다.
-
-### 1.2 새 기능을 추가할 때의 규칙
-
-1. **공격 기법 이름 대신 고정된 대상을 명령어로 쓴다**: `memfd`, `cri_exec`, `host_socket_mount` 같은 세부 유형이 늘어날 때 하위 명령을 만들지 않고 `drift`, `secrets`, `chains`, `sessions`, `requests`, `timeline`의 `--kind`, `--scope`, `--protocol`, `--source` 필터로 확장합니다.
-2. **출력 1행의 주체가 K8s 대상과 다를 때만 새 명령을 검토한다**: 기존 명령으로 설명할 수 있는 결과는 기존 명령의 섹션이나 필터에 넣습니다.
-3. **기본 화면 출력 원칙**:
-   - 기본 화면에는 이상 징후, 레플리카 간 차이, 실제 연결된 근거만 먼저 보여 줍니다.
-   - 표준 라이브러리 내부 객체, 자기 자신의 정상 `kubelet` 볼륨 마운트, 실행 때마다 바뀌는 무작위 메모리 주소(ASLR) 차이는 기본 비교에서 제외합니다.
-   - 환경변수·인자·토큰 원문은 자동으로 가리지 않고 출력하되, 제어 문자가 터미널을 조작하지 못하게 안전한 문자열로 바꿉니다.
+`rrudrok`은 Kubernetes 노드 커널 메모리(`KernelDump`: LiME·ISF)와 파드 프로세스 메모리(`PodDump`: ELF Core·manifest)를 `analyze` 단계에서 한 번 분석해 단일 SQLite 파일(`analysis.db`)에 모두 저장한다. 모든 분석·복호화·코드 복원·행위 판정은 `analyze`에서 끝나며, `show` 명령은 저장된 DB를 읽기 전용으로 조회하고 정렬해 출력할 뿐 추가 분석을 수행하지 않는다.
 
 ---
 
-## 2. 최상위 명령어 (4개)
+## 1. CLI 설계 원칙
+
+1. **사각지대 없는 51/51 테이블 직접 조회**: 행위(`activities`)나 교차 연결로 묶이지 않은 단독 데이터라도 Schema v13의 물리 테이블 51개 전부를 `show` 하위 명령으로 직접 조회할 수 있다. 복원된 함수 목록·역어셈블·의사코드·호출 그래프(`code_units`, `code_edges`)도 별도 연결 없이 바로 열람할 수 있다.
+2. **MCP·자동화 친화 인터페이스**:
+   - `rrudrok show capabilities --json`을 호출하면 전체 `show` 명령어, 허용되는 전역·전용 필터, JSON 출력 구조, 51개 테이블 대응표를 스스로 반환한다.
+   - 모든 목록 조회의 `--json` 출력은 동일한 페이지네이션 봉투(`items`, `total`, `limit`, `offset`, `has_more`, `filters`)를 사용한다.
+   - 해당 명령에 적용할 수 없는 전역 필터(예: 노드 전역 테이블에 `--pid` 지정)를 넘기면 조용히 무시하지 않고 `unsupported_filter` 구조화 오류와 허용 필터 목록을 돌려준다.
+   - `show find <QUERY>`로 DB 전체에서 키워드·IP·경로·심볼·주소를 찾고, `show entity <KIND> <ID>`로 한 대상에 연결된 행위·원문 바이트·복원 코드를 한 번에 따라간다.
+3. **원문 출력과 안전한 터미널 표시**: 환경변수·명령행 인자·복구된 자격 증명·세션 원문은 자동으로 가리지 않고 원문 값을 출력하되, 터미널 제어 문자가 화면을 조작하지 못하게 안전하게 표시한다.
+4. **MITRE ATT&CK 매핑 제거**: 분석·저장·조회에 ATT&CK 기법 매핑과 `show attack` 명령을 두지 않는다.
+
+---
+
+## 2. 최상위 명령어
 
 | 명령어 | 역할 | 주요 옵션 |
 |---|---|---|
 | `rrudrok init [PATH]` | 노드별 입력 경로를 적는 `case.json` 템플릿 생성 (기본 `case.json`, 기존 파일 보존) | - |
-| `rrudrok analyze` | 단일 및 다중 노드 메모리 덤프 분석 실행 (`--daemon-core` 호스트 CRI 데몬 Go 런타임 및 커널 상주 VMA 분석 포함) | `--case <FILE>`, `-o/--out <DIR>`, `--check-inputs`, `--verify-hashes`, `--skip-aead-core-scan`, `--timeout <SEC>`, `--kernel-dump`, `--isf`, `--pod-manifest`, `--pod-core-dir`, `--daemon-core`, `--control-socket-path` |
 | `rrudrok use <OUT_DIR>` | 현재 작업 폴더에 기본 결과 디렉터리(`.rrudrok.json`) 저장 | - |
-| `rrudrok show [SUBCOMMAND]` | 저장된 K8s 분석 결과 조회 (하위 명령 생략 시 `summary`) | 아래 공통 옵션 및 단계별 명령 참고 |
+| `rrudrok analyze` | 단일·다중 노드 덤프를 분석해 독립 실행 가능한 Schema v13 `analysis.db` 생성 (내부 자동 LZ4 압축, 별도 압축 옵션 없음) | `--case <FILE>`, `-o/--out <DIR>`, `--check-inputs`, `--verify-hashes`, `--skip-aead-core-scan`, `--timeout <SEC>`, `--kernel-dump`, `--isf`, `--pod-manifest`, `--pod-core-dir`, `--container-core-manifest`, `--daemon-core`, `--control-socket-path` |
+| `rrudrok show [SUBCOMMAND]` | 저장된 Schema v13 증거·복원 코드·행위 프로비넌스를 읽기 전용으로 조회 (하위 명령 생략 시 `summary`) | 아래 공통 옵션 및 43개 하위 명령 참고 |
 
 전역 출력 옵션(모든 명령 공통): `--json`, `--quiet`, `--color <auto|always|never>`, `--width <40..500>`
-`--skip-aead-core-scan`은 Pod Core 전체의 정렬 간격 AEAD 암호문 탐색만 생략한다. 페이지 캐시와 정확한 포인터 참조로 찾은 암호문 검사, 세션, 자격 증명, 증거 연결 분석은 계속 수행한다. 건너뛴 후보는 `decrypted_status=not_attempted_policy`로 남으며, `details/result.json`에 선택한 정책을 기록한다. 이 옵션을 생략하면 기존 전체 탐색을 수행한다.
-참고: 기존 사용법 호환을 위해 `rrudrok inspect <ID>`와 `rrudrok show cases`는 숨김 호환 명령(`--help` 기본 목록 제외)으로 유지한다.
+
+- `--skip-aead-core-scan`: Pod Core 전체의 정렬 간격 AEAD 암호문 탐색만 생략한다. 페이지 캐시·포인터 기반 암호문 검사, 세션, 자격 증명, 행위 분석은 그대로 수행한다.
 
 ---
 
-## 3. `show` 하위 명령어와 옵션 (14개)
+## 3. `show` 공통 옵션
 
-### 3.1 `show` 공통 옵션
-
-- **대상 범위 필터**: `-o/--out <DIR>`, `--node <NODE>`, `--pod <POD>`, `--pid <PID>`, `--target-id <ID>` (저장된 `PodDump`의 `target_id` 정확 일치. 여러 노드에서 ID가 겹치면 `--node` 또는 `<node>:<target_id>` 형식으로 구분하며, `PodDump`가 없는 커널 전용 프로세스는 `--pid` 사용)
-- **행 개수·상세 제어**: `--limit <N>`(일반 화면은 목록별 8건, JSON 목록은 50건), `--offset <N>`(기본 `0`), `--all`(개수 제한·기본 인프라 필터 해제), `--detail`(긴 근거·경계 메모·API 요청 상세 펼치기)
-
-### 3.2 1단계 — 클러스터·파드 현황 및 레플리카 비교 (`Cluster & Pod Overview`)
-
-| 명령어 | 설명 | 전용 옵션 |
-|---|---|---|
-| `show [summary]` | 노드·파드·레플리카 관계·체인·시크릿·세션·드리프트 건수와 `partial` 상태 요약(`--detail` 시 수집 시간창·경계 메모 포함) | - |
-| `show nodes` | 노드별 파드 수, `PodDump` 수, 노드 간 연결 상태 | - |
-| `show pods` | 복원된 활성·종료 쿠버네티스 파드 목록, 네임스페이스, IP, 상태(`SANDBOX_ALIVE`, `OOM_KILL_CANDIDATE`, `SANDBOX_DEAD_RESIDUAL`, `POLICY_BOUNDARY_ONLY`) | - |
-| `show pods --controllers` | 메모리에서 찾은 CronJob·Job 등 관리 설정을 보여 줍니다. 연결된 파드가 없어도 이름과 예약 시간을 확인할 수 있습니다. | `--node`, `--pid`, `--detail`, `--json` |
-| `show diff [BASE] [TARGET]` | 같은 워크로드 레플리카 중 이상 징후가 가장 적은 파드를 기준으로 자동 비교하거나, 지정한 두 파드를 직접 비교 (EXE 경로 파드 UID 충돌 포함) | `--namespace <NS>` |
-| `show pod <POD>` / `show pod --all` | 단일 파드 또는 전체 파드의 요약. 항목을 선택하면 해당 근거를 표시 | `--section <01..10 또는 별칭>` |
-
-### 3.3 2단계 — 제어 평면·자격증명·컨테이너 격리 (`K8s Control & Isolation`)
-
-| 명령어 | 설명 | 전용 옵션 |
-|---|---|---|
-| `show secrets [QUERY]` | 복구된 ServiceAccount JWT와 환경변수·힙 비밀정보 계보, 소유 파드 UID 불일치, `--detail` 시 연결된 K8s API 요청·응답 조회(별칭 `lineage`) | `--kind <k8s_sa_jwt\|env_secret\|runtime_credential>`, `--mismatch-only`, `--service-account <NS/NAME>`, `--token <ID>` |
-| `show control-sockets` | 런타임 UNIX 제어 소켓 피어 연결, FD 보유자, 복원된 HTTP/2 gRPC CRI 요청·응답 조회 | - |
-| `show share-host` | 태스크별 호스트 네임스페이스·자격 정보 공유(`sharing`)와 마운트·열린 FD 기반 호스트 자원 접근 경로(`access`) 조회(생략 시 둘 다 출력) | `--kind <sharing\|access>` |
-
-### 3.4 3단계 — 교차 계층 파드 통신·세션·변조·타임라인 (`Cross-Layer Evidence`)
-
-| 명령어 | 설명 | 전용 옵션 |
-|---|---|---|
-| `show between` | 노드 간·파드 간 확인된 통신 관계(Service VIP DNAT/SNAT, 5-튜플, `TIME_WAIT`, TCP 순서 번호 검증)와 `NO_CROSS_LINK` 요약(별칭 `relations`) | - |
-| `show chains [QUERY]` | 런타임 핸들/고루틴 → 커널 FD → 소켓/CRI → 상대/종료 파드 연결, `cri_exec_chain` 자손 계보 및 3단계 파일 피해 귀속(별칭 `chain`) | `--kind <KIND>`, `--scope <single_node\|intra_node\|cross_node\|cluster>` |
-| `show requests [QUERY]` | 타입이 확인된 Go HTTP/1·HTTP/2·gRPC 요청 객체와 활성 고루틴 스택, 커널 소켓 FD, 상대 파드 연결 | `--protocol <http1\|http2\|grpc>` |
-| `show sessions [QUERY]` | 평문 HTTP, 128비트 인증 태그 검증 TLS 복호화 세션(Go `crypto/tls`·OpenSSL 3·`rustls`·`kTLS`), 대칭 AEAD 태그 검증 세션(`aead`), CRI gRPC/HTTP2 세션 조각 | `--protocol <http\|tls\|aead\|cri_grpc\|http2>`, `--source <SOURCE>` |
-| `show drift [SELECTOR]` | 파일리스 실행(`memfd_fileless`), `shim` 정체성 불일치(`identity_mismatch`), 호스트 런타임 소켓 마운트(`host_socket_mount`), 실행 메모리 이상(`modified_exec_vma`), 하이브리드 ELF 복원·무패딩 파일 추출(`--save-to`) 및 메모리 회수 키 기반 암호화 파일 복호화 | `--kind <KIND>`, `--file-id <ID>`, `--save-to <DIR>`, `--max-bytes <N>` |
-| `show timeline [QUERY]` | 노드 부팅 기준 시각(`KERN_BOOT_NS`), 수집 시각(`CAPTURE_UTC`), 시각 미상 잔존물(`UNKNOWN_TIME`)을 분리한 시간순 이벤트 표 | `--kind <sandbox\|process\|shim_exec\|exited\|printk\|capture\|residual>` |
-
-관계 조회는 기록 번호와 양쪽 대상을 먼저 보여 줍니다. `show chains <ID> --detail`에서 연결 근거를 확인합니다. 파일 조회는 종류별 예시를 먼저 보여 줍니다. 같은 노드에서 같은 SSH 공개키 조각을 여러 번 찾으면 한 줄로 묶습니다. `--detail`로 발견 주소와 기록 번호를 볼 수 있고, `--json`으로 개별 기록을 읽을 수 있습니다. 임시 압축 파일만 볼 때는 `show drift --kind temporary_archive`를 사용합니다.
+- **결과 지정**: `-o/--out <DIR|DB_PATH>` (생략 시 `rrudrok use`로 저장한 기본 폴더 사용; `show capabilities`는 결과 폴더 없이도 동작)
+- **페이지네이션**: `--limit <N>` (텍스트 기본 20, JSON 기본 50), `--offset <N>` (기본 0), `--all` (건수 제한 해제)
+- **범위 필터**: `--node <NODE>`, `--pod <POD>`, `--pid <PID>`, `--target-id <ID>` (명령별 허용 범위는 `show capabilities --json`에서 확인)
+- **상세 출력**: `--detail` (저장된 상세 JSON·근거·복원 본문 포함)
 
 ---
 
-## 4. `show pod` 10개 섹션 (`--section`)
+## 4. `show` 하위 명령어 전체 목록 (43개, 51/51 테이블 커버)
 
-첫 화면은 파드의 고유 번호, 노드, 발견 건수와 대표 근거를 보여 줍니다. 같은 이름이 여러 개면 `--node`와 고유 번호로 대상을 정합니다. `--section`에는 이름이나 번호를 쉼표로 이어 쓸 수 있습니다.
+### 4.1 탐색·MCP 자기 설명 (`Discovery`, 3개)
 
-- `show pod <UID> --section sessions --limit 3 --offset 3`은 앞의 3건을 건너뛰고 그다음 3건을 보여 줍니다.
-- `show pod <UID> --section sessions --detail --all`은 해당 파드의 세션과 복구된 원문을 펼칩니다. `--all`은 건수 제한을 풉니다.
-- `show pod <UID> --section boundary --json`은 파드 식별 정보와 수집 범위만 반환합니다. 섹션과 페이지를 지정하지 않은 단일 파드 JSON은 전체 보고서를 담습니다.
-
-| 번호 | 별칭 (`--section`) | 내용 |
+| 명령어 | 조회 대상 및 역할 | 전용 옵션 |
 |---|---|---|
-| `01` | `boundary`, `header`, `capture` | 파드 상태, 네임스페이스 번호(`netns`/`mntns`), 수집 시간창, 커널 수집 경계 |
-| `02` | `containers`, `tree`, `tty`, `pty` | 파드에 속한 컨테이너 프로세스 계보(`exe`, `cmdline`, `environ`)와 대화형 `kubectl exec` TTY 화면 복원 |
-| `03` | `between`, `relations`, `peer`, `net` | 해당 파드와 다른 파드·노드 사이의 통신 관계와 TCP 순서 번호 검증 근거 |
-| `04` | `chains`, `chain`, `cross_layer` | 파드 기준 교차 계층 증거 체인 |
-| `05` | `secrets`, `secret`, `lineage`, `jwt`, `api`, `api-usage` | 파드에 묶인 시크릿·SA 토큰 불일치 및 K8s API 요청·응답 상세 |
-| `06` | `sessions`, `session`, `requests`, `http`, `tls`, `wire` | 파드에서 복원한 평문·TLS/AEAD 복호화 세션 |
-| `07` | `drift`, `elf`, `container_drift` | 컨테이너 드리프트, `memfd` 하이브리드 ELF 복원 커버리지, 암호화 파일 복호화 결과 |
-| `08` | `control`, `control-sockets` | 파드 연관 CRI 제어 소켓과 복원된 호출 |
-| `09` | `share-host`, `host-access`, `isolation` | 파드의 호스트 네임스페이스 공유 상태와 호스트 경로·FD 접근 근거 |
-| `10` | `gaps`, `provenance`, `boundary_gaps` | 파드별 미수집·미지원·예산 도달 경계 안내 |
+| `show capabilities` | 모든 `show` 명령, 허용 필터, 51개 DB 테이블 매핑을 스스로 설명 | - |
+| `show find <QUERY>` | 키워드·IP·경로·함수명·ID·16진수 주소로 DB 전체를 교차 검색해 엔티티와 후속 조회 명령 반환 | - |
+| `show entity <KIND> <ID>` | 지정한 엔티티(`process`, `pod`, `file`, `socket`, `pipe`, `buffer`, `session`, `secret`, `drift`, `code_unit`, `goroutine`, `object`, `activity`, `structure`, `indicator`, `anomaly`, `carved`, `host_access`, `peer_relation`)의 상세 정보와 연결 행위·바이트·코드 조회 | - |
+
+### 4.2 실행·수집 메타데이터 (`Metadata`, 5개)
+
+| 명령어 | 주요 테이블 | 전용 옵션 |
+|---|---|---|
+| `show [summary]` | `analysis_runs`, `capture_nodes`, 전체 테이블 건수, 커버리지·진단 요약 | - |
+| `show nodes` | `capture_nodes` (노드 메타데이터, KASLR 슬라이드, `root_pgt_phys_be`, 수집 정책·시각) | - |
+| `show inputs` | `inputs` (LiME, ELF Core, 매니페스트, ISF 입력 목록과 해시·수집 상태) | `--kind`, `--status` |
+| `show coverage` | `coverage` (하위 시스템별 추출 건수, 상한 도달 여부, 누락 건수) | `--subsystem`, `--capped-only` |
+| `show diagnostics` | `diagnostics` (단계별 경고·오류·진단 코드) | `--severity`, `--stage`, `--code` |
+
+### 4.3 Kubernetes·격리·자격 증명·드리프트 (`Kubernetes`, 7개)
+
+| 명령어 | 주요 테이블 | 전용 옵션 |
+|---|---|---|
+| `show pods` | `pods` (복원된 활성·종료 파드 목록, IP, 네임스페이스, 상태) | `--namespace`, `--state` |
+| `show pod <SELECTOR>` | 단일 파드의 프로세스·소켓·세션·시크릿·드리프트·피어·행위 통합 요약 | - |
+| `show host-accesses` | `host_accesses` (호스트 네임스페이스 공유, 호스트 마운트, 제어 소켓 접근) | `--kind`, `--severity` |
+| `show secrets` | `secrets`, `secret_sightings` (복구된 원문 시크릿·JWT·소유자 불일치·발견 위치) | `--kind`, `--mismatch-only`, `--cross-pod`, `--cross-node`, `--sightings` |
+| `show between` | `peer_relations` (노드 내부·노드 간 4단계 피어 통신 관계, VIP NAT, TCP 검증) | `--peer`, `--tier`, `--kind`, `--cross-node-only` |
+| `show drift` | `drift_files` (컨테이너 파일시스템 드리프트, `memfd`/삭제 실행 파일, 복호화 파일) | `--kind`, `--unlinked-only`, `--decrypted-only`, `--path` |
+| `show diff` | `replica_differences` (같은 워크로드 레플리카 간 기준 대비 차이) | `--stem`, `--category`, `--severity` |
+
+### 4.4 프로세스·스레드·메모리 맵·네임스페이스 (`Process`, 5개)
+
+| 명령어 | 주요 테이블 | 전용 옵션 |
+|---|---|---|
+| `show processes` | `processes`, `process_candidates` (활성·종료 SLAB·Core 전용·센서스 프로세스 및 귀속 후보) | `--lifecycle`, `--ppid`, `--comm`, `--runtime`, `--unlinked-only`, `--cred-differs`, `--candidates` |
+| `show threads` | `threads` (커널 스레드, 실행 중 시스템 콜 번호·이름·인자, 레지스터, 스택 프레임) | `--process`, `--syscall`, `--on-cpu-only` |
+| `show vmas` | `vmas` (프로세스 가상 메모리 영역, 권한, 익명·실행·삭제 매핑) | `--process`, `--exec-only`, `--writable-only`, `--anon-only`, `--unlinked-only`, `--path` |
+| `show anomalies` | `code_anomalies` (실행 코드 페이지 변조, 익명 실행 영역, 후킹 바이트) | `--process`, `--kind` |
+| `show namespaces` | `namespaces` (Linux 7종 네임스페이스 `net`/`mnt`/`pid`/`ipc`/`uts`/`user`/`cgroup`, 호스트 init 여부) | `--kind`, `--host-only`, `--inum` |
+
+### 4.5 파일·파이프·소켓·네트워크·버퍼·로그·카빙 (`I/O & Net`, 9개)
+
+| 명령어 | 주요 테이블 | 전용 옵션 |
+|---|---|---|
+| `show open-files` | `open_files` (프로세스별 열린 FD, `f_pos`, `f_flags`, `f_mode`, 파일/소켓/파이프 주소) | `--process`, `--kind`, `--path`, `--unlinked-only` |
+| `show files` | `files`, `file_extents` (페이지 캐시 파일, 물리 오프셋, 덤프 없이 파일 추출 `--save-to`) | `--file-id`, `--path`, `--fs-type`, `--unlinked-only`, `--cached-only`, `--extents`, `--save-to <DIR>`, `--max-bytes <N>` |
+| `show pipes` | `pipes` (커널 파이프 링 버퍼 미읽음·잔존 바이트) | `--non-empty` |
+| `show sockets` | `sockets`, `socket_owners`, `socket_filters` (소켓, 1:N 소유자, `TIME_WAIT`, kTLS, 부착 BPF 필터) | `--protocol`, `--state`, `--ip`, `--port`, `--timewait-only`, `--ktls-only`, `--filters` |
+| `show conntrack` | `conntrack` (Netfilter 연결 추적 튜플 및 NAT 변환) | `--protocol`, `--ip`, `--port`, `--translated-only` |
+| `show neighbors` | `neighbors` (커널 ARP/NDP 이웃 테이블) | `--ip`, `--mac`, `--dev`, `--state` |
+| `show buffers` | `data_buffers` (`socket_skb`, `pipe_unread`, `pipe_residual`, `syscall_buf`, `tty_buf`, `stdio_buf`, `control_socket`) | `--kind`, `--direction`, `--state`, `--search` |
+| `show log` | `kernel_log` (커널 `dmesg`/`printk` 링 버퍼 메시지) | `--level`, `--since-seq`, `--search` |
+| `show carved` | `carved_artifacts` (물리 메모리 카빙 잔존물) | `--kind`, `--search` |
+
+### 4.6 코드 복원·언어 런타임·자원 결합 (`Runtime`, 7개)
+
+| 명령어 | 주요 테이블 | 전용 옵션 |
+|---|---|---|
+| `show code [SELECTOR]` | `code_units`, `code_edges` (Go·Rust·Native 복원 함수 목록, 역어셈블, 의사코드, Rust 유사 뷰, CFG, 호출 엣지, 리터럴 직접 열람) | `--unit`, `--name`, `--module`, `--kind`, `--dialect`, `--status`, `--addr`, `--edges`, `--caller`, `--callee`, `--edge-kind`, `--view <all\|summary\|disasm\|pseudocode\|rust-like\|cfg\|calls\|literals>` |
+| `show flow [FUNCTION]` | `code_units`, `code_edges` (특정 함수의 호출자/피호출자 호출 그래프를 1~6단계까지 탐색) | `--direction <callees\|callers\|both>`, `--depth <1..=6>` |
+| `show goroutines` | `goroutines` (Go 고루틴 상태, 대기 사유, 최상위 함수, 스택 프레임) | `--status`, `--waitreason`, `--func` |
+| `show objects` | `runtime_objects` (자료형 해석된 런타임 힙/스택 객체, 기본값은 표준 라이브러리 상용 객체 제외) | `--type`, `--kind`, `--category`, `--include-boilerplate`, `--search` |
+| `show roots` | `runtime_roots` (고루틴 스택·전역 영역에서 런타임 객체를 가리키는 GC 루트) | `--kind`, `--object`, `--func` |
+| `show links` | `runtime_links` (런타임 객체 간 방향성 참조 간선) | `--source`, `--dst`, `--relationship`, `--member` |
+| `show bindings` | `resource_bindings` (런타임 객체의 `Sysfd`와 커널 FD·소켓·파일 연결) | `--runtime`, `--resource-kind`, `--object` |
+
+### 4.7 원문 메모리·커널 구조체·바이트 읽기 (`Memory / ISF`, 3개)
+
+| 명령어 | 주요 테이블 | 전용 옵션 |
+|---|---|---|
+| `show memory` | `memory_regions`, `memory_gaps`, `memory_extents`, `elf_notes`, `elf_threads`, `elf_file_mappings` | `--kind <regions\|gaps\|extents\|notes\|threads\|mappings>`, `--input`, `--status`, `--path` |
+| `show structure [TYPE] [ADDR]` | `kernel_type_layouts`, `kernel_structures`, `kernel_field_reads` (ISF 자료형 배치와 저장된 커널 구조체·필드 읽기) | `--layouts`, `--type`, `--addr`, `--owner-kind`, `--owner-key`, `--field`, `--fields` |
+| `show bytes` | `content_blobs`, `memory_extents` (SHA-256 해시 또는 `--input` + `--addr`로 원본 덤프 없이 원문 바이트 읽기) | `--sha256`, `--input`, `--addr`, `--byte-offset`, `--length`, `--format <hex\|utf8\|base64\|raw>`, `--list` |
+
+### 4.8 세션·지표·행위 프로비넌스·타임라인 (`Provenance`, 4개)
+
+| 명령어 | 주요 테이블 | 전용 옵션 |
+|---|---|---|
+| `show sessions` | `sessions` (평문 HTTP, 128비트 인증 태그 검증 TLS/AEAD 복호화 세션, CRI gRPC/HTTP2, DB, SSH) | `--protocol`, `--source-kind`, `--direction`, `--state`, `--decrypted-only`, `--search` |
+| `show indicators` | `indicators` (구체화된 사실 지표: `sha256`, `ip`, `domain`, `url`) | `--kind`, `--value` |
+| `show activities` | `activities`, `activity_evidence` (객관적 저수준 근거로 기록된 17개 기본 동사 `[Subject] -> Verb(+Data) -> [Object]` 행위와 근거 체인) | `--verb`, `--subject`, `--object`, `--subject-kind`, `--object-kind`, `--state`, `--certainty`, `--with-data-only`, `--evidence` |
+| `show timeline` | `activities`, `kernel_log` (`residual` → `retained` → `in_progress` 시간순 이벤트 흐름) | `--state`, `--include-log` |
 
 ---
 
-## 5. 런타임별 분석 지원 범위 (`show requests`와 내부 엔진 기준)
+## 5. 자주 쓰는 조회 예시
 
-`rrudrok`은 문자열 검색 결과와 런타임 자료형 해석 결과를 섞어 표현하지 않습니다.
+```shell
+# 1. MCP·분석가용 전체 기능과 51개 테이블 대응표 확인
+rrudrok show capabilities --json
 
-| 런타임 | 현재 지원 수준 | `show requests` 수준 연결 가능 여부와 이유 |
-|---|---|---|
-| **Go (`1.26` / `1.27`, `-buildmode=exe\|pie`, `CGO_ENABLED=0\|1`)** | `requests`, `chains`(전역 `.bss`/`.data` 루트, 소형 힙, `*os.File`·`netFD` FD 승격), `sessions`(자동 TLS 및 대칭 AEAD 복호화), `drift`(암호화 파일 복호화), `secrets --detail`(K8s API 요청·응답), 호스트 CRI 데몬(`--daemon-core` 및 커널 상주 VMA)의 `ExecSync` 서버 고루틴·스트림 분석 지원 (`1.22` 등 비지원 버전이나 `runtime.g` ABI 불일치는 `unsupported` 처리) | **지원됨**. Go 실행 파일은 심볼을 제거(`strip`)해도 가비지 컬렉션과 리플렉션을 위해 구조체 필드 이름·오프셋(`abi.Type`), `_func` GC 스택맵, 고루틴 스택 경계(`[sp, hi)`)를 읽기 전용 영역에 남깁니다. |
-| **Rust / Tokio, C / C++** | `sessions`(OpenSSL 3/`rustls`/AES 라운드 키·ChaCha20 후보·커널 큐/재전송 큐/해제 `sk_buff` TLS 및 AEAD 복호화), `drift`(메모리 회수 키 기반 `.enc` 복호화)와 내부 객체 기반 차이 비교(`diff`) 지원 | **배포용 스트립 바이너리에서는 타입 기반 `requests` 불가**. 디버그 심볼이 없으면 컴파일러가 재배치한 구조체 필드 오프셋 표가 메모리에 남지 않으므로, 문자열 근접성을 `requests`로 표시하지 않습니다. |
-| **CPython, Node.js(V8), JVM** | 런타임 식별 후 전용 힙 해석은 `unsupported`로 구분 (커널 관계, `sessions` 평문 버퍼, `secrets` 원문 검사는 동작) | 전용 VM 구조체 해석기가 구현되기 전에는 타입 기반 요청 연결을 지원하지 않습니다. |
+# 2. 객관적 근거로 기록된 행위와 원천 근거 체인(activity_evidence + evidence_chain) 조회
+rrudrok show activities --verb send --with-data-only --evidence --detail --json
+
+# 3. 키워드·IP·함수명으로 DB 전체 교차 검색 후 개별 엔티티 추적
+rrudrok show find 10.43.0.1 --json
+rrudrok show entity activity 1 --detail --json
+
+# 4. 복원된 함수의 의사코드·역어셈블·호출 그래프 직접 열람 (행위 연계 여부와 무관)
+rrudrok show code --name main --dialect go
+rrudrok show code main.main --view pseudocode
+rrudrok show flow main.main --direction both --depth 2 --json
+
+# 5. 원본 덤프 없이 저장된 원문 바이트 읽기 및 페이지 캐시 파일 추출
+rrudrok show bytes --sha256 <HEX_PREFIX> --length 256 --format utf8
+rrudrok show bytes --input lime:primary --addr 0x1000 --length 64 --format hex
+rrudrok show files --file-id <FILE_ID> --save-to ./extracted
+```

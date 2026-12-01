@@ -267,9 +267,6 @@ pub fn analyze_go_with_progress(
                 .iter()
                 .filter(|f| {
                     f.name.starts_with("main.")
-                        || f.name.contains("ExecSync")
-                        || f.name.contains("processUnaryRPC")
-                        || f.name.contains("http2Server")
                         || active_pcs.iter().any(|&pc| pc >= f.entry && pc < f.end)
                 })
                 .take(5_000)
@@ -301,6 +298,7 @@ pub fn analyze_go_with_progress(
             target_id: target.target_id.clone(),
             goid: g.goid.to_string(),
             g_address: Some(format!("{:#x}", g.address)),
+            tid: g.tid.map(i64::from),
             atomicstatus: Some(g.atomicstatus as i64),
             status_label: Some(g.state_name.clone()),
             waitreason: g.waitreason_name.clone(),
@@ -323,6 +321,7 @@ pub fn analyze_go_with_progress(
                     "index": fi,
                     "pc": format!("{:#x}", fr.pc),
                     "sp": format!("{:#x}", fr.sp),
+                    "fp": format!("{:#x}", fr.fp),
                     "function": fr.func_name,
                     "source_file": fr.source_file,
                     "source_line": fr.source_line,
@@ -702,7 +701,7 @@ pub fn analyze_go_with_progress(
                 .unwrap_or(lib_kind)
                 .to_string();
             runtime_objects.push(RuntimeObjectRecord {
-                object_id: format!("{prefix}:object:lib:{idx}:{lib_kind}"),
+                object_id: rec_id,
                 target_id: target.target_id.clone(),
                 input_id: core_input_id.clone(),
                 address: addr_opt,

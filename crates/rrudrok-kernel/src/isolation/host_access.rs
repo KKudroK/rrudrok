@@ -4,8 +4,9 @@ use super::{
     reader::{observe, BoundedReader, IsolationMemory},
 };
 use rrudrok_core::{control_socket::CaptureScope, isolation::*};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 type FdTable = (Vec<(i64, u64)>, Vec<String>);
+type PathCacheKey = (Option<u64>, u64, u64, u64, u64);
 pub fn fd_access(flags: u64) -> &'static str {
     if flags & 0x200000 != 0 {
         "path_only"
@@ -50,6 +51,7 @@ pub fn collect_accesses_detailed<M: IsolationMemory + ?Sized>(
     let mut tables: BTreeMap<u64, FdTable> = BTreeMap::new();
     let mut diagnostics = Vec::new();
     let mut unique_files = BTreeSet::new();
+    let mut container_path_cache: HashMap<PathCacheKey, Observed<String>> = HashMap::new();
     let mo = r.offset("mount", "mnt").ok();
     for t in tasks {
         if t.scope != *scope {
@@ -81,16 +83,24 @@ pub fn collect_accesses_detailed<M: IsolationMemory + ?Sized>(
                 continue;
             }
             let container_path = match (m.root_dentry.value, t.root.value.as_ref()) {
-                (Some(dentry), Some(root)) => resolve_current_path(
-                    r,
-                    &PathIdentity {
-                        mnt: m.vfsmount,
-                        dentry,
-                    },
-                    root,
-                    &namespace_mounts,
-                    opts.max_path_depth,
-                ),
+                (Some(dentry), Some(root)) => {
+                    let key = (ns, m.vfsmount, dentry, root.mnt, root.dentry);
+                    container_path_cache
+                        .entry(key)
+                        .or_insert_with(|| {
+                            resolve_current_path(
+                                r,
+                                &PathIdentity {
+                                    mnt: m.vfsmount,
+                                    dentry,
+                                },
+                                root,
+                                &namespace_mounts,
+                                opts.max_path_depth,
+                            )
+                        })
+                        .clone()
+                }
                 _ => Observed::unavailable("task_root_or_mount_root_missing"),
             };
             if container_path.value.is_none() {
@@ -205,8 +215,13 @@ pub fn collect_accesses_detailed<M: IsolationMemory + ?Sized>(
                 rec.superblock_flags = m.superblock_flags.clone();
             }
             if let (Some(p), Some(root)) = (path.value.as_ref(), t.root.value.as_ref()) {
-                rec.container_path =
-                    resolve_current_path(r, p, root, &namespace_mounts, opts.max_path_depth);
+                let key = (ns, p.mnt, p.dentry, root.mnt, root.dentry);
+                rec.container_path = container_path_cache
+                    .entry(key)
+                    .or_insert_with(|| {
+                        resolve_current_path(r, p, root, &namespace_mounts, opts.max_path_depth)
+                    })
+                    .clone();
                 if rec
                     .container_path
                     .reasons

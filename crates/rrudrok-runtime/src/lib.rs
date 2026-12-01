@@ -1,6 +1,8 @@
 //! Runtime analysis engine: identifies Go / Rust / Native / Managed runtimes and
 //! produces unified TargetAnalysisResult outputs (`engine = "runtime"`).
 
+mod call_evidence;
+mod call_inputs;
 pub mod code_idioms;
 pub mod code_recon;
 pub mod core_scan;
@@ -124,11 +126,13 @@ pub struct RuntimeLinkRecord {
     pub basis: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GoroutineRowRecord {
     pub target_id: String,
     pub goid: String,
     pub g_address: Option<String>,
+    #[serde(default)]
+    pub tid: Option<i64>,
     pub atomicstatus: Option<i64>,
     pub status_label: Option<String>,
     pub waitreason: Option<String>,
@@ -909,7 +913,7 @@ fn emit_one_function(
     let pseudo_rendered = f.rust_view.as_ref().map(|v| v.complete).unwrap_or_else(|| {
         f.pseudocode
             .as_ref()
-            .map(|p| p.mode != "machine_listing")
+            .map(|p| p.complete && p.mode != "machine_listing")
             .unwrap_or(false)
     });
     let status = if f.complete && pseudo_rendered {

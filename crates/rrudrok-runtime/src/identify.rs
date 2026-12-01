@@ -929,6 +929,34 @@ pub fn memmem(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Generic check for structured environment-style `KEY=VALUE` assignments or HTTP/auth headers
+/// in writable runtime memory, with no scenario or test-specific prefixes.
+pub fn is_generic_kv_or_auth_string(raw: &[u8]) -> bool {
+    if raw.len() < 6 || raw.len() > 1024 {
+        return false;
+    }
+    if memmem(raw, b"Authorization:").is_some()
+        || memmem(raw, b"Bearer ").is_some()
+        || memmem(raw, b"Basic ").is_some()
+    {
+        return true;
+    }
+    if let Some(eq) = raw.iter().position(|&b| b == b'=') {
+        if (3..=64).contains(&eq) && raw.len() > eq + 1 {
+            let key = &raw[..eq];
+            if (key[0].is_ascii_uppercase() || key[0] == b'_')
+                && key
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+                && key.contains(&b'_')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

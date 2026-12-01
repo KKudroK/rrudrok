@@ -117,22 +117,21 @@ fn anonymous_isf_uidmap_union_preserves_inline_and_external_layout() {
     assert_eq!(external, 8);
 }
 #[test]
-fn nnp_profile_requires_verified_release_and_64bit_layout() {
-    let banner = "Linux version 6.8.0-142-generic (x86_64-linux-gnu-gcc-13)";
+fn nnp_profile_requires_atomic_flags_and_64bit_layout() {
     assert_eq!(
-        reader::profile_constant(banner, Some(8), "PFA_NO_NEW_PRIVS"),
+        reader::profile_constant(true, Some(8), "PFA_NO_NEW_PRIVS"),
         Some(0)
     );
     assert_eq!(
-        reader::profile_constant(
-            "Linux version 6.9.0 (x86_64-linux-gnu)",
-            Some(8),
-            "PFA_NO_NEW_PRIVS"
-        ),
+        reader::profile_constant(false, Some(8), "PFA_NO_NEW_PRIVS"),
         None
     );
     assert_eq!(
-        reader::profile_constant(banner, Some(4), "PFA_NO_NEW_PRIVS"),
+        reader::profile_constant(true, Some(4), "PFA_NO_NEW_PRIVS"),
+        None
+    );
+    assert_eq!(
+        reader::profile_constant(true, Some(8), "UNKNOWN_FLAG"),
         None
     );
 }

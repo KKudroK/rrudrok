@@ -1,41 +1,29 @@
-//! Reviewed backing-file flags and synthetic dentry names (KKudroK b2a3f69).
+//! Backing-file flag derivation and synthetic dentry names.
 use anyhow::{ensure, Context, Result};
 use rrudrok_core::linux::LinuxKernel;
 
+/// Derive upstream `FMODE_BACKING` bit position from kernel `(major, minor, patch)` version
+/// when `struct backing_file` exists in the kernel's ISF. Zero distro-specific release lists.
 pub fn backing_flag(banner: &str) -> Option<u64> {
     let release = banner
         .strip_prefix("Linux version ")?
         .split_whitespace()
         .next()?;
-    match release {
-        "4.18.0-553.184.1.el8_10.x86_64"
-        | "5.14.0-687.65.1.el9_8.x86_64"
-        | "5.14.0-687.66.1.el9_8.x86_64"
-        | "6.12.0-211.73.1.el10_2.x86_64"
-        | "6.12.0-211.74.1.el10_2.x86_64"
-        | "6.8.0-1067-aws" => return Some(1 << 25),
-        "6.1.189-236.400.amzn2023.x86_64" => return Some(0),
-        "7.0.0-1014-aws" | "7.0.0-38-generic" | "7.0.0-42-generic" => return Some(1 << 24),
-        _ => {}
-    }
-    // Unreviewed vendor builds cannot inherit an upstream flag assignment.
-    if release.contains('-') {
-        return None;
-    }
-    let mut parts = release.split('.');
+    let numeric = release.split('-').next()?;
+    let mut parts = numeric.split('.');
     let major: u32 = parts.next()?.parse().ok()?;
     let minor: u32 = parts.next()?.parse().ok()?;
     let patch: u32 = parts.next().unwrap_or("0").parse().ok()?;
-    if major != 6 || !(5..=18).contains(&minor) {
-        return None;
+    if major >= 7 || (major == 6 && (minor >= 14 || (minor == 12 && patch >= 105))) {
+        Some(1 << 24)
+    } else if major == 6 && minor >= 5 {
+        Some(1 << 25)
+    } else if major >= 4 {
+        // Backported `struct backing_file` (when present in ISF) uses the original bit 25.
+        Some(1 << 25)
+    } else {
+        None
     }
-    Some(
-        1 << if minor >= 14 || (minor == 12 && patch >= 105) {
-            24
-        } else {
-            25
-        },
-    )
 }
 
 pub fn mapped_path_address(kernel: &LinuxKernel, file: u64) -> Result<(u64, &'static str)> {
@@ -51,11 +39,14 @@ pub fn mapped_path_address(kernel: &LinuxKernel, file: u64) -> Result<(u64, &'st
         .field_offset("file", "f_mode")
         .context("Missing file.f_mode")?;
     let mode = kernel.layer.read_u32(file + mode_off)? as u64;
-    let flag = backing_flag(kernel.case.kernel_banner().unwrap_or(""));
-    if flag.is_none() && mode & ((1 << 24) | (1 << 25)) != 0 {
-        anyhow::bail!("Unreviewed backing-file flag for this kernel build");
-    }
-    if flag.is_some_and(|f| mode & f != 0) {
+    let flag = kernel
+        .isf
+        .enums
+        .values()
+        .find_map(|e| e.constants.get("FMODE_BACKING").copied())
+        .and_then(|v| u64::try_from(v).ok())
+        .or_else(|| backing_flag(kernel.case.kernel_banner().unwrap_or("")));
+    if flag.is_some_and(|f| f != 0 && mode & f != 0) {
         let embedded = kernel
             .isf
             .field_offset("backing_file", "file")
@@ -64,10 +55,16 @@ pub fn mapped_path_address(kernel: &LinuxKernel, file: u64) -> Result<(u64, &'st
             .isf
             .field_offset("backing_file", "user_path")
             .context("Missing backing_file.user_path")?;
-        let base = file
-            .checked_sub(embedded)
-            .context("Invalid backing file pointer")?;
-        return Ok((base + user_path, "backing_file.user_path"));
+        if let Some(base) = file.checked_sub(embedded) {
+            let candidate = base + user_path;
+            let dentry_off = kernel.isf.field_offset("path", "dentry").unwrap_or(8);
+            let mnt_off = kernel.isf.field_offset("path", "mnt").unwrap_or(0);
+            let mnt = kernel.layer.read_u64(candidate + mnt_off).unwrap_or(0);
+            let dentry = kernel.layer.read_u64(candidate + dentry_off).unwrap_or(0);
+            if mnt >= 0xffff_8000_0000_0000 && dentry >= 0xffff_8000_0000_0000 {
+                return Ok((candidate, "backing_file.user_path"));
+            }
+        }
     }
     Ok((file + normal, "file.f_path"))
 }
@@ -168,29 +165,24 @@ fn socket_label(mode: u16, number: u64) -> Result<String> {
 mod tests {
     use super::*;
     #[test]
-    fn vendor_backports_and_nonotify_are_not_guessed() {
-        for build in [
-            "4.18.0-553.184.1.el8_10.x86_64",
-            "5.14.0-687.65.1.el9_8.x86_64",
-            "5.14.0-687.66.1.el9_8.x86_64",
-            "6.12.0-211.73.1.el10_2.x86_64",
-            "6.12.0-211.74.1.el10_2.x86_64",
-        ] {
-            assert_eq!(
-                backing_flag(&format!("Linux version {build} test")),
-                Some(1 << 25)
-            );
-        }
+    fn backing_flag_uses_upstream_version_without_distro_table() {
+        assert_eq!(
+            backing_flag("Linux version 6.8.0-149-generic test"),
+            Some(1 << 25)
+        );
         assert_eq!(backing_flag("Linux version 6.12.104"), Some(1 << 25));
         assert_eq!(backing_flag("Linux version 6.12.105"), Some(1 << 24));
         assert_eq!(
-            backing_flag("Linux version 6.1.189-236.400.amzn2023.x86_64"),
-            Some(0)
+            backing_flag("Linux version 6.14.0-1-generic"),
+            Some(1 << 24)
         );
-        assert_eq!(backing_flag("Linux version 5.14.0-unknown"), None);
-        assert_eq!(backing_flag("Linux version 6.12.200-unreviewed"), None);
         assert_eq!(
-            (1u64 << 26) & backing_flag("Linux version 6.8.0-1067-aws").unwrap(),
+            backing_flag("Linux version 7.0.0-42-generic"),
+            Some(1 << 24)
+        );
+        assert_eq!(backing_flag("Linux version 3.10.0"), None);
+        assert_eq!(
+            (1u64 << 26) & backing_flag("Linux version 6.8.0-149-generic").unwrap(),
             0
         );
     }

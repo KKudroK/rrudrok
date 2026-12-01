@@ -23,6 +23,24 @@ pub struct KernelSocketRecord {
     pub unix_path: Option<String>,
     pub peer_sk_address: Option<String>,
     pub owner_pids: Vec<i64>,
+    #[serde(default)]
+    pub bytes_sent: Option<u64>,
+    #[serde(default)]
+    pub bytes_received: Option<u64>,
+    #[serde(default)]
+    pub segs_in: Option<u32>,
+    #[serde(default)]
+    pub segs_out: Option<u32>,
+    #[serde(default)]
+    pub lsndtime: Option<u32>,
+    #[serde(default)]
+    pub rcv_tstamp: Option<u32>,
+    #[serde(default)]
+    pub sk_err: Option<i32>,
+    #[serde(default)]
+    pub sk_err_soft: Option<i32>,
+    #[serde(default)]
+    pub sk_shutdown: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,8 +104,14 @@ pub struct ConntrackRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SocketQueuePayloadRecord {
     pub sock_address: String,
+    #[serde(default)]
+    pub peer_sk_address: Option<String>,
     pub direction: String,
     pub skb_address: String,
+    #[serde(default)]
+    pub seq: Option<u32>,
+    #[serde(default)]
+    pub consumed_bytes: Option<u32>,
     pub bytes_len: i64,
     pub text_preview: Option<String>,
     pub sha256: String,
@@ -262,6 +286,15 @@ pub(crate) fn scan_network_with_workload_sockets(
     let snd_una_off = kernel.isf.field_offset("tcp_sock", "snd_una");
     let snd_wnd_off = kernel.isf.field_offset("tcp_sock", "snd_wnd");
     let packets_out_off = kernel.isf.field_offset("tcp_sock", "packets_out");
+    let bytes_sent_off = kernel.isf.field_offset("tcp_sock", "bytes_sent");
+    let bytes_received_off = kernel.isf.field_offset("tcp_sock", "bytes_received");
+    let segs_in_off = kernel.isf.field_offset("tcp_sock", "segs_in");
+    let segs_out_off = kernel.isf.field_offset("tcp_sock", "segs_out");
+    let lsndtime_off = kernel.isf.field_offset("tcp_sock", "lsndtime");
+    let rcv_tstamp_off = kernel.isf.field_offset("tcp_sock", "rcv_tstamp");
+    let sk_err_off = kernel.isf.field_offset("sock", "sk_err");
+    let sk_err_soft_off = kernel.isf.field_offset("sock", "sk_err_soft");
+    let sk_shutdown_off = kernel.isf.field_offset("sock", "sk_shutdown");
 
     // First discover global TCP sockets (non-TIME_WAIT in ehash, plus LISTEN in lhash2) not in FDs
     let (ehash_sockets, mut timewait_sockets) = scan_tcp_hashinfo(kernel).unwrap_or_default();
@@ -292,10 +325,9 @@ pub(crate) fn scan_network_with_workload_sockets(
     let mut socket_states = Vec::new();
     let mut socket_payloads = Vec::new();
     let mut ktls_sessions = Vec::new();
+    let mut seen_skb_records: HashSet<(u64, u64, String)> = HashSet::new();
 
     for sk_va in all_sk_addrs {
-        // Socket addresses found only by the workload FD pass are metadata evidence.
-        let recover_payload = seen_sk.contains(&sk_va);
         let (pids, file_addr, ino_num) = sock_owners
             .get(&sk_va)
             .cloned()
@@ -303,6 +335,7 @@ pub(crate) fn scan_network_with_workload_sockets(
 
         let family_num = kernel.layer.read_u16(sk_va + skc_family_off).unwrap_or(0);
         let state_num = kernel.layer.read_u8(sk_va + skc_state_off).unwrap_or(0);
+        let is_request_sock = state_num == 12;
         let family = match family_num {
             1 => "AF_UNIX",
             2 => "AF_INET",
@@ -319,9 +352,13 @@ pub(crate) fn scan_network_with_workload_sockets(
             .and_then(|net_va| net_inum_off.and_then(|o| kernel.layer.read_u32(net_va + o).ok()))
             .map(|v| v as i64);
 
-        let proto_num = sk_protocol_off
-            .and_then(|o| kernel.layer.read_u16(sk_va + o).ok())
-            .unwrap_or(6);
+        let proto_num = if is_request_sock {
+            6
+        } else {
+            sk_protocol_off
+                .and_then(|o| kernel.layer.read_u16(sk_va + o).ok())
+                .unwrap_or(6)
+        };
         let inet_proto = match proto_num {
             0 | 6 | 262 => "TCP".to_string(),
             17 => "UDP".to_string(),
@@ -361,11 +398,11 @@ pub(crate) fn scan_network_with_workload_sockets(
             (None, None, None, None, family.clone())
         };
 
-        let (unix_path, peer_sk_address) = if family_num == 1 {
-            let peer = unix_peer_off
+        let (unix_path, peer_sk_va, peer_sk_address) = if family_num == 1 && !is_request_sock {
+            let peer_va = unix_peer_off
                 .and_then(|o| kernel.layer.read_u64(sk_va + o).ok())
-                .filter(|&v| is_kvaddr(v))
-                .map(|v| format!("{v:#x}"));
+                .filter(|&v| is_kvaddr(v));
+            let peer = peer_va.map(|v| format!("{v:#x}"));
             let upath = unix_addr_off
                 .and_then(|o| kernel.layer.read_u64(sk_va + o).ok())
                 .filter(|&v| is_kvaddr(v))
@@ -389,42 +426,70 @@ pub(crate) fn scan_network_with_workload_sockets(
                         }
                     }
                 });
-            (upath, peer)
+            (upath, peer_va, peer)
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let state_str = tcp_state_name(state_num).to_string();
         let sock_addr_str = format!("{sk_va:#x}");
 
-        // Recover sk_buff queues when nonempty (bounded cleanly)
-        if recover_payload
-            && socket_payloads.len() < 1536
+        // Recover sk_buff queues across all observed full sockets (bounded cleanly).
+        if !is_request_sock
+            && socket_payloads.len() < 4096
             && (rx_head_off.is_some() || tx_head_off.is_some())
         {
+            let is_unix = family_num == 1;
+            let is_tcp = (family_num == 2 || family_num == 10) && protocol == "TCP";
             if let Some(rx_off) = rx_head_off {
                 collect_skb_queue(
                     kernel,
                     &skb_offsets,
                     sk_va,
+                    peer_sk_address.as_deref(),
                     sk_va + rx_off,
                     "receive",
                     unix_path.as_deref(),
+                    is_unix,
+                    is_tcp,
+                    &mut seen_skb_records,
                     &mut socket_payloads,
                 );
+                // Linux af_unix.c enqueues outbound sends on peer->sk_receive_queue.
+                if is_unix {
+                    if let Some(p_va) = peer_sk_va.filter(|&p| p != sk_va) {
+                        collect_skb_queue(
+                            kernel,
+                            &skb_offsets,
+                            sk_va,
+                            peer_sk_address.as_deref(),
+                            p_va + rx_off,
+                            "peer_receive",
+                            unix_path.as_deref(),
+                            true,
+                            false,
+                            &mut seen_skb_records,
+                            &mut socket_payloads,
+                        );
+                    }
+                }
             }
             if let Some(tx_off) = tx_head_off {
                 collect_skb_queue(
                     kernel,
                     &skb_offsets,
                     sk_va,
+                    peer_sk_address.as_deref(),
                     sk_va + tx_off,
                     "write",
                     unix_path.as_deref(),
+                    is_unix,
+                    is_tcp,
+                    &mut seen_skb_records,
                     &mut socket_payloads,
                 );
             }
-            if (family_num == 2 || family_num == 10) && protocol == "TCP" {
+            if is_tcp {
                 let before_rtx = socket_payloads.len();
                 if let (Some(ts_off), Some(anch_off)) = (tsorted_off, tsorted_anchor_off) {
                     collect_tsorted_rtx_queue(
@@ -433,6 +498,7 @@ pub(crate) fn scan_network_with_workload_sockets(
                         sk_va,
                         sk_va + ts_off,
                         anch_off,
+                        &mut seen_skb_records,
                         &mut socket_payloads,
                     );
                 }
@@ -447,6 +513,7 @@ pub(crate) fn scan_network_with_workload_sockets(
                             rb_left_off,
                             rb_right_off,
                             "retransmit",
+                            &mut seen_skb_records,
                             &mut socket_payloads,
                         );
                     }
@@ -461,6 +528,7 @@ pub(crate) fn scan_network_with_workload_sockets(
                         rb_left_off,
                         rb_right_off,
                         "ofo_receive",
+                        &mut seen_skb_records,
                         &mut socket_payloads,
                     );
                 }
@@ -470,18 +538,49 @@ pub(crate) fn scan_network_with_workload_sockets(
                         &skb_offsets,
                         sk_va,
                         sk_va + bl_off,
+                        &mut seen_skb_records,
                         &mut socket_payloads,
                     );
                 }
             }
         }
-        if recover_payload && (family_num == 2 || family_num == 10) && protocol == "TCP" {
+        if !is_request_sock && (family_num == 2 || family_num == 10) && protocol == "TCP" {
             if let (Some(ulp_off), Some(ref ko)) = (icsk_ulp_off, &ktls_offsets) {
                 if let Some(ktls) = inspect_ktls_socket(kernel, sk_va, ulp_off, ko) {
                     ktls_sessions.push(ktls);
                 }
             }
         }
+
+        let is_tcp_full =
+            !is_request_sock && (family_num == 2 || family_num == 10) && protocol == "TCP";
+        let bytes_sent = is_tcp_full
+            .then(|| bytes_sent_off.and_then(|o| kernel.layer.read_u64(sk_va + o).ok()))
+            .flatten();
+        let bytes_received = is_tcp_full
+            .then(|| bytes_received_off.and_then(|o| kernel.layer.read_u64(sk_va + o).ok()))
+            .flatten();
+        let segs_in = is_tcp_full
+            .then(|| segs_in_off.and_then(|o| kernel.layer.read_u32(sk_va + o).ok()))
+            .flatten();
+        let segs_out = is_tcp_full
+            .then(|| segs_out_off.and_then(|o| kernel.layer.read_u32(sk_va + o).ok()))
+            .flatten();
+        let lsndtime = is_tcp_full
+            .then(|| lsndtime_off.and_then(|o| kernel.layer.read_u32(sk_va + o).ok()))
+            .flatten();
+        let rcv_tstamp = is_tcp_full
+            .then(|| rcv_tstamp_off.and_then(|o| kernel.layer.read_u32(sk_va + o).ok()))
+            .flatten();
+        let sk_err = (!is_request_sock)
+            .then(|| sk_err_off.and_then(|o| kernel.layer.read_i32(sk_va + o).ok()))
+            .flatten();
+        let sk_err_soft = (!is_request_sock)
+            .then(|| sk_err_soft_off.and_then(|o| kernel.layer.read_i32(sk_va + o).ok()))
+            .flatten();
+        let sk_shutdown = (!is_request_sock)
+            .then(|| sk_shutdown_off.and_then(|o| kernel.layer.read_u8(sk_va + o).ok()))
+            .flatten();
 
         sockets.push(KernelSocketRecord {
             sock_address: sock_addr_str.clone(),
@@ -498,9 +597,18 @@ pub(crate) fn scan_network_with_workload_sockets(
             unix_path,
             peer_sk_address,
             owner_pids: pids.clone(),
+            bytes_sent,
+            bytes_received,
+            segs_in,
+            segs_out,
+            lsndtime,
+            rcv_tstamp,
+            sk_err,
+            sk_err_soft,
+            sk_shutdown,
         });
 
-        if family_num == 2 || family_num == 10 {
+        if !is_request_sock && (family_num == 2 || family_num == 10) {
             let copied_seq = copied_seq_off
                 .and_then(|o| kernel.layer.read_u32(sk_va + o).ok())
                 .unwrap_or(0) as i64;
@@ -710,8 +818,9 @@ fn scan_tcp_hashinfo(kernel: &LinuxKernel) -> Result<(Vec<u64>, Vec<KernelTimewa
                     tw_rcv_nxt,
                     tw_snd_nxt,
                 });
-            } else if state != 12 {
-                // Skip request_sock (TCP_NEW_SYN_RECV=12); keep full sock entries
+            } else {
+                // Include full sockets AND half-open request_sock (TCP_NEW_SYN_RECV=12);
+                // caller guards tcp_sock/queue reads when state_num == 12.
                 active_sks.push(sk_va);
             }
             node = match kernel.layer.read_u64(node) {
@@ -1051,8 +1160,12 @@ struct SkbLayoutOffsets {
     data: u64,
     tail: u64,
     end: u64,
+    cb: Option<u64>,
+    unix_consumed: Option<u64>,
+    tcp_seq: Option<u64>,
     nr_frags: u64,
     frags: Option<u64>,
+    frag_list: Option<u64>,
     page_size: u64,
     bv_page: u64,
     bv_len: u64,
@@ -1076,11 +1189,15 @@ impl SkbLayoutOffsets {
             data: kernel.isf.field_offset("sk_buff", "data").unwrap_or(208),
             tail: kernel.isf.field_offset("sk_buff", "tail").unwrap_or(188),
             end: kernel.isf.field_offset("sk_buff", "end").unwrap_or(192),
+            cb: kernel.isf.field_offset("sk_buff", "cb"),
+            unix_consumed: kernel.isf.field_offset("unix_skb_parms", "consumed"),
+            tcp_seq: kernel.isf.field_offset("tcp_skb_cb", "seq"),
             nr_frags: kernel
                 .isf
                 .field_offset("skb_shared_info", "nr_frags")
                 .unwrap_or(1),
             frags: kernel.isf.field_offset("skb_shared_info", "frags"),
+            frag_list: kernel.isf.field_offset("skb_shared_info", "frag_list"),
             page_size: kernel.isf.type_size("page").unwrap_or(64),
             bv_page: kernel.isf.field_offset("bio_vec", "bv_page").unwrap_or(0),
             bv_len: kernel.isf.field_offset("bio_vec", "bv_len").unwrap_or(8),
@@ -1280,10 +1397,27 @@ fn extract_skb_payload_bytes(
     offs: &SkbLayoutOffsets,
     skb_va: u64,
 ) -> Option<Vec<u8>> {
+    let mut visited = HashSet::new();
+    let mut payload = Vec::new();
+    extract_skb_payload_chain(kernel, offs, skb_va, 0, &mut visited, &mut payload);
+    (!payload.is_empty()).then_some(payload)
+}
+
+fn extract_skb_payload_chain(
+    kernel: &LinuxKernel,
+    offs: &SkbLayoutOffsets,
+    skb_va: u64,
+    depth: usize,
+    visited: &mut HashSet<u64>,
+    payload: &mut Vec<u8>,
+) {
+    if depth >= 16 || payload.len() >= 131_072 || !is_kvaddr(skb_va) || !visited.insert(skb_va) {
+        return;
+    }
     let total_len = kernel.layer.read_u32(skb_va + offs.len).unwrap_or(0);
     let data_len = kernel.layer.read_u32(skb_va + offs.data_len).unwrap_or(0);
     if total_len == 0 || total_len > 16 * 1024 * 1024 || data_len > total_len {
-        return None;
+        return;
     }
     let linear_len = (total_len - data_len).min(65_536) as usize;
     let skb_head = kernel.layer.read_u64(skb_va + offs.head).unwrap_or(0);
@@ -1297,20 +1431,25 @@ fn extract_skb_payload_bytes(
         || skb_data > skb_head + skb_tail
         || skb_tail > skb_end
     {
-        return None;
+        return;
     }
 
-    let mut payload = Vec::new();
     if linear_len > 0 {
-        if let Ok(lin) = kernel.layer.read(skb_data, linear_len) {
-            payload.extend_from_slice(&lin);
+        let cap = 131_072usize.saturating_sub(payload.len()).min(linear_len);
+        if cap > 0 {
+            if let Ok(lin) = kernel.layer.read(skb_data, cap) {
+                payload.extend_from_slice(&lin);
+            }
         }
     }
     if data_len > 0 {
+        let shinfo = skb_head + skb_end;
         if let Some(f_off) = offs.frags {
-            let shinfo = skb_head + skb_end;
             let nr_frags = kernel.layer.read_u8(shinfo + offs.nr_frags).unwrap_or(0) as usize;
             for fi in 0..nr_frags.min(17) {
+                if payload.len() >= 131_072 {
+                    break;
+                }
                 let f_va = shinfo + f_off + (fi as u64) * offs.frag_size;
                 let bv_page = kernel.layer.read_u64(f_va + offs.bv_page).unwrap_or(0);
                 let bv_len = kernel.layer.read_u32(f_va + offs.bv_len).unwrap_or(0) as usize;
@@ -1322,24 +1461,48 @@ fn extract_skb_payload_bytes(
                 {
                     let pfn = (bv_page - kernel.vmemmap_base) / offs.page_size;
                     let phys = (pfn << 12) + bv_off;
-                    if let Ok(fb) = kernel.case.read_physical(phys, bv_len.min(32_768)) {
-                        payload.extend_from_slice(&fb);
+                    let cap = 131_072usize
+                        .saturating_sub(payload.len())
+                        .min(bv_len.min(32_768));
+                    if cap > 0 {
+                        if let Ok(fb) = kernel.case.read_physical(phys, cap) {
+                            payload.extend_from_slice(&fb);
+                        }
                     }
                 }
             }
         }
+        // Follow skb_shared_info.frag_list for chained sk_buff fragments.
+        if let Some(fl_off) = offs.frag_list {
+            let mut frag_skb = kernel.layer.read_u64(shinfo + fl_off).unwrap_or(0);
+            for _ in 0..16 {
+                if !is_kvaddr(frag_skb) || payload.len() >= 131_072 {
+                    break;
+                }
+                let next_frag = kernel.layer.read_u64(frag_skb).unwrap_or(0);
+                extract_skb_payload_chain(kernel, offs, frag_skb, depth + 1, visited, payload);
+                frag_skb = next_frag;
+            }
+        }
     }
-    (!payload.is_empty()).then_some(payload)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_skb_payload_record(
     sk_va: u64,
+    peer_sk_address: Option<&str>,
     skb_va: u64,
     direction: &str,
     unix_path: Option<&str>,
+    seq: Option<u32>,
+    consumed_bytes: Option<u32>,
     payload: Vec<u8>,
+    seen_records: &mut HashSet<(u64, u64, String)>,
     out: &mut Vec<SocketQueuePayloadRecord>,
 ) {
+    if !seen_records.insert((sk_va, skb_va, direction.to_string())) {
+        return;
+    }
     let sha256 = hex::encode(Sha256::digest(&payload));
     let printable: String = payload
         .iter()
@@ -1385,8 +1548,11 @@ fn push_skb_payload_record(
 
     out.push(SocketQueuePayloadRecord {
         sock_address: format!("{sk_va:#x}"),
+        peer_sk_address: peer_sk_address.map(str::to_string),
         direction: direction.to_string(),
         skb_address: format!("{skb_va:#x}"),
+        seq,
+        consumed_bytes,
         bytes_len: payload.len() as i64,
         text_preview,
         sha256,
@@ -1402,13 +1568,18 @@ fn push_skb_payload_record(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_skb_queue(
     kernel: &LinuxKernel,
     offs: &SkbLayoutOffsets,
     sk_va: u64,
+    peer_sk_address: Option<&str>,
     head_va: u64,
     direction: &str,
     unix_path: Option<&str>,
+    is_unix: bool,
+    is_tcp: bool,
+    seen_records: &mut HashSet<(u64, u64, String)>,
     out: &mut Vec<SocketQueuePayloadRecord>,
 ) {
     let qlen = kernel.layer.read_u32(head_va + offs.qlen).unwrap_or(0);
@@ -1424,7 +1595,33 @@ fn collect_skb_queue(
         }
         let next = kernel.layer.read_u64(cur).unwrap_or(head_va);
         if let Some(payload) = extract_skb_payload_bytes(kernel, offs, cur) {
-            push_skb_payload_record(sk_va, cur, direction, unix_path, payload, out);
+            let consumed = if is_unix {
+                offs.cb
+                    .zip(offs.unix_consumed)
+                    .and_then(|(cb, uoff)| kernel.layer.read_u32(cur + cb + uoff).ok())
+                    .filter(|&c| (c as usize) <= payload.len())
+            } else {
+                None
+            };
+            let seq = if is_tcp {
+                offs.cb
+                    .zip(offs.tcp_seq)
+                    .and_then(|(cb, toff)| kernel.layer.read_u32(cur + cb + toff).ok())
+            } else {
+                None
+            };
+            push_skb_payload_record(
+                sk_va,
+                peer_sk_address,
+                cur,
+                direction,
+                unix_path,
+                seq,
+                consumed,
+                payload,
+                seen_records,
+                out,
+            );
         }
         cur = next;
     }
@@ -1436,6 +1633,7 @@ fn collect_tsorted_rtx_queue(
     sk_va: u64,
     list_head_va: u64,
     anchor_off: u64,
+    seen_records: &mut HashSet<(u64, u64, String)>,
     out: &mut Vec<SocketQueuePayloadRecord>,
 ) {
     let mut cur = kernel.layer.read_u64(list_head_va).unwrap_or(0);
@@ -1448,7 +1646,22 @@ fn collect_tsorted_rtx_queue(
         let skb_va = cur.saturating_sub(anchor_off);
         if is_kvaddr(skb_va) {
             if let Some(payload) = extract_skb_payload_bytes(kernel, offs, skb_va) {
-                push_skb_payload_record(sk_va, skb_va, "retransmit", None, payload, out);
+                let seq = offs
+                    .cb
+                    .zip(offs.tcp_seq)
+                    .and_then(|(cb, toff)| kernel.layer.read_u32(skb_va + cb + toff).ok());
+                push_skb_payload_record(
+                    sk_va,
+                    None,
+                    skb_va,
+                    "retransmit",
+                    None,
+                    seq,
+                    None,
+                    payload,
+                    seen_records,
+                    out,
+                );
             }
         }
         cur = next;
@@ -1465,6 +1678,7 @@ fn collect_rb_skb_tree(
     rb_left_off: u64,
     rb_right_off: u64,
     direction: &str,
+    seen_records: &mut HashSet<(u64, u64, String)>,
     out: &mut Vec<SocketQueuePayloadRecord>,
 ) {
     let root = kernel.layer.read_u64(rb_root_va).unwrap_or(0);
@@ -1490,7 +1704,22 @@ fn collect_rb_skb_tree(
         let skb_va = node_va.saturating_sub(skb_rbnode_off);
         if is_kvaddr(skb_va) {
             if let Some(payload) = extract_skb_payload_bytes(kernel, offs, skb_va) {
-                push_skb_payload_record(sk_va, skb_va, direction, None, payload, out);
+                let seq = offs
+                    .cb
+                    .zip(offs.tcp_seq)
+                    .and_then(|(cb, toff)| kernel.layer.read_u32(skb_va + cb + toff).ok());
+                push_skb_payload_record(
+                    sk_va,
+                    None,
+                    skb_va,
+                    direction,
+                    None,
+                    seq,
+                    None,
+                    payload,
+                    seen_records,
+                    out,
+                );
             }
         }
     }
@@ -1501,6 +1730,7 @@ fn collect_backlog_queue(
     offs: &SkbLayoutOffsets,
     sk_va: u64,
     backlog_head_ptr_va: u64,
+    seen_records: &mut HashSet<(u64, u64, String)>,
     out: &mut Vec<SocketQueuePayloadRecord>,
 ) {
     let mut cur = kernel.layer.read_u64(backlog_head_ptr_va).unwrap_or(0);
@@ -1511,7 +1741,22 @@ fn collect_backlog_queue(
         }
         let next = kernel.layer.read_u64(cur).unwrap_or(0);
         if let Some(payload) = extract_skb_payload_bytes(kernel, offs, cur) {
-            push_skb_payload_record(sk_va, cur, "backlog_receive", None, payload, out);
+            let seq = offs
+                .cb
+                .zip(offs.tcp_seq)
+                .and_then(|(cb, toff)| kernel.layer.read_u32(cur + cb + toff).ok());
+            push_skb_payload_record(
+                sk_va,
+                None,
+                cur,
+                "backlog_receive",
+                None,
+                seq,
+                None,
+                payload,
+                seen_records,
+                out,
+            );
         }
         cur = next;
     }
@@ -1546,20 +1791,25 @@ fn extract_cri_hints(
         return (None, None, None, None);
     }
     let mut pod_uid = None;
-    let mut pod_name = None;
-    let mut pod_ns = None;
     for tok in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
-        if tok.len() == 36 && tok.chars().filter(|&c| c == '-').count() == 4 && pod_uid.is_none() {
-            pod_uid = Some(tok.to_string());
-        } else if (tok == "default" || tok == "kube-system") && pod_ns.is_none() {
-            pod_ns = Some(tok.to_string());
-        } else if (tok.ends_with("-pod") || tok.contains("frontend") || tok.contains("backend"))
-            && pod_name.is_none()
+        let parts: Vec<&str> = tok.split('-').collect();
+        if tok.len() == 36
+            && parts.len() == 5
+            && parts[0].len() == 8
+            && parts[1].len() == 4
+            && parts[2].len() == 4
+            && parts[3].len() == 4
+            && parts[4].len() == 12
+            && parts
+                .iter()
+                .all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
+            && pod_uid.is_none()
         {
-            pod_name = Some(tok.to_string());
+            pod_uid = Some(tok.to_string());
+            break;
         }
     }
-    (pod_uid, pod_name, pod_ns, None)
+    (pod_uid, None, None, None)
 }
 
 fn arp_nud_state_name(state: Option<u8>) -> &'static str {
