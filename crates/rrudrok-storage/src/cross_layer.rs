@@ -11366,14 +11366,7 @@ pub(crate) fn populate_cluster_cross_layer(
         slug, rows: ndb, ..
     } in node_dirs
     {
-        let has_table = |name: &str| -> bool {
-            ndb.query_row(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
-                [name],
-                |_| Ok(()),
-            )
-            .is_ok()
-        };
+        let has_table = |name: &str| crate::result_store::has_table(ndb, name);
 
         if has_table("kernel_conntrack") {
             if let Ok(mut s) = ndb.prepare(

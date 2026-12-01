@@ -8,10 +8,12 @@ use rrudrok_core::{
 use rusqlite::{params, Connection};
 use std::collections::BTreeSet;
 
+#[cfg_attr(not(test), allow(dead_code))]
 const CHUNK: u64 = 256 * 1024;
+#[cfg_attr(not(test), allow(dead_code))]
 const LIME: &str = "lime:primary";
 
-fn readable_prefix(case: &DumpCase, address: u64, length: usize) -> Option<&[u8]> {
+pub(crate) fn readable_prefix(case: &DumpCase, address: u64, length: usize) -> Option<&[u8]> {
     if let Some(bytes) = case.slice_physical(address, length) {
         return Some(bytes);
     }
@@ -29,6 +31,7 @@ fn readable_prefix(case: &DumpCase, address: u64, length: usize) -> Option<&[u8]
     (lo > 0).then(|| case.slice_physical(address, lo)).flatten()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn save_physical(db: &Connection, case: &DumpCase) -> Result<()> {
     db.execute(
         "INSERT INTO memory_sources VALUES(?,'physical',NULL,'complete',?)",
@@ -123,6 +126,7 @@ const LINKS: &[(&str, &str, &str)] = &[
     ("sock", "sk_filter", "sk_filter"),
     ("sk_filter", "prog", "bpf_prog"),
     ("bpf_prog", "aux", "bpf_prog_aux"),
+    ("bpf_prog", "orig_prog", "sock_fprog_kern"),
 ];
 
 const PRIVATE_FILES: &[(&str, &str)] = &[
@@ -374,6 +378,12 @@ pub(crate) fn save_report_fields(
         }
         Ok(())
     };
+    for p in &report.processes {
+        add("task_struct", &p.task_address)?;
+    }
+    for s in &report.network.sockets {
+        add("sock", &s.sock_address)?;
+    }
     for f in &report.fds {
         add("file", &f.file_address)?;
         if let Some(a) = &f.inode_address {
@@ -479,6 +489,8 @@ fn save_fields(
         };
         let owner = format!("{address:016x}");
         let mut private_type = None;
+        let mut orig_prog_len: Option<u64> = None;
+        let mut orig_prog_filter_va: Option<u64> = None;
         for member in fields {
             let resolved = kernel.isf.nested_field(name, member);
             let field = resolved.map(|(_, f)| f);
@@ -493,6 +505,15 @@ fn save_fields(
                 ),
                 Some((offset, f)) => read_field(kernel, f, offset, address, size, &parts)?,
             };
+            if name == "sock_fprog_kern" && r.status == "observed" {
+                if member == "len" {
+                    orig_prog_len = r.value.as_deref().and_then(|v| v.parse::<u64>().ok());
+                } else if member == "filter" {
+                    orig_prog_filter_va = r
+                        .target_address
+                        .filter(|&a| rrudrok_kernel::processes::is_kvaddr(a));
+                }
+            }
             // Fields are visited in name order, so the read of f_op precedes private_data.
             if name == "file"
                 && member == "f_op"
@@ -556,8 +577,159 @@ fn save_fields(
                 }
             }
         }
+        if name == "sock_fprog_kern" {
+            if let (Some(insn_len), Some(filter_va)) = (orig_prog_len, orig_prog_filter_va) {
+                let capped = insn_len.min(4096);
+                let byte_len = capped.saturating_mul(8);
+                if byte_len > 0 {
+                    let insn_parts = fragments(kernel, filter_va, byte_len)?;
+                    let recovered: u64 = insn_parts.iter().map(|s| s.length).sum();
+                    let status = if recovered == byte_len {
+                        "observed"
+                    } else if recovered > 0 {
+                        "partial"
+                    } else {
+                        "unreadable"
+                    };
+                    let mut raw_bytes = Vec::with_capacity(byte_len as usize);
+                    if status == "observed" {
+                        for s in &insn_parts {
+                            if let Some(slice) =
+                                kernel.case.slice_physical(s.physical, s.length as usize)
+                            {
+                                raw_bytes.extend_from_slice(slice);
+                            }
+                        }
+                    }
+                    let summary = (status == "observed" && raw_bytes.len() == byte_len as usize)
+                        .then(|| decode_cbpf_summary(&raw_bytes));
+                    let inline =
+                        (status == "observed" && raw_bytes.len() <= 32).then_some(raw_bytes);
+                    put.execute(params![
+                        "sock_fprog_kern",
+                        owner,
+                        "filter_insns",
+                        status,
+                        format!("{filter_va:016x}"),
+                        0u64,
+                        byte_len * 8,
+                        "array",
+                        (status == "observed").then(|| format!("{insn_len} insns ({byte_len}B)")),
+                        inline,
+                        Option::<String>::None,
+                        Option::<String>::None,
+                        summary,
+                    ])?;
+                    for s in &insn_parts {
+                        provenance.execute(params![
+                            "sock_fprog_kern",
+                            owner,
+                            "filter_insns",
+                            s.offset,
+                            format!("{:016x}", s.physical),
+                            s.file,
+                            s.length
+                        ])?;
+                    }
+                }
+            }
+        }
     }
     Ok(())
+}
+
+/// Deterministic factual summary of Linux classic BPF (`sock_filter[N]`) instructions.
+pub(crate) fn decode_cbpf_summary(raw: &[u8]) -> String {
+    let mut ops = Vec::new();
+    for (idx, chunk) in raw.chunks_exact(8).enumerate() {
+        if idx >= 16 {
+            ops.push(format!("... (+{} more insns)", raw.len() / 8 - 16));
+            break;
+        }
+        let code = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let jt = chunk[2];
+        let jf = chunk[3];
+        let k = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let class = code & 0x07;
+        let text = match class {
+            0x00 | 0x01 => {
+                let reg = if class == 0x00 { "ld" } else { "ldx" };
+                let sz = match code & 0x18 {
+                    0x00 => "",
+                    0x08 => "h",
+                    0x10 => "b",
+                    _ => "?",
+                };
+                match code & 0xe0 {
+                    0x20 => format!("{reg}{sz} [{k}]"),
+                    0x40 => format!("{reg}{sz} [x+{k}]"),
+                    0x00 => format!("{reg}{sz} #{k:#x}"),
+                    0x60 => format!("{reg}{sz} M[{k}]"),
+                    0x80 => format!("{reg}{sz} len"),
+                    0xa0 => format!("{reg}{sz} 4*([{k}]&0xf)"),
+                    _ => format!("{reg}{sz} op={code:#x} k={k:#x}"),
+                }
+            }
+            0x02 => format!("st M[{k}]"),
+            0x03 => format!("stx M[{k}]"),
+            0x04 => {
+                let op = match code & 0xf0 {
+                    0x00 => "add",
+                    0x10 => "sub",
+                    0x20 => "mul",
+                    0x30 => "div",
+                    0x40 => "or",
+                    0x50 => "and",
+                    0x60 => "lsh",
+                    0x70 => "rsh",
+                    0x80 => "neg",
+                    0x90 => "mod",
+                    0xa0 => "xor",
+                    _ => "alu",
+                };
+                if (code & 0x08) != 0 {
+                    format!("{op} x")
+                } else {
+                    format!("{op} #{k:#x}")
+                }
+            }
+            0x05 => {
+                let op = match code & 0xf0 {
+                    0x00 => "ja",
+                    0x10 => "jeq",
+                    0x20 => "jgt",
+                    0x30 => "jge",
+                    0x40 => "jset",
+                    _ => "jmp",
+                };
+                if op == "ja" {
+                    format!("ja +{k}")
+                } else {
+                    let src = if (code & 0x08) != 0 {
+                        "x".into()
+                    } else {
+                        format!("#{k:#x}")
+                    };
+                    format!("{op} {src} (+{jt},+{jf})")
+                }
+            }
+            0x06 => match code & 0x18 {
+                0x10 => "ret a".into(),
+                0x08 => "ret x".into(),
+                _ => format!("ret #{k} ({k:#x})"),
+            },
+            0x07 => {
+                if (code & 0xf8) == 0x80 {
+                    "txa".into()
+                } else {
+                    "tax".into()
+                }
+            }
+            _ => format!("code={code:#x} k={k:#x}"),
+        };
+        ops.push(text);
+    }
+    ops.join("; ")
 }
 
 #[cfg(test)]

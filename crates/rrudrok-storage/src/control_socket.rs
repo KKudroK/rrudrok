@@ -65,7 +65,24 @@ pub(crate) fn persist_control_trace(
     tx.execute("INSERT INTO capabilities(engine,feature,target_id,status,completeness) VALUES ('kernel','control_sockets',?1,?2,?3)",params![node,status,serde_json::to_string(&trace.diagnostics)?])?;
     let mut summary = ControlTraceWriteSummary::default();
     let mut connections = trace.connections.clone();
+    connections.sort_by(|a, b| {
+        (
+            &a.scope.node_name,
+            &a.candidate_paths,
+            a.server_socket,
+            &a.id,
+        )
+            .cmp(&(
+                &b.scope.node_name,
+                &b.candidate_paths,
+                b.server_socket,
+                &b.id,
+            ))
+    });
     for c in &mut connections {
+        c.holders.sort_by(|a, b| {
+            (a.host_pid, &a.process_key, a.socket).cmp(&(b.host_pid, &b.process_key, b.socket))
+        });
         for h in &mut c.holders {
             if let Some(uid) = &h.pod_uid {
                 let mut s=tx.prepare("SELECT DISTINCT pod_name,pod_namespace FROM pod_inventory WHERE pod_uid=?1 AND pod_name IS NOT NULL")?;
@@ -103,7 +120,17 @@ pub(crate) fn persist_control_trace(
         )?;
         summary.records += 1;
     }
-    for e in &trace.evidence {
+    let mut sorted_evidence = trace.evidence.clone();
+    sorted_evidence.sort_by(|a, b| {
+        (&a.connection_id, a.socket, &a.queue, a.ordinal, &a.id).cmp(&(
+            &b.connection_id,
+            b.socket,
+            &b.queue,
+            b.ordinal,
+            &b.id,
+        ))
+    });
+    for e in &sorted_evidence {
         let mut metadata = e.clone();
         metadata.input_id = "lime:primary".into();
         for span in &mut metadata.spans {
@@ -135,7 +162,9 @@ pub(crate) fn persist_control_trace(
         )?;
         summary.records += 1;
     }
-    for call in &trace.calls {
+    let mut sorted_calls = trace.calls.clone();
+    sorted_calls.sort_by(|a, b| (&a.connection_id, &a.id).cmp(&(&b.connection_id, &b.id)));
+    for call in &sorted_calls {
         let mut call = call.clone();
         let connection = connections.iter().find(|c| c.id == call.connection_id);
         if let Some(target) = call.target_container_id.as_ref().filter(|s| s.len() >= 12) {
@@ -336,12 +365,7 @@ pub(crate) fn merge_control_tables(
     source: &Connection,
     prefix: &str,
 ) -> Result<()> {
-    let exists: bool = source.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='control_socket_connections')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !exists {
+    if !crate::result_store::has_table(source, "control_socket_connections") {
         return Ok(());
     }
     for table in [

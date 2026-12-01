@@ -80,6 +80,7 @@ rrudrok은 노드 커널의 LiME·ISF와 파드 프로세스의 Core·manifest�
 | Core에 기록된 파일 이름과 메모리에 놓인 위치 | `rrudrok show memory --input <CORE_ID> --mappings` |
 | 커널에서 찾은 구조체 종류와 시작 주소 | `rrudrok show memory --structures --type task_struct` |
 | 커널 필드의 값, 읽기 상태와 근거 위치 | `rrudrok show memory --fields --type sock --address <HEX> --field sk_filter` |
+| 소켓 패킷 필터 유무·종류·cBPF 바이트코드 | `rrudrok show memory --filters [--presence attached\|none] [--kind classic_cbpf\|ebpf] [--pid <PID>] [--all]` |
 | 원래 지원하던 파드 내부 객체 검색 | `rrudrok show memory --pod <POD> <QUERY>` |
 
 주소는 16진수로 씁니다. 바이트는 한 번에 1~65,536개를 읽습니다. 출력에서 `zero`는 확인한 바이트가 0이라는 뜻입니다. `outside_indexed_regions`는 요청한 주소가 기록된 범위 밖이라는 뜻입니다. 같은 가상 주소를 덮는 구간이 둘이면 목록에서 `--region <번호>`를 골라 읽습니다. Core 기록의 원문은 `--notes --region <번호> --address <구간 안의 위치> --length <길이>`로 읽습니다.

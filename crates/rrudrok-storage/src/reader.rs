@@ -72,6 +72,15 @@ impl DbCapabilities {
         let user_version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
+        if user_version >= 12 {
+            let mut caps = Self {
+                user_version,
+                tables: HashSet::new(),
+                columns: HashMap::new(),
+            };
+            crate::v12_views::populate_v12_caps(&mut caps);
+            return Ok(caps);
+        }
         let mut tables = HashSet::new();
         let mut columns = HashMap::new();
         {
@@ -1344,13 +1353,90 @@ impl AnalysisReader {
         require_attack_evaluation: bool,
     ) -> Result<Self> {
         let db_path = out_dir.join("analysis.db");
+        Self::open_catalog_at(
+            out_dir,
+            &db_path,
+            require_complete,
+            require_attack_evaluation,
+        )
+    }
+
+    pub(crate) fn open_staging_catalog(out_dir: &Path, db_path: &Path) -> Result<Self> {
+        Self::open_catalog_at(out_dir, db_path, false, false)
+    }
+
+    fn open_catalog_at(
+        out_dir: &Path,
+        db_path: &Path,
+        require_complete: bool,
+        require_attack_evaluation: bool,
+    ) -> Result<Self> {
         anyhow::ensure!(
             db_path.exists(),
             "Analysis database not found at {}",
             db_path.display()
         );
-        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let caps = DbCapabilities::inspect(&conn)?;
+        let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut caps = DbCapabilities::inspect(&conn)?;
+        if caps.user_version >= 12 {
+            if require_complete {
+                let state: Option<(String, String, i64)> = conn
+                    .query_row(
+                        "SELECT view_state, dashboard_view_state, catalog_complete FROM main.analysis_runs LIMIT 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let ready = state.is_some_and(|(vs, dvs, cc)| {
+                    cc == 1
+                        && (if require_attack_evaluation {
+                            vs == "complete"
+                        } else {
+                            dvs == "complete"
+                        })
+                });
+                anyhow::ensure!(ready, "Analysis incomplete: stored views are not ready");
+            }
+            let is_cluster: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM main.capture_nodes WHERE sub_output_dir IS NOT NULL AND sub_output_dir != '')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            crate::v12_views::bind(&conn, &mut caps, None, is_cluster)?;
+            let mut sub_nodes = Vec::new();
+            if is_cluster {
+                let mut stmt = conn.prepare(
+                    "SELECT node_id, node_name, sub_output_dir FROM main.capture_nodes WHERE node_id != '__cluster__' AND sub_output_dir IS NOT NULL AND sub_output_dir != '' ORDER BY node_id",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    let nid: String = r.get(0)?;
+                    let nname: String = r.get(1)?;
+                    let sub: String = r.get(2)?;
+                    let sdir = out_dir.join(&sub);
+                    let sc =
+                        Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                    let mut scaps = DbCapabilities::inspect(&sc)?;
+                    crate::v12_views::bind(&sc, &mut scaps, Some(&nid), true)?;
+                    sub_nodes.push(SubNodeHandle {
+                        node_id: nid,
+                        node_name: nname,
+                        dir: sdir,
+                        conn: sc,
+                        caps: scaps,
+                    });
+                }
+            }
+            return Ok(Self {
+                out_dir: out_dir.to_path_buf(),
+                conn,
+                caps,
+                sub_nodes,
+                require_attack_evaluation,
+            });
+        }
         anyhow::ensure!(
             // Old catalogs can advertise a format version without storing optional tables.
             (!caps.tables.is_empty() || (2..10).contains(&caps.user_version))
@@ -1417,15 +1503,27 @@ impl AnalysisReader {
                         let nname: String = r.get(1).unwrap_or_default();
                         let sub: String = r.get(2).unwrap_or_default();
                         let sdir = out_dir.join(&sub);
-                        if caps.has_table("node_reader_tables") {
-                            sub_nodes.push(crate::result_store::node_handle(&db_path,&sdir,nid,nname)?);
+                        let has_saved_node_rows = caps.has_table("node_reader_tables")
+                            && conn
+                                .query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM node_reader_tables WHERE node_id=?1)",
+                                    [&nid],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or(false);
+                        if has_saved_node_rows {
+                            sub_nodes.push(crate::result_store::node_handle(db_path,&sdir,nid,nname)?);
                             continue;
                         }
                         let sdb = sdir.join("analysis.db");
                         if sdb.exists() {
                             if let Ok(sc) = Connection::open_with_flags(&sdb, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-                                if let Ok(scaps) = DbCapabilities::inspect(&sc) {
-                                    crate::evidence::bind_reader(&sc,&scaps)?;
+                                if let Ok(mut scaps) = DbCapabilities::inspect(&sc) {
+                                    if scaps.user_version >= 12 {
+                                        crate::v12_views::bind(&sc, &mut scaps, None, false)?;
+                                    } else {
+                                        crate::evidence::bind_reader(&sc,&scaps)?;
+                                    }
                                     sub_nodes.push(SubNodeHandle {
                                         node_id: nid,
                                         node_name: nname,
@@ -1479,12 +1577,12 @@ impl AnalysisReader {
 
     pub(crate) fn default_node_name(&self) -> String {
         if self.caps.has_table("capture_nodes") {
-            if let Ok(n) =
-                self.conn
-                    .query_row("SELECT node_name FROM capture_nodes LIMIT 1", [], |r| {
-                        r.get::<_, String>(0)
-                    })
-            {
+            let sql = if self.caps.user_version >= 12 {
+                "SELECT node_name FROM main.capture_nodes WHERE node_id != '__cluster__' ORDER BY node_id LIMIT 1"
+            } else {
+                "SELECT node_name FROM capture_nodes LIMIT 1"
+            };
+            if let Ok(n) = self.conn.query_row(sql, [], |r| r.get::<_, String>(0)) {
                 return n;
             }
         }
@@ -6074,9 +6172,17 @@ impl AnalysisReader {
 /// Store Pod dossiers, timelines and comparison profiles. Version 10 also stores each
 /// Pod comparison and the completed account and image correlations before publication.
 pub fn materialize_schema_v9_views(out_dir: &Path, conn: &mut Connection) -> Result<()> {
+    materialize_schema_v9_views_at(out_dir, &out_dir.join("analysis.db"), conn)
+}
+
+pub(crate) fn materialize_schema_v9_views_at(
+    out_dir: &Path,
+    db_path: &Path,
+    conn: &mut Connection,
+) -> Result<()> {
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-    let (diff_profiles, timeline_rows, dossiers) = {
-        let reader = AnalysisReader::open_catalog(out_dir, false)?;
+    let (diff_profiles, timeline_rows, dossiers, account_chains, image_flows) = {
+        let reader = AnalysisReader::open_staging_catalog(out_dir, db_path)?;
         let diff_profiles = crate::diff::extract_pod_diff_profiles(&reader)?;
         let timeline_rows = reader.compute_timeline_rows()?;
         let all_pods = reader.pods(&QueryFilter {
@@ -6096,26 +6202,35 @@ pub fn materialize_schema_v9_views(out_dir: &Path, conn: &mut Connection) -> Res
                 dossier_json,
             ));
         }
-        (diff_profiles, timeline_rows, dossiers)
+        let (account_chains, image_flows) = if reader.caps.user_version >= 10 {
+            let filter = QueryFilter {
+                all: true,
+                detail: true,
+                ..Default::default()
+            };
+            (
+                reader.derive_account_chains(&filter)?,
+                reader.derive_image_flows(&filter)?,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        (
+            diff_profiles,
+            timeline_rows,
+            dossiers,
+            account_chains,
+            image_flows,
+        )
     };
 
     let tx = conn.transaction()?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version >= 10 {
         crate::diff::store_comparisons(&tx, &diff_profiles)?;
-        let reader = AnalysisReader::open_catalog(out_dir, false)?;
-        let filter = QueryFilter {
-            all: true,
-            detail: true,
-            ..Default::default()
-        };
         tx.execute("DELETE FROM service_account_chains", [])?;
         let mut accounts = tx.prepare("INSERT INTO service_account_chains VALUES(?,?,?,?,?,?)")?;
-        for (i, row) in reader
-            .derive_account_chains(&filter)?
-            .into_iter()
-            .enumerate()
-        {
+        for (i, row) in account_chains.into_iter().enumerate() {
             accounts.execute(params![
                 i,
                 row.source_request.node_name,
@@ -6127,7 +6242,7 @@ pub fn materialize_schema_v9_views(out_dir: &Path, conn: &mut Connection) -> Res
         }
         tx.execute("DELETE FROM workload_image_flows", [])?;
         let mut images = tx.prepare("INSERT INTO workload_image_flows VALUES(?,?,?,?,?)")?;
-        for (i, row) in reader.derive_image_flows(&filter)?.into_iter().enumerate() {
+        for (i, row) in image_flows.into_iter().enumerate() {
             images.execute(params![
                 i,
                 row.node_name,

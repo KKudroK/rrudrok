@@ -157,6 +157,83 @@ impl AnalysisReader {
             "Length must be 1 to {MAX_MEMORY_READ_BYTES} bytes"
         );
         let (name, id, db) = self.memory_node(node, "elf_note_chunks")?;
+        let uv: i64 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if uv >= 12 {
+            let nid: String = if let Some(ref s) = id {
+                s.clone()
+            } else {
+                db.query_row(
+                    "SELECT node_id FROM main.capture_nodes WHERE node_id != '__cluster__' ORDER BY node_id LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?
+            };
+            let (base, stored): (u64, u64) = db
+                .query_row(
+                    "SELECT coalesce(file_offset,0), coalesce(file_size,0) FROM main.memory_regions
+                     WHERE node_id=?1 AND input_id=?2 AND region_index=?3 AND region_kind='elf_pt_note'",
+                    params![nid, input_id, region],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .context("ELF note segment not found")?;
+            let end = offset
+                .checked_add(length as u64)
+                .context("Note range overflow")?;
+            ensure!(
+                end <= stored,
+                "Requested bytes exceed the saved note segment"
+            );
+            let mut stmt = db.prepare(
+                "SELECT relative_offset, max(relative_offset,?4), byte_length, encoding,
+                    CASE WHEN encoding='raw'
+                         THEN substr(data,max(?4-relative_offset,0)+1,min(byte_length,?5-relative_offset)-max(?4-relative_offset,0))
+                         ELSE data END
+                 FROM main.memory_extents
+                 WHERE node_id=?1 AND input_id=?2 AND region_index=?3
+                   AND relative_offset BETWEEN coalesce((SELECT max(relative_offset) FROM main.memory_extents WHERE node_id=?1 AND input_id=?2 AND region_index=?3 AND relative_offset<=?4), ?4) AND ?6
+                 ORDER BY relative_offset",
+            )?;
+            let mut rows = stmt.query(params![nid, input_id, region, offset, end, end - 1])?;
+            let mut bytes = Vec::with_capacity(length);
+            while let Some(row) = rows.next()? {
+                let at: u64 = row.get(0)?;
+                let start: u64 = row.get(1)?;
+                let raw_len: usize = usize::try_from(row.get::<_, i64>(2)?)?;
+                let enc: String = row.get(3)?;
+                let blob = row.get_ref(4)?.as_blob()?;
+                if enc == "raw" {
+                    ensure!(
+                        start == offset + bytes.len() as u64 && !blob.is_empty(),
+                        "Discontinuous note bytes"
+                    );
+                    bytes.extend_from_slice(blob);
+                } else {
+                    let decoded = crate::result_store::unpack_payload(&enc, raw_len, blob)?;
+                    let seg_start = at.max(offset);
+                    let stop = (at + decoded.len() as u64).min(end);
+                    ensure!(
+                        seg_start == offset + bytes.len() as u64 && stop > seg_start,
+                        "Discontinuous note bytes"
+                    );
+                    bytes.extend_from_slice(
+                        &decoded[(seg_start - at) as usize..(stop - at) as usize],
+                    );
+                }
+            }
+            ensure!(bytes.len() == length, "Incomplete note bytes");
+            return Ok(json!({
+                "node": name,
+                "node_id": id,
+                "input_id": input_id,
+                "region": region,
+                "relative_offset": offset,
+                "source_offset": base + offset,
+                "byte_length": length,
+                "bytes_hex": hex::encode(bytes),
+            }));
+        }
         let (base, stored): (u64, u64) = db
             .query_row(
                 "SELECT file_offset,stored_size FROM elf_note_segments

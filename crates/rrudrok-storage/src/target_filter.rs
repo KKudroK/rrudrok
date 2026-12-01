@@ -138,8 +138,14 @@ impl AnalysisReader {
                 ))
             })?;
             let scope = if caps.has_table("analysis_runs") {
-                let mut stmt =
-                    conn.prepare("SELECT run_id,boot_id,node_name FROM analysis_runs LIMIT 2")?;
+                let cap_col = if caps.has_col("analysis_runs", "capture_id") {
+                    "COALESCE(capture_id, run_id)"
+                } else {
+                    "run_id"
+                };
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {cap_col},boot_id,node_name FROM analysis_runs LIMIT 2"
+                ))?;
                 let scopes = stmt
                     .query_map([], |r| {
                         Ok(CaptureScope {

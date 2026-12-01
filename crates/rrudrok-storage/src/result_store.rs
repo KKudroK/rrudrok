@@ -3,11 +3,56 @@ use crate::reader::{DbCapabilities, SubNodeHandle};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OpenFlags};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
+
+static ENABLE_LZ4: AtomicBool = AtomicBool::new(true);
+
+/// Control optional raw-block LZ4 compression on new v12 BLOB chunks (`evidence_packs`, `memory_extents`, `kernel_structures`).
+/// Also overridable at runtime with `RRUDROK_BLOB_COMPRESSION=none|lz4`.
+pub fn set_blob_compression(enabled: bool) {
+    ENABLE_LZ4.store(enabled, Ordering::Relaxed);
+}
+
+pub fn blob_compression_enabled() -> bool {
+    if let Ok(v) = std::env::var("RRUDROK_INTERNAL_NO_COMPRESS") {
+        let lower = v.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "1" | "true" | "yes" | "on") {
+            return false;
+        }
+    }
+    ENABLE_LZ4.load(Ordering::Relaxed)
+}
+
+pub(crate) fn pack_payload(raw: &[u8]) -> (&'static str, Vec<u8>) {
+    if !blob_compression_enabled() {
+        return ("raw", raw.to_vec());
+    }
+    let compressed = crate::lz4_block::compress(raw);
+    if compressed.len().saturating_add(32) < raw.len() {
+        ("lz4", compressed)
+    } else {
+        ("raw", raw.to_vec())
+    }
+}
+
+pub(crate) fn unpack_payload(encoding: &str, raw_len: usize, data: &[u8]) -> Result<Vec<u8>> {
+    match encoding {
+        "raw" => {
+            ensure!(
+                data.len() == raw_len || raw_len == 0,
+                "Raw payload length mismatch"
+            );
+            Ok(data.to_vec())
+        }
+        "lz4" => crate::lz4_block::decompress(data, raw_len),
+        other => anyhow::bail!("Unsupported payload encoding '{other}'"),
+    }
+}
 
 const CHUNK: usize = 256 * 1024;
 const PACKS: [&str; 6] = [
@@ -19,6 +64,19 @@ const PACKS: [&str; 6] = [
     "blobs/socket_messages.bin",
 ];
 
+pub(crate) fn has_table(db: &Connection, name: &str) -> bool {
+    db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM sqlite_temp_schema WHERE name=?1 AND type IN ('table','view')
+            UNION ALL
+            SELECT 1 FROM sqlite_schema WHERE name=?1 AND type IN ('table','view')
+        )",
+        [name],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
 fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
@@ -27,6 +85,38 @@ fn literal(s: &str) -> String {
 }
 
 pub(crate) fn save_packs(db: &Connection, dir: &Path, prefix: &str, required: bool) -> Result<()> {
+    if has_table(db, "evidence_packs") {
+        let mut put = db.prepare_cached(
+            "INSERT OR REPLACE INTO evidence_packs(pack_path,byte_offset,encoding,raw_byte_length,sha256,data) VALUES(?,?,?,?,?,?)",
+        )?;
+        let mut buffer = vec![0; CHUNK];
+        for path in PACKS {
+            let file = dir.join(path);
+            if (!required || !PACKS[..3].contains(&path)) && !file.is_file() {
+                continue;
+            }
+            let mut input = File::open(file)?;
+            let mut offset = 0;
+            let size = input.metadata()?.len();
+            while offset < size {
+                let len = (size - offset).min(CHUNK as u64) as usize;
+                input.read_exact(&mut buffer[..len])?;
+                let raw = &buffer[..len];
+                let hash: [u8; 32] = Sha256::digest(raw).into();
+                let (enc, payload) = pack_payload(raw);
+                put.execute(params![
+                    format!("{prefix}{path}"),
+                    offset,
+                    enc,
+                    len as i64,
+                    &hash[..],
+                    payload
+                ])?;
+                offset += len as u64;
+            }
+        }
+        return Ok(());
+    }
     let mut put = db.prepare_cached("INSERT INTO evidence_pack_chunks VALUES(?,?,?)")?;
     let mut buffer = vec![0; CHUNK];
     for path in PACKS {
@@ -64,6 +154,44 @@ pub(crate) fn read_range(
         .context("Invalid evidence range")?;
     let mut data = Vec::new();
     let first = offset / CHUNK as u64 * CHUNK as u64;
+    if has_table(db, "evidence_packs") {
+        let sql = "SELECT byte_offset, max(byte_offset,?4), encoding, raw_byte_length,
+            CASE WHEN encoding='raw'
+                 THEN substr(data,max(?4-byte_offset,0)+1,min(length(data),?3-byte_offset)-max(?4-byte_offset,0))
+                 ELSE data END
+            FROM evidence_packs WHERE pack_path=?1 AND byte_offset>=?2 AND byte_offset<?3 ORDER BY byte_offset";
+        let mut stmt = db.prepare_cached(sql)?;
+        let mut rows = stmt.query(params![path, first, end, offset])?;
+        while let Some(row) = rows.next()? {
+            let chunk_off: u64 = row.get(0)?;
+            let start: u64 = row.get(1)?;
+            let enc: String = row.get(2)?;
+            let raw_len: usize = usize::try_from(row.get::<_, i64>(3)?)?;
+            let blob = row.get_ref(4)?.as_blob()?;
+            if enc == "raw" {
+                ensure!(
+                    start == offset + data.len() as u64 && !blob.is_empty(),
+                    "Discontinuous stored evidence"
+                );
+                data.extend_from_slice(blob);
+            } else {
+                let decoded = unpack_payload(&enc, raw_len, blob)?;
+                let expected = offset + data.len() as u64;
+                let chunk_end = chunk_off + decoded.len() as u64;
+                ensure!(
+                    chunk_off <= expected && chunk_end > expected,
+                    "Discontinuous stored evidence"
+                );
+                let slice_start = (expected - chunk_off) as usize;
+                let slice_end = (end.min(chunk_end) - chunk_off) as usize;
+                data.extend_from_slice(&decoded[slice_start..slice_end]);
+            }
+        }
+        if data.len() == len {
+            return Ok(data);
+        }
+        ensure!(data.is_empty(), "Incomplete stored evidence");
+    }
     // Legacy results only have the external pack. A v10 node scope exposes its own local paths.
     let sql = "SELECT max(byte_offset,?4),
         substr(data,max(?4-byte_offset,0)+1,min(length(data),?3-byte_offset)-max(?4-byte_offset,0))
@@ -103,15 +231,19 @@ pub(crate) fn read_range(
     Ok(data)
 }
 
-pub(crate) fn save_extents(
+pub(crate) fn save_extents_v12(
     db: &Connection,
+    node_id: &str,
     case: &rrudrok_core::capture::DumpCase,
     id: &str,
     extents: &[rrudrok_kernel::page_cache::FileExtent],
 ) -> Result<()> {
-    let mut put =
-        db.prepare_cached("INSERT INTO recovered_content VALUES(?,?) ON CONFLICT DO NOTHING")?;
-    let mut link = db.prepare_cached("INSERT INTO cached_file_extents VALUES(?,?,?,?,?,?)")?;
+    let mut put = db.prepare_cached(
+        "INSERT OR IGNORE INTO evidence_packs(pack_path,byte_offset,encoding,raw_byte_length,sha256,data) VALUES(?,0,?,?,?,?)",
+    )?;
+    let mut link = db.prepare_cached(
+        "INSERT INTO kernel_file_extents(node_id,file_id,file_offset,physical_address,byte_length,content_sha256,read_error) VALUES(?,?,?,?,?,?,?)",
+    )?;
     for extent in extents {
         let mut relative = 0;
         while relative < extent.length {
@@ -123,17 +255,24 @@ pub(crate) fn save_extents(
                 .file_offset
                 .checked_add(relative)
                 .context("File offset overflow")?;
-            // Reads are page bounded, so a missing page cannot hide its neighbors.
             let len = (extent.length - relative).min(4096 - (addr % 4096));
             let (hash, issue) = match case.read_physical(addr, len as usize) {
                 Ok(bytes) => {
                     let hash: [u8; 32] = Sha256::digest(&bytes).into();
-                    put.execute(params![hash, bytes])?;
+                    let pack_path = format!("blobs/recovered/{}", hex::encode(hash));
+                    let (enc, payload) = pack_payload(&bytes);
+                    put.execute(params![
+                        pack_path,
+                        enc,
+                        bytes.len() as i64,
+                        &hash[..],
+                        payload
+                    ])?;
                     (Some(hash), None)
                 }
                 Err(error) => (None, Some(error.to_string())),
             };
-            link.execute(params![id, offset, addr, len, hash, issue])?;
+            link.execute(params![node_id, id, offset, addr, len, hash, issue])?;
             relative += len;
         }
     }
@@ -144,6 +283,52 @@ pub(crate) fn read_extent(db: &Connection, id: &str, addr: u64, len: usize) -> R
         .checked_add(len as u64)
         .context("Invalid physical range")?;
     let mut data = Vec::with_capacity(len);
+    if has_table(db, "evidence_packs") && has_table(db, "kernel_file_extents") {
+        let mut stmt = db.prepare_cached(
+            "SELECT e.physical_address,e.read_error,e.content_sha256,p.encoding,p.raw_byte_length,p.data
+             FROM kernel_file_extents e
+             LEFT JOIN evidence_packs p ON p.pack_path='blobs/recovered/'||lower(hex(e.content_sha256)) AND p.byte_offset=0
+             WHERE e.file_id=?1 AND e.physical_address<=?2 AND e.physical_address+e.byte_length>?2 ORDER BY e.physical_address DESC LIMIT 1",
+        )?;
+        while data.len() < len {
+            let cursor = addr + data.len() as u64;
+            type V12Extent = (
+                u64,
+                Option<String>,
+                Option<Vec<u8>>,
+                Option<String>,
+                Option<i64>,
+                Option<Vec<u8>>,
+            );
+            let (start, issue, hash, enc, raw_len, blob): V12Extent =
+                stmt.query_row(params![id, cursor], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })?;
+            let blob =
+                blob.with_context(|| issue.unwrap_or_else(|| "Missing cached bytes".into()))?;
+            let bytes = unpack_payload(
+                enc.as_deref().unwrap_or("raw"),
+                usize::try_from(raw_len.unwrap_or(0))?,
+                &blob,
+            )?;
+            ensure!(
+                Some(Sha256::digest(&bytes).as_slice()) == hash.as_deref(),
+                "Cached content digest mismatch"
+            );
+            let a = (cursor - start) as usize;
+            let b = bytes.len().min((end - start) as usize);
+            ensure!(a < b, "Invalid cached content range");
+            data.extend_from_slice(&bytes[a..b]);
+        }
+        return Ok(data);
+    }
     let mut stmt=db.prepare_cached("SELECT e.physical_address,e.read_error,e.content_sha256,c.content_bytes
         FROM cached_file_extents e LEFT JOIN recovered_content c ON c.sha256=e.content_sha256
         WHERE e.file_id=?1 AND e.physical_address<=?2 AND e.physical_address+e.byte_length>?2 ORDER BY e.physical_address DESC LIMIT 1")?;
@@ -170,6 +355,7 @@ pub(crate) fn read_extent(db: &Connection, id: &str, addr: u64, len: usize) -> R
 
 // Retain local keys for every Reader query, including addresses and PIDs that recur
 // on different machines. Cross-node views continue to use the public cluster keys.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn merge_node(db: &mut Connection, slug: &str, dir: &Path) -> Result<()> {
     let source = dir.join("analysis.db");
     ensure!(

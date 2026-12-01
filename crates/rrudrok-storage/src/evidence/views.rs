@@ -12,6 +12,16 @@ pub(crate) fn bind_from(db: &Connection, caps: &DbCapabilities, scoped: bool) ->
     if !caps.has_table("fact_set") {
         return Ok(());
     }
+    let lightweight: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM storage_state WHERE key='lightweight_staging' AND value='1')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if lightweight {
+        return Ok(());
+    }
     let sealed:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM published p JOIN fact_set f USING(fact_set_id)
                      JOIN relation_set r USING(relation_set_id) WHERE p.slot=1 AND f.state='ready' AND r.state='ready')",[],|r|r.get(0))?;
     ensure!(

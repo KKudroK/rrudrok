@@ -79,7 +79,7 @@ def catalog(directory):
             counts[name] = db.execute("select count(*) from " + ident).fetchone()[0]
         summary = {
             "schema_version": db.execute("pragma user_version").fetchone()[0],
-            "db_bytes": path.stat().st_size, "table_rows": counts,
+            "db_bytes": path.stat().st_size, "table_count": len(tables), "table_rows": counts,
             "db_allocated_bytes": path.stat().st_blocks * 512,
             "db_page_size": db.execute("pragma page_size").fetchone()[0],
             "db_page_count": db.execute("pragma page_count").fetchone()[0],
@@ -90,14 +90,22 @@ def catalog(directory):
             "output_bytes": sum(p.stat().st_size for p in directory.rglob("*") if p.is_file()),
             "output_files": sum(1 for p in directory.rglob("*") if p.is_file()),
         }
-        prefix = "node_local_" if "node_local_memory_extents" in tables else ""
-        if prefix + "memory_extents" in tables:
+        if summary["schema_version"] >= 12 and "memory_extents" in tables:
             summary["memory_bytes_by_state"] = [
                 dict(space=s,status=t,extents=n,bytes=b) for s,t,n,b in db.execute(
-                    f"select s.address_space,e.status,count(*),sum(e.byte_length) from {prefix}memory_extents e "
-                    f"join {prefix}memory_sources s using(input_id{',source_node_id' if prefix else ''}) group by 1,2 order by 1,2"
+                    "select i.address_space,e.status,count(*),sum(e.byte_length) from memory_extents e "
+                    "join inputs i on i.node_id=e.node_id and i.input_id=e.input_id where i.address_space is not null group by 1,2 order by 1,2"
                 )
             ]
+        else:
+            prefix = "node_local_" if "node_local_memory_extents" in tables else ""
+            if prefix + "memory_extents" in tables:
+                summary["memory_bytes_by_state"] = [
+                    dict(space=s,status=t,extents=n,bytes=b) for s,t,n,b in db.execute(
+                        f"select s.address_space,e.status,count(*),sum(e.byte_length) from {prefix}memory_extents e "
+                        f"join {prefix}memory_sources s using(input_id{',source_node_id' if prefix else ''}) group by 1,2 order by 1,2"
+                    )
+                ]
         return summary
 
 
@@ -120,6 +128,12 @@ def run(args):
     if (path / "metrics.json").exists():
         raise FileExistsError("Select a fresh output directory; previous measurements are immutable")
     env = dict(os.environ, RAYON_NUM_THREADS=str(args.threads), MALLOC_ARENA_MAX="2")
+    cand_env = dict(env)
+    for item in getattr(args, "candidate_env", []) or []:
+        if "=" not in item:
+            raise ValueError(f"Expected KEY=VALUE for --candidate-env, got {item!r}")
+        k, v = item.split("=", 1)
+        cand_env[k] = v
     if args.threads < 1:
         raise ValueError("threads must be positive")
     results = {
@@ -180,8 +194,9 @@ def run(args):
                             raise ValueError(f"Input content changed: {f}")
                 argv=command(binaries[flavor],case,dest)
                 print(f"{name} r{rep} {flavor} started",flush=True)
+                run_env = cand_env if flavor=="candidate" else env
                 record={"case":name,"repetition":rep,"order":order.index(flavor)+1,"version":flavor,
-                        "output":str(dest),"argv":argv,**measure(argv,env,logs)}
+                        "output":str(dest),"argv":argv,**measure(argv,run_env,logs)}
                 results["runs"].append(record)
                 save(path/"metrics.json", results)
                 if record["exit_code"]==0:
@@ -208,4 +223,5 @@ if __name__=="__main__":
     parser.add_argument("--out",type=Path,required=True)
     parser.add_argument("--threads",type=int,default=2)
     parser.add_argument("--warm-inputs",action="store_true")
+    parser.add_argument("--candidate-env",action="append",default=[],metavar="KEY=VALUE")
     sys.exit(run(parser.parse_args()))

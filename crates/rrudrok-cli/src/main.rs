@@ -91,7 +91,7 @@ enum Commands {
         )]
         out: PathBuf,
     },
-    /// Read saved Kubernetes findings and memory evidence (Schema v11..v2)
+    /// Read saved Kubernetes findings and memory evidence (Schema v12..v2)
     Show(ShowCmd),
 }
 
@@ -794,11 +794,13 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
         anyhow::ensure!(reader.caps.has_table("cached_file_extents") && kernel_dump.is_none(), "File export reads retained bytes from analysis.db. Run analyze with the kernel dump in a new output directory.");
         let (target_out_dir, raw_fid) = reader.resolve_export_target(fid, file_id.is_some())?;
         if let Some((node, _)) = raw_fid.split_once(':') {
-            let legacy:bool=reader.conn.query_row("SELECT EXISTS(SELECT 1 FROM node_reader_tables WHERE node_id=? AND source_schema_version<10)",[node],|r|r.get(0))?;
-            anyhow::ensure!(
-                !legacy,
-                "No stored extents for this node. Run analyze in a new output directory."
-            );
+            if reader.caps.has_table("node_reader_tables") {
+                let legacy:bool=reader.conn.query_row("SELECT EXISTS(SELECT 1 FROM node_reader_tables WHERE node_id=? AND source_schema_version<10)",[node],|r|r.get(0))?;
+                anyhow::ensure!(
+                    !legacy,
+                    "No stored extents for this node. Run analyze in a new output directory."
+                );
+            }
         }
         let res = save_file_with_limit(
             &target_out_dir,

@@ -453,12 +453,7 @@ impl AnalysisReader {
     }
 }
 pub(crate) fn merge_api_usage(tx: &Transaction<'_>, source: &Connection, slug: &str) -> Result<()> {
-    let exists: bool = source.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='api_usage_records')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !exists {
+    if !crate::result_store::has_table(source, "api_usage_records") {
         return Ok(());
     }
     let mut s = source
@@ -499,12 +494,7 @@ pub(crate) fn merge_api_usage(tx: &Transaction<'_>, source: &Connection, slug: &
 
 /// Propagate cluster-wide cross-pod findings onto stored `api_usage_records` token rows during `analyze`.
 pub(crate) fn finalize_cluster_api_usage(tx: &Transaction<'_>) -> Result<()> {
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='api_usage_records')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !exists {
+    if !crate::result_store::has_table(tx, "api_usage_records") {
         return Ok(());
     }
     let mut rows_by_token_id: BTreeMap<String, Vec<(String, ApiTokenRecord)>> = BTreeMap::new();

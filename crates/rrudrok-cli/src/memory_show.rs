@@ -13,17 +13,17 @@ use serde_json::Value;
 
 #[derive(Args)]
 #[command(
-    after_help = "Examples:\n  rrudrok show memory\n  rrudrok show memory --input lime:primary --node worker\n  rrudrok show memory --input lime:primary --address 0x100000 --length 128 --node worker\n  rrudrok show memory --fields --type sock --field sk_filter\n  rrudrok show memory --input CORE_INPUT_ID --threads\n  rrudrok show memory --input CORE_INPUT_ID --resources --fd 6\n  rrudrok show memory --input CORE_INPUT_ID --notes\n  rrudrok show memory --pod api QUERY"
+    after_help = "Examples:\n  rrudrok show memory\n  rrudrok show memory --input lime:primary --node worker\n  rrudrok show memory --input lime:primary --address 0x100000 --length 128 --node worker\n  rrudrok show memory --fields --type sock --field sk_filter\n  rrudrok show memory --filters --presence attached\n  rrudrok show memory --input CORE_INPUT_ID --threads\n  rrudrok show memory --input CORE_INPUT_ID --resources --fd 6\n  rrudrok show memory --input CORE_INPUT_ID --notes\n  rrudrok show memory --pod api QUERY"
 )]
 pub(super) struct MemoryArgs {
     /// Address, object ID, or text to find in a Pod's recovered runtime objects
-    #[arg(conflicts_with_all=["input","structures","fields","address","type_name"])]
+    #[arg(conflicts_with_all=["input","structures","fields","filters","address","type_name"])]
     pub(super) query: Option<String>,
     /// Exact saved input ID from show memory. Lists its regions by default.
-    #[arg(long,conflicts_with_all=["fields","structures"])]
+    #[arg(long,conflicts_with_all=["fields","structures","filters"])]
     input: Option<String>,
     /// Hexadecimal address, or segment-relative hexadecimal offset when reading note bytes
-    #[arg(long,value_parser=parse_address,conflicts_with="structures")]
+    #[arg(long,value_parser=parse_address,conflicts_with_all=["structures","filters"])]
     address: Option<u64>,
     /// Number of bytes to read (default 64; maximum 65536)
     #[arg(long,requires="address",conflicts_with="fields",value_parser=clap::value_parser!(u32).range(1..=65536))]
@@ -32,12 +32,18 @@ pub(super) struct MemoryArgs {
     #[arg(long,requires_all=["input","address"])]
     region: Option<u64>,
     /// List kernel structures with saved layouts and their virtual addresses
-    #[arg(long, conflicts_with = "fields")]
+    #[arg(long, conflicts_with_all = ["fields", "filters"])]
     structures: bool,
     /// List fields decoded from kernel memory and their original source offsets
-    #[arg(long)]
+    #[arg(long, conflicts_with = "filters")]
     fields: bool,
-    /// Exact kernel structure type
+    /// List socket packet filter inventories (`sk_filter`, `bpf_prog`, `orig_prog` cBPF bytecode)
+    #[arg(long)]
+    filters: bool,
+    /// Filter `--filters` output by filter presence (`attached`, `none`, `unreadable`, `invalid_pointer`)
+    #[arg(long, requires = "filters")]
+    presence: Option<String>,
+    /// Exact kernel structure type (or filter kind with `--filters`)
     #[arg(long = "type")]
     type_name: Option<String>,
     /// Select an exact field name
@@ -86,8 +92,8 @@ pub(super) fn dispatch(
     let node = cmd.node.as_deref();
     let limit = filter.effective_limit();
     ensure!(
-        args.fields || args.structures || args.type_name.is_none(),
-        "Use --type with --structures or --fields."
+        args.fields || args.structures || args.filters || args.type_name.is_none(),
+        "Use --type with --structures, --fields, or --filters."
     );
     ensure!(
         args.fields || args.input.is_some() || args.address.is_none(),
@@ -96,6 +102,12 @@ pub(super) fn dispatch(
     if args.input.is_some() || args.fields || args.structures {
         ensure!(cmd.target_id.is_none() && cmd.pod.is_none() && cmd.pid.is_none(),
             "Use show memory with process filters to find an input ID. Select that input to inspect its contents.");
+    }
+    if args.filters {
+        ensure!(
+            cmd.target_id.is_none() && cmd.pod.is_none(),
+            "Use --node, --presence, --type, or --pid with show memory --filters."
+        );
     }
     let (label, data) = if let Some(input) = args.input.as_deref() {
         if let Some(address) = args.address {
@@ -187,6 +199,18 @@ pub(super) fn dispatch(
                 limit,
             )?,
         )
+    } else if args.filters {
+        (
+            "Socket filters",
+            reader.memory_socket_filters(
+                node,
+                args.presence.as_deref(),
+                args.type_name.as_deref(),
+                cmd.pid,
+                cmd.offset,
+                limit,
+            )?,
+        )
     } else if args.structures {
         (
             "Kernel structures",
@@ -245,6 +269,36 @@ pub(super) fn dispatch(
                     display(field, "member"),
                     display(field, "value"),
                     display(field, "status")
+                );
+            }
+            if !row["capture_time_relation"].is_null() {
+                println!(
+                    "  Capture window  {}  skew_ns={}",
+                    display(row, "capture_time_relation"),
+                    display(row, "capture_skew_ns")
+                );
+            }
+        } else if args.filters {
+            println!(
+                "sock {}  {}/{}  presence={}  kind={}  owner_pid={}  fd={}  owners={}  bytecode={}",
+                display(row, "sock_address"),
+                display(row, "family"),
+                display(row, "protocol"),
+                display(row, "filter_presence"),
+                display(row, "filter_kind"),
+                display(row, "primary_host_pid"),
+                display(row, "primary_fd"),
+                display(row, "owner_count"),
+                display(row, "bytecode_status"),
+            );
+            if !row["orig_insn_len"].is_null() || !row["decoded_summary"].is_null() {
+                println!(
+                    "  bpf_prog={}  orig_insn={}  bytes={}  lime_off={}  summary={}",
+                    display(row, "bpf_prog_address"),
+                    display(row, "orig_insn_len"),
+                    display(row, "orig_bytecode_byte_len"),
+                    display(row, "orig_bytecode_source_offset"),
+                    display(row, "decoded_summary"),
                 );
             }
         } else if args.threads {

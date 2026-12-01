@@ -262,7 +262,12 @@ fn analyze_single_node_inner(
         &target_pids,
         &spec.daemon_core_paths,
         &rrudrok_core::control_socket::CaptureScope {
-            capture_id: rid.clone(),
+            capture_id: crate::v12_store::deterministic_capture_id(
+                case.source_node_name(),
+                case.source_boot_id(),
+                &case.manifest_sha256,
+                case.image_size,
+            ),
             node_name: case.source_node_name().into(),
             boot_id: case.source_boot_id().into(),
         },
@@ -469,12 +474,7 @@ pub fn correlate_existing_node_dirs(
 }
 
 fn ndb_has_table(conn: &Connection, table: &str) -> bool {
-    conn.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
-        params![table],
-        |_| Ok(()),
-    )
-    .is_ok()
+    crate::result_store::has_table(conn, table)
 }
 
 fn ndb_has_col(conn: &Connection, table: &str, col: &str) -> bool {
@@ -1499,13 +1499,25 @@ pub fn correlate_nodes(nodes: &[NodeNetworkEvidence]) -> Vec<CorrelatedRelation>
 pub(crate) fn open_legacy_catalogs(dirs: &[(String, PathBuf)]) -> Result<Vec<NodeProjection>> {
     dirs.iter()
         .map(|(slug, dir)| {
+            let rows = Connection::open_with_flags(
+                dir.join("analysis.db"),
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            let uv: i64 = rows
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap_or(0);
+            if uv >= 12 {
+                crate::v12_views::bind(
+                    &rows,
+                    &mut crate::reader::DbCapabilities::default(),
+                    None,
+                    false,
+                )?;
+            }
             Ok(NodeProjection {
                 slug: slug.clone(),
                 dir: dir.clone(),
-                rows: Connection::open_with_flags(
-                    dir.join("analysis.db"),
-                    OpenFlags::SQLITE_OPEN_READ_ONLY,
-                )?,
+                rows,
             })
         })
         .collect()
@@ -1537,7 +1549,7 @@ pub(crate) fn merge_projections_with_finish(
     let mut evidences = Vec::with_capacity(node_dirs.len());
     anyhow::ensure!(
         malicious_images.is_empty(),
-        "Schema v11 does not generate MITRE mappings; omit --malicious-image"
+        "Schema v12 does not generate MITRE mappings; omit --malicious-image"
     );
     for node in node_dirs {
         evidences.push(load_node_network_evidence(
@@ -1556,7 +1568,24 @@ pub(crate) fn merge_projections_with_finish(
         }
     }
 
-    let mut conn = crate::writer::create_catalog(out_dir, false)?;
+    let mut v12_conn = crate::v12_store::init_v12_catalog(&out_dir.join("analysis.db"))?;
+    v12_conn.execute(
+        "INSERT INTO analysis_runs(
+            run_id, capture_id, started_at, overall_status, boot_id, node_name,
+            kernel_release, view_state, dashboard_view_state, catalog_complete,
+            translation_json, post_analysis_hash_verified, summary_json_path
+         ) VALUES (?1, ?1, ?2, 'running', 'multi-node', 'cluster', '', 'building', 'building', 0, '{}', 0, 'details/result.json')",
+        params![cluster_run_id, started_at],
+    )?;
+
+    let stg_path = out_dir.join(".staging_cluster_v12.db");
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(PathBuf::from(format!("{}{}", stg_path.display(), suffix)));
+    }
+    let mut conn = crate::writer::create_catalog_at(&stg_path, false)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY;",
+    )?;
 
     let finished_at = fixed_finished_at
         .map(str::to_string)
@@ -2285,7 +2314,7 @@ pub(crate) fn merge_projections_with_finish(
     )?;
 
     let manifest_bytes = serde_json::to_vec_pretty(&json!({
-        "storage_version": 11,
+        "storage_version": 12,
         "cluster": true,
         "node_count": node_summaries.len(),
         "packs": [],
@@ -2322,10 +2351,40 @@ pub(crate) fn merge_projections_with_finish(
     crate::indicators::materialize(&tx)?;
     tx.commit()?;
     for node in node_dirs {
-        crate::result_store::merge_node(&mut conn, &node.slug, &node.dir)?;
+        if !out_dir
+            .join("nodes")
+            .join(&node.slug)
+            .join("records/details.jsonl")
+            .is_file()
+        {
+            let ptx = conn.transaction()?;
+            crate::result_store::save_packs(
+                &ptx,
+                &node.dir,
+                &format!("nodes/{}/", node.slug),
+                false,
+            )?;
+            ptx.commit()?;
+        }
     }
-    crate::reader::materialize_schema_v9_views(out_dir, &mut conn)?;
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
+    crate::reader::materialize_schema_v9_views_at(out_dir, &stg_path, &mut conn)?;
+    drop(conn);
+
+    let node_dir_pairs: Vec<(String, &Path)> = node_dirs
+        .iter()
+        .map(|n| (n.slug.clone(), n.dir.as_path()))
+        .collect();
+    crate::v12_store::seal_cluster_staging_into_v12(
+        &mut v12_conn,
+        &stg_path,
+        &node_dir_pairs,
+        started_at,
+        &finished_at,
+        cluster_run_id,
+    )?;
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(PathBuf::from(format!("{}{}", stg_path.display(), suffix)));
+    }
 
     Ok(ClusterWriteSummary {
         out_dir: out_dir.to_path_buf(),

@@ -1734,14 +1734,7 @@ pub(crate) fn merge_cluster_secret_lineage(
     let mut origin_node_by_sec: HashMap<String, String> = HashMap::new();
 
     for crate::cluster::NodeProjection { rows: ndb, .. } in node_dirs {
-        let has_table = |name: &str| -> bool {
-            ndb.query_row(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
-                [name],
-                |_| Ok(()),
-            )
-            .is_ok()
-        };
+        let has_table = |name: &str| crate::result_store::has_table(ndb, name);
         if !has_table("secret_lineage") || !has_table("secret_sightings") {
             continue;
         }

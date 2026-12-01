@@ -236,3 +236,71 @@ fn legacy_result_requests_reanalysis_without_opening_inputs() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Run analyze"));
 }
+
+#[test]
+fn analyze_help_exposes_no_compression_flag() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rrudrok"))
+        .args(["analyze", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    assert!(!help.contains("compress"));
+}
+
+#[test]
+fn show_memory_filters_and_standalone_v12_preserve_sha256() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("analysis.db");
+    let db = Connection::open(&db_path).unwrap();
+    db.execute_batch(include_str!("../../rrudrok-storage/sql/schema_v12.sql"))
+        .unwrap();
+    db.execute_batch(
+        r#"
+        INSERT INTO analysis_runs(run_id,capture_id,started_at,overall_status,boot_id,node_name,view_state,dashboard_view_state,catalog_complete)
+        VALUES('r12','cap:00112233445566778899aabb','2026-01-01T00:00:00Z','complete','boot-1','worker-1','complete','complete',1);
+        INSERT INTO capture_nodes(node_id,node_name,boot_id)
+        VALUES('worker-1','worker-1','boot-1');
+        INSERT INTO processes(node_id,process_key,target_id,task_address,host_pid,host_tgid,comm,starttime_ticks,pod_uid,match_status,node_name,detail_file,json_pointer)
+        VALUES('worker-1','2200:10','2200:10','0xffff888000010000',2200,2200,'tcpdump',10,'pod-1','matched','worker-1','details/p.json','/0');
+        INSERT INTO kernel_socket_entries(node_id,id,socket_lifecycle,sock_address,family,protocol,state,src_ip,src_port,detail_file,json_pointer)
+        VALUES('worker-1',1,'live','0xffff888000020000','AF_INET','RAW','CLOSE','0.0.0.0',0,'details/n.json','/0'),
+              ('worker-1',2,'live','0xffff888000020100','AF_INET','TCP','LISTEN','0.0.0.0',80,'details/n.json','/1');
+        INSERT INTO socket_process_owners(node_id,socket_id,owner_key,sock_address,process_key,host_pid,starttime_ticks,fd,pod_uid,ownership_kind,ownership_status,basis)
+        VALUES('worker-1',1,'2200:10:3','0xffff888000020000','2200:10',2200,10,3,'pod-1','fd_table','exclusive','fd_table');
+        INSERT INTO kernel_socket_filters(
+            node_id,socket_id,sock_address,sk_filter_status,filter_presence,sk_filter_address,bpf_prog_address,
+            filter_kind,prog_type,prog_id,prog_tag_hex,jited,jited_len,converted_insn_len,orig_fprog_address,
+            orig_insn_len,orig_filter_address,orig_bytecode_byte_len,orig_bytecode_pa,orig_bytecode_source_offset,
+            orig_bytecode_hex,orig_bytecode_sha256,bytecode_status,decoded_summary,owner_count,
+            primary_process_key,primary_host_pid,primary_fd,primary_pod_uid,interpretation_limit
+        ) VALUES
+        ('worker-1',1,'0xffff888000020000','observed','attached','0xffff888000030000','0xffff888000040000',
+         'classic_cbpf',1,7,'aabbccdd11223344',1,138,28,'0xffff888000050000',
+         6,'0xffff888000060000',48,'00000000002f6000',3104576,
+         '1500000100005293','deadbeef','complete','[0] jeq #0x5293 jt+0 jf+1',1,
+         '2200:10',2200,3,'pod-1','Attached cBPF instructions observed; intent/purpose requires analyst review.'),
+        ('worker-1',2,'0xffff888000020100','observed','none',NULL,NULL,
+         'none',NULL,NULL,NULL,NULL,NULL,NULL,NULL,
+         NULL,NULL,NULL,NULL,NULL,
+         NULL,NULL,'not_applicable',NULL,0,
+         NULL,NULL,NULL,NULL,'sk_filter pointer is NULL.');
+        "#,
+    )
+    .unwrap();
+    drop(db);
+
+    let before = hex::encode(Sha256::digest(std::fs::read(&db_path).unwrap()));
+    let attached = success(run(dir.path(), &["--filters", "--presence", "attached"]));
+    let rows = attached.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["filter_kind"], "classic_cbpf");
+    assert_eq!(rows[0]["orig_insn_len"], 6);
+    assert_eq!(rows[0]["orig_bytecode_source_offset"], 3104576);
+    let after = hex::encode(Sha256::digest(std::fs::read(&db_path).unwrap()));
+    assert_eq!(
+        before, after,
+        "standalone v12 DB SHA-256 must not change on show"
+    );
+}

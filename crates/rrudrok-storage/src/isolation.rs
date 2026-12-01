@@ -7,8 +7,9 @@ use anyhow::Result;
 use rrudrok_core::{control_socket::ControlTrace, isolation::*};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IsolationView {
@@ -34,6 +35,14 @@ const TABLES: [&str; 4] = [
     "isolation_mounts",
     "host_accesses",
 ];
+const SHARED_EVIDENCE_FIELDS: [&str; 3] = ["container_path", "mount_flags", "superblock_flags"];
+
+#[derive(Default)]
+struct SharedEvidenceWriter {
+    refs: HashMap<[u8; 32], String>,
+    count: usize,
+}
+
 fn store<T: Serialize>(
     tx: &Transaction<'_>,
     pack: &mut JsonlPackWriter,
@@ -41,11 +50,84 @@ fn store<T: Serialize>(
     scope: &rrudrok_core::control_socket::CaptureScope,
     task: Option<&TaskIsolationRecord>,
     value: &T,
+    shared: &mut SharedEvidenceWriter,
 ) -> Result<()> {
     let (table, id, scope_id) = identity;
-    let (offset, len, sha) = pack.append_value(&serde_json::to_value(value)?)?;
+    let mut json_val = serde_json::to_value(value)?;
+    if matches!(table, "isolation_mounts" | "host_accesses") {
+        if let Some(obj) = json_val.as_object_mut() {
+            for field in SHARED_EVIDENCE_FIELDS {
+                let Some(sub_val) = obj.get(field) else {
+                    continue;
+                };
+                let encoded = serde_json::to_vec(sub_val)?;
+                if encoded.len() <= 256 {
+                    continue;
+                }
+                let digest: [u8; 32] = Sha256::digest(&encoded).into();
+                let ref_id = if let Some(existing) = shared.refs.get(&digest) {
+                    existing.clone()
+                } else {
+                    let rid = format!("iso:shared:{}", &hex::encode(digest)[..24]);
+                    let (soff, slen, ssha) = pack.append_value(sub_val)?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO record_refs(record_id,kind,engine,input_id,path,byte_offset,byte_length,sha256,schema_version)
+                         VALUES (?1,'isolation_shared_evidence','kernel','lime:primary','records/details.jsonl',?2,?3,?4,12)",
+                        params![rid, soff, slen, ssha],
+                    )?;
+                    shared.count += 1;
+                    shared.refs.insert(digest, rid.clone());
+                    rid
+                };
+                obj.insert(field.to_string(), json!({"$shared_evidence_ref": ref_id}));
+            }
+        }
+    }
+    let (offset, len, sha) = pack.append_value(&json_val)?;
     tx.execute(&format!("INSERT INTO {table}(id,scope_id,node_name,capture_id,boot_id,task_id,process_key,host_tid,host_tgid,pod_uid,pod_name,pod_namespace,container_id,detail_file,byte_offset,byte_length) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'records/details.jsonl',?14,?15)"),params![id,scope_id,scope.node_name,scope.capture_id,scope.boot_id,task.map(|t|&t.id),task.map(|t|&t.process_key),task.map(|t|t.host_tid),task.map(|t|t.host_tgid),task.and_then(|t|t.pod_uid.as_ref()),task.and_then(|t|t.pod_name.as_ref()),task.and_then(|t|t.namespace.as_ref()),task.and_then(|t|t.container_id.as_ref()),offset,len])?;
     tx.execute("INSERT INTO record_refs(record_id,kind,engine,input_id,path,byte_offset,byte_length,sha256,schema_version) VALUES (?1,?2,'kernel','lime:primary','records/details.jsonl',?3,?4,?5,6)",params![id,table,offset,len,sha])?;
+    Ok(())
+}
+
+fn hydrate_isolation_value(
+    conn: &Connection,
+    packs: &mut crate::evidence::packs::Packs<'_>,
+    cache: &mut HashMap<String, Value>,
+    row_detail_file: &str,
+    val: &mut Value,
+) -> Result<()> {
+    let Some(obj) = val.as_object_mut() else {
+        return Ok(());
+    };
+    let node_slug = row_detail_file
+        .strip_prefix("nodes/")
+        .and_then(|rest| rest.split('/').next());
+    for field in SHARED_EVIDENCE_FIELDS {
+        let Some(ref_id) = obj
+            .get(field)
+            .and_then(|v| v.get("$shared_evidence_ref"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let scoped_id = node_slug
+            .map(|s| format!("{s}:{ref_id}"))
+            .unwrap_or_else(|| ref_id.clone());
+        let resolved = if let Some(hit) = cache.get(&scoped_id) {
+            hit.clone()
+        } else {
+            let (p, o, l): (String, u64, u64) = conn.query_row(
+                "SELECT path, byte_offset, byte_length FROM record_refs WHERE record_id IN (?1, ?2) LIMIT 1",
+                params![ref_id, scoped_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let loaded = packs.record(&p, o, l)?;
+            cache.insert(scoped_id, loaded.clone());
+            loaded
+        };
+        obj.insert(field.to_string(), resolved);
+    }
     Ok(())
 }
 /// Inventory enrichment and links only use existing identities in the same capture.
@@ -55,8 +137,25 @@ pub(crate) fn persist_isolation(
     trace: &ControlTrace,
     pack: &mut JsonlPackWriter,
 ) -> Result<usize> {
+    let mut shared = SharedEvidenceWriter::default();
     let scope_id = scoped_id("isolation:scope", &snapshot.scope, &());
     let mut tasks = snapshot.tasks.clone();
+    tasks.sort_by(|a, b| {
+        (
+            a.host_tgid,
+            a.host_tid,
+            &a.process_key,
+            a.task_address,
+            &a.id,
+        )
+            .cmp(&(
+                b.host_tgid,
+                b.host_tid,
+                &b.process_key,
+                b.task_address,
+                &b.id,
+            ))
+    });
     for task in &mut tasks {
         anyhow::ensure!(
             task.scope == snapshot.scope,
@@ -81,6 +180,7 @@ pub(crate) fn persist_isolation(
             &task.scope,
             Some(task),
             task,
+            &mut shared,
         )?;
     }
     let mut metadata = snapshot.clone();
@@ -94,6 +194,7 @@ pub(crate) fn persist_isolation(
         &snapshot.scope,
         None,
         &metadata,
+        &mut shared,
     )?;
     for (feature, status) in [
         ("share_host", &snapshot.feature_status),
@@ -101,7 +202,15 @@ pub(crate) fn persist_isolation(
     ] {
         tx.execute("INSERT INTO capabilities(engine,feature,target_id,status,completeness) VALUES ('kernel',?1,?2,?3,?4)",params![feature,scope_id,status,serde_json::to_string(&snapshot.diagnostics)?])?;
     }
-    for mount in &snapshot.mounts {
+    let mut mounts = snapshot.mounts.clone();
+    mounts.sort_by(|a, b| {
+        (a.namespace_address, a.mount_address, &a.id).cmp(&(
+            b.namespace_address,
+            b.mount_address,
+            &b.id,
+        ))
+    });
+    for mount in &mounts {
         anyhow::ensure!(
             mount.scope == snapshot.scope,
             "isolation mount capture scope mismatch"
@@ -113,9 +222,31 @@ pub(crate) fn persist_isolation(
             &mount.scope,
             None,
             mount,
+            &mut shared,
         )?;
     }
-    for access in &snapshot.accesses {
+    let mut accesses = snapshot.accesses.clone();
+    accesses.sort_by(|a, b| {
+        (
+            &a.resource_kind,
+            a.fd,
+            a.file,
+            a.sk,
+            a.inode,
+            &a.task_id,
+            &a.id,
+        )
+            .cmp(&(
+                &b.resource_kind,
+                b.fd,
+                b.file,
+                b.sk,
+                b.inode,
+                &b.task_id,
+                &b.id,
+            ))
+    });
+    for access in &accesses {
         anyhow::ensure!(
             access.scope == snapshot.scope,
             "host access capture scope mismatch"
@@ -157,9 +288,10 @@ pub(crate) fn persist_isolation(
             &access.scope,
             task,
             &access,
+            &mut shared,
         )?;
     }
-    Ok(1 + tasks.len() + snapshot.mounts.len() + snapshot.accesses.len())
+    Ok(1 + tasks.len() + snapshot.mounts.len() + snapshot.accesses.len() + shared.count)
 }
 fn rows<T: DeserializeOwned>(
     reader: &AnalysisReader,
@@ -189,10 +321,13 @@ fn rows<T: DeserializeOwned>(
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     let mut packs = crate::evidence::packs::Packs::new(&reader.conn, &reader.out_dir);
+    let mut shared_cache: HashMap<String, Value> = HashMap::new();
     refs.into_iter()
         .map(|(path, offset, len)| {
             anyhow::ensure!(len <= 64 << 20, "isolation metadata record exceeds budget");
-            Ok(serde_json::from_value(packs.record(&path, offset, len)?)?)
+            let mut val = packs.record(&path, offset, len)?;
+            hydrate_isolation_value(&reader.conn, &mut packs, &mut shared_cache, &path, &mut val)?;
+            Ok(serde_json::from_value(val)?)
         })
         .collect()
 }
@@ -397,6 +532,7 @@ impl AnalysisReader {
         )?;
         let mut rows = stmt.query(params![filter.node, filter.pid])?;
         let mut packs = crate::evidence::packs::Packs::new(&self.conn, &self.out_dir);
+        let mut shared_cache: HashMap<String, Value> = HashMap::new();
         let mut total_matched = 0;
         let mut accesses: Vec<HostAccessRecord> = Vec::new();
         while let Some(r) = rows.next()? {
@@ -414,11 +550,10 @@ impl AnalysisReader {
             }
             let len: u64 = r.get(6)?;
             anyhow::ensure!(len <= 64 << 20, "isolation metadata record exceeds budget");
-            accesses.push(serde_json::from_value(packs.record(
-                r.get_ref(4)?.as_str()?,
-                r.get(5)?,
-                len,
-            )?)?);
+            let p = r.get_ref(4)?.as_str()?;
+            let mut val = packs.record(p, r.get(5)?, len)?;
+            hydrate_isolation_value(&self.conn, &mut packs, &mut shared_cache, p, &mut val)?;
+            accesses.push(serde_json::from_value(val)?);
         }
         let task_ids: BTreeSet<_> = accesses.iter().map(|a| a.task_id.as_str()).collect();
         isolation.tasks.retain(|t| task_ids.contains(t.id.as_str()));
@@ -460,8 +595,11 @@ impl AnalysisReader {
                 )
                 .optional()?;
             if let Some((p, o, l)) = result {
-                return crate::evidence::packs::Packs::new(&self.conn, &self.out_dir)
-                    .record(&p, o, l);
+                let mut packs = crate::evidence::packs::Packs::new(&self.conn, &self.out_dir);
+                let mut shared_cache: HashMap<String, Value> = HashMap::new();
+                let mut val = packs.record(&p, o, l)?;
+                hydrate_isolation_value(&self.conn, &mut packs, &mut shared_cache, &p, &mut val)?;
+                return Ok(val);
             }
         }
         anyhow::bail!("No isolation record matching '{id}'")
@@ -473,12 +611,7 @@ pub(crate) fn merge_isolation_tables(
     prefix: &str,
 ) -> Result<()> {
     for table in TABLES {
-        let exists: bool = source.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",
-            [table],
-            |r| r.get(0),
-        )?;
-        if !exists {
+        if !crate::result_store::has_table(source, table) {
             continue;
         }
         let mut stmt=source.prepare(&format!("SELECT id,scope_id,node_name,capture_id,boot_id,task_id,process_key,host_tid,host_tgid,pod_uid,pod_name,pod_namespace,container_id,detail_file,byte_offset,byte_length FROM {table}"))?;
@@ -487,13 +620,8 @@ pub(crate) fn merge_isolation_tables(
             tx.execute(&format!("INSERT INTO {table} VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"),params![r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,Option<i64>>(7)?,r.get::<_,Option<i64>>(8)?,r.get::<_,Option<String>>(9)?,r.get::<_,Option<String>>(10)?,r.get::<_,Option<String>>(11)?,r.get::<_,Option<String>>(12)?,format!("{prefix}/{}",r.get::<_,String>(13)?),r.get::<_,i64>(14)?,r.get::<_,i64>(15)?])?;
         }
     }
-    let has_refs: bool = source.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='record_refs')",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_refs {
-        let mut stmt=source.prepare("SELECT record_id,kind,engine,target_id,input_id,path,byte_offset,byte_length,sha256,source_file,source_pointer,schema_version FROM record_refs WHERE kind IN ('isolation_scopes','isolation_tasks','isolation_mounts','host_accesses')")?;
+    if crate::result_store::has_table(source, "record_refs") {
+        let mut stmt=source.prepare("SELECT record_id,kind,engine,target_id,input_id,path,byte_offset,byte_length,sha256,source_file,source_pointer,schema_version FROM record_refs WHERE kind IN ('isolation_scopes','isolation_tasks','isolation_mounts','host_accesses','isolation_shared_evidence')")?;
         let mut rows = stmt.query([])?;
         let slug = prefix.strip_prefix("nodes/").unwrap_or(prefix);
         while let Some(r) = rows.next()? {

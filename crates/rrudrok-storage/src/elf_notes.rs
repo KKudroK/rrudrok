@@ -6,12 +6,199 @@ use std::fs::File;
 
 pub(crate) const CHUNK: usize = 256 * 1024;
 
-fn word(data: &[u8], at: usize, len: usize) -> u64 {
+pub(crate) fn word(data: &[u8], at: usize, len: usize) -> u64 {
     let mut bytes = [0; 8];
     bytes[..len].copy_from_slice(&data[at..at + len]);
     u64::from_le_bytes(bytes)
 }
 
+pub(crate) struct DecodedField {
+    pub(crate) descriptor_offset: usize,
+    pub(crate) name: String,
+    pub(crate) encoding: &'static str,
+    pub(crate) value: String,
+    pub(crate) byte_length: usize,
+}
+
+pub(crate) struct DecodedFileMapping {
+    pub(crate) ordinal: usize,
+    pub(crate) descriptor_offset: usize,
+    pub(crate) start_va: [u8; 8],
+    pub(crate) end_va: [u8; 8],
+    pub(crate) page_offset: String,
+    pub(crate) path: Vec<u8>,
+    pub(crate) path_offset: usize,
+}
+
+pub(crate) struct DecodedNoteData {
+    pub(crate) decode_state: &'static str,
+    pub(crate) fields: Vec<DecodedField>,
+    pub(crate) thread_pos: Option<(u64, [u8; 8], [u8; 8])>,
+    pub(crate) file_mappings: Vec<DecodedFileMapping>,
+}
+
+pub(crate) fn decode_note_descriptor(kind: &str, data: &[u8]) -> DecodedNoteData {
+    let mut out = DecodedNoteData {
+        decode_state: "decoded",
+        fields: Vec::new(),
+        thread_pos: None,
+        file_mappings: Vec::new(),
+    };
+    let push_field = |out: &mut DecodedNoteData,
+                      at: usize,
+                      name: &str,
+                      size: usize,
+                      encoding: &'static str,
+                      value: String| {
+        out.fields.push(DecodedField {
+            descriptor_offset: at,
+            name: name.to_string(),
+            encoding,
+            value,
+            byte_length: size,
+        });
+    };
+    let push_num = |out: &mut DecodedNoteData, at: usize, name: &str, size: usize| {
+        push_field(
+            out,
+            at,
+            name,
+            size,
+            "uint_le",
+            word(data, at, size).to_string(),
+        );
+    };
+    match kind {
+        "NT_PRSTATUS" if data.len() >= 336 => {
+            push_num(&mut out, 12, "current_signal", 2);
+            push_num(&mut out, 32, "tid", 4);
+            for (i, name) in [
+                "r15", "r14", "r13", "r12", "rbp", "rbx", "r11", "r10", "r9", "r8", "rax", "rcx",
+                "rdx", "rsi", "rdi", "orig_rax", "rip", "cs", "eflags", "rsp", "ss", "fs_base",
+                "gs_base", "ds", "es", "fs", "gs",
+            ]
+            .iter()
+            .enumerate()
+            {
+                push_num(&mut out, 112 + i * 8, name, 8);
+            }
+            out.thread_pos = Some((
+                word(data, 32, 4),
+                word(data, 240, 8).to_be_bytes(),
+                word(data, 264, 8).to_be_bytes(),
+            ));
+        }
+        "NT_PRPSINFO" if data.len() >= 136 => {
+            for (at, name, size) in [
+                (0, "state", 1),
+                (2, "zombie", 1),
+                (8, "flags", 8),
+                (16, "uid", 4),
+                (20, "gid", 4),
+                (24, "pid", 4),
+                (28, "parent_pid", 4),
+                (32, "process_group", 4),
+                (36, "session", 4),
+            ] {
+                push_num(&mut out, at, name, size);
+            }
+            for (at, size, name) in [(40, 16, "comm"), (56, 80, "arguments")] {
+                let text = data[at..at + size]
+                    .split(|b| *b == 0)
+                    .next()
+                    .unwrap_or_default();
+                push_field(
+                    &mut out,
+                    at,
+                    name,
+                    size,
+                    "text_lossy",
+                    String::from_utf8_lossy(text).into_owned(),
+                );
+            }
+        }
+        "NT_FPREGSET" | "NT_X86_XSTATE" if data.len() >= 512 => {
+            for (at, name, size) in [
+                (0, "x87_control", 2),
+                (2, "x87_status", 2),
+                (4, "x87_tag", 1),
+                (6, "x87_opcode", 2),
+                (24, "mxcsr", 4),
+                (28, "mxcsr_mask", 4),
+            ] {
+                push_num(&mut out, at, name, size);
+            }
+            for i in 0..16 {
+                let at = 160 + i * 16;
+                push_field(
+                    &mut out,
+                    at,
+                    &format!("xmm{i}"),
+                    16,
+                    "raw_hex",
+                    hex::encode(&data[at..at + 16]),
+                );
+            }
+            if kind == "NT_X86_XSTATE" {
+                if data.len() < 576 {
+                    out.decode_state = "partial";
+                    return out;
+                }
+                push_num(&mut out, 512, "xstate_bv", 8);
+                push_num(&mut out, 520, "xcomp_bv", 8);
+            }
+        }
+        "NT_AUXV" => {
+            for at in (0..data.len() / 16).map(|i| i * 16) {
+                push_num(&mut out, at, "auxv_type", 8);
+                push_num(&mut out, at + 8, "auxv_value", 8);
+                if word(data, at, 8) == 0 {
+                    out.decode_state = "decoded";
+                    return out;
+                }
+            }
+            out.decode_state = "partial";
+        }
+        "NT_FILE" if data.len() >= 16 => {
+            push_num(&mut out, 0, "mapping_count", 8);
+            push_num(&mut out, 8, "page_size", 8);
+            let count = word(data, 0, 8);
+            if count > ((data.len() - 16) / 24) as u64 {
+                out.decode_state = "partial";
+                return out;
+            }
+            let mut path_at = 16 + count as usize * 24;
+            for i in 0..count as usize {
+                let at = 16 + i * 24;
+                let Some(len) = data[path_at..].iter().position(|b| *b == 0) else {
+                    out.decode_state = "partial";
+                    return out;
+                };
+                let start = word(data, at, 8);
+                let end = word(data, at + 8, 8);
+                if end <= start {
+                    out.decode_state = "partial";
+                    return out;
+                }
+                out.file_mappings.push(DecodedFileMapping {
+                    ordinal: i,
+                    descriptor_offset: at,
+                    start_va: start.to_be_bytes(),
+                    end_va: end.to_be_bytes(),
+                    page_offset: word(data, at + 16, 8).to_string(),
+                    path: data[path_at..path_at + len].to_vec(),
+                    path_offset: path_at,
+                });
+                path_at += len + 1;
+            }
+        }
+        "unknown" => out.decode_state = "raw",
+        _ => out.decode_state = "partial",
+    }
+    out
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 struct Fields<'a> {
     db: &'a Connection,
     note: i64,
@@ -19,151 +206,49 @@ struct Fields<'a> {
 }
 
 impl Fields<'_> {
-    fn field(&self, at: usize, name: &str, size: usize, encoding: &str, value: &str) -> Result<()> {
-        self.db
-            .prepare_cached("INSERT INTO elf_note_fields VALUES(?,?,?,?,?,?)")?
-            .execute(params![self.note, at, name, encoding, value, size])?;
-        Ok(())
-    }
-
-    fn number(&self, at: usize, name: &str, size: usize) -> Result<()> {
-        self.field(
-            at,
-            name,
-            size,
-            "uint_le",
-            &word(self.data, at, size).to_string(),
-        )
-    }
-
     fn decode(&self, kind: &str) -> Result<&'static str> {
-        let data = self.data;
-        match kind {
-            "NT_PRSTATUS" if data.len() >= 336 => {
-                self.number(12, "current_signal", 2)?;
-                self.number(32, "tid", 4)?;
-                for (i, name) in [
-                    "r15", "r14", "r13", "r12", "rbp", "rbx", "r11", "r10", "r9", "r8", "rax",
-                    "rcx", "rdx", "rsi", "rdi", "orig_rax", "rip", "cs", "eflags", "rsp", "ss",
-                    "fs_base", "gs_base", "ds", "es", "fs", "gs",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    self.number(112 + i * 8, name, 8)?;
-                }
-                self.db.execute(
-                    "INSERT INTO elf_thread_positions VALUES(?,?,?,?)",
-                    params![
-                        self.note,
-                        word(data, 32, 4),
-                        word(data, 240, 8).to_be_bytes(),
-                        word(data, 264, 8).to_be_bytes()
-                    ],
-                )?;
-            }
-            "NT_PRPSINFO" if data.len() >= 136 => {
-                for (at, name, size) in [
-                    (0, "state", 1),
-                    (2, "zombie", 1),
-                    (8, "flags", 8),
-                    (16, "uid", 4),
-                    (20, "gid", 4),
-                    (24, "pid", 4),
-                    (28, "parent_pid", 4),
-                    (32, "process_group", 4),
-                    (36, "session", 4),
-                ] {
-                    self.number(at, name, size)?;
-                }
-                for (at, size, name) in [(40, 16, "comm"), (56, 80, "arguments")] {
-                    let text = data[at..at + size]
-                        .split(|b| *b == 0)
-                        .next()
-                        .unwrap_or_default();
-                    self.field(at, name, size, "text_lossy", &String::from_utf8_lossy(text))?;
-                }
-            }
-            "NT_FPREGSET" | "NT_X86_XSTATE" if data.len() >= 512 => {
-                for (at, name, size) in [
-                    (0, "x87_control", 2),
-                    (2, "x87_status", 2),
-                    (4, "x87_tag", 1),
-                    (6, "x87_opcode", 2),
-                    (24, "mxcsr", 4),
-                    (28, "mxcsr_mask", 4),
-                ] {
-                    self.number(at, name, size)?;
-                }
-                for i in 0..16 {
-                    let at = 160 + i * 16;
-                    self.field(
-                        at,
-                        &format!("xmm{i}"),
-                        16,
-                        "raw_hex",
-                        &hex::encode(&data[at..at + 16]),
-                    )?;
-                }
-                if kind == "NT_X86_XSTATE" {
-                    if data.len() < 576 {
-                        return Ok("partial");
-                    }
-                    self.number(512, "xstate_bv", 8)?;
-                    self.number(520, "xcomp_bv", 8)?;
-                }
-            }
-            "NT_AUXV" => {
-                for at in (0..data.len() / 16).map(|i| i * 16) {
-                    self.number(at, "auxv_type", 8)?;
-                    self.number(at + 8, "auxv_value", 8)?;
-                    if word(data, at, 8) == 0 {
-                        return Ok("decoded");
-                    }
-                }
-                return Ok("partial");
-            }
-            "NT_FILE" if data.len() >= 16 => {
-                self.number(0, "mapping_count", 8)?;
-                self.number(8, "page_size", 8)?;
-                let count = word(data, 0, 8);
-                if count > ((data.len() - 16) / 24) as u64 {
-                    return Ok("partial");
-                }
-                let mut path_at = 16 + count as usize * 24;
-                for i in 0..count as usize {
-                    let at = 16 + i * 24;
-                    let Some(len) = data[path_at..].iter().position(|b| *b == 0) else {
-                        return Ok("partial");
-                    };
-                    let start = word(data, at, 8);
-                    let end = word(data, at + 8, 8);
-                    if end <= start {
-                        return Ok("partial");
-                    }
-                    self.db
-                        .prepare_cached("INSERT INTO elf_file_mappings VALUES(?,?,?,?,?,?,?,?)")?
-                        .execute(params![
-                            self.note,
-                            i,
-                            at,
-                            start.to_be_bytes(),
-                            end.to_be_bytes(),
-                            word(data, at + 16, 8).to_string(),
-                            &data[path_at..path_at + len],
-                            path_at
-                        ])?;
-                    path_at += len + 1;
-                }
-            }
-            "unknown" => return Ok("raw"),
-            _ => return Ok("partial"),
+        let decoded = decode_note_descriptor(kind, self.data);
+        let mut put_field = self
+            .db
+            .prepare_cached("INSERT INTO elf_note_fields VALUES(?,?,?,?,?,?)")?;
+        for f in &decoded.fields {
+            put_field.execute(params![
+                self.note,
+                f.descriptor_offset,
+                f.name,
+                f.encoding,
+                f.value,
+                f.byte_length
+            ])?;
         }
-        Ok("decoded")
+        if let Some((tid, rip, rsp)) = decoded.thread_pos {
+            self.db.execute(
+                "INSERT INTO elf_thread_positions VALUES(?,?,?,?)",
+                params![self.note, tid, rip, rsp],
+            )?;
+        }
+        if !decoded.file_mappings.is_empty() {
+            let mut put_map = self
+                .db
+                .prepare_cached("INSERT INTO elf_file_mappings VALUES(?,?,?,?,?,?,?,?)")?;
+            for m in &decoded.file_mappings {
+                put_map.execute(params![
+                    self.note,
+                    m.ordinal,
+                    m.descriptor_offset,
+                    m.start_va,
+                    m.end_va,
+                    m.page_offset,
+                    m.path,
+                    m.path_offset
+                ])?;
+            }
+        }
+        Ok(decoded.decode_state)
     }
 }
 
-fn kind(owner: &[u8], ty: u64, machine: u16) -> &'static str {
+pub(crate) fn note_kind(owner: &[u8], ty: u64, machine: u16) -> &'static str {
     match (owner.strip_suffix(&[0]).unwrap_or(owner), ty, machine) {
         (b"CORE", 1, 62) => "NT_PRSTATUS",
         (b"CORE", 2, 62) => "NT_FPREGSET",
@@ -175,6 +260,7 @@ fn kind(owner: &[u8], ty: u64, machine: u16) -> &'static str {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_segment(
     db: &Connection,
     input: &str,
@@ -198,7 +284,7 @@ fn parse_segment(
             return Ok(Some("incomplete_note_record"));
         }
         let owner = &tail[12..12 + name_size];
-        let kind = kind(owner, ty, machine);
+        let kind = note_kind(owner, ty, machine);
         // The full owner and padding are in the segment chunks even for unrecognized producers.
         let owner_label = (owner.len() <= 256)
             .then(|| String::from_utf8_lossy(owner.strip_suffix(&[0]).unwrap_or(owner)));
@@ -220,6 +306,7 @@ fn parse_segment(
     Ok(None)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn store(
     db: &Connection,
     input: &str,
@@ -278,6 +365,7 @@ pub(crate) fn store(
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn link_execution(db: &Connection) -> Result<()> {
     db.execute_batch("
     WITH positions AS (

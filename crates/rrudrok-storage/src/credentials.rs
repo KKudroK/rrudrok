@@ -126,7 +126,24 @@ impl CredentialRegistry {
     }
     pub(crate) fn refresh(&mut self) {
         for token in self.tokens.values_mut() {
-            token.locations.sort_by(|a, b| a.id.cmp(&b.id));
+            token.locations.sort_by(|a, b| {
+                (
+                    &a.scope.node_name,
+                    a.host_pid,
+                    &a.process_key,
+                    &a.source,
+                    &a.address_or_path,
+                    &a.id,
+                )
+                    .cmp(&(
+                        &b.scope.node_name,
+                        b.host_pid,
+                        &b.process_key,
+                        &b.source,
+                        &b.address_or_path,
+                        &b.id,
+                    ))
+            });
             token.request_ids = token
                 .locations
                 .iter()
@@ -185,8 +202,20 @@ pub(crate) fn populate_credentials(
     p: &WriteParams<'_>,
     inputs: crate::observations::Inputs<'_>,
 ) -> Result<usize> {
+    let capture_id = if !p.kernel_report.isolation.scope.capture_id.is_empty() {
+        p.kernel_report.isolation.scope.capture_id.clone()
+    } else if !p.kernel_report.control_trace.scope.capture_id.is_empty() {
+        p.kernel_report.control_trace.scope.capture_id.clone()
+    } else {
+        crate::v12_store::deterministic_capture_id(
+            &p.kernel_report.node_name,
+            &p.kernel_report.boot_id,
+            &p.kernel_report.kernel.case.manifest_sha256,
+            p.kernel_report.kernel.case.image_size,
+        )
+    };
     let scope = CaptureScope {
-        capture_id: p.run_id.into(),
+        capture_id,
         node_name: p.kernel_report.node_name.clone(),
         boot_id: p.kernel_report.boot_id.clone(),
     };

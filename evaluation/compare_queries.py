@@ -68,8 +68,12 @@ def standalone(path):
 
 def describe(path):
     with contextlib.closing(opened(path)) as db:
-        inputs = db.execute("SELECT input_id,input_kind,file_path,size_bytes,sha256,capture_status,"
-                            "captured_started_at,captured_ended_at FROM inputs ORDER BY input_id").fetchall()
+        if is_v12(db) and db.execute("SELECT count(*) FROM main.capture_nodes WHERE node_id!='__cluster__'").fetchone()[0] > 1:
+            inputs = db.execute("SELECT node_id||':'||input_id AS input_id,input_kind,file_path,size_bytes,sha256,capture_status,"
+                                "captured_started_at,captured_ended_at FROM main.inputs ORDER BY input_id").fetchall()
+        else:
+            inputs = db.execute("SELECT input_id,input_kind,file_path,size_bytes,sha256,capture_status,"
+                                "captured_started_at,captured_ended_at FROM inputs ORDER BY input_id").fetchall()
         runs = [r[0] for r in db.execute("SELECT run_id FROM analysis_runs")]
         if table(db, "node_local_analysis_runs"):
             runs += [r[0] for r in db.execute("SELECT run_id FROM node_local_analysis_runs")]
@@ -159,7 +163,16 @@ def equality(view, values, errors, metadata):
     return result
 
 
+def is_v12(db):
+    return db.execute("PRAGMA user_version").fetchone()[0] >= 12
+
+
 def scopes(db):
+    if is_v12(db):
+        nodes = [r[0] for r in db.execute("SELECT node_id FROM main.capture_nodes WHERE node_id!='__cluster__' ORDER BY node_id")]
+        if len(nodes) > 1:
+            return [(n, "") for n in nodes]
+        return [(None, "")]
     if table(db, "node_local_inputs"):
         return [(r[0], "node_local_") for r in db.execute("SELECT node_id FROM capture_nodes ORDER BY node_id")]
     return [(None, "")]
@@ -185,6 +198,13 @@ def plans(command, db):
         result["pod"] = ["pod", uid, "--node", node, "--section", "boundary", "--limit", "8"]
         result["memory"] = ["memory", object_selector or "0x", "--node", node, "--pod", uid, "--limit", "8"]
     for node, prefix in scopes(db):
+        if is_v12(db) and table(db, "kernel_structures"):
+            where = " AND node_id=?" if node else ""
+            hit = db.execute(f"SELECT hex(address_be) FROM main.kernel_structures WHERE type_key='task_struct'{where} ORDER BY address_be LIMIT 1",
+                             [node] if node else []).fetchone()
+            if hit:
+                result["structure"] = ["structure", "task_struct", hit[0], "--field", "pid"] + (["--node", node] if node else [])
+                break
         if not table(db, prefix + "decoded_structure_fields"):
             continue
         join = " AND o.source_node_id=t.source_node_id" if node else ""
@@ -204,14 +224,24 @@ def plans(command, db):
 
 def sqlite_work(db):
     node, prefix = scopes(db)[0]
-    scope = "source_node_id=? AND " if node else ""
+    scope_col = "node_id" if is_v12(db) else "source_node_id"
+    scope = f"{scope_col}=? AND " if node else ""
     args = [node] if node else []
-    fd = db.execute(f"SELECT host_pid,fd FROM {prefix}kernel_fds WHERE {scope}1 ORDER BY host_pid,fd LIMIT 1", args).fetchone()
+    fd_tbl = "main.kernel_fds" if is_v12(db) else f"{prefix}kernel_fds"
+    fd = db.execute(f"SELECT host_pid,fd FROM {fd_tbl} WHERE {scope}1 ORDER BY host_pid,fd LIMIT 1", args).fetchone()
     query = {}
     if fd:
-        query["fd_owner"] = (f"SELECT host_pid,fd,file_address,path,kind FROM {prefix}kernel_fds "
+        query["fd_owner"] = (f"SELECT host_pid,fd,file_address,path,kind FROM {fd_tbl} "
                              f"WHERE {scope}host_pid=? AND fd=? ORDER BY id", [*args, *fd])
-    if table(db, prefix + "structure_obs"):
+    if is_v12(db) and table(db, "kernel_structures"):
+        ks_scope = "node_id=? AND " if node else ""
+        address = db.execute(f"SELECT type_key,address_be FROM main.kernel_structures WHERE {ks_scope}1 ORDER BY type_key,address_be LIMIT 1", args).fetchone()
+        if address:
+            query["kernel_structure_address"] = (
+                f"SELECT hex(address_be),layout_id FROM main.kernel_structures WHERE {ks_scope}type_key=? AND address_be=?",
+                [*args, *address],
+            )
+    elif table(db, prefix + "structure_obs"):
         address = db.execute(f"SELECT capture_id,address_be FROM {prefix}structure_obs WHERE {scope}address_space='kernel_virtual' "
                              "AND owner_key='kernel' ORDER BY capture_id,address_be LIMIT 1", args).fetchone()
         if address:
@@ -223,63 +253,95 @@ def sqlite_work(db):
 
 def new_work(db):
     node, pre = scopes(db)[0]
+    v12 = is_v12(db)
     node_arg = ["--node", node] if node else []
-    condition = "source_node_id=? AND " if node else ""
+    scope_col = "node_id" if v12 else "source_node_id"
+    condition = f"{scope_col}=? AND " if node else ""
     args = [node] if node else []
     cli = {"sources": ["memory", "--limit", "8", *node_arg],
            "fields": ["memory", "--fields", "--type", "sock", "--field", "sk_filter", "--limit", "8", *node_arg]}
+    if v12 and table(db, "kernel_socket_filters"):
+        cli["filters"] = ["memory", "--filters", "--limit", "8", *node_arg]
     sql = {}
-    if not table(db, pre + "memory_sources"):
+    src_table = "main.inputs" if v12 else f"{pre}memory_sources"
+    if not table(db, src_table.split(".")[-1]):
         return {}, {}
-    source = db.execute(f"SELECT input_id FROM {pre}memory_sources WHERE {condition}address_space='process_virtual' "
+    source = db.execute(f"SELECT input_id FROM {src_table} WHERE {condition}address_space='process_virtual' "
                      "AND inventory_status IN ('complete','partial') ORDER BY input_id LIMIT 1", args).fetchone()
-    if table(db, pre + "function_flow_views"):
+    if table(db, pre + "function_flow_views") or v12:
         cli["flow"] = ["flow", "--limit", "8", *node_arg]
     if source:
         core = source[0]
         if table(db, pre + "memory_resource_files"):
-            # Prefer an observed typed resource for the demonstration; queries against
-            # any other FD remain available and are not counted as typed evidence.
-            object_scope = " AND o.source_node_id=f.source_node_id" if node else ""
-            item = db.execute(
-                f"SELECT input_id,fd_number FROM {pre}memory_resource_files f WHERE {condition}"
-                f"target_type IS NOT NULL ORDER BY EXISTS(SELECT 1 FROM {pre}memory_resource_objects o "
-                f"WHERE o.fd_row_id=f.fd_row_id{object_scope}) DESC,input_id,fd_number LIMIT 1", args
-            ).fetchone()
+            object_scope = f" AND o.{scope_col}=f.{scope_col}" if node else ""
+            if v12:
+                item = db.execute(
+                    f"SELECT input_id,fd_number FROM main.memory_resource_files f WHERE {condition}"
+                    f"target_type IS NOT NULL ORDER BY EXISTS(SELECT 1 FROM main.memory_resource_bindings b "
+                    f"WHERE b.node_id=f.node_id AND b.verified_fd_row_id=f.fd_row_id AND b.object_id IS NOT NULL) DESC,input_id,fd_number LIMIT 1", args
+                ).fetchone()
+            else:
+                item = db.execute(
+                    f"SELECT input_id,fd_number FROM {pre}memory_resource_files f WHERE {condition}"
+                    f"target_type IS NOT NULL ORDER BY EXISTS(SELECT 1 FROM {pre}memory_resource_objects o "
+                    f"WHERE o.fd_row_id=f.fd_row_id{object_scope}) DESC,input_id,fd_number LIMIT 1", args
+                ).fetchone()
             if item:
                 core, fd = item
                 cli["resources"] = ["memory", "--resources", "--input", core, "--fd", str(fd), *node_arg]
-                sql["resource_fd"] = (f"SELECT fd_number,status,target_type,target_address FROM {pre}memory_resource_files "
+                res_tbl = "main.memory_resource_files" if v12 else f"{pre}memory_resource_files"
+                sql["resource_fd"] = (f"SELECT fd_number,status,target_type,target_address FROM {res_tbl} "
                                        f"WHERE {condition}input_id=? AND fd_number=?", [*args, core, fd])
         for mode in ("threads", "notes", "mappings", "gaps"):
             cli[mode] = ["memory", "--input", core, "--" + mode, "--limit", "8", *node_arg]
-        segment = db.execute(f"SELECT segment_index,stored_size FROM {pre}elf_note_segments "
-                             f"WHERE {condition}input_id=? AND stored_size>0 ORDER BY segment_index LIMIT 1",
-                             [*args, core]).fetchone()
+        if v12:
+            segment = db.execute(
+                f"SELECT region_index,coalesce(file_size,0) FROM main.memory_regions WHERE {condition}"
+                "input_id=? AND region_kind='elf_pt_note' AND coalesce(file_size,0)>0 ORDER BY region_index LIMIT 1",
+                [*args, core],
+            ).fetchone()
+        else:
+            segment = db.execute(f"SELECT segment_index,stored_size FROM {pre}elf_note_segments "
+                                 f"WHERE {condition}input_id=? AND stored_size>0 ORDER BY segment_index LIMIT 1",
+                                 [*args, core]).fetchone()
         if segment:
             index, size = segment
             cli["note_bytes"] = ["memory", "--input", core, "--notes", "--region", str(index),
                                  "--address", "0", "--length", str(min(32, size)), *node_arg]
-        part = db.execute(f"SELECT region_index,relative_offset,byte_length FROM {pre}memory_extents "
-                          f"WHERE {condition}input_id=? AND status='stored' ORDER BY region_index,relative_offset LIMIT 1",
-                          [*args, core]).fetchone()
+        ext_tbl = "main.memory_extents" if v12 else f"{pre}memory_extents"
+        reg_tbl = "main.memory_regions" if v12 else f"{pre}memory_regions"
+        note_filter = "AND region_index IN (SELECT region_index FROM main.memory_regions WHERE " + condition + "input_id=? AND region_kind!='elf_pt_note') " if v12 else ""
+        part = db.execute(
+            f"SELECT region_index,relative_offset,byte_length FROM {ext_tbl} "
+            f"WHERE {condition}input_id=? AND status='stored' {note_filter}ORDER BY region_index,relative_offset LIMIT 1",
+            ([*args, core, *args, core] if v12 else [*args, core]),
+        ).fetchone()
         if part:
             index, offset, size = part
-            addr = db.execute(f"SELECT start_address FROM {pre}memory_regions WHERE {condition}input_id=? AND region_index=?",
+            addr = db.execute(f"SELECT start_address FROM {reg_tbl} WHERE {condition}input_id=? AND region_index=?",
                               [*args, core, index]).fetchone()[0]
             cli["core_bytes"] = ["memory", "--input", core, "--region", str(index), "--address",
                                  hex(int(addr, 16) + offset), "--length", str(min(64, size)), *node_arg]
-    hit = db.execute(f"SELECT region_index,relative_offset,byte_length FROM {pre}memory_extents WHERE {condition}"
+    ext_tbl = "main.memory_extents" if v12 else f"{pre}memory_extents"
+    reg_tbl = "main.memory_regions" if v12 else f"{pre}memory_regions"
+    hit = db.execute(f"SELECT region_index,relative_offset,byte_length FROM {ext_tbl} WHERE {condition}"
                      "input_id='lime:primary' AND status='stored' ORDER BY region_index,relative_offset LIMIT 1", args).fetchone()
     if hit:
         region, offset, size = hit
-        start = db.execute(f"SELECT start_address FROM {pre}memory_regions WHERE {condition}input_id='lime:primary' AND region_index=?",
+        start = db.execute(f"SELECT start_address FROM {reg_tbl} WHERE {condition}input_id='lime:primary' AND region_index=?",
                            [*args, region]).fetchone()[0]
         cli["physical_bytes"] = ["memory", "--input", "lime:primary", "--address", hex(int(start, 16)+offset),
                                  "--length", str(min(64, size)), *node_arg]
-        sql["physical_extent_bytes"] = (f"SELECT hex(substr(data,1,?)) FROM {pre}memory_extents WHERE {condition}"
-                                        "input_id='lime:primary' AND region_index=? AND relative_offset=?",
-                                        [min(64, size), *args, region, offset])
+        if v12:
+            sql["physical_extent_bytes"] = (
+                f"SELECT CASE WHEN encoding='raw' THEN hex(substr(data,1,?)) ELSE hex(data) END FROM main.memory_extents WHERE {condition}"
+                "input_id='lime:primary' AND region_index=? AND relative_offset=?",
+                [min(64, size), *args, region, offset],
+            )
+        else:
+            sql["physical_extent_bytes"] = (f"SELECT hex(substr(data,1,?)) FROM {pre}memory_extents WHERE {condition}"
+                                            "input_id='lime:primary' AND region_index=? AND relative_offset=?",
+                                            [min(64, size), *args, region, offset])
     return cli, sql
 
 
@@ -309,6 +371,53 @@ OBSERVATIONS = {
 
 def fingerprints(db):
     values = {}
+    if is_v12(db):
+        nodes = [r[0] for r in db.execute("SELECT node_id FROM main.capture_nodes WHERE node_id!='__cluster__' ORDER BY node_id")]
+        cluster = len(nodes) > 1
+        op_scope = "__cluster__" if cluster else nodes[0]
+        sources = {
+            "processes": ("main.processes", "1=1"),
+            "kernel_fds": ("main.kernel_fds", "1=1"),
+            "kernel_sockets": ("main.kernel_socket_entries", "socket_lifecycle='live'"),
+            "kernel_files_dcache": ("main.kernel_files", "origin_kind='dcache'"),
+            "goroutines": ("main.goroutines", "1=1"),
+            "runtime_objects": ("main.runtime_objects", "1=1"),
+            "runtime_resource_bindings": ("main.memory_resource_bindings", "1=1"),
+        }
+        node_scoped = set(sources)
+        for name, names in OBSERVATIONS.items():
+            cols = names.split()
+            if name in node_scoped:
+                tbl, cond = sources[name]
+                columns = (["node_id"] if cluster else []) + cols
+                select = (["node_id"] if cluster else []) + cols
+                if cluster and name == "processes":
+                    select = [
+                        ("CASE WHEN target_id LIKE node_id||':%' THEN substr(target_id, length(node_id)+2) ELSE target_id END AS target_id"
+                         if c == "target_id" else c)
+                        for c in select
+                    ]
+                    order = ",".join(str(i + 1) for i in range(len(select)))
+                else:
+                    order = ",".join(select)
+                sql = f"SELECT {','.join(select)} FROM {tbl} WHERE {cond} ORDER BY {order}"
+                params = []
+            else:
+                columns = cols
+                select = cols
+                order = ",".join(select)
+                sql = f"SELECT {','.join(select)} FROM main.{name} WHERE scope_key=? ORDER BY {order}"
+                params = [op_scope]
+            h = hashlib.sha256()
+            count = 0
+            for row in db.execute(sql, params):
+                fields = [{"blob_hex": value.hex()} if isinstance(value, bytes) else value for value in row]
+                h.update(json.dumps(fields, ensure_ascii=True, separators=(",", ":")).encode())
+                h.update(b"\n")
+                count += 1
+            out_cols = (["source_node_id"] if cluster and name in node_scoped else []) + cols
+            values[name] = {"columns": out_cols, "table": tbl if name in node_scoped else f"main.{name}", "rows": count, "sha256": h.hexdigest()}
+        return values
     has_local = table(db, "node_local_processes")
     for name, names in OBSERVATIONS.items():
         local = has_local and name in {"processes", "kernel_fds", "kernel_sockets", "kernel_files_dcache",
@@ -421,8 +530,13 @@ def compare(case, exes, paths, args):
         if args.phase != "timing":
             old_rows, new_rows = (fingerprints(db) for db in dbs)
             report["all_row_checks"] = {
-                name: {"equal": left == new_rows[name] if "rows" in left and "rows" in new_rows[name] else None,
-                       "main": left, "feature": new_rows[name]}
+                name: {
+                    "equal": (left.get("columns") == new_rows[name].get("columns")
+                              and left.get("rows") == new_rows[name].get("rows")
+                              and left.get("sha256") == new_rows[name].get("sha256"))
+                    if "rows" in left and "rows" in new_rows[name] else None,
+                    "main": left, "feature": new_rows[name],
+                }
                 for name, left in old_rows.items()
             }
             for view, command in tasks.items():

@@ -2095,11 +2095,7 @@ fn go_bss_global_key_pipe_binding_and_overlayfs_aead_decryption() {
         serde_json::from_slice(&fs::read(out_dir.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(storage_manifest["evidence_format"], 1);
     let packs = storage_manifest["packs"].as_array().unwrap();
-    for name in [
-        "blobs/kernel_structures.bin",
-        "blobs/audit_runs.bin",
-        "blobs/socket_messages.bin",
-    ] {
+    for name in ["blobs/audit_runs.bin", "blobs/socket_messages.bin"] {
         use sha2::{Digest, Sha256};
         let entry = packs.iter().find(|v| v["path"] == name).expect(name);
         let bytes = fs::read(out_dir.join(name)).unwrap();
@@ -4118,4 +4114,868 @@ fn saved_attack_results_are_visible_only_after_publication() {
         .unwrap(),
         0
     );
+}
+
+mod schema_v12_tests {
+    use super::*;
+    use rrudrok_core::capture::DumpCase;
+    use rrudrok_core::control_socket::{CaptureScope, ControlTrace};
+    use rrudrok_core::elf_core::{PodManifestLoaded, PodTarget};
+    use rrudrok_core::isf::Isf;
+    use rrudrok_core::isolation::IsolationSnapshot;
+    use rrudrok_core::linux::LinuxKernel;
+    use rrudrok_core::paging::PageTable;
+    use rrudrok_kernel::carve::CapturePolicySummary;
+    use rrudrok_kernel::network::{KernelSocketRecord, NetworkScanResult};
+    use rrudrok_kernel::processes::{KernelFdRecord, ProcessRecord};
+    use rrudrok_kernel::slab::SlabScanResult;
+    use rrudrok_kernel::KernelAnalysisReport;
+    use rrudrok_runtime::{EvidenceRecordItem, TargetAnalysisResult};
+    use rrudrok_storage::{
+        blob_compression_enabled, correlate_existing_node_dirs, set_blob_compression,
+        write_analysis_outputs, WriteParams,
+    };
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    struct CompressionGuard(bool);
+    impl Drop for CompressionGuard {
+        fn drop(&mut self) {
+            set_blob_compression(self.0);
+        }
+    }
+
+    fn write_lime_range(path: &std::path::Path, phys_start: u64, data: &[u8]) {
+        let mut buf = Vec::with_capacity(32 + data.len());
+        buf.extend_from_slice(&0x4c69_4d45u32.to_le_bytes()); // "EMiL" little-endian
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&phys_start.to_le_bytes());
+        buf.extend_from_slice(&(phys_start + data.len() as u64 - 1).to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(data);
+        fs::write(path, buf).unwrap();
+    }
+
+    fn build_minimal_elf64_core(load_va: u64, load_bytes: &[u8]) -> Vec<u8> {
+        let ehdr_size = 64usize;
+        let phdr_size = 56usize;
+        let phnum = 2usize; // PT_LOAD + PT_NOTE
+        let headers_end = ehdr_size + phnum * phdr_size;
+        let note_offset = headers_end;
+        // Single NT_FILE-like note (type 0x46494c45) with owner "CORE\0" + page_offset/count
+        let mut note = Vec::new();
+        note.extend_from_slice(&5u32.to_le_bytes()); // namesz "CORE\0"
+        note.extend_from_slice(&16u32.to_le_bytes()); // descsz
+        note.extend_from_slice(&0x4649_4c45u32.to_le_bytes()); // note type
+        note.extend_from_slice(b"CORE\0\0\0\0");
+        note.extend_from_slice(&0u64.to_le_bytes()); // count=0
+        note.extend_from_slice(&4096u64.to_le_bytes()); // page_size=4096
+        let load_offset = note_offset + note.len();
+
+        let mut core = vec![0u8; load_offset + load_bytes.len()];
+        core[0..4].copy_from_slice(b"\x7fELF");
+        core[4] = 2; // ELFCLASS64
+        core[5] = 1; // ELFDATA2LSB
+        core[6] = 1; // EV_CURRENT
+        core[16..18].copy_from_slice(&4u16.to_le_bytes()); // ET_CORE
+        core[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        core[20..24].copy_from_slice(&1u32.to_le_bytes());
+        core[32..40].copy_from_slice(&(ehdr_size as u64).to_le_bytes()); // e_phoff
+        core[52..54].copy_from_slice(&(ehdr_size as u16).to_le_bytes());
+        core[54..56].copy_from_slice(&(phdr_size as u16).to_le_bytes());
+        core[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+
+        // PT_LOAD (type=1, flags=6 RW)
+        let p0 = ehdr_size;
+        core[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+        core[p0 + 4..p0 + 8].copy_from_slice(&6u32.to_le_bytes());
+        core[p0 + 8..p0 + 16].copy_from_slice(&(load_offset as u64).to_le_bytes());
+        core[p0 + 16..p0 + 24].copy_from_slice(&load_va.to_le_bytes());
+        core[p0 + 24..p0 + 32].copy_from_slice(&0u64.to_le_bytes());
+        core[p0 + 32..p0 + 40].copy_from_slice(&(load_bytes.len() as u64).to_le_bytes());
+        core[p0 + 40..p0 + 48].copy_from_slice(&(load_bytes.len() as u64).to_le_bytes());
+        core[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+
+        // PT_NOTE (type=4, flags=4 R)
+        let p1 = ehdr_size + phdr_size;
+        core[p1..p1 + 4].copy_from_slice(&4u32.to_le_bytes());
+        core[p1 + 4..p1 + 8].copy_from_slice(&4u32.to_le_bytes());
+        core[p1 + 8..p1 + 16].copy_from_slice(&(note_offset as u64).to_le_bytes());
+        core[p1 + 32..p1 + 40].copy_from_slice(&(note.len() as u64).to_le_bytes());
+        core[p1 + 40..p1 + 48].copy_from_slice(&(note.len() as u64).to_le_bytes());
+        core[p1 + 48..p1 + 56].copy_from_slice(&4u64.to_le_bytes());
+
+        core[note_offset..note_offset + note.len()].copy_from_slice(&note);
+        core[load_offset..load_offset + load_bytes.len()].copy_from_slice(load_bytes);
+        core
+    }
+
+    fn sha256_file(path: &std::path::Path) -> String {
+        let data = fs::read(path).unwrap();
+        hex::encode(Sha256::digest(&data))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn make_v12_node_inputs(
+        base: &std::path::Path,
+        node_name: &str,
+        boot_id: &str,
+        starttime_ticks: i64,
+        core_begin_ns: Option<i64>,
+        lime_begin_iso: Option<&str>,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        Vec<PodManifestLoaded>,
+        Vec<PodTarget>,
+        Vec<TargetAnalysisResult>,
+    ) {
+        fs::create_dir_all(base).unwrap();
+        let kdump_dir = base.join("kdump");
+        fs::create_dir_all(&kdump_dir).unwrap();
+
+        let mut ram = vec![0u8; 8192];
+        ram[0..512].fill(0x5A);
+        let sk_filter_va = 0xffff_8880_0000_1100u64;
+        ram[0x1000..0x1008].copy_from_slice(&sk_filter_va.to_le_bytes());
+        let bpf_prog_va = 0xffff_8880_0000_1200u64;
+        ram[0x1100..0x1108].copy_from_slice(&bpf_prog_va.to_le_bytes());
+        ram[0x1200] = 1; // jited=1
+        ram[0x1204..0x1208].copy_from_slice(&1u32.to_le_bytes());
+        ram[0x1208..0x120c].copy_from_slice(&64u32.to_le_bytes());
+        ram[0x120c..0x1210].copy_from_slice(&1u32.to_le_bytes());
+        ram[0x1210..0x1218].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44]);
+        let orig_fprog_va = 0xffff_8880_0000_1300u64;
+        ram[0x1218..0x1220].copy_from_slice(&orig_fprog_va.to_le_bytes());
+        ram[0x1300..0x1302].copy_from_slice(&2u16.to_le_bytes());
+        let orig_filter_va = 0xffff_8880_0000_1400u64;
+        ram[0x1308..0x1310].copy_from_slice(&orig_filter_va.to_le_bytes());
+        ram[0x1400..0x1402].copy_from_slice(&0x0015u16.to_le_bytes());
+        ram[0x1402] = 0;
+        ram[0x1403] = 1;
+        ram[0x1404..0x1408].copy_from_slice(&0x5293u32.to_le_bytes());
+        ram[0x1408..0x140a].copy_from_slice(&0x0006u16.to_le_bytes());
+        ram[0x140c..0x1410].copy_from_slice(&0u32.to_le_bytes());
+
+        let pipe_va = 0xffff_8880_0000_1600u64;
+        ram[0x1508..0x1510].copy_from_slice(&pipe_va.to_le_bytes());
+        ram[0x1600..0x1604].copy_from_slice(&1u32.to_le_bytes());
+        ram[0x1604..0x1608].copy_from_slice(&1u32.to_le_bytes());
+        ram[0x1608..0x160c].copy_from_slice(&16u32.to_le_bytes());
+
+        write_lime_range(&kdump_dir.join("memory.lime"), 0, &ram);
+        let ram_len = ram.len() as u64;
+        fs::write(
+            kdump_dir.join("ranges.jsonl"),
+            format!("{{\"physical_start\":0,\"bytes\":{ram_len},\"status\":\"selected\",\"file_offset\":0}}\n"),
+        )
+        .unwrap();
+        let mut src_meta = serde_json::Map::new();
+        src_meta.insert("node".into(), json!(node_name));
+        src_meta.insert("boot_id".into(), json!(boot_id));
+        src_meta.insert("kernel_release".into(), json!("6.8.0-test"));
+        src_meta.insert("page_offset_base".into(), json!(0xffff_8880_0000_0000u64));
+        let mut root_manifest = serde_json::Map::new();
+        root_manifest.insert("schema".into(), json!(2));
+        root_manifest.insert("tool".into(), json!("kerneldump"));
+        root_manifest.insert("artifact".into(), json!("memory.lime"));
+        root_manifest.insert("ram_ranges".into(), json!([[0u64, ram_len]]));
+        root_manifest.insert("source".into(), Value::Object(src_meta));
+        if let Some(ts) = lime_begin_iso {
+            root_manifest.insert("started_at".into(), json!(ts));
+        }
+        fs::write(
+            kdump_dir.join("manifest.json"),
+            serde_json::to_vec(&Value::Object(root_manifest)).unwrap(),
+        )
+        .unwrap();
+
+        let isf_path = base.join("isf.json");
+        fs::write(
+            &isf_path,
+            serde_json::to_vec(&json!({
+                "symbols": {},
+                "enums": {},
+                "base_types": {
+                    "unsigned int": {"kind": "int", "size": 4, "signed": false, "endian": "little"},
+                    "unsigned short": {"kind": "int", "size": 2, "signed": false, "endian": "little"},
+                    "unsigned char": {"kind": "int", "size": 1, "signed": false, "endian": "little"},
+                    "pointer": {"kind": "pointer", "size": 8}
+                },
+                "user_types": {
+                    "sock": {
+                        "kind": "struct", "size": 16,
+                        "fields": {
+                            "sk_filter": {"offset": 0, "type": {"kind": "pointer", "subtype": {"kind": "struct", "name": "sk_filter"}}}
+                        }
+                    },
+                    "sk_filter": {
+                        "kind": "struct", "size": 8,
+                        "fields": {
+                            "prog": {"offset": 0, "type": {"kind": "pointer", "subtype": {"kind": "struct", "name": "bpf_prog"}}}
+                        }
+                    },
+                    "bpf_prog": {
+                        "kind": "struct", "size": 32,
+                        "fields": {
+                            "jited": {"offset": 0, "type": {"kind": "base", "name": "unsigned int"}},
+                            "len": {"offset": 4, "type": {"kind": "base", "name": "unsigned int"}},
+                            "jited_len": {"offset": 8, "type": {"kind": "base", "name": "unsigned int"}},
+                            "type": {"offset": 12, "type": {"kind": "base", "name": "unsigned int"}},
+                            "tag": {"offset": 16, "type": {"kind": "array", "count": 8, "subtype": {"kind": "base", "name": "unsigned char"}}},
+                            "orig_prog": {"offset": 24, "type": {"kind": "pointer", "subtype": {"kind": "struct", "name": "sock_fprog_kern"}}}
+                        }
+                    },
+                    "sock_fprog_kern": {
+                        "kind": "struct", "size": 16,
+                        "fields": {
+                            "len": {"offset": 0, "type": {"kind": "base", "name": "unsigned short"}},
+                            "filter": {"offset": 8, "type": {"kind": "pointer", "subtype": {"kind": "struct", "name": "sock_filter"}}}
+                        }
+                    },
+                    "sock_filter": {"kind": "struct", "size": 8, "fields": {}},
+                    "file": {
+                        "kind": "struct", "size": 16,
+                        "fields": {
+                            "f_op": {"offset": 0, "type": {"kind": "pointer", "subtype": {"kind": "struct", "name": "file_operations"}}},
+                            "private_data": {"offset": 8, "type": {"kind": "pointer", "subtype": {"kind": "base", "name": "unsigned int"}}}
+                        }
+                    },
+                    "pipe_inode_info": {
+                        "kind": "struct", "size": 16,
+                        "fields": {
+                            "head": {"offset": 0, "type": {"kind": "base", "name": "unsigned int"}},
+                            "tail": {"offset": 4, "type": {"kind": "base", "name": "unsigned int"}},
+                            "ring_size": {"offset": 8, "type": {"kind": "base", "name": "unsigned int"}}
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let target_id = format!("500:{starttime_ticks}");
+        let input_id = format!("core:{target_id}");
+        let core_bytes = build_minimal_elf64_core(0x40_0000, &[0x42u8; 4096]);
+        let core_path = base.join(format!("core.500.{starttime_ticks}"));
+        fs::write(&core_path, &core_bytes).unwrap();
+        let pod_uid = "99999999-1111-2222-3333-444444444444".to_string();
+        let manifest_path = base.join("pod_manifest.json");
+        fs::write(&manifest_path, b"{}").unwrap();
+
+        let target = PodTarget {
+            target_id: target_id.clone(),
+            host_pid: 500,
+            starttime_ticks,
+            pod_uid: Some(pod_uid.clone()),
+            pod_name: Some("go-app".into()),
+            pod_namespace: Some("prod".into()),
+            container_id: Some("ctr-go-1".into()),
+            container_name: Some("app".into()),
+            cgroup: None,
+            executable: Some("/app/server".into()),
+            args: vec!["/app/server".into()],
+            capture_status: "complete".into(),
+            core_sha256: Some(sha256_file(&core_path)),
+            begin_ns: core_begin_ns,
+            end_ns: core_begin_ns.map(|v| v + 50_000_000),
+            core_path: core_path.clone(),
+            manifest_path: manifest_path.clone(),
+            manifest_mappings: vec![],
+        };
+        let manifests = vec![PodManifestLoaded {
+            manifest_path,
+            manifest_sha256: "deadbeef".repeat(8),
+            schema: Some(2),
+            node: Some(node_name.into()),
+            boot_id: Some(boot_id.into()),
+            pod_uid: Some(pod_uid),
+            pod_name: Some("go-app".into()),
+            pod_namespace: Some("prod".into()),
+            begin_ns: core_begin_ns,
+            end_ns: core_begin_ns.map(|v| v + 50_000_000),
+            status: Some("complete".into()),
+            targets: vec![target.clone()],
+            warnings: vec![],
+            memory_gaps: Default::default(),
+        }];
+        let targets = vec![target];
+        let results = vec![TargetAnalysisResult {
+            target_id: target_id.clone(),
+            engine: "runtime".into(),
+            runtime: "go".into(),
+            version: Some("go1.26.2".into()),
+            status: "complete".into(),
+            records: vec![EvidenceRecordItem {
+                record_id: "obj:pipe".into(),
+                target_id,
+                input_id,
+                kind: "runtime_object".into(),
+                detail_file: None,
+                json_pointer: None,
+                payload: json!({
+                    "type_name": "*os.File",
+                    "fields": {"file": {"pfd": {"Sysfd": 3}, "name": "pipe:[777]"}}
+                }),
+            }],
+            ..Default::default()
+        }];
+        (kdump_dir, isf_path, core_path, manifests, targets, results)
+    }
+
+    #[allow(clippy::arc_with_non_send_sync)]
+    fn build_kernel_report_for_node(
+        kdump_dir: &std::path::Path,
+        isf_path: &std::path::Path,
+        node_name: &str,
+        boot_id: &str,
+        shared_sock: bool,
+    ) -> KernelAnalysisReport {
+        let case = Arc::new(DumpCase::open(kdump_dir, false).unwrap());
+        let isf = Arc::new(Isf::load(isf_path).unwrap());
+        let kernel = Arc::new(LinuxKernel {
+            case: Arc::clone(&case),
+            isf,
+            layer: PageTable::from_observations(
+                Arc::clone(&case),
+                0,
+                BTreeMap::from([(0xffff_8880_0000_1000, 0x1000)]),
+            ),
+            relocation: 0,
+            root_pgt_physical: 0,
+            banner_physical: 0,
+            direct_base: 0xffff_8880_0000_0000,
+            vmemmap_base: 0xffff_ea00_0000_0000,
+        });
+        let pod_uid = "99999999-1111-2222-3333-444444444444".to_string();
+        let p1 = ProcessRecord {
+            process_key: "500:100".into(),
+            task_address: "0xffff888000002000".into(),
+            host_pid: 500,
+            host_tgid: 500,
+            ppid: 1,
+            comm: "go-worker".into(),
+            starttime_ticks: 100,
+            cgroup_path: Some(format!("/kubepods/pod{pod_uid}/ctr-go-1")),
+            pod_uid: Some(pod_uid.clone()),
+            container_id: Some("ctr-go-1".into()),
+            mm_address: 0xffff_8880_0000_3000,
+            mm_pgd_phys: None,
+            exe_path: Some("/app/server".into()),
+            exe_inode_addr: None,
+            exe_unlinked: false,
+            spoofed_comm: false,
+            argv: vec!["/app/server".into()],
+            environ: vec![],
+            uts_nodename: Some("go-app".into()),
+            netns_inum: Some(4026531000),
+            mntns_inum: Some(4026531001),
+            parent_comm: None,
+            is_shim_exec_child: false,
+            delta_ticks_after_sandbox: None,
+            host_mounts: vec![],
+        };
+        let mut processes = vec![p1];
+        if shared_sock {
+            let p2 = ProcessRecord {
+                process_key: "501:200".into(),
+                task_address: "0xffff888000002100".into(),
+                host_pid: 501,
+                host_tgid: 501,
+                ppid: 500,
+                comm: "go-child".into(),
+                starttime_ticks: 200,
+                cgroup_path: Some(format!("/kubepods/pod{pod_uid}/ctr-go-1")),
+                pod_uid: Some(pod_uid),
+                container_id: Some("ctr-go-1".into()),
+                mm_address: 0xffff_8880_0000_3100,
+                mm_pgd_phys: None,
+                exe_path: Some("/app/server".into()),
+                exe_inode_addr: None,
+                exe_unlinked: false,
+                spoofed_comm: false,
+                argv: vec!["/app/server".into()],
+                environ: vec![],
+                uts_nodename: Some("go-app".into()),
+                netns_inum: Some(4026531000),
+                mntns_inum: Some(4026531001),
+                parent_comm: Some("go-worker".into()),
+                is_shim_exec_child: false,
+                delta_ticks_after_sandbox: None,
+                host_mounts: vec![],
+            };
+            processes.push(p2);
+        }
+        let mut fds = vec![
+            KernelFdRecord {
+                process_key: "500:100".into(),
+                host_pid: 500,
+                fd: 3,
+                file_address: "0xffff888000001500".into(),
+                kind: "pipe".into(),
+                path: "pipe:[777]".into(),
+                inode_address: None,
+                inode_number: Some("777".into()),
+                sk_address: None,
+                filesystem_magic: Some(0x5049_5045),
+                unlinked: Some(0),
+                superblock_address: None,
+                mapping_address: None,
+            },
+            KernelFdRecord {
+                process_key: "500:100".into(),
+                host_pid: 500,
+                fd: 4,
+                file_address: "0xffff888000001580".into(),
+                kind: "socket".into(),
+                path: "socket:[888]".into(),
+                inode_address: None,
+                inode_number: Some("888".into()),
+                sk_address: Some("0xffff888000001000".into()),
+                filesystem_magic: Some(0x534f_434b),
+                unlinked: Some(0),
+                superblock_address: None,
+                mapping_address: None,
+            },
+        ];
+        if shared_sock {
+            fds.push(KernelFdRecord {
+                process_key: "501:200".into(),
+                host_pid: 501,
+                fd: 4,
+                file_address: "0xffff888000001580".into(),
+                kind: "socket".into(),
+                path: "socket:[888]".into(),
+                inode_address: None,
+                inode_number: Some("888".into()),
+                sk_address: Some("0xffff888000001000".into()),
+                filesystem_magic: Some(0x534f_434b),
+                unlinked: Some(0),
+                superblock_address: None,
+                mapping_address: None,
+            });
+        }
+        let mut knet = NetworkScanResult::default();
+        knet.sockets.push(KernelSocketRecord {
+            sock_address: "0xffff888000001000".into(),
+            file_address: Some("0xffff888000001580".into()),
+            inode_number: Some("888".into()),
+            netns_inum: Some(4026531000),
+            family: "AF_INET".into(),
+            protocol: "TCP".into(),
+            state: "LISTEN".into(),
+            src_ip: Some("0.0.0.0".into()),
+            src_port: Some(8080),
+            owner_pids: if shared_sock {
+                vec![500, 501]
+            } else {
+                vec![500]
+            },
+            ..Default::default()
+        });
+        knet.sockets.push(KernelSocketRecord {
+            sock_address: "0xffff888000001080".into(),
+            protocol: "UDP".into(),
+            state: "UNCONN".into(),
+            src_ip: Some("127.0.0.1".into()),
+            src_port: Some(53),
+            owner_pids: vec![500],
+            ..Default::default()
+        });
+
+        KernelAnalysisReport {
+            kernel,
+            node_name: node_name.into(),
+            boot_id: boot_id.into(),
+            kernel_release: "6.8.0-test".into(),
+            capture_policy: "targeted".into(),
+            policy_summary: CapturePolicySummary::default(),
+            root_pgt_physical: 0,
+            kaslr_slide: 0,
+            processes,
+            fds,
+            threads: vec![],
+            thread_activities: vec![],
+            syscall_buffers: vec![],
+            vmas: vec![],
+            code_anomalies: vec![],
+            dcache_files: vec![],
+            network: knet,
+            control_trace: ControlTrace::default(),
+            slab: SlabScanResult::default(),
+            tty_buffers: vec![],
+            printk_events: vec![],
+            carved_artifacts: vec![],
+            isolation: IsolationSnapshot {
+                scope: CaptureScope {
+                    node_name: node_name.into(),
+                    boot_id: boot_id.into(),
+                    capture_id: format!("cap-{node_name}"),
+                },
+                ..Default::default()
+            },
+            scan_warnings: vec![],
+        }
+    }
+
+    fn assert_schema_v12_invariants(db_path: &std::path::Path) {
+        let db = Connection::open(db_path).unwrap();
+        let uv: i64 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, 12, "expected Schema v12 on {}", db_path.display());
+        let table_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_count, 49, "expected exactly 49 physical tables");
+        let non_strict: i64 = db
+            .query_row(
+                "SELECT count(*) FROM pragma_table_list WHERE schema='main' AND type='table' AND name NOT LIKE 'sqlite_%' AND strict=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(non_strict, 0, "all 49 physical tables must be STRICT");
+        let node_local: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name LIKE 'node_local_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(node_local, 0, "node_local_* cloned tables must not exist");
+        let fk_violations: i64 = db
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_violations, 0, "PRAGMA foreign_key_check must be clean");
+        for sql in [
+            "SELECT key, value FROM storage_state",
+            "SELECT node_name, pod_uid, dossier_json FROM pod_dossiers LIMIT 1",
+            "SELECT indicator_evidence_id, indicator_kind, node_name, hash_coverage FROM indicator_candidates LIMIT 1",
+            "SELECT sock_address, protocol, detail_file, json_pointer FROM kernel_sockets LIMIT 1",
+            "SELECT sock_address, host_pid, fd, payload_status FROM kernel_socket_states LIMIT 1",
+            "SELECT chain_index, node_name, account_namespace, service_account, capture_id, record_json FROM service_account_chains LIMIT 1",
+            "SELECT fd_row_id, object_id, binding_id FROM memory_resource_objects LIMIT 1",
+        ] {
+            let mut stmt = db.prepare(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let _ = stmt.query([]).unwrap().next().unwrap();
+        }
+    }
+
+    #[test]
+    fn schema_v12_invariant_49_strict_tables_and_raw_vs_lz4_equivalence() {
+        let prev = blob_compression_enabled();
+        let _guard = CompressionGuard(prev);
+        let td = TestDir::new("v12_inv_raw_lz4");
+        let (kdump_dir, isf_path, _core_path, manifests, targets, results) = make_v12_node_inputs(
+            &td.path.join("inputs"),
+            "node-alpha",
+            "boot-alpha",
+            100,
+            Some(1_700_000_000_000_000_000),
+            Some("2023-11-14T22:13:20.250000000Z"),
+        );
+        let kreport =
+            build_kernel_report_for_node(&kdump_dir, &isf_path, "node-alpha", "boot-alpha", true);
+
+        let raw_dir = td.path.join("out_raw");
+        let lz4_dir = td.path.join("out_lz4");
+        let lz4_dir_r2 = td.path.join("out_lz4_r2");
+
+        set_blob_compression(false);
+        write_analysis_outputs(&WriteParams {
+            out_dir: &raw_dir,
+            run_id: "fixed-run",
+            kernel_report: &kreport,
+            isf_path: &isf_path,
+            pod_manifests: &manifests,
+            pod_targets: &targets,
+            pod_core_dirs: &[],
+            runtime_results: &results,
+            verify_hashes: false,
+            started_at: "2026-12-01T00:00:00Z",
+            finished_at: "2026-12-01T00:00:05Z",
+        })
+        .unwrap();
+
+        set_blob_compression(true);
+        write_analysis_outputs(&WriteParams {
+            out_dir: &lz4_dir,
+            run_id: "fixed-run",
+            kernel_report: &kreport,
+            isf_path: &isf_path,
+            pod_manifests: &manifests,
+            pod_targets: &targets,
+            pod_core_dirs: &[],
+            runtime_results: &results,
+            verify_hashes: false,
+            started_at: "2026-12-01T00:00:00Z",
+            finished_at: "2026-12-01T00:00:05Z",
+        })
+        .unwrap();
+        write_analysis_outputs(&WriteParams {
+            out_dir: &lz4_dir_r2,
+            run_id: "fixed-run",
+            kernel_report: &kreport,
+            isf_path: &isf_path,
+            pod_manifests: &manifests,
+            pod_targets: &targets,
+            pod_core_dirs: &[],
+            runtime_results: &results,
+            verify_hashes: false,
+            started_at: "2026-12-01T00:00:00Z",
+            finished_at: "2026-12-01T00:00:05Z",
+        })
+        .unwrap();
+
+        assert_schema_v12_invariants(&raw_dir.join("analysis.db"));
+        assert_schema_v12_invariants(&lz4_dir.join("analysis.db"));
+
+        let raw_db = Connection::open(raw_dir.join("analysis.db")).unwrap();
+        let lz4_db = Connection::open(lz4_dir.join("analysis.db")).unwrap();
+        let lz4_ext: i64 = lz4_db
+            .query_row(
+                "SELECT count(*) FROM memory_extents WHERE encoding='lz4'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let raw_nonraw: i64 = raw_db
+            .query_row(
+                "SELECT count(*) FROM memory_extents WHERE encoding!='raw'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            lz4_ext > 0,
+            "compressible extents must use lz4 in default mode"
+        );
+        assert_eq!(raw_nonraw, 0, "compression OFF must keep all extents raw");
+
+        let cap_r1: String = lz4_db
+            .query_row("SELECT capture_id FROM analysis_runs LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let cap_r2: String = Connection::open(lz4_dir_r2.join("analysis.db"))
+            .unwrap()
+            .query_row("SELECT capture_id FROM analysis_runs LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            cap_r1, cap_r2,
+            "deterministic capture_id across repeat runs"
+        );
+
+        let solo_dir = td.path.join("standalone_db");
+        fs::create_dir(&solo_dir).unwrap();
+        let solo_db = solo_dir.join("analysis.db");
+        fs::copy(lz4_dir.join("analysis.db"), &solo_db).unwrap();
+        let hash_before = sha256_file(&solo_db);
+
+        let r_raw = AnalysisReader::open(&raw_dir).unwrap();
+        let r_lz4 = AnalysisReader::open(&solo_db).unwrap();
+        let r_lz4_concurrent = AnalysisReader::open(&solo_db).unwrap();
+        assert_eq!(
+            r_raw
+                .memory_bytes(None, "lime:primary", None, 0, 512)
+                .unwrap(),
+            r_lz4
+                .memory_bytes(None, "lime:primary", None, 0, 512)
+                .unwrap()
+        );
+        assert_eq!(
+            r_raw
+                .memory_bytes(None, "core:500:100", None, 0x40_0000, 128)
+                .unwrap(),
+            r_lz4
+                .memory_bytes(None, "core:500:100", None, 0x40_0000, 128)
+                .unwrap()
+        );
+        assert_eq!(
+            r_raw
+                .memory_note_bytes(None, "core:500:100", 1, 0, 16)
+                .unwrap(),
+            r_lz4
+                .memory_note_bytes(None, "core:500:100", 1, 0, 16)
+                .unwrap()
+        );
+        let (rel, skew): (String, i64) = lz4_db
+            .query_row(
+                "SELECT capture_time_relation, capture_skew_ns FROM memory_resource_files WHERE fd_number=3 LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rel, "core_before_lime");
+        assert_eq!(skew, 200_000_000);
+        assert_eq!(
+            r_raw
+                .memory_socket_filters(None, None, None, None, 0, 50)
+                .unwrap(),
+            r_lz4_concurrent
+                .memory_socket_filters(None, None, None, None, 0, 50)
+                .unwrap()
+        );
+        assert_eq!(
+            sha256_file(&solo_db),
+            hash_before,
+            "standalone analysis.db hash must remain identical after read-only queries"
+        );
+
+        let node2_inputs = td.path.join("inputs_node2");
+        let (k2_dir, isf2_path, _, man2, tgt2, res2) =
+            make_v12_node_inputs(&node2_inputs, "node-beta", "boot-beta", 100, None, None);
+        let k2_report =
+            build_kernel_report_for_node(&k2_dir, &isf2_path, "node-beta", "boot-beta", false);
+        let node2_out = td.path.join("out_node2");
+        write_analysis_outputs(&WriteParams {
+            out_dir: &node2_out,
+            run_id: "fixed-run-2",
+            kernel_report: &k2_report,
+            isf_path: &isf2_path,
+            pod_manifests: &man2,
+            pod_targets: &tgt2,
+            pod_core_dirs: &[],
+            runtime_results: &res2,
+            verify_hashes: false,
+            started_at: "2026-12-01T00:00:00Z",
+            finished_at: "2026-12-01T00:00:05Z",
+        })
+        .unwrap();
+
+        let cluster_dir = td.path.join("out_cluster");
+        fs::create_dir_all(cluster_dir.join("details")).unwrap();
+        correlate_existing_node_dirs(
+            &cluster_dir,
+            &[
+                ("node-alpha".into(), lz4_dir),
+                ("node-beta".into(), node2_out),
+            ],
+        )
+        .unwrap();
+        assert_schema_v12_invariants(&cluster_dir.join("analysis.db"));
+        let r_cluster = AnalysisReader::open(&cluster_dir).unwrap();
+        let f_a = r_cluster
+            .memory_socket_filters(Some("node-alpha"), Some("attached"), None, None, 0, 20)
+            .unwrap();
+        assert_eq!(f_a.len(), 1);
+        assert_eq!(f_a[0]["filter_kind"], "classic_cbpf");
+        assert_eq!(f_a[0]["orig_insn_len"], 2);
+        assert_eq!(f_a[0]["owner_count"], 2);
+        assert!(f_a[0]["decoded_summary"]
+            .as_str()
+            .unwrap()
+            .contains("0x5293"));
+    }
+
+    #[test]
+    fn schema_v12_forensic_semantics_attribution_skew_filters_and_interrupted_db() {
+        let prev = blob_compression_enabled();
+        let _guard = CompressionGuard(prev);
+        set_blob_compression(true);
+        let td = TestDir::new("v12_semantics");
+        let (kdump_dir, isf_path, _, manifests, targets, results) = make_v12_node_inputs(
+            &td.path.join("inputs"),
+            "node-sem",
+            "boot-sem",
+            0,
+            Some(1_700_000_000_000_000_000),
+            Some("2023-11-14T22:13:20.250000000Z"),
+        );
+        let kreport =
+            build_kernel_report_for_node(&kdump_dir, &isf_path, "node-sem", "boot-sem", true);
+        let out_dir = td.path.join("out_sem");
+        write_analysis_outputs(&WriteParams {
+            out_dir: &out_dir,
+            run_id: "sem-run",
+            kernel_report: &kreport,
+            isf_path: &isf_path,
+            pod_manifests: &manifests,
+            pod_targets: &targets,
+            pod_core_dirs: &[],
+            runtime_results: &results,
+            verify_hashes: false,
+            started_at: "2026-12-01T00:00:00Z",
+            finished_at: "2026-12-01T00:00:05Z",
+        })
+        .unwrap();
+
+        let db = Connection::open(out_dir.join("analysis.db")).unwrap();
+        let cand_status: String = db
+            .query_row(
+                "SELECT candidate_status FROM process_attribution_candidates WHERE target_id='500:0' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cand_status, "matched_pid_only_unique");
+
+        let owner_statuses: Vec<String> = db
+            .prepare("SELECT ownership_status FROM socket_process_owners WHERE socket_id=1 ORDER BY owner_key")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(owner_statuses, vec!["shared_socket", "shared_socket"]);
+
+        let reader = AnalysisReader::open(&out_dir).unwrap();
+        let all_filters = reader
+            .memory_socket_filters(None, None, None, None, 0, 50)
+            .unwrap();
+        assert_eq!(all_filters.len(), 2);
+        let attached: Vec<_> = all_filters
+            .iter()
+            .filter(|v| v["filter_presence"] == "attached")
+            .collect();
+        let unfiltered: Vec<_> = all_filters
+            .iter()
+            .filter(|v| v["filter_presence"] == "none")
+            .collect();
+        assert_eq!(attached.len(), 1);
+        assert_eq!(unfiltered.len(), 1);
+        assert_eq!(attached[0]["filter_kind"], "classic_cbpf");
+        assert_eq!(attached[0]["orig_insn_len"], 2);
+        assert!(attached[0]["orig_bytecode_source_offset"]
+            .as_u64()
+            .is_some());
+        assert_eq!(unfiltered[0]["filter_kind"], "none");
+
+        let unverified_fd_links: i64 = db
+            .query_row(
+                "SELECT count(*) FROM memory_resource_files WHERE fd_number=3",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unverified_fd_links, 0);
+
+        let zero_ptr: String = db
+            .query_row(
+                "SELECT status FROM kernel_field_reads WHERE owner_type='file' AND member='f_op' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(zero_ptr, "observed");
+        drop(reader);
+
+        db.execute("UPDATE analysis_runs SET view_state='building'", [])
+            .unwrap();
+        drop(db);
+        assert!(AnalysisReader::open(&out_dir).is_err());
+    }
 }

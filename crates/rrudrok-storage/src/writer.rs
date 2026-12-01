@@ -221,16 +221,6 @@ fn register_artifact(
     Ok(())
 }
 
-fn ticks_match(a: Option<i64>, b: i64) -> bool {
-    let Some(a) = a else {
-        return false;
-    };
-    if a == 0 || b == 0 {
-        return true;
-    }
-    (a - b).abs() <= 2
-}
-
 /// Write a complete analysis bundle (`analysis.db`, JSONL record packs, binary blobs, and manifests).
 pub fn write_analysis_outputs(p: &WriteParams<'_>) -> Result<SingleNodeWriteSummary> {
     write_analysis_outputs_with_progress(p, &rrudrok_core::progress::Reporter::default())
@@ -260,15 +250,19 @@ pub fn write_analysis_outputs_with_progress_options(
     .map(|(summary, _)| summary)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn create_catalog(dir: &Path, include_node_evidence: bool) -> Result<Connection> {
-    let path = dir.join("analysis.db");
+    create_catalog_at(&dir.join("analysis.db"), include_node_evidence)
+}
+
+pub(crate) fn create_catalog_at(path: &Path, include_node_evidence: bool) -> Result<Connection> {
     // Reserve the output before creating any record packs. Concurrent writers must not share it.
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)
+        .open(path)
         .with_context(|| format!("Cannot create a new catalog at {}", path.display()))?;
-    let mut conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.execute_batch(
         "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
     )?;
@@ -297,7 +291,7 @@ pub(crate) fn project(
 ) -> Result<(SingleNodeWriteSummary, Connection)> {
     anyhow::ensure!(
         malicious_images.is_empty(),
-        "Schema v11 does not generate MITRE mappings; omit --malicious-image"
+        "Schema v12 does not generate MITRE mappings; omit --malicious-image"
     );
     let stage = progress.start("storage", "input fingerprints / evidence records");
     fs::create_dir_all(p.out_dir)?;
@@ -305,7 +299,19 @@ pub(crate) fn project(
     fs::create_dir_all(p.out_dir.join("records"))?;
     fs::create_dir_all(p.out_dir.join("blobs"))?;
 
-    let mut conn = create_catalog(p.out_dir, true)?;
+    let mut v12_conn = crate::v12_store::init_v12_catalog(&p.out_dir.join("analysis.db"))?;
+    let staging_path = p.out_dir.join(".staging_v12.db");
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(PathBuf::from(format!(
+            "{}{}",
+            staging_path.display(),
+            suffix
+        )));
+    }
+    let mut conn = create_catalog_at(&staging_path, true)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY;",
+    )?;
 
     let case = &p.kernel_report.kernel.case;
     let node_name = if p.kernel_report.node_name.is_empty() {
@@ -328,6 +334,13 @@ pub(crate) fn project(
     } else {
         p.kernel_report.boot_id.clone()
     };
+    let node_id = crate::net::slugify_node(&node_name);
+    let det_capture_id = crate::v12_store::deterministic_capture_id(
+        &node_name,
+        &boot_id,
+        &case.manifest_sha256,
+        case.image_size,
+    );
     let kernel_release = if p.kernel_report.kernel_release.is_empty() {
         p.kernel_report
             .kernel
@@ -472,10 +485,40 @@ pub(crate) fn project(
     let mut warning_count = manifest_warnings.len();
     let mut error_count = 0usize;
 
+    // Reserve `capture_nodes` + initial `view_state='building'` row in v12 DB immediately.
+    let trans_str = serde_json::to_string(&translation_val)?;
+    {
+        let vtx = v12_conn.transaction()?;
+        vtx.execute(
+            "INSERT INTO capture_nodes(node_id, node_name, boot_id, kernel_release, capture_policy, atomic, poddump_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0)",
+            params![node_id, node_name, boot_id, kernel_release, capture_policy],
+        )?;
+        vtx.execute(
+            "INSERT INTO analysis_runs(
+                run_id, capture_id, started_at, overall_status, boot_id, node_name,
+                kernel_release, view_state, dashboard_view_state, catalog_complete,
+                translation_json, post_analysis_hash_verified, summary_json_path
+            ) VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, 'building', 'building', 0, ?7, ?8, 'details/result.json')",
+            params![
+                p.run_id,
+                det_capture_id,
+                p.started_at,
+                boot_id,
+                node_name,
+                kernel_release,
+                trans_str,
+                if p.verify_hashes { 1i64 } else { 0i64 },
+            ],
+        )?;
+        vtx.commit()?;
+    }
+
+    let v12_mem_tx = v12_conn.transaction()?;
+    let mut next_note_id: i64 = 1;
     let tx = conn.transaction()?;
 
-    // 1. `analysis_runs` (exact 1 row)
-    let trans_str = serde_json::to_string(&translation_val)?;
+    // 1. `analysis_runs` (exact 1 row in staging)
     tx.execute(
         "INSERT INTO analysis_runs(
             run_id, started_at, ended_at, overall_status, boot_id, node_name,
@@ -504,6 +547,19 @@ pub(crate) fn project(
         .get("status")
         .and_then(|x| x.as_str())
         .unwrap_or("complete_for_policy");
+
+    crate::v12_store::stream_physical_to_v12(
+        &v12_mem_tx,
+        &node_id,
+        p.run_id,
+        case,
+        cap_start,
+        cap_end,
+        &lime_sha,
+        lime_sz,
+        kernel_cap_status,
+    )
+    .context("stream LiME physical inventory to v12")?;
 
     let mut inserted_input_ids: HashSet<String> = HashSet::new();
     tx.execute(
@@ -668,16 +724,37 @@ pub(crate) fn project(
             ],
         )?;
         if inserted_input_ids.insert(input_id.clone()) {
-            crate::core_inventory::store(
-                &tx,
+            let b_str = t.begin_ns.map(|v| v.to_string());
+            let e_str = t.end_ns.map(|v| v.to_string());
+            let ikind = if t.target_id.starts_with("container:") {
+                "container_core"
+            } else {
+                "poddump_core"
+            };
+            crate::v12_store::stream_core_to_v12(
+                &v12_mem_tx,
+                &node_id,
+                p.run_id,
                 inputs,
                 &input_id,
                 &t.target_id,
+                ikind,
                 &t.core_path,
+                &c_sha,
+                c_sz,
+                b_str.as_deref(),
+                e_str.as_deref(),
+                &t.capture_status,
                 Some(t),
                 manifest_gaps
                     .get(&(t.manifest_path.as_path(), t.target_id.as_str()))
                     .map(|(id, gaps)| (id.as_str(), *gaps)),
+                &mut next_note_id,
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO memory_sources(input_id, address_space, target_id, inventory_status, detail)
+                 VALUES (?1, 'process_virtual', ?2, 'complete', NULL)",
+                params![input_id, t.target_id],
             )?;
         } else {
             let prior: String = tx.query_row(
@@ -776,18 +853,25 @@ pub(crate) fn project(
         ],
     )?;
 
-    // 5. `processes` (kernel live processes matched deterministically against PodTargets)
+    // 5. `processes` (kernel live processes matched safely against PodTargets with full candidate audit)
     let mut targets_by_pid: HashMap<i64, Vec<&PodTarget>> = HashMap::new();
     for t in p.pod_targets {
         targets_by_pid.entry(t.host_pid).or_default().push(t);
     }
+    let mut kernel_pid_counts: HashMap<i64, usize> = HashMap::new();
+    for kp in &p.kernel_report.processes {
+        *kernel_pid_counts.entry(kp.host_pid).or_default() += 1;
+    }
 
     let mut matched_target_ids: HashSet<String> = HashSet::new();
+    let mut targets_with_candidates: HashSet<String> = HashSet::new();
     let mut process_key_by_pid: HashMap<i64, String> = HashMap::new();
     let mut process_key_by_target: HashMap<String, String> = HashMap::new();
     let mut inserted_process_keys: HashSet<String> = HashSet::new();
     let mut kproc_by_pkey: HashMap<String, &ProcessRecord> = HashMap::new();
     let mut pod_uid_by_pid: HashMap<i64, String> = HashMap::new();
+    let mut attribution_basis: HashMap<String, &'static str> = HashMap::new();
+    let mut attribution_candidates: Vec<crate::v12_store::ProcessAttributionCandidate> = Vec::new();
     let mut process_idx = 0usize;
 
     {
@@ -808,57 +892,158 @@ pub(crate) fn project(
             let k_pod = normalize_pod_uid(kp.pod_uid.as_deref());
             let k_cid = normalize_container_id(kp.container_id.as_deref());
 
-            let cands: Vec<&&PodTarget> = targets_by_pid
-                .get(&kp.host_pid)
-                .map(|vec| {
-                    vec.iter()
-                        .filter(|t| {
-                            if t.target_id.starts_with("container:") && t.starttime_ticks == 0 {
-                                // Historical external Cores remain core_only; PID alone is unsafe.
-                                return false;
-                            }
-                            if !ticks_match(Some(kp.starttime_ticks), t.starttime_ticks) {
-                                return false;
-                            }
-                            if t.target_id.starts_with("container:") {
-                                if let (Some(kcg), Some(tcg)) =
-                                    (kp.cgroup_path.as_deref(), t.cgroup.as_deref())
-                                {
-                                    if kcg != tcg {
-                                        return false;
-                                    }
-                                }
-                            }
-                            if let (Some(ku), Some(tu)) = (
-                                k_pod.as_deref(),
-                                normalize_pod_uid(t.pod_uid.as_deref()).as_deref(),
-                            ) {
-                                if ku != tu {
-                                    return false;
-                                }
-                            }
-                            if let (Some(kc), Some(tc)) = (
-                                k_cid.as_deref(),
-                                normalize_container_id(t.container_id.as_deref()).as_deref(),
-                            ) {
-                                if kc != tc {
-                                    return false;
-                                }
-                            }
-                            true
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let pid_targets = targets_by_pid.get(&kp.host_pid);
+            let k_pid_cnt = kernel_pid_counts.get(&kp.host_pid).copied().unwrap_or(0);
+            let t_pid_cnt = pid_targets.map_or(0, Vec::len);
 
-            let matched = if cands.len() == 1 {
-                Some(*cands[0])
+            let mut eligible: Vec<(&PodTarget, &'static str)> = Vec::new();
+            if let Some(vec) = pid_targets {
+                for t in vec {
+                    targets_with_candidates.insert(t.target_id.clone());
+                    let cand_key = format!("cand:{pkey}");
+                    let mut push_cand = |status: &'static str, basis: &str| {
+                        attribution_candidates.push(
+                            crate::v12_store::ProcessAttributionCandidate {
+                                target_id: t.target_id.clone(),
+                                candidate_key: cand_key.clone(),
+                                host_pid: kp.host_pid,
+                                core_starttime_ticks: Some(t.starttime_ticks),
+                                kernel_process_key: Some(pkey.clone()),
+                                kernel_starttime_ticks: Some(kp.starttime_ticks),
+                                task_address: Some(kp.task_address.clone()),
+                                candidate_status: status,
+                                basis: basis.to_string(),
+                            },
+                        );
+                    };
+
+                    if t.target_id.starts_with("container:") && t.starttime_ticks == 0 {
+                        push_cand(
+                            "rejected_identity_conflict",
+                            "external container Core missing starttime_ticks; PID alone is unsafe",
+                        );
+                        continue;
+                    }
+                    let mut conflict: Option<&str> = None;
+                    if t.target_id.starts_with("container:") {
+                        if let (Some(kcg), Some(tcg)) =
+                            (kp.cgroup_path.as_deref(), t.cgroup.as_deref())
+                        {
+                            if kcg != tcg {
+                                conflict =
+                                    Some("cgroup_path mismatch between Core and kernel task");
+                            }
+                        }
+                    }
+                    if conflict.is_none() {
+                        if let (Some(ku), Some(tu)) = (
+                            k_pod.as_deref(),
+                            normalize_pod_uid(t.pod_uid.as_deref()).as_deref(),
+                        ) {
+                            if ku != tu {
+                                conflict = Some("pod_uid mismatch between Core and kernel task");
+                            }
+                        }
+                    }
+                    if conflict.is_none() {
+                        if let (Some(kc), Some(tc)) = (
+                            k_cid.as_deref(),
+                            normalize_container_id(t.container_id.as_deref()).as_deref(),
+                        ) {
+                            if kc != tc {
+                                conflict =
+                                    Some("container_id mismatch between Core and kernel task");
+                            }
+                        }
+                    }
+                    if let Some(reason) = conflict {
+                        push_cand("rejected_identity_conflict", reason);
+                        continue;
+                    }
+
+                    if kp.starttime_ticks > 0 && t.starttime_ticks > 0 {
+                        if (kp.starttime_ticks - t.starttime_ticks).abs() <= 2 {
+                            eligible.push((*t, "verified_ticks"));
+                        } else {
+                            push_cand(
+                                "rejected_tick_mismatch",
+                                &format!(
+                                    "starttime_ticks delta {} exceeds +-2 tolerance (core={}, kernel={})",
+                                    (kp.starttime_ticks - t.starttime_ticks).abs(),
+                                    t.starttime_ticks,
+                                    kp.starttime_ticks
+                                ),
+                            );
+                        }
+                    } else if t_pid_cnt == 1 && k_pid_cnt == 1 {
+                        eligible.push((*t, "pid_only_unverified_ticks"));
+                    } else {
+                        push_cand(
+                            "ambiguous_multiple_candidates",
+                            &format!(
+                                "starttime_ticks unavailable (core={}, kernel={}) with non-unique PID {} (cores={}, tasks={})",
+                                t.starttime_ticks, kp.starttime_ticks, kp.host_pid, t_pid_cnt, k_pid_cnt
+                            ),
+                        );
+                    }
+                }
+            }
+
+            let (matched, basis_label) = if eligible.len() == 1 {
+                let (t, bl) = eligible[0];
+                let status = if bl == "verified_ticks" {
+                    "matched_verified_ticks"
+                } else {
+                    "matched_pid_only_unique"
+                };
+                attribution_candidates.push(crate::v12_store::ProcessAttributionCandidate {
+                    target_id: t.target_id.clone(),
+                    candidate_key: format!("cand:{pkey}"),
+                    host_pid: kp.host_pid,
+                    core_starttime_ticks: Some(t.starttime_ticks),
+                    kernel_process_key: Some(pkey.clone()),
+                    kernel_starttime_ticks: Some(kp.starttime_ticks),
+                    task_address: Some(kp.task_address.clone()),
+                    candidate_status: status,
+                    basis: if bl == "verified_ticks" {
+                        format!(
+                            "host_pid={} verified with starttime_ticks core={} kernel={}",
+                            kp.host_pid, t.starttime_ticks, kp.starttime_ticks
+                        )
+                    } else {
+                        format!(
+                            "unique host_pid={} match without non-zero starttime_ticks pair",
+                            kp.host_pid
+                        )
+                    },
+                });
+                (Some(t), bl)
+            } else if eligible.len() > 1 {
+                for (t, _) in &eligible {
+                    attribution_candidates.push(crate::v12_store::ProcessAttributionCandidate {
+                        target_id: t.target_id.clone(),
+                        candidate_key: format!("cand:{pkey}"),
+                        host_pid: kp.host_pid,
+                        core_starttime_ticks: Some(t.starttime_ticks),
+                        kernel_process_key: Some(pkey.clone()),
+                        kernel_starttime_ticks: Some(kp.starttime_ticks),
+                        task_address: Some(kp.task_address.clone()),
+                        candidate_status: "ambiguous_multiple_candidates",
+                        basis: format!(
+                            "{} eligible Core candidates for host_pid={}",
+                            eligible.len(),
+                            kp.host_pid
+                        ),
+                    });
+                }
+                (None, "ambiguous_candidates")
             } else {
-                None
+                (None, "kernel_only")
             };
+            attribution_basis.insert(pkey.clone(), basis_label);
             let match_status = if matched.is_some() {
                 "matched"
-            } else if cands.len() > 1 {
+            } else if eligible.len() > 1 {
                 "ambiguous"
             } else {
                 "kernel_only"
@@ -1017,7 +1202,21 @@ pub(crate) fn project(
             if matched_target_ids.contains(&t.target_id) {
                 continue;
             }
+            if !targets_with_candidates.contains(&t.target_id) {
+                attribution_candidates.push(crate::v12_store::ProcessAttributionCandidate {
+                    target_id: t.target_id.clone(),
+                    candidate_key: format!("core_only:{}", t.target_id),
+                    host_pid: t.host_pid,
+                    core_starttime_ticks: Some(t.starttime_ticks),
+                    kernel_process_key: None,
+                    kernel_starttime_ticks: None,
+                    task_address: None,
+                    candidate_status: "core_only_no_task",
+                    basis: format!("No live kernel task observed for host_pid={}", t.host_pid),
+                });
+            }
             let pkey = format!("core_only:{}", t.target_id);
+            attribution_basis.insert(pkey.clone(), "core_only");
             let comm = inputs
                 .core(t)
                 .ok()
@@ -1117,14 +1316,28 @@ pub(crate) fn project(
                             ],
                         )?;
                     if inserted_input_ids.insert(input_id.clone()) {
-                        crate::core_inventory::store(
-                            &tx,
+                        crate::v12_store::stream_core_to_v12(
+                            &v12_mem_tx,
+                            &node_id,
+                            p.run_id,
                             inputs,
                             &input_id,
                             &rt.target_id,
+                            "daemon_core",
                             &cp,
+                            &dsha,
+                            dsz,
+                            cap_start,
+                            cap_end,
+                            status,
                             None,
                             None,
+                            &mut next_note_id,
+                        )?;
+                        tx.execute(
+                            "INSERT OR IGNORE INTO memory_sources(input_id, address_space, target_id, inventory_status, detail)
+                             VALUES (?1, 'process_virtual', ?2, 'complete', NULL)",
+                            params![input_id, rt.target_id],
                         )?;
                     } else {
                         let prior: String = tx.query_row(
@@ -1734,7 +1947,6 @@ pub(crate) fn project(
                 format!("/{}", idx),
             ])?;
             stmt_frec.execute(params![fid, rec_id])?;
-            crate::result_store::save_extents(&tx, case, &fid, &f.extents)?;
         }
     }
 
@@ -2556,8 +2768,8 @@ pub(crate) fn project(
 
     stage.finish("complete");
     let stage = progress.start("storage", "source observations");
-    crate::kernel_inventory::save_physical(&tx, case).context("store LiME physical inventory")?;
-    crate::evidence::collect(&tx, p, &node_name, &boot_id)?;
+    v12_mem_tx.commit()?;
+    crate::evidence::collect_staging(&tx, p, &node_name, &boot_id)?;
     crate::kernel_inventory::save_report_fields(&tx, p.kernel_report)
         .context("read kernel object fields from LiME")?;
     stage.finish("complete");
@@ -2653,7 +2865,7 @@ pub(crate) fn project(
         p.pod_targets,
         p.kernel_report,
     )?;
-    crate::pod_discovery::link(&tx, &node_name, &p.kernel_report.boot_id, p.run_id)?;
+    crate::pod_discovery::link(&tx, &node_name, &p.kernel_report.boot_id, &det_capture_id)?;
     crate::evidence::correlate(&tx)?;
     stage.finish("complete");
     let stage = progress.start("storage", "flush records / commit database");
@@ -2699,7 +2911,7 @@ pub(crate) fn project(
     }
     drop(evidence_packs);
     let manifest_val = json!({
-        "storage_version": 11,
+        "storage_version": 12,
         "evidence_format": 1,
         "packs": packs,
         "record_count": record_count,
@@ -2748,35 +2960,63 @@ pub(crate) fn project(
         }))?],
     )?;
 
-    crate::elf_notes::link_execution(&tx)?;
     crate::memory_resources::link(&tx, p.pod_targets)?;
     crate::indicators::materialize(&tx)?;
     tx.execute(
         "INSERT INTO storage_state(key,value) VALUES ('function_flow_views_version','1')",
         [],
     )?;
-    crate::result_store::save_packs(&tx, p.out_dir, "", true)?;
     tx.commit()?;
-    crate::reader::materialize_schema_v9_views(p.out_dir, &mut conn)?;
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
+    crate::reader::materialize_schema_v9_views_at(p.out_dir, &staging_path, &mut conn)?;
+    drop(conn);
+
+    let summary = SingleNodeWriteSummary {
+        out_dir: p.out_dir.to_path_buf(),
+        run_id: p.run_id.to_string(),
+        overall_status: overall_status.to_string(),
+        node_name,
+        boot_id,
+        kernel_release,
+        capture_policy,
+        post_analysis_hash_verified: p.verify_hashes,
+        record_count,
+        warning_count,
+        error_count,
+    };
+
+    {
+        let ptx = v12_conn.transaction()?;
+        crate::result_store::save_packs(&ptx, p.out_dir, "", true)?;
+        ptx.commit()?;
+    }
+    crate::v12_store::seal_staging_into_v12(
+        &mut v12_conn,
+        &staging_path,
+        &node_id,
+        &det_capture_id,
+        p,
+        &summary,
+        &attribution_basis,
+        &attribution_candidates,
+        cap_start,
+        cap_end,
+    )?;
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(PathBuf::from(format!(
+            "{}{}",
+            staging_path.display(),
+            suffix
+        )));
+    }
+    crate::v12_views::bind(
+        &v12_conn,
+        &mut crate::reader::DbCapabilities::default(),
+        None,
+        false,
+    )?;
     stage.finish("complete");
 
-    Ok((
-        SingleNodeWriteSummary {
-            out_dir: p.out_dir.to_path_buf(),
-            run_id: p.run_id.to_string(),
-            overall_status: overall_status.to_string(),
-            node_name,
-            boot_id,
-            kernel_release,
-            capture_policy,
-            post_analysis_hash_verified: p.verify_hashes,
-            record_count,
-            warning_count,
-            error_count,
-        },
-        conn,
-    ))
+    Ok((summary, v12_conn))
 }
 
 fn build_kernel_summary_json(

@@ -11,6 +11,7 @@ use std::{
     path::Path,
 };
 
+#[cfg_attr(not(test), allow(dead_code))]
 const CHUNK: usize = 256 * 1024;
 
 #[derive(Clone, Copy)]
@@ -24,11 +25,11 @@ pub(crate) struct ProgramHeader {
     pub(crate) memsz: u64,
 }
 
-struct ProgramHeaders {
-    entries: Vec<ProgramHeader>,
-    declared: u64,
-    truncated: bool,
-    machine: u16,
+pub(crate) struct ProgramHeaders {
+    pub(crate) entries: Vec<ProgramHeader>,
+    pub(crate) declared: u64,
+    pub(crate) truncated: bool,
+    pub(crate) machine: u16,
 }
 
 fn u16_at(b: &[u8], i: usize) -> u16 {
@@ -41,7 +42,7 @@ fn u64_at(b: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
 }
 
-fn program_headers(file: &mut File, len: u64) -> Result<ProgramHeaders> {
+pub(crate) fn program_headers(file: &mut File, len: u64) -> Result<ProgramHeaders> {
     let mut reader = BufReader::new(file);
     let mut eh = [0u8; 64];
     reader
@@ -109,6 +110,7 @@ fn program_headers(file: &mut File, len: u64) -> Result<ProgramHeaders> {
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn set_status(db: &Connection, id: &str, status: &str, detail: &str) -> Result<()> {
     db.execute(
         "UPDATE memory_sources SET inventory_status=?,detail=? WHERE input_id=?",
@@ -117,6 +119,7 @@ fn set_status(db: &Connection, id: &str, status: &str, detail: &str) -> Result<(
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn store(
     db: &Connection,
     inputs: Inputs<'_>,
@@ -209,11 +212,13 @@ pub(crate) fn store(
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 struct ManifestCoverage<'a> {
     mappings: &'a [MappingInfo],
     gaps: &'a [ManifestMemoryGap],
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn store_regions(
     db: &Connection,
     id: &str,
@@ -358,7 +363,11 @@ fn store_regions(
     Ok(())
 }
 
-fn uncovered_ranges(start: u64, end: u64, covered: &[FileByteRange]) -> Vec<FileByteRange> {
+pub(crate) fn uncovered_ranges(
+    start: u64,
+    end: u64,
+    covered: &[FileByteRange],
+) -> Vec<FileByteRange> {
     let mut cur = start;
     let mut gaps = Vec::new();
     let first = covered.partition_point(|r| r.end <= start);
@@ -377,6 +386,7 @@ fn uncovered_ranges(start: u64, end: u64, covered: &[FileByteRange]) -> Vec<File
     gaps
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn insert_manifest_gap(
     db: &Connection,
     id: &str,

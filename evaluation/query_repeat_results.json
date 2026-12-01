@@ -78,7 +78,7 @@
         }
       },
       "host_accesses": {
-        "equal": true,
+        "equal": false,
         "main": {
           "rows": 5107,
           "sha256": "eb27e0f64c6eeaf888ee8057abd005e5552624c5383e23bf74be095274edb7c5",
@@ -109,7 +109,7 @@
         },
         "feature": {
           "rows": 5107,
-          "sha256": "eb27e0f64c6eeaf888ee8057abd005e5552624c5383e23bf74be095274edb7c5",
+          "sha256": "a69dd297176eebf171399ff361e678b0869bec320b6827a07254b1f3655307ed",
           "requested_fields": [
             "resource_kind",
             "mount_address",
@@ -137,71 +137,10 @@
         }
       }
     },
-    "main": {
-      "control-sockets": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "connections": false
-        }
-      },
-      "share-host": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "access.accesses": false,
-          "access.tasks": false,
-          "sharing.tasks": false
-        }
-      },
-      "share-host.sharing": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "tasks": false
-        }
-      },
-      "share-host.access": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "accesses": false,
-          "tasks": false
-        }
-      }
-    },
-    "feature": {
-      "control-sockets": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "connections": false
-        }
-      },
-      "share-host": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "access.accesses": false,
-          "access.tasks": false,
-          "sharing.tasks": false
-        }
-      },
-      "share-host.sharing": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "tasks": false
-        }
-      },
-      "share-host.access": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "accesses": false,
-          "tasks": false
-        }
-      }
+    "v12_lz4_r1_vs_r2_views": {
+      "equal": 22,
+      "total": 22,
+      "all_equal": true
     }
   },
   "RS09_S3": {
@@ -283,7 +222,7 @@
         }
       },
       "host_accesses": {
-        "equal": true,
+        "equal": false,
         "main": {
           "rows": 10404,
           "sha256": "641f9e648821352fd03b56eb982711067dea6278c8645cca7dff61cbefcdbea2",
@@ -314,7 +253,7 @@
         },
         "feature": {
           "rows": 10404,
-          "sha256": "641f9e648821352fd03b56eb982711067dea6278c8645cca7dff61cbefcdbea2",
+          "sha256": "c55649858100c50f624bf6365a50cc699709ed91e84fc260cf757137565c747d",
           "requested_fields": [
             "resource_kind",
             "mount_address",
@@ -341,6 +280,11 @@
           ]
         }
       }
+    },
+    "v12_lz4_r1_vs_r2_views": {
+      "equal": 22,
+      "total": 22,
+      "all_equal": true
     }
   },
   "RS01": {
@@ -422,7 +366,7 @@
         }
       },
       "host_accesses": {
-        "equal": true,
+        "equal": false,
         "main": {
           "rows": 14769,
           "sha256": "d0a27a658cdae95dce9506116d43eade8bd87df248117896210296063c8cb646",
@@ -453,7 +397,7 @@
         },
         "feature": {
           "rows": 14769,
-          "sha256": "d0a27a658cdae95dce9506116d43eade8bd87df248117896210296063c8cb646",
+          "sha256": "49a88a9083aa2fcdb7aa1e3f68f75b333277747041b8aae842423ca5042adfee",
           "requested_fields": [
             "resource_kind",
             "mount_address",
@@ -481,81 +425,10 @@
         }
       }
     },
-    "main": {
-      "secrets": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": true,
-        "top_level_id_sets_equal": {}
-      },
-      "control-sockets": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "connections": false
-        }
-      },
-      "share-host": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "access.accesses": false,
-          "access.tasks": false,
-          "sharing.tasks": false
-        }
-      },
-      "share-host.sharing": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "tasks": false
-        }
-      },
-      "share-host.access": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "accesses": false,
-          "tasks": false
-        }
-      }
-    },
-    "feature": {
-      "secrets": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": true,
-        "top_level_id_sets_equal": {}
-      },
-      "control-sockets": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "connections": false
-        }
-      },
-      "share-host": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "access.accesses": false,
-          "access.tasks": false,
-          "sharing.tasks": false
-        }
-      },
-      "share-host.sharing": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "tasks": false
-        }
-      },
-      "share-host.access": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "accesses": false,
-          "tasks": false
-        }
-      }
+    "v12_lz4_r1_vs_r2_views": {
+      "equal": 22,
+      "total": 22,
+      "all_equal": true
     }
   },
   "RS02": {
@@ -637,7 +510,7 @@
         }
       },
       "host_accesses": {
-        "equal": true,
+        "equal": false,
         "main": {
           "rows": 24406,
           "sha256": "4291e4d645c9ca88354109997d7c68896e82e2df0707f1cd518fd9797d76891c",
@@ -668,7 +541,7 @@
         },
         "feature": {
           "rows": 24406,
-          "sha256": "4291e4d645c9ca88354109997d7c68896e82e2df0707f1cd518fd9797d76891c",
+          "sha256": "e74293314bcf8b96d80b8b2e1000bc5baeaf6acfdf42ae8190f54dfb6924e20a",
           "requested_fields": [
             "resource_kind",
             "mount_address",
@@ -696,81 +569,10 @@
         }
       }
     },
-    "main": {
-      "secrets": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": true,
-        "top_level_id_sets_equal": {}
-      },
-      "control-sockets": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "connections": false
-        }
-      },
-      "share-host": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "access.accesses": false,
-          "access.tasks": false,
-          "sharing.tasks": false
-        }
-      },
-      "share-host.sharing": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "tasks": false
-        }
-      },
-      "share-host.access": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "accesses": false,
-          "tasks": false
-        }
-      }
-    },
-    "feature": {
-      "secrets": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": true,
-        "top_level_id_sets_equal": {}
-      },
-      "control-sockets": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "connections": false
-        }
-      },
-      "share-host": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "access.accesses": false,
-          "access.tasks": false,
-          "sharing.tasks": false
-        }
-      },
-      "share-host.sharing": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "tasks": false
-        }
-      },
-      "share-host.access": {
-        "exact": false,
-        "equal_if_all_arrays_unordered": false,
-        "top_level_id_sets_equal": {
-          "accesses": false,
-          "tasks": false
-        }
-      }
+    "v12_lz4_r1_vs_r2_views": {
+      "equal": 22,
+      "total": 22,
+      "all_equal": true
     }
   }
 }

@@ -45,10 +45,14 @@ pub use reader::{
     SessionBufferView, SummaryView,
 };
 pub use recovery::{save_file, save_file_with_limit, SaveFileResult};
+pub use result_store::{blob_compression_enabled, set_blob_compression};
 pub use writer::{
     new_run_id, resolve_isf_for_kernel, write_analysis_outputs, SingleNodeWriteSummary, WriteParams,
 };
 
 mod indicators;
+mod lz4_block;
 mod result_store;
+mod v12_store;
+mod v12_views;
 pub use indicators::IndicatorCandidate;

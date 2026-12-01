@@ -25,11 +25,22 @@ pub(super) fn install(conn: &Connection) -> Result<()> {
         .context("install analysis evidence and relation schema")
 }
 
-pub(super) fn collect(
+pub(super) fn collect_staging(
     tx: &Transaction<'_>,
     p: &WriteParams<'_>,
     node: &str,
     boot: &str,
+) -> Result<()> {
+    collect_inner(tx, p, node, boot, true)
+}
+
+#[allow(dead_code)]
+fn collect_inner(
+    tx: &Transaction<'_>,
+    p: &WriteParams<'_>,
+    node: &str,
+    boot: &str,
+    lightweight: bool,
 ) -> Result<()> {
     tx.execute("INSERT INTO case_info VALUES(1,?,1)", [p.run_id])?;
     tx.execute("INSERT INTO capture(capture_id,capture_key,node_key,boot_id,started_utc,ended_utc)
@@ -84,14 +95,32 @@ pub(super) fn collect(
         tx.execute("INSERT INTO core_binding SELECT 1,1,c.input_id,m.input_id,? FROM source_input c, source_input m WHERE c.input_key=? AND m.input_key=?",
              params![target,core,manifest])?;
     }
-    domains::store(tx).context("index decoded observation families")?;
-    events::collect(tx, p).context("store unfiltered audit and network records")?;
-    structures::collect(tx, p).context("store kernel structure members")?;
+    if lightweight {
+        domains::store(tx).context("index decoded observation families")?;
+        events::collect(tx, p).context("store unfiltered audit and network records")?;
+        tx.execute(
+            "INSERT OR REPLACE INTO storage_state VALUES('lightweight_staging','1')",
+            [],
+        )?;
+    } else {
+        domains::store(tx).context("index decoded observation families")?;
+        events::collect(tx, p).context("store unfiltered audit and network records")?;
+        structures::collect(tx, p).context("store kernel structure members")?;
+    }
     Ok(())
 }
 
 pub(super) fn finish_extraction(tx: &Transaction<'_>) -> Result<()> {
-    domains::finish_extraction(tx)?;
+    let lightweight: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM storage_state WHERE key='lightweight_staging' AND value='1')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !lightweight {
+        domains::finish_extraction(tx)?;
+    }
     tx.execute("UPDATE fact_set SET state='ready' WHERE fact_set_id=1", [])
         .context("seal observations")?;
     tx.execute("INSERT INTO published(slot,fact_set_id) VALUES(1,1)", [])?;
@@ -111,6 +140,25 @@ fn index_records(tx: &Connection) -> Result<()> {
 }
 
 pub(super) fn correlate(tx: &Transaction<'_>) -> Result<()> {
+    let lightweight: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM storage_state WHERE key='lightweight_staging' AND value='1')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if lightweight {
+        tx.execute(
+            "INSERT INTO relation_set VALUES(1, 1, 'staging', 'one-capture', 'building', NULL)",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE relation_set SET state='ready' WHERE relation_set_id=1",
+            [],
+        )?;
+        tx.execute("UPDATE published SET relation_set_id=1 WHERE slot=1", [])?;
+        return Ok(());
+    }
     // Isolation and other relation builders can add evidence records to a pack.
     index_records(tx)?;
     for family in domains::FAMILIES {
