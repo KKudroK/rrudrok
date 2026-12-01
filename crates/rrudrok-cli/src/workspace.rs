@@ -125,8 +125,13 @@ pub fn load_case(path: &Path, verify_hashes: bool) -> Result<(CaseFile, Vec<Node
         .collect::<Vec<_>>();
     validate_specs(&specs)?;
     if let Some(metadata_path) = case.snapshot_metadata.as_mut() {
-        *metadata_path = fs::canonicalize(resolve(base, metadata_path))?;
-        let mut metadata: SnapshotMetadata = serde_json::from_slice(&fs::read(&*metadata_path)?)
+        let requested = resolve(base, metadata_path);
+        *metadata_path = fs::canonicalize(&requested)
+            .with_context(|| format!("Cannot locate snapshot metadata {}", requested.display()))?;
+        let bytes = fs::read(&*metadata_path).with_context(|| {
+            format!("Cannot read snapshot metadata {}", metadata_path.display())
+        })?;
+        let mut metadata: SnapshotMetadata = serde_json::from_slice(&bytes)
             .with_context(|| format!("Invalid snapshot metadata {}", metadata_path.display()))?;
         for (node, spec) in case.nodes.iter().zip(&mut specs) {
             let dump = DumpCase::open(&spec.kernel_dump_dir, false)?;
@@ -171,7 +176,9 @@ pub fn validate_specs(specs: &[NodeInputSpec]) -> Result<()> {
             }
         }
         for path in &spec.pod_manifest_paths {
-            if !manifests.insert(fs::canonicalize(path)?) {
+            let resolved = fs::canonicalize(path)
+                .with_context(|| format!("Cannot locate PodDump manifest {}", path.display()))?;
+            if !manifests.insert(resolved) {
                 bail!("Duplicate PodDump manifest: {}", path.display());
             }
             let pod = load_pod_manifest_detailed(path, &spec.pod_core_dirs, false)?;
@@ -203,7 +210,10 @@ pub fn validate_specs(specs: &[NodeInputSpec]) -> Result<()> {
             }
         }
         for path in &spec.container_core_manifests {
-            if !manifests.insert(fs::canonicalize(path)?) {
+            let resolved = fs::canonicalize(path).with_context(|| {
+                format!("Cannot locate container Core manifest {}", path.display())
+            })?;
+            if !manifests.insert(resolved) {
                 bail!("Duplicate Core manifest: {}", path.display());
             }
             let (manifest, targets) = load_container_core_manifest(path, spec.verify_hashes)?;
@@ -305,7 +315,8 @@ struct Selection {
 }
 
 pub fn select_output(path: &Path) -> Result<PathBuf> {
-    let resolved = fs::canonicalize(path)?;
+    let resolved = fs::canonicalize(path)
+        .with_context(|| format!("Cannot locate analysis result {}", path.display()))?;
     AnalysisReader::open(&resolved)?;
     let value = Selection {
         version: 1,
@@ -322,9 +333,6 @@ pub fn resolve_output(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("RRUDROK_OUT").filter(|s| !s.is_empty()) {
         return Ok(path.into());
     }
-    if Path::new("analysis.db").is_file() {
-        return std::env::current_dir().map_err(Into::into);
-    }
     if Path::new(CONTEXT_FILE).is_file() {
         let value: Selection = serde_json::from_slice(&fs::read(CONTEXT_FILE)?)
             .context("Invalid .rrudrok.json; run `rrudrok use <DIR>` again")?;
@@ -332,6 +340,9 @@ pub fn resolve_output(explicit: Option<&Path>) -> Result<PathBuf> {
             bail!("Unsupported .rrudrok.json version");
         }
         return Ok(value.out);
+    }
+    if Path::new("analysis.db").is_file() {
+        return std::env::current_dir().map_err(Into::into);
     }
     bail!("Select a result: rrudrok use <DIR> (or pass -o <DIR>)")
 }

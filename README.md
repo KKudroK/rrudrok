@@ -145,6 +145,8 @@ Schema v13 재설계는 단일 노드 `132`개·다중 노드 `205`개에 달하
 
 전체 43개 하위 명령과 옵션 명세는 [`docs/cli_design_and_reference.md`](docs/cli_design_and_reference.md)에서 확인한다.
 
+별도 저장소의 **KKudrokMCP**로 조회할 때는 `rr-agent`를 시작하는 프로세스에 `RRUDROK_JSON_PROFILE=rr-agent`를 설정한다. PowerShell에서는 `$env:RRUDROK_JSON_PROFILE = 'rr-agent'`, Linux에서는 `RRUDROK_JSON_PROFILE=rr-agent rr-agent --config ./config.toml --mcp`를 사용한다. 그러면 목록은 행 배열로, 상세 조회는 단일 객체로 전달된다. Pod 행에는 노드 이름과 해당 Pod의 수집 대상 수가 들어간다. 이 설정은 현재 CLI와 외부 MCP에 공통으로 있는 조회에 적용된다. 외부 MCP가 부르는 예전 명령의 지원 여부는 `rrudrok show capabilities --json`에서 확인할 수 있다.
+
 ---
 
 ## 7. 원본 바이트 정합성, 단독 이동 조회 및 재현 방법

@@ -80,6 +80,7 @@ pub struct GoRecoveredRoot {
     pub frame_index: Option<i64>,
     pub slot_address: u64,
     pub value_address: Option<u64>,
+    pub value_type: String,
     pub func_name: Option<String>,
     pub raw_pc: Option<u64>,
     pub argp: Option<u64>,
@@ -92,8 +93,10 @@ pub struct GoRecoveredRoot {
 pub struct GoRecoveredLink {
     pub source_id: String,
     pub source_object_addr: Option<u64>,
+    pub source_type: Option<String>,
     pub dst_id: String,
     pub dst_object_addr: Option<u64>,
+    pub dst_type: String,
     pub relationship: String,
     pub member_name: Option<String>,
     pub element_index: Option<i64>,
@@ -2896,8 +2899,10 @@ fn promote_struct_children(
                 links.push(GoRecoveredLink {
                     source_id: format!("object:{struct_addr:#x}"),
                     source_object_addr: Some(struct_addr),
+                    source_type: Some(struct_ty.name.clone()),
                     dst_id: format!("object:{map_va:#x}"),
                     dst_object_addr: Some(map_va),
+                    dst_type: fty.name.clone(),
                     relationship: "field_ref".to_string(),
                     member_name: Some(format!("/{}", f.name)),
                     element_index: None,
@@ -2922,8 +2927,10 @@ fn promote_struct_children(
                     links.push(GoRecoveredLink {
                         source_id: format!("object:{struct_addr:#x}"),
                         source_object_addr: Some(struct_addr),
+                        source_type: Some(struct_ty.name.clone()),
                         dst_id: format!("object:{ch_va:#x}"),
                         dst_object_addr: Some(ch_va),
+                        dst_type: fty.name.clone(),
                         relationship: "field_ref".to_string(),
                         member_name: Some(format!("/{}", f.name)),
                         element_index: None,
@@ -2950,8 +2957,10 @@ fn promote_struct_children(
                 links.push(GoRecoveredLink {
                     source_id: format!("object:{struct_addr:#x}"),
                     source_object_addr: Some(struct_addr),
+                    source_type: Some(struct_ty.name.clone()),
                     dst_id: format!("object:{child_va:#x}"),
                     dst_object_addr: Some(child_va),
+                    dst_type: elem_ty.name.clone(),
                     relationship: "field_ref".to_string(),
                     member_name: Some(format!("/{}", f.name)),
                     element_index: None,
@@ -3015,8 +3024,10 @@ fn promote_struct_children(
                     links.push(GoRecoveredLink {
                         source_id: format!("object:{struct_addr:#x}"),
                         source_object_addr: Some(struct_addr),
+                        source_type: Some(struct_ty.name.clone()),
                         dst_id: format!("object:{target_addr:#x}"),
                         dst_object_addr: Some(target_addr),
+                        dst_type: target_ty.name.clone(),
                         relationship: "field_ref".to_string(),
                         member_name: Some(format!("/{}", f.name)),
                         element_index: None,
@@ -3390,6 +3401,7 @@ pub(crate) fn recover_go_objects_with_catalog(
                                 frame_index: None,
                                 slot_address: word_va,
                                 value_address: Some(taddr),
+                                value_type: tty.name.clone(),
                                 func_name: None,
                                 raw_pc: None,
                                 argp: None,
@@ -3400,8 +3412,10 @@ pub(crate) fn recover_go_objects_with_catalog(
                             links.push(GoRecoveredLink {
                                 source_id: format!("root:global:{word_va:#x}"),
                                 source_object_addr: None,
+                                source_type: None,
                                 dst_id: format!("object:{taddr:#x}"),
                                 dst_object_addr: Some(taddr),
+                                dst_type: tty.name.clone(),
                                 relationship: "points_to".to_string(),
                                 member_name: sym_opt.clone(),
                                 element_index: None,
@@ -3462,10 +3476,7 @@ pub(crate) fn recover_go_objects_with_catalog(
                                     } else {
                                         (tva, ty, hit.payload_addr)
                                     };
-                                    let root_status = if sym_opt.is_some()
-                                        || hit.type_va.is_some()
-                                        || static_info.known_alloc_types.contains(&tva)
-                                    {
+                                    let root_status = if hit.type_va.is_some() {
                                         "confirmed"
                                     } else {
                                         "probable"
@@ -3484,6 +3495,7 @@ pub(crate) fn recover_go_objects_with_catalog(
                                             frame_index: None,
                                             slot_address: word_va,
                                             value_address: Some(taddr),
+                                            value_type: tty.name.clone(),
                                             func_name: None,
                                             raw_pc: None,
                                             argp: None,
@@ -3494,12 +3506,19 @@ pub(crate) fn recover_go_objects_with_catalog(
                                         links.push(GoRecoveredLink {
                                             source_id: format!("root:global:{word_va:#x}"),
                                             source_object_addr: None,
+                                            source_type: None,
                                             dst_id: format!("object:{taddr:#x}"),
                                             dst_object_addr: Some(taddr),
+                                            dst_type: tty.name.clone(),
                                             relationship: "points_to".to_string(),
                                             member_name: sym_opt.clone(),
                                             element_index: None,
-                                            status: "observed".to_string(),
+                                            status: if root_status == "confirmed" {
+                                                "observed"
+                                            } else {
+                                                "candidate"
+                                            }
+                                            .to_string(),
                                             basis: "bss_data_live_heap_root".to_string(),
                                         });
                                     }
@@ -3548,6 +3567,7 @@ pub(crate) fn recover_go_objects_with_catalog(
                             frame_index: None,
                             slot_address: g_va,
                             value_address: Some(pv),
+                            value_type: ty.name.clone(),
                             func_name: None,
                             raw_pc: None,
                             argp: None,
@@ -3583,6 +3603,7 @@ pub(crate) fn recover_go_objects_with_catalog(
                     frame_index: None,
                     slot_address: g_va,
                     value_address: Some(g_va),
+                    value_type: ty.name.clone(),
                     func_name: None,
                     raw_pc: None,
                     argp: None,
@@ -3661,11 +3682,17 @@ pub(crate) fn recover_go_objects_with_catalog(
                                     frame_index: Some(0),
                                     slot_address: slot_key,
                                     value_address: Some(taddr),
+                                    value_type: tty.name.clone(),
                                     func_name: g.frames.first().and_then(|f| f.func_name.clone()),
                                     raw_pc: g.frames.first().map(|f| f.pc),
                                     argp: None,
                                     frame_identity: Some(format!("tid={}", g.tid.unwrap_or(0))),
-                                    status: "confirmed".to_string(),
+                                    status: if hit.type_va.is_some() {
+                                        "confirmed"
+                                    } else {
+                                        "candidate"
+                                    }
+                                    .to_string(),
                                     basis: "prstatus_gpr_live_heap".to_string(),
                                 });
                             }
@@ -3741,11 +3768,17 @@ pub(crate) fn recover_go_objects_with_catalog(
                                     frame_index: Some(fr.index as i64),
                                     slot_address: slot_va,
                                     value_address: Some(target_addr),
+                                    value_type: target_ty.name.clone(),
                                     func_name: fr.func_name.clone(),
                                     raw_pc: Some(fr.pc),
                                     argp: (fr.fp != 0).then_some(fr.fp),
                                     frame_identity: Some(fname.to_string()),
-                                    status: "confirmed".to_string(),
+                                    status: if hit.type_va.is_some() {
+                                        "confirmed"
+                                    } else {
+                                        "candidate"
+                                    }
+                                    .to_string(),
                                     basis: "gopclntab_gc_stackmap".to_string(),
                                 });
                             }
@@ -3833,6 +3866,7 @@ pub(crate) fn recover_go_objects_with_catalog(
                                                 frame_index: Some(fr.index as i64),
                                                 slot_address: slot_va,
                                                 value_address: Some(taddr),
+                                                value_type: tty.name.clone(),
                                                 func_name: fr.func_name.clone(),
                                                 raw_pc: Some(fr.pc),
                                                 argp: (fr.fp != 0).then_some(fr.fp),

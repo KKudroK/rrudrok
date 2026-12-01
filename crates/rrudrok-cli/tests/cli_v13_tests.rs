@@ -31,6 +31,41 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_rrudrok")
 }
 
+#[test]
+fn external_rr_agent_reads_summary_and_pod_rows() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let conn = Connection::open(dir.path().join("analysis.db")).unwrap();
+    conn.execute("UPDATE pods SET target_count=2 WHERE pod_uid='pod-1'", [])
+        .unwrap();
+    drop(conn);
+    let read = |view: &[&str]| -> Value {
+        let out = Command::new(bin())
+            .env("RRUDROK_JSON_PROFILE", "rr-agent")
+            .args(["--json", "show", "--out"])
+            .arg(dir.path())
+            .args(["--limit", "1", "--offset", "0", "--all"])
+            .args(view)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let rows = read(&["pods"]);
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["pod_uid"], "pod-1");
+    assert_eq!(rows[0]["node_name"], "worker-1");
+    assert_eq!(rows[0]["target_dump_count"], 2);
+    assert_eq!(read(&["pod", "pod-1"])["pod"], rows[0]);
+    assert_eq!(read(&["summary"])["counts"]["nodes"], 1);
+    assert_eq!(read(&["fds"]), read(&["open-files"]));
+    assert_eq!(read(&["printk"]), read(&["log"]));
+}
+
 fn put_blob(conn: &Connection, raw: &[u8]) -> Vec<u8> {
     let sha: [u8; 32] = Sha256::digest(raw).into();
     conn.execute(
@@ -277,6 +312,95 @@ fn capabilities_works_without_output_dir_and_covers_all_51_tables() {
     assert_eq!(v["item"]["total_tables"], 51);
     assert_eq!(v["item"]["fundamental_verbs"].as_array().unwrap().len(), 17);
     assert_eq!(v["item"]["table_coverage"].as_object().unwrap().len(), 51);
+    assert_eq!(
+        v["item"]["schema_variants"]["flow"]["<FUNCTION>"],
+        "call_flow/v1"
+    );
+}
+
+#[test]
+fn selecting_a_missing_result_names_the_requested_path() {
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("missing-analysis.db");
+    let output = Command::new(bin())
+        .args(["--json", "use"])
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(message.contains(&format!(
+        "Cannot locate analysis result {}",
+        missing.display()
+    )));
+}
+
+#[test]
+fn exports_use_the_selected_database_and_node_and_shared_blobs_reject_a_node() {
+    let dir = TempDir::new().unwrap();
+    seed_cli_v13_db(dir.path());
+    let db = dir.path().join("renamed.db");
+    std::fs::rename(dir.path().join("analysis.db"), &db).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute("INSERT INTO files(node_id,file_id,path,fs_type,size_bytes,status) VALUES ('node:w1','f:one','/qa.txt','tmpfs',0,'complete')", []).unwrap();
+    drop(conn);
+    let dest = dir.path().join("export");
+    let export = |node: &str| {
+        Command::new(bin())
+            .args(["--json", "show", "--out"])
+            .arg(&db)
+            .args(["--node", node, "files", "--file-id", "f:one", "--save-to"])
+            .arg(&dest)
+            .output()
+            .unwrap()
+    };
+    assert!(!export("missing").status.success());
+    assert!(!dest.exists());
+    let saved = export("worker-1");
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stdout)
+    );
+    assert!(dest.join("report.json").is_file());
+    for mode in [vec!["--list"], vec!["--sha256", "deadbeef"]] {
+        let scoped = Command::new(bin())
+            .args(["--json", "show", "--out"])
+            .arg(&db)
+            .args(["--node", "worker-1", "bytes"])
+            .args(mode)
+            .output()
+            .unwrap();
+        assert!(!scoped.status.success());
+        let error: Value = serde_json::from_slice(&scoped.stdout).unwrap();
+        assert_eq!(error["error"]["code"], "unsupported_filter");
+    }
+}
+
+#[test]
+fn directory_local_selection_overrides_a_nearby_database() {
+    let workspace = TempDir::new().unwrap();
+    let result = TempDir::new().unwrap();
+    seed_cli_v13_db(result.path());
+    std::fs::write(workspace.path().join("analysis.db"), b"unrelated database").unwrap();
+    let run = |args: &[&str]| {
+        Command::new(bin())
+            .env_remove("RRUDROK_OUT")
+            .current_dir(workspace.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["--json", "use", result.path().to_str().unwrap()])
+        .status
+        .success());
+    let shown = run(&["--json", "show", "nodes"]);
+    assert!(
+        shown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shown.stdout)
+    );
 }
 
 #[test]
@@ -325,6 +449,33 @@ fn show_envelopes_pagination_strict_filters_standalone_code_and_terminal_safety(
     let v1: Value = serde_json::from_slice(&p1.stdout).unwrap();
     assert_eq!(v1["items"].as_array().unwrap().len(), 1);
     assert_eq!(v1["has_more"], false);
+
+    let last = Command::new(bin())
+        .args(["--json", "show", "-o", out_arg, "nodes", "--offset"])
+        .arg(usize::MAX.to_string())
+        .output()
+        .unwrap();
+    assert!(last.status.success());
+    let beyond_end: Value = serde_json::from_slice(&last.stdout).unwrap();
+    assert!(beyond_end["items"].as_array().unwrap().is_empty());
+    assert_eq!(beyond_end["has_more"], false);
+
+    for (pod, has_window) in [("missing-pod", false), ("pod-1", true)] {
+        let output = Command::new(bin())
+            .args(["--json", "show", "-o", out_arg, "--pod", pod, "timeline"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rows = view["items"].as_array().unwrap();
+        assert_eq!(
+            rows.iter().any(|row| row["entry_kind"] == "capture_window"),
+            has_window
+        );
+        if !has_window {
+            assert_eq!(view["total"], 0);
+        }
+    }
 
     // 2. Strict filter validation: `--pid` on `show neighbors` MUST fail with structured JSON error
     let bad = Command::new(bin())

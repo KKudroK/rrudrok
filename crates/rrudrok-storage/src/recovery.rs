@@ -2,6 +2,7 @@
 //! (with optional fallback to an explicit `--kernel-dump` when an extent was not captured inline).
 
 use crate::blob_store::{blob_to_addr, read_blob_bytes};
+use crate::reader::AnalysisReader;
 use anyhow::{bail, ensure, Context, Result};
 use rrudrok_core::capture::DumpCase;
 use rrudrok_core::elf_core::{
@@ -130,7 +131,49 @@ pub fn save_file_with_limit(
         "Catalog schema v{uv} is not supported; re-run rrudrok analyze to produce a v13 catalog"
     );
 
-    let matches: Vec<(String, String, String, i64)> = if let Some(fid) = file_id {
+    export_cached_file(
+        &conn,
+        file_id,
+        path_query,
+        dest_dir,
+        kernel_dump_override,
+        max_bytes,
+        None,
+    )
+}
+
+impl AnalysisReader {
+    pub fn export_file(
+        &self,
+        node: Option<&str>,
+        file_id: Option<&str>,
+        path_query: Option<&str>,
+        dest_dir: &Path,
+        max_bytes: Option<u64>,
+    ) -> Result<SaveFileResult> {
+        let nodes = node.map(|name| self.resolve_node_ids(name)).transpose()?;
+        export_cached_file(
+            self.connection(),
+            file_id,
+            path_query,
+            dest_dir,
+            None,
+            max_bytes,
+            nodes.as_deref(),
+        )
+    }
+}
+
+fn export_cached_file(
+    conn: &Connection,
+    file_id: Option<&str>,
+    path_query: Option<&str>,
+    dest_dir: &Path,
+    kernel_dump_override: Option<&Path>,
+    max_bytes: Option<u64>,
+    node_ids: Option<&[String]>,
+) -> Result<SaveFileResult> {
+    let mut matches: Vec<(String, String, String, i64)> = if let Some(fid) = file_id {
         let mut stmt = conn.prepare(
             "SELECT node_id, file_id, path, size_bytes FROM files WHERE file_id = ?1 ORDER BY node_id, file_id",
         )?;
@@ -139,7 +182,7 @@ pub fn save_file_with_limit(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     } else {
-        let pq = path_query.unwrap();
+        let pq = path_query.context("Provide --file-id or --path to select a cached file")?;
         let mut stmt = conn.prepare(
             "SELECT node_id, file_id, path, size_bytes FROM files WHERE path = ?1 ORDER BY node_id, file_id",
         )?;
@@ -149,6 +192,9 @@ pub fn save_file_with_limit(
         rows
     };
 
+    if let Some(nodes) = node_ids {
+        matches.retain(|(node, _, _, _)| nodes.contains(node));
+    }
     if matches.is_empty() {
         bail!("No cached file matched the requested file_id/path");
     }
@@ -213,7 +259,7 @@ pub fn save_file_with_limit(
             )
             .ok();
         if let Some((sha, rec_len)) = hybrid {
-            if let Some(raw) = read_blob_bytes(&conn, &sha)? {
+            if let Some(raw) = read_blob_bytes(conn, &sha)? {
                 if raw.len() as u64 == size_bytes && (rec_len as u64) >= size_bytes {
                     extents.clear();
                     extents.push(ExtRow {
@@ -298,7 +344,7 @@ pub fn save_file_with_limit(
             continue;
         }
         let payload_opt: Option<Vec<u8>> = if let Some(ref sha) = ext.content_sha256 {
-            read_blob_bytes(&conn, sha)?
+            read_blob_bytes(conn, sha)?
         } else if let Some(ref case) = fallback_case {
             case.slice_physical(ext.phys_addr, ext.byte_length as usize)
                 .map(|s| s.to_vec())

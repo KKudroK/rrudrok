@@ -7,9 +7,7 @@ use crate::render::{self, Colorizer};
 use crate::workspace;
 use anyhow::Result;
 use clap::{Args, Subcommand};
-use rrudrok_storage::{
-    build_capabilities_catalog, save_file_with_limit, AnalysisReader, QueryFilter,
-};
+use rrudrok_storage::{build_capabilities_catalog, AnalysisReader, QueryFilter};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::PathBuf;
@@ -251,7 +249,7 @@ pub enum ShowView {
     },
 
     /// Per-process open file descriptors
-    #[command(name = "open-files")]
+    #[command(name = "open-files", alias = "fds")]
     OpenFiles {
         #[arg(long, help = "Filter by exact process_key")]
         process: Option<String>,
@@ -365,6 +363,7 @@ pub enum ShowView {
     },
 
     /// Kernel ring-buffer (dmesg/printk) log messages
+    #[command(alias = "printk")]
     Log {
         #[arg(long, help = "Filter by log level")]
         level: Option<i64>,
@@ -798,7 +797,11 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
         ShowView::Summary => {
             validate_global_filters(cmd, "summary", &[])?;
             let item = reader.summary()?;
-            if json_out {
+            if json_out && crate::rr_agent_json::enabled() {
+                let mut result = serde_json::to_value(&item)?;
+                result["counts"]["nodes"] = json!(item.total_nodes);
+                render::emit_item_json("summary/v1", &result)?;
+            } else if json_out {
                 render::emit_item_json("summary/v1", &item)?;
             } else {
                 render::render_summary(&item, col);
@@ -873,7 +876,15 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
         ShowView::Pods { namespace, state } => {
             validate_global_filters(cmd, "pods", &["--node", "--pod"])?;
             let page = reader.pods(&filter, namespace.as_deref(), state.as_deref())?;
-            if json_out {
+            if json_out && crate::rr_agent_json::enabled() {
+                let names = crate::rr_agent_json::node_names(&reader)?;
+                let rows = page
+                    .items
+                    .iter()
+                    .map(|pod| crate::rr_agent_json::pod(pod, &names))
+                    .collect::<Result<Vec<_>>>()?;
+                render::emit_item_json("pods/v1", &rows)?;
+            } else if json_out {
                 render::emit_list_json(
                     "pods/v1",
                     &page,
@@ -886,7 +897,12 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
         ShowView::Pod { selector } => {
             validate_global_filters(cmd, "pod", &["--node"])?;
             let item = reader.pod_dossier(cmd.node.as_deref(), selector)?;
-            if json_out {
+            if json_out && crate::rr_agent_json::enabled() {
+                let names = crate::rr_agent_json::node_names(&reader)?;
+                let mut result = serde_json::to_value(&item)?;
+                result["pod"] = crate::rr_agent_json::pod(&item.pod, &names)?;
+                render::emit_item_json("pod_dossier/v1", &result)?;
+            } else if json_out {
                 render::emit_item_json("pod_dossier/v1", &item)?;
             } else {
                 render::render_pod_dossier(&item, col);
@@ -1089,12 +1105,11 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
                         Some("List files first with `rrudrok show files --json` to obtain file_id or path.".into()),
                     ));
                 }
-                let res = save_file_with_limit(
-                    reader.root_dir(),
+                let res = reader.export_file(
+                    cmd.node.as_deref(),
                     file_id.as_deref(),
                     path.as_deref(),
                     dest,
-                    None,
                     *max_bytes,
                 )?;
                 if json_out {
@@ -2028,7 +2043,23 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
             format,
             list,
         } => {
+            let by_address = input.is_some() && addr.is_some() && sha256.is_none() && !list;
+            if (*list && (sha256.is_some() || input.is_some() || addr.is_some()))
+                || (sha256.is_some() && (input.is_some() || addr.is_some()))
+            {
+                return Err(StructuredCliError::invalid_argument(
+                    "Choose one byte source: --list, --sha256, or --input with --addr.",
+                    None,
+                ));
+            }
             validate_global_filters(cmd, "bytes", &["--node"])?;
+            if cmd.node.is_some() && !by_address {
+                return Err(anyhow::Error::new(StructuredCliError {
+                    code: "unsupported_filter",
+                    message: "Shared content blobs have no node filter.".into(),
+                    hint: Some("Use --node with --input and --addr to read a node's bytes.".into()),
+                }));
+            }
             if *list || (sha256.is_none() && input.is_none() && addr.is_none()) {
                 let page = reader.list_blobs(&filter)?;
                 if json_out {
@@ -2085,4 +2116,29 @@ pub fn handle_show(cmd: &ShowCmd, json_out: bool, col: Colorizer) -> Result<()> 
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn advertised_command_options_match_the_cli() {
+        let show = ShowView::augment_subcommands(clap::Command::new("show"));
+        for capability in build_capabilities_catalog().commands {
+            let command = show.find_subcommand(capability.command).unwrap();
+            let parser: BTreeSet<_> = command
+                .get_arguments()
+                .filter_map(|arg| arg.get_long())
+                .collect();
+            let catalog: BTreeSet<_> = capability
+                .command_filters
+                .iter()
+                .filter_map(|flag| flag.strip_prefix("--"))
+                .filter(|name| *name != "detail") // Shared by all show commands.
+                .collect();
+            assert_eq!(parser, catalog, "show {}", capability.command);
+        }
+    }
 }

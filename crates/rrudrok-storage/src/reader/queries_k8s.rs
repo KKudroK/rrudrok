@@ -880,6 +880,23 @@ impl AnalysisReader {
         let mut entries: Vec<TimelineEntryView> = Vec::new();
 
         // Capture node window markers.
+        let pod_nodes = if filter.pod.is_some() {
+            let scope = QueryFilter {
+                node: filter.node.clone(),
+                pod: filter.pod.clone(),
+                limit: Some(0),
+                ..Default::default()
+            };
+            Some(
+                self.pods(&scope, None, None)?
+                    .items
+                    .into_iter()
+                    .map(|p| p.node_id)
+                    .collect::<std::collections::HashSet<_>>(),
+            )
+        } else {
+            None
+        };
         let nodes = self
             .nodes(&QueryFilter {
                 node: filter.node.clone(),
@@ -888,6 +905,12 @@ impl AnalysisReader {
             })?
             .items;
         for n in nodes {
+            if pod_nodes
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&n.node_id))
+            {
+                continue;
+            }
             if temporal_state.is_none() || temporal_state == Some("in_progress") {
                 entries.push(TimelineEntryView {
                     entry_kind: "capture_window".to_string(),

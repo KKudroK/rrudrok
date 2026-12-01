@@ -255,7 +255,9 @@ pub(crate) fn append_limit_offset(
     let sql_limit = filter.sql_limit(default_limit);
     sql.push_str(" LIMIT ? OFFSET ?");
     params.push(SqlVal::from(sql_limit));
-    params.push(SqlVal::from(filter.offset as i64));
+    params.push(SqlVal::from(
+        i64::try_from(filter.offset).unwrap_or(i64::MAX),
+    ));
     (filter.offset, eff_limit)
 }
 

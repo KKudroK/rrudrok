@@ -3,6 +3,7 @@
 mod analysis_progress;
 mod progress_view;
 mod render;
+mod rr_agent_json;
 mod show;
 mod terminal;
 mod workspace;

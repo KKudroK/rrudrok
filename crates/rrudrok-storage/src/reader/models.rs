@@ -20,7 +20,8 @@ pub struct Page<T> {
 impl<T> Page<T> {
     pub fn new(items: Vec<T>, total: i64, offset: usize, limit: usize) -> Self {
         let fetched = items.len();
-        let has_more = (offset.saturating_add(fetched) as i64) < total;
+        let consumed = i64::try_from(offset.saturating_add(fetched)).unwrap_or(i64::MAX);
+        let has_more = consumed < total;
         Self {
             items,
             total,
@@ -56,8 +57,7 @@ impl QueryFilter {
     pub fn sql_limit(&self, default_limit: usize) -> i64 {
         match self.limit {
             Some(0) => -1, // unlimited
-            Some(n) => n as i64,
-            None => default_limit as i64,
+            limit => i64::try_from(limit.unwrap_or(default_limit)).unwrap_or(i64::MAX),
         }
     }
 }

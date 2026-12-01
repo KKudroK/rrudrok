@@ -30,6 +30,40 @@ const M_CURG_OFF: u64 = 184;
 const M_G0_OFF: u64 = 0;
 const _G_SCAN_BIT: u32 = 4096;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GoObjectMatch<'a> {
+    Unique(&'a str),
+    Candidate(&'a str),
+    Unresolved,
+}
+
+impl GoObjectMatch<'_> {
+    fn object_id(self) -> Option<String> {
+        match self {
+            Self::Unique(id) | Self::Candidate(id) => Some(id.to_owned()),
+            Self::Unresolved => None,
+        }
+    }
+
+    fn status(self, original: &str) -> &str {
+        match self {
+            Self::Unique(_) => original,
+            Self::Candidate(_) => "candidate",
+            Self::Unresolved => "unresolved",
+        }
+    }
+}
+
+// Go values of different types can share an address, including embedded fields at offset zero.
+fn match_go_object<'a>(objects: &'a [(String, String)], expected_type: &str) -> GoObjectMatch<'a> {
+    let mut matches = objects.iter().filter(|(ty, _)| ty == expected_type);
+    match (matches.next(), matches.next()) {
+        (Some((_, id)), None) if objects.len() == 1 => GoObjectMatch::Unique(id),
+        (Some((_, id)), None) => GoObjectMatch::Candidate(id),
+        _ => GoObjectMatch::Unresolved,
+    }
+}
+
 pub fn analyze_go(
     target: &PodTarget,
     core: &ElfCore,
@@ -511,16 +545,41 @@ pub fn analyze_go_with_progress(
         });
     }
 
-    let obj_id_by_addr: HashMap<u64, String> = runtime_objects
-        .iter()
-        .filter_map(|o| o.address.map(|a| (a, o.object_id.clone())))
-        .collect();
+    let mut objects_by_addr: HashMap<u64, Vec<(String, String)>> = HashMap::new();
+    for obj in &runtime_objects {
+        if let Some(addr) = obj.address {
+            objects_by_addr
+                .entry(addr)
+                .or_default()
+                .push((obj.type_name.clone(), obj.object_id.clone()));
+        }
+    }
+    for obj in &mut runtime_objects {
+        if obj
+            .address
+            .is_some_and(|addr| objects_by_addr[&addr].len() > 1)
+        {
+            obj.status = "candidate".to_string();
+        }
+    }
+    let resolve = |addr: u64, ty: &str| {
+        match_go_object(
+            objects_by_addr
+                .get(&addr)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            ty,
+        )
+    };
     let mut runtime_roots: Vec<RuntimeRootRecord> = Vec::with_capacity(go_recovery.roots.len());
     for (r_idx, r) in go_recovery.roots.iter().enumerate() {
         let root_id = format!("{prefix}:root:go:{r_idx}");
-        let target_object_id = r
+        let matched = r
             .value_address
-            .and_then(|va| obj_id_by_addr.get(&va).cloned());
+            .map(|va| resolve(va, &r.value_type))
+            .unwrap_or(GoObjectMatch::Unresolved);
+        let target_object_id = matched.object_id();
+        let status = matched.status(&r.status);
         records.push(EvidenceRecordItem {
             record_id: root_id.clone(),
             target_id: target.target_id.clone(),
@@ -539,7 +598,7 @@ pub fn analyze_go_with_progress(
                 "func_name": r.func_name,
                 "raw_pc": r.raw_pc.map(|p| format!("{p:#x}")),
                 "target_object_id": target_object_id,
-                "status": r.status,
+                "status": status,
                 "basis": r.basis,
             }),
         });
@@ -557,21 +616,33 @@ pub fn analyze_go_with_progress(
             raw_pc: r.raw_pc,
             argp: r.argp,
             frame_identity: r.frame_identity.clone(),
-            status: r.status.clone(),
+            status: status.to_string(),
             target_object_id,
             basis: r.basis.clone(),
         });
     }
     let mut runtime_links: Vec<RuntimeLinkRecord> = Vec::with_capacity(go_recovery.links.len());
     for (l_idx, lk) in go_recovery.links.iter().enumerate() {
-        let src_id = lk
+        let source = lk
             .source_object_addr
-            .and_then(|a| obj_id_by_addr.get(&a).cloned())
-            .unwrap_or_else(|| lk.source_id.clone());
-        let dst_id = lk
+            .zip(lk.source_type.as_deref())
+            .map(|(addr, ty)| resolve(addr, ty));
+        let destination = lk
             .dst_object_addr
-            .and_then(|a| obj_id_by_addr.get(&a).cloned())
-            .unwrap_or_else(|| lk.dst_id.clone());
+            .map(|addr| resolve(addr, &lk.dst_type))
+            .unwrap_or(GoObjectMatch::Unresolved);
+        let source_object_id = source.and_then(GoObjectMatch::object_id);
+        let src_id = source_object_id
+            .clone()
+            .unwrap_or_else(|| lk.source_id.clone());
+        let dst_id = destination.object_id().unwrap_or_else(|| lk.dst_id.clone());
+        let status = match (source, destination) {
+            (Some(GoObjectMatch::Unresolved), _) | (_, GoObjectMatch::Unresolved) => "unresolved",
+            (Some(GoObjectMatch::Candidate(_)), _) | (_, GoObjectMatch::Candidate(_)) => {
+                "candidate"
+            }
+            _ => &lk.status,
+        };
         runtime_links.push(RuntimeLinkRecord {
             link_id: format!("{prefix}:link:go:{l_idx}"),
             target_id: target.target_id.clone(),
@@ -581,10 +652,8 @@ pub fn analyze_go_with_progress(
             relationship: lk.relationship.clone(),
             member_name: lk.member_name.clone(),
             element_index: lk.element_index,
-            status: lk.status.clone(),
-            record_id: lk
-                .source_object_addr
-                .and_then(|a| obj_id_by_addr.get(&a).cloned()),
+            status: status.to_string(),
+            record_id: source_object_id,
             basis: lk.basis.clone(),
         });
     }
@@ -692,7 +761,7 @@ pub fn analyze_go_with_progress(
             .and_then(|v| v.as_str())
             .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok());
         if lib_payload.get("category").is_some()
-            && !addr_opt.is_some_and(|a| obj_id_by_addr.contains_key(&a))
+            && !addr_opt.is_some_and(|a| objects_by_addr.contains_key(&a))
         {
             let tname = lib_payload
                 .get("type_name")
@@ -1907,4 +1976,42 @@ fn extract_go_artifacts(core: &ElfCore) -> Vec<serde_json::Value> {
     }
     let _ = BTreeMap::<String, String>::new();
     out
+}
+
+#[cfg(test)]
+mod go_link_tests {
+    use super::{match_go_object, GoObjectMatch};
+
+    #[test]
+    fn typed_endpoints_do_not_inherit_the_last_object_at_an_address() {
+        let mut candidates = vec![
+            ("os.rawConn".into(), "raw".into()),
+            ("net.TCPConn".into(), "tcp".into()),
+        ];
+        for _ in 0..2 {
+            assert_eq!(
+                match_go_object(&candidates, "os.rawConn"),
+                GoObjectMatch::Candidate("raw")
+            );
+            assert_eq!(
+                match_go_object(&candidates, "net.TCPConn"),
+                GoObjectMatch::Candidate("tcp")
+            );
+            assert_eq!(
+                match_go_object(&candidates, "os.File"),
+                GoObjectMatch::Unresolved
+            );
+            candidates.reverse();
+        }
+        assert_eq!(
+            match_go_object(&candidates[..1], "os.rawConn"),
+            GoObjectMatch::Unique("raw")
+        );
+        candidates.push(("os.rawConn".into(), "second-raw".into()));
+        assert_eq!(
+            match_go_object(&candidates, "os.rawConn"),
+            GoObjectMatch::Unresolved
+        );
+        assert_eq!(match_go_object(&[], "os.File"), GoObjectMatch::Unresolved);
+    }
 }

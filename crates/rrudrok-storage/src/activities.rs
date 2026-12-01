@@ -590,7 +590,7 @@ impl RuntimeChainIndex {
             let mut s = db.prepare(
                 "SELECT node_id, target_id, link_id, source_id, dst_id, relationship,
                         member_name, basis
-                 FROM runtime_links",
+                 FROM runtime_links WHERE status IN ('observed', 'confirmed')",
             )?;
             let mut rows = s.query([])?;
             while let Some(r) = rows.next()? {
@@ -626,7 +626,7 @@ impl RuntimeChainIndex {
                 "SELECT node_id, target_id, root_id, kind, root_name, goroutine_addr_be,
                         frame_index, slot_addr_be, func_name, raw_pc_be, target_object_id, basis
                  FROM runtime_roots
-                 WHERE target_object_id IS NOT NULL",
+                 WHERE target_object_id IS NOT NULL AND status IN ('observed', 'confirmed')",
             )?;
             let mut rows = s.query([])?;
             while let Some(r) = rows.next()? {
@@ -6546,6 +6546,33 @@ mod tests {
                 .and_then(Value::as_str)
                 == Some("bytes.(*Buffer).ReadFrom")
         );
+    }
+
+    #[test]
+    fn uncertain_go_endpoints_are_not_used_in_objective_chains() {
+        let (db, _blobs) = setup_db();
+        insert_core_input(&db, "102:12");
+        for status in ["observed", "candidate", "unresolved"] {
+            db.execute(
+                "INSERT INTO runtime_links(node_id, target_id, link_id, source_id, dst_id,
+                    relationship, member_name, status, basis)
+                 VALUES ('n1', '102:12', ?1, 'source', 'dst', 'field_ref', '/file', ?1, 'typed field')",
+                [status],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO runtime_roots(node_id, target_id, root_id, input_id, kind, slot_addr_be,
+                    target_object_id, status, basis)
+                 VALUES ('n1', '102:12', ?1, 'core:102:12', 'stack_slot', zeroblob(8), 'dst', ?1, 'stack')",
+                [status],
+            )
+            .unwrap();
+        }
+        let index = RuntimeChainIndex::load(&db).unwrap();
+        assert_eq!(index.links.len(), 1);
+        assert_eq!(index.links[0].link_id, "observed");
+        assert_eq!(index.roots.len(), 1);
+        assert_eq!(index.roots[0].root_id, "observed");
     }
 
     #[test]

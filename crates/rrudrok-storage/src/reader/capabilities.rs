@@ -13,6 +13,8 @@ pub struct CapabilitiesCatalog {
     pub fundamental_verbs: Vec<&'static str>,
     pub temporal_states: Vec<&'static str>,
     pub commands: Vec<ShowCommandCapability>,
+    /// Additional response schemas selected by a command's arguments.
+    pub schema_variants: BTreeMap<&'static str, BTreeMap<&'static str, &'static str>>,
     pub table_coverage: BTreeMap<String, Vec<String>>,
 }
 
@@ -217,7 +219,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             schema: "files/v1",
             tables: vec!["files", "file_extents", "content_blobs"],
             global_filters: vec!["--node"],
-            command_filters: vec!["--file-id", "--path", "--fs-type", "--unlinked-only", "--cached-only", "--extents", "--save-to"],
+            command_filters: vec!["--file-id", "--path", "--fs-type", "--unlinked-only", "--cached-only", "--extents", "--save-to", "--max-bytes"],
             examples: vec![
                 "rrudrok show files --unlinked-only --json",
                 "rrudrok show files --file-id <ID> --extents --json",
@@ -347,7 +349,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             category: "runtime",
             description: "Traverse precomputed function call graph (callers/callees) and inspect per-function CFG branches and argument origins",
             output_mode: "list_or_item",
-            schema: "call_flow/v1",
+            schema: "code_units/v1",
             tables: vec!["code_units", "code_edges", "content_blobs"],
             global_filters: vec!["--node", "--pod", "--pid", "--target-id"],
             command_filters: vec!["<FUNCTION>", "--direction", "--depth", "--detail"],
@@ -416,7 +418,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
             category: "memory",
             description: "Raw memory inventory: regions, capture gaps, stored extents, ELF PT_NOTE records, ELF thread contexts, and ELF file mappings",
             output_mode: "list",
-            schema: "memory_inventory/v1",
+            schema: "memory_regions/v1",
             tables: vec![
                 "memory_regions",
                 "memory_gaps",
@@ -426,7 +428,7 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
                 "elf_file_mappings",
             ],
             global_filters: vec!["--node", "--target-id"],
-            command_filters: vec!["--kind", "--input", "--addr", "--status", "--path"],
+            command_filters: vec!["--kind", "--input", "--status", "--path"],
             examples: vec![
                 "rrudrok show memory --kind regions --json",
                 "rrudrok show memory --kind gaps --json",
@@ -631,9 +633,9 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
         ShowCommandCapability {
             command: "bytes",
             category: "memory",
-            description: "Read raw bytes directly from content_blobs by SHA-256 or by input_id + virtual/physical address without original dump files, or list stored blobs",
+            description: "List shared blobs, read by SHA-256, or read a node's bytes by input ID and address. --node applies to address reads.",
             output_mode: "list_or_item",
-            schema: "bytes/v1",
+            schema: "content_blobs/v1",
             tables: vec!["content_blobs", "memory_regions", "memory_extents"],
             global_filters: vec!["--node"],
             command_filters: vec!["--sha256", "--input", "--addr", "--byte-offset", "--length", "--format", "--list"],
@@ -679,6 +681,60 @@ pub fn build_capabilities_catalog() -> CapabilitiesCatalog {
         ],
         temporal_states: vec!["in_progress", "retained", "residual"],
         commands,
+        schema_variants: BTreeMap::from([
+            (
+                "processes",
+                BTreeMap::from([("--candidates", "process_candidates/v1")]),
+            ),
+            (
+                "files",
+                BTreeMap::from([
+                    ("--save-to", "saved_file/v1"),
+                    ("--extents (extent list)", "file_extents/v1"),
+                ]),
+            ),
+            (
+                "sockets",
+                BTreeMap::from([("--filters", "socket_filters/v1")]),
+            ),
+            (
+                "code",
+                BTreeMap::from([
+                    (
+                        "--edges / --caller / --callee / --edge-kind",
+                        "code_edges/v1",
+                    ),
+                    ("<SELECTOR> / --unit", "code_unit_detail/v1"),
+                ]),
+            ),
+            ("flow", BTreeMap::from([("<FUNCTION>", "call_flow/v1")])),
+            (
+                "memory",
+                BTreeMap::from([
+                    ("--kind gaps", "memory_gaps/v1"),
+                    ("--kind extents", "memory_extents/v1"),
+                    ("--kind notes", "elf_notes/v1"),
+                    ("--kind threads", "elf_threads/v1"),
+                    ("--kind mappings", "elf_file_mappings/v1"),
+                ]),
+            ),
+            (
+                "structure",
+                BTreeMap::from([
+                    ("--layouts", "kernel_type_layouts/v1"),
+                    ("--fields", "kernel_field_reads/v1"),
+                    ("--type with --addr", "kernel_structure_detail/v1"),
+                ]),
+            ),
+            (
+                "secrets",
+                BTreeMap::from([("--sightings", "secret_sightings/v1")]),
+            ),
+            (
+                "bytes",
+                BTreeMap::from([("--sha256 / --input with --addr", "bytes/v1")]),
+            ),
+        ]),
         table_coverage,
     }
 }

@@ -124,6 +124,10 @@ pub fn emit_list_json<T: Serialize>(
     page: &Page<T>,
     filters: Value,
 ) -> anyhow::Result<()> {
+    if crate::rr_agent_json::enabled() {
+        println!("{}", serde_json::to_string(&page.items)?);
+        return Ok(());
+    }
     let envelope = json!({
         "schema": schema,
         "items": page.items,
@@ -138,6 +142,10 @@ pub fn emit_list_json<T: Serialize>(
 }
 
 pub fn emit_item_json<T: Serialize>(schema: &str, item: &T) -> anyhow::Result<()> {
+    if crate::rr_agent_json::enabled() {
+        println!("{}", serde_json::to_string(item)?);
+        return Ok(());
+    }
     let envelope = json!({
         "schema": schema,
         "item": item,
@@ -148,6 +156,9 @@ pub fn emit_item_json<T: Serialize>(schema: &str, item: &T) -> anyhow::Result<()
 
 pub fn emit_error(json_out: bool, code: &str, message: &str, hint: Option<&str>) {
     if json_out {
+        if crate::rr_agent_json::enabled() {
+            eprintln!("error [{code}]: {message}");
+        }
         let payload = json!({
             "error": {
                 "code": code,
@@ -170,7 +181,7 @@ pub fn emit_error(json_out: bool, code: &str, message: &str, hint: Option<&str>)
 }
 
 fn page_header<T>(title: &str, page: &Page<T>, col: Colorizer) {
-    let end = page.offset + page.items.len();
+    let end = page.offset.saturating_add(page.items.len());
     let more = if page.has_more {
         format!("  (next: --offset {end} | all: --all)")
     } else {
