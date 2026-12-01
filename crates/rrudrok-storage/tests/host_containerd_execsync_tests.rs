@@ -1717,8 +1717,13 @@ fn host_containerd_w1_three_tier_attribution_and_negative_controls() {
     );
     assert!(
         acts.iter()
-            .any(|a| a.verb == "execute" && a.object_label.contains("/memfd:stage2")),
-        "expected execute activity for /memfd:stage2"
+            .any(|a| (a.verb == "delete" || a.verb == "write")
+                && a.object_label.contains("/memfd:stage2")),
+        "expected unlinked/memfd activity for /memfd:stage2 (got {acts:?})"
+    );
+    assert!(
+        !acts.iter().any(|a| a.basis == "mm_exe_file"),
+        "bare mm_exe_file execute rows must not be emitted"
     );
     let _ = (pod_a, pod_b);
 }

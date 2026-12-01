@@ -831,7 +831,8 @@ fn scenario_1_w1_live_lineage_three_tiers_and_benign_controls() {
         "missing memfd drift with sha256={memfd_sha}: {drifts:?}"
     );
 
-    // Verify 17-verb provenance activities connect spawn (301 -> 302), execute (memfd), and open (tier1_open.enc)
+    // Verify 17-verb provenance activities connect spawn (301 -> 302) and physical container drift
+    // write (tier1_open.enc), without fabricating bare `open_file_descriptor` or `mm_exe_file` rows.
     let acts = reader
         .activities(&f, None, None, None, None, None, None, None, false, true)
         .unwrap()
@@ -842,10 +843,16 @@ fn scenario_1_w1_live_lineage_three_tiers_and_benign_controls() {
         "expected spawn activity p:301 -> p:302"
     );
     assert!(
-        acts.iter().any(|a| a.verb == "open"
+        acts.iter().any(|a| a.verb == "write"
             && a.subject_id == "p:302"
             && a.object_label.contains("tier1_open.enc")),
-        "expected open activity for tier1_open.enc by p:302"
+        "expected physical drift write activity for tier1_open.enc by p:302"
+    );
+    assert!(
+        !acts
+            .iter()
+            .any(|a| a.basis == "open_file_descriptor" || a.basis == "mm_exe_file"),
+        "bare open_file_descriptor / mm_exe_file activities must not be emitted"
     );
     // Benign Pod C worker (401) must remain isolated in Pod C, never attributed to Pod B
     let p401 = procs.iter().find(|p| p.host_pid == 401).expect("pid 401");
@@ -1354,10 +1361,12 @@ fn scenario_4_w2_post_exit_slab_and_dcache_residuals_report_unproven_actor() {
         1,
         "expected 1 exited_slab process: {exited:?}"
     );
-    let residual_acts = reader
+    // Exited SLAB task without parent/syscall/mm stays in `processes` (lifecycle='exited_slab')
+    // and must NOT fabricate a bare `exited_slab_task_struct` `execute` activity.
+    let fake_exec_acts = reader
         .activities(
             &f,
-            None,
+            Some("execute"),
             None,
             None,
             None,
@@ -1370,8 +1379,29 @@ fn scenario_4_w2_post_exit_slab_and_dcache_residuals_report_unproven_actor() {
         .unwrap()
         .items;
     assert!(
-        !residual_acts.is_empty(),
-        "expected residual activities for post-exit SLAB task"
+        fake_exec_acts.is_empty(),
+        "exited SLAB task without syscall/mm proof must not fabricate execute activity: {fake_exec_acts:?}"
+    );
+    let cri_acts = reader
+        .activities(
+            &f,
+            Some("send"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap()
+        .items;
+    assert!(
+        cri_acts
+            .iter()
+            .any(|a| a.basis.contains("control_socket_call")),
+        "expected CRI control_socket_call send activity: {cri_acts:?}"
     );
     let files = reader
         .files(&f, None, Some(".locked"), None, false, false, false)

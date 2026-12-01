@@ -1,32 +1,21 @@
 #!/usr/bin/env python3
 """Evaluate Schema v13 17-verb fundamental provenance activities against RS01-RS10 answer keys.
 
-Scoring is strictly read-only against analysis.db (and never alters rrudrok behavior).
-For any missed expected action, the script also inspects Layer 1-3 raw evidence tables
-to classify whether the miss is:
+Scoring is strictly read-only against analysis.db (never alters rrudrok behavior).
+For any missed expected action, the script inspects Layer 1-3 raw evidence tables
+to classify the exact root cause:
+  - 'verb_mismatch_only': matching activity exists under a different verb
   - 'activity_projection_gap': raw evidence IS present in DB tables, not projected to an activity
   - 'evicted_or_not_captured': neither activities nor raw DB tables contain the expected marker
 """
 import argparse
 import json
 import sqlite3
-import sys
 from pathlib import Path
 
-try:
-    import lz4.block  # optional; fallback to pure-python raw/blob preview if missing
-except ImportError:
-    lz4 = None
 
-
-def decompress_lz4_prepend(data: bytes, raw_len: int) -> bytes:
-    """Decompress lz4_flex::compress_prepend_size (4-byte LE uncompressed len + raw LZ4 block)."""
-    if len(data) < 4:
-        return b""
-    if lz4 is not None:
-        return lz4.block.decompress(data[4:], uncompressed_size=raw_len)
-    # Pure-Python minimal LZ4 block decoder for evaluation portability (zero extra deps)
-    src = memoryview(data[4:])
+def decompress_lz4_block(src: bytes, raw_len: int) -> bytes:
+    """Decode raw LZ4 block bytes (matching crates/rrudrok-storage/src/lz4_block.rs)."""
     out = bytearray()
     i = 0
     n = len(src)
@@ -59,31 +48,27 @@ def decompress_lz4_prepend(data: bytes, raw_len: int) -> bytes:
                     break
         for _ in range(match_len):
             out.append(out[-offset])
-    return bytes(out)
+    return bytes(out[:raw_len])
 
 
-def load_blob_text(db: sqlite3.Connection, sha256: str, cache: dict) -> str:
-    if not sha256:
+def load_blob_text(db: sqlite3.Connection, sha_blob: bytes, cache: dict) -> str:
+    if not sha_blob:
         return ""
-    if sha256 in cache:
-        return cache[sha256]
+    if sha_blob in cache:
+        return cache[sha_blob]
     row = db.execute(
-        "SELECT encoding, raw_length, data FROM content_blobs WHERE sha256 = ?", (sha256,)
+        "SELECT encoding, raw_length, data FROM content_blobs WHERE sha256 = ?", (sha_blob,)
     ).fetchone()
     if not row:
-        cache[sha256] = ""
+        cache[sha_blob] = ""
         return ""
     enc, raw_len, data = row
     if raw_len > 2 * 1024 * 1024:
-        # Avoid decoding huge ELF binaries into text strings during keyword scan
-        cache[sha256] = ""
+        cache[sha_blob] = ""
         return ""
-    if enc == "lz4":
-        raw = decompress_lz4_prepend(bytes(data), raw_len)
-    else:
-        raw = bytes(data)
+    raw = decompress_lz4_block(bytes(data), raw_len) if enc == "lz4" else bytes(data)
     text = raw[:8192].decode("utf-8", errors="replace").lower()
-    cache[sha256] = text
+    cache[sha_blob] = text
     return text
 
 
@@ -94,73 +79,76 @@ def evaluate_db(db_path: Path, scenario_key: dict, stage_filter: str | None = No
         if schema_ver != 13:
             raise ValueError(f"Expected Schema v13, got v{schema_ver} in {db_path}")
 
-        # Build process context map for enriching activity matching with subject comm/exe/cmdline
-        proc_ctx = {}
-        for nid, pid, comm, exe, cmd, pod in db.execute(
-            "SELECT p.node_id, p.pid, COALESCE(p.comm,''), COALESCE(p.exe_path,''), "
-            "COALESCE(p.cmdline,''), COALESCE(k.pod_name,'') "
-            "FROM processes p LEFT JOIN k8s_pods k ON k.node_id=p.node_id AND k.pod_uid=p.pod_uid"
+        proc_ctx: dict[tuple[str, str], str] = {}
+        for nid, pk, pid, comm, exe, cmd, pname in db.execute(
+            "SELECT node_id, process_key, host_pid, COALESCE(comm,''), COALESCE(exe_path,''), "
+            "COALESCE(argv_json,''), COALESCE(pod_name,'') FROM processes"
         ):
-            proc_ctx[(nid, pid)] = f"{comm} {exe} {cmd} {pod}".lower()
+            proc_ctx[(nid, pk)] = f"{comm} {exe} {cmd} {pname} pid={pid}".lower()
 
-        # Load all activities + evidence summaries
-        ev_map: dict[int, list[str]] = {}
-        for aid, tbl, key, desc in db.execute(
-            "SELECT activity_id, source_table, COALESCE(source_key,''), COALESCE(detail,'') FROM activity_evidence"
+        pod_names: dict[tuple[str, str], str] = {}
+        for nid, puid, pname, ns in db.execute(
+            "SELECT node_id, pod_uid, COALESCE(pod_name,''), COALESCE(pod_namespace,'') FROM pods"
         ):
-            ev_map.setdefault(aid, []).append(f"{tbl} {key} {desc}".lower())
+            pod_names[(nid, puid)] = f"{pname} {ns}".lower()
+
+        ev_map: dict[int, list[str]] = {}
+        for aid, tbl, key in db.execute(
+            "SELECT activity_id, source_table, source_key FROM activity_evidence"
+        ):
+            ev_map.setdefault(aid, []).append(f"{tbl} {key}".lower())
 
         activities = []
-        blob_cache: dict[str, str] = {}
+        blob_cache: dict[bytes, str] = {}
         for row in db.execute(
-            "SELECT activity_id, node_id, verb, temporal_state, subject_kind, subject_id, "
-            "COALESCE(subject_label,''), COALESCE(subject_pod,''), object_kind, object_id, "
-            "COALESCE(object_label,''), COALESCE(object_pod,''), COALESCE(summary,''), "
-            "COALESCE(basis,''), data_sha256, data_size, COALESCE(data_preview,''), confidence "
+            "SELECT activity_id, node_id, verb, temporal_state, certainty, "
+            "subject_kind, subject_id, subject_label, subject_pod_uid, "
+            "object_kind, object_id, object_label, object_pod_uid, "
+            "basis, content_sha256, data_bytes, COALESCE(data_preview,''), COALESCE(detail_json,'') "
             "FROM activities"
         ):
             (
-                aid, nid, verb, tstate, skind, sid, slabel, spod,
-                okind, oid, olabel, opod, summary, basis,
-                dsha, dsize, dprev, conf,
+                aid, nid, verb, tstate, cert,
+                skind, sid, slabel, spuid,
+                okind, oid, olabel, opuid,
+                basis, csha, dbytes, dprev, djson,
             ) = row
-            p_extra = ""
-            if skind == "process" and sid and sid.isdigit():
-                p_extra = proc_ctx.get((nid, int(sid)), "")
-            blob_txt = load_blob_text(db, dsha, blob_cache) if dsha else ""
+            p_extra = proc_ctx.get((nid, sid), "") if skind == "process" else ""
+            spod = pod_names.get((nid, spuid), "") if spuid else ""
+            opod = pod_names.get((nid, opuid), "") if opuid else ""
+            blob_txt = load_blob_text(db, csha, blob_cache) if csha else ""
             ev_txt = " ".join(ev_map.get(aid, []))
             haystack = " ".join([
-                slabel, spod, olabel, opod, summary, basis, dprev, p_extra, ev_txt, blob_txt
+                slabel, spod, olabel, opod, basis, dprev, djson, p_extra, ev_txt, blob_txt
             ]).lower()
             activities.append({
                 "activity_id": aid,
                 "node_id": nid,
                 "verb": verb,
                 "temporal_state": tstate,
+                "certainty": cert,
                 "subject_label": slabel,
-                "subject_pod": spod,
                 "object_label": olabel,
-                "object_pod": opod,
-                "summary": summary,
                 "basis": basis,
-                "has_data": bool(dsha or (dsize and dsize > 0) or dprev),
-                "data_size": dsize or 0,
-                "confidence": conf,
+                "has_data": bool(csha or (dbytes and dbytes > 0) or dprev),
+                "data_bytes": dbytes or 0,
                 "haystack": haystack,
             })
 
-        # Build raw Layer 1-3 fallback search text for miss root-cause classification
+        # Raw Layer 1-3 corpus for miss root-cause classification
         raw_texts = []
         raw_queries = [
-            "SELECT COALESCE(comm,'') || ' ' || COALESCE(exe_path,'') || ' ' || COALESCE(cmdline,'') || ' ' || COALESCE(lifecycle,'') FROM processes",
+            "SELECT COALESCE(comm,'') || ' ' || COALESCE(exe_path,'') || ' ' || COALESCE(argv_json,'') || ' ' || COALESCE(lifecycle,'') || ' ' || COALESCE(pod_name,'') FROM processes",
             "SELECT COALESCE(path,'') || ' ' || COALESCE(fs_type,'') FROM files",
-            "SELECT COALESCE(mount_point,'') || ' ' || COALESCE(root,'') || ' ' || COALESCE(fs_type,'') FROM mounts",
-            "SELECT COALESCE(family,'') || ' ' || COALESCE(protocol,'') || ' ' || COALESCE(state,'') || ' ' || COALESCE(local_addr,'') || ':' || COALESCE(local_port,'') || ' ' || COALESCE(remote_addr,'') || ':' || COALESCE(remote_port,'') FROM sockets",
-            "SELECT COALESCE(protocol,'') || ' ' || COALESCE(method,'') || ' ' || COALESCE(target,'') || ' ' || COALESCE(request_preview,'') || ' ' || COALESCE(response_preview,'') FROM sessions",
-            "SELECT COALESCE(secret_kind,'') || ' ' || COALESCE(cipher,'') || ' ' || COALESCE(summary,'') FROM secrets",
-            "SELECT COALESCE(kind,'') || ' ' || COALESCE(path,'') || ' ' || COALESCE(summary,'') FROM drift_files",
-            "SELECT COALESCE(pod_name,'') || ' ' || COALESCE(namespace,'') || ' ' || COALESCE(owner_kind,'') || ' ' || COALESCE(owner_name,'') FROM k8s_pods",
-            "SELECT COALESCE(kind,'') || ' ' || COALESCE(summary,'') FROM indicators",
+            "SELECT COALESCE(path,'') || ' ' || COALESCE(fd_kind,'') FROM open_files",
+            "SELECT COALESCE(protocol,'') || ' ' || COALESCE(state,'') || ' ' || COALESCE(src_ip,'') || ':' || COALESCE(src_port,'') || ' ' || COALESCE(dst_ip,'') || ':' || COALESCE(dst_port,'') || ' ' || COALESCE(unix_path,'') FROM sockets",
+            "SELECT COALESCE(filter_kind,'') || ' ' || COALESCE(summary,'') FROM socket_filters",
+            "SELECT COALESCE(protocol,'') || ' ' || COALESCE(method,'') || ' ' || COALESCE(host_header,'') || ' ' || COALESCE(path_or_uri,'') || ' ' || COALESCE(tls_sni,'') || ' ' || COALESCE(tls_cipher,'') || ' ' || COALESCE(preview_text,'') || ' ' || COALESCE(detail_json,'') FROM sessions",
+            "SELECT COALESCE(secret_kind,'') || ' ' || COALESCE(key_or_label,'') || ' ' || COALESCE(jwt_service_account,'') || ' ' || COALESCE(raw_value,'') || ' ' || COALESCE(findings_json,'') FROM secrets",
+            "SELECT COALESCE(drift_kind,'') || ' ' || COALESCE(path,'') || ' ' || COALESCE(preview_text,'') FROM drift_files",
+            "SELECT COALESCE(pod_name,'') || ' ' || COALESCE(pod_namespace,'') || ' ' || COALESCE(containers_json,'') || ' ' || COALESCE(basis_json,'') FROM pods",
+            "SELECT COALESCE(host_path,'') || ' ' || COALESCE(resource_path,'') || ' ' || COALESCE(access_kind,'') || ' ' || COALESCE(basis,'') FROM host_accesses",
+            "SELECT COALESCE(indicator_kind,'') || ' ' || COALESCE(indicator_value,'') || ' ' || COALESCE(file_path,'') FROM indicators",
             "SELECT COALESCE(type_name,'') || ' ' || COALESCE(summary,'') FROM runtime_objects",
         ]
         for q in raw_queries:
@@ -212,7 +200,7 @@ def evaluate_db(db_path: Path, scenario_key: dict, stage_filter: str | None = No
                 matched_count += 1
                 if act.get("memory_differentiator"):
                     mem_diff_matched += 1
-                best = max(strict_hits, key=lambda x: (1 if x["has_data"] else 0, x["data_size"]))
+                best = max(strict_hits, key=lambda x: (1 if x["has_data"] else 0, x["data_bytes"]))
                 status = "matched"
                 root_cause = None
                 sample = {
@@ -222,8 +210,8 @@ def evaluate_db(db_path: Path, scenario_key: dict, stage_filter: str | None = No
                     "subject": best["subject_label"],
                     "object": best["object_label"],
                     "has_data": best["has_data"],
-                    "data_size": best["data_size"],
-                    "summary": best["summary"][:160],
+                    "data_bytes": best["data_bytes"],
+                    "basis": best["basis"],
                 }
             else:
                 status = "missed"
@@ -234,7 +222,7 @@ def evaluate_db(db_path: Path, scenario_key: dict, stage_filter: str | None = No
                         "verb": verb_relaxed_hits[0]["verb"],
                         "subject": verb_relaxed_hits[0]["subject_label"],
                         "object": verb_relaxed_hits[0]["object_label"],
-                        "summary": verb_relaxed_hits[0]["summary"][:160],
+                        "basis": verb_relaxed_hits[0]["basis"],
                     }
                 elif any(pat in raw_corpus for pat in patterns):
                     root_cause = "activity_projection_gap"
