@@ -245,7 +245,6 @@ pub fn write_analysis_outputs_with_progress_options(
         skip_aead_core_scan,
         crate::observations::Inputs::Capture,
         p.out_dir,
-        &[],
         &BTreeMap::new(),
     )
     .map(|(summary, _)| summary)
@@ -283,7 +282,6 @@ pub(crate) fn project(
     skip_aead_core_scan: bool,
     inputs: crate::observations::Inputs<'_>,
     published_dir: &Path,
-    malicious_images: &[String],
     snapshot_pod_ips: &BTreeMap<String, IpAddr>,
 ) -> Result<(SingleNodeWriteSummary, Connection)> {
     let stage = progress.start("storage", "input fingerprints / evidence records");
@@ -2671,7 +2669,7 @@ pub(crate) fn project(
     crate::result_store::save_packs(&tx, p.out_dir, "", true)?;
     tx.commit()?;
     crate::reader::materialize_schema_v9_views(p.out_dir, &mut conn)?;
-    crate::attack::materialize_attack_results(p.out_dir, &mut conn, malicious_images)?;
+    conn.execute_batch("INSERT OR REPLACE INTO storage_state(key,value) VALUES ('view_state','complete'),('catalog_complete','1')")?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
     stage.finish("complete");
 

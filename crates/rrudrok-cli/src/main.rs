@@ -2,9 +2,6 @@
 
 mod analysis_progress;
 mod api_render;
-mod attack_evidence;
-mod attack_report;
-mod attack_server;
 mod memory_show;
 mod pod_show;
 mod progress_view;
@@ -23,8 +20,8 @@ use rrudrok_core::capture::DumpCase;
 use rrudrok_core::elf_core::load_pod_manifest_detailed;
 use rrudrok_storage::diff::DiffOptions;
 use rrudrok_storage::{
-    analyze_cluster_with_indicators, analyze_single_node_with_indicators, save_file_with_limit,
-    AnalysisReader, NodeInputSpec, QueryFilter,
+    analyze_and_write_cluster_with_progress, analyze_single_node_with_progress,
+    save_file_with_limit, AnalysisReader, NodeInputSpec, QueryFilter,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -79,10 +76,6 @@ enum Commands {
             help = "Legacy sealed database from an older rrudrok release (repeatable)"
         )]
         observations: Vec<PathBuf>,
-        /// Confirmed malicious OCI manifest digest to include in the saved ATT&CK evaluation (repeatable)
-        #[arg(long, value_name="SHA256_DIGEST", value_parser=parse_image_digest)]
-        malicious_image: Vec<String>,
-
         #[arg(
             long,
             short = 'o',
@@ -96,10 +89,6 @@ enum Commands {
 
 #[derive(Args)]
 struct AnalyzeCmd {
-    /// Confirmed malicious OCI manifest digest to include in the saved ATT&CK evaluation (repeatable)
-    #[arg(long, value_name="SHA256_DIGEST", value_parser=parse_image_digest)]
-    malicious_image: Vec<String>,
-
     #[arg(long = "case", conflicts_with_all = ["kernel_dumps", "isf", "pod_manifests", "pod_core_dirs", "container_core_manifests", "daemon_cores"], help = "JSON bundle with explicit node-to-input mapping; paths relative to this file")]
     case_file: Option<PathBuf>,
 
@@ -179,7 +168,7 @@ struct AnalyzeCmd {
 
 #[derive(Args)]
 #[command(
-    after_help = "Investigation Stages:\n  1. Cluster & Pod Overview : summary, nodes, pods, containers, diff [BASE] [TARGET], pod <POD|--all> [--section],\n                              memory --pod <POD> <QUERY>, structure <TYPE> <HEX_ADDR> [--field NAME]\n  2. K8s Control & Isolation: secrets [--kind|--mismatch-only|--service-account|--token],\n                              account-chains [--service-account], control-sockets, share-host [--kind]\n  3. Cross-Layer Evidence   : between, chains [--kind|--scope], image-flows, requests [--protocol],\n                              sessions [--protocol|--source], drift [--kind|--save-to], timeline [--kind],\n                              attack [--technique ID] [--chains] [--matrix PATH.html]"
+    after_help = "Investigation Stages:\n  1. Cluster & Pod Overview : summary, nodes, pods, containers, diff [BASE] [TARGET], pod <POD|--all> [--section],\n                              memory --pod <POD> <QUERY>, structure <TYPE> <HEX_ADDR> [--field NAME]\n  2. K8s Control & Isolation: secrets [--kind|--mismatch-only|--service-account|--token],\n                              account-chains [--service-account], control-sockets, share-host [--kind]\n  3. Cross-Layer Evidence   : between, chains [--kind|--scope], image-flows, requests [--protocol],\n                              sessions [--protocol|--source], drift [--kind|--save-to], timeline [--kind]"
 )]
 struct ShowCmd {
     #[arg(
@@ -336,37 +325,6 @@ enum ShowView {
     /// Cross-node and intra-node pod communication relations
     #[command(visible_alias = "relations")]
     Between,
-    /// Read MITRE ATT&CK findings and their evidence
-    Attack {
-        #[arg(
-            long,
-            help = "Select a Containers Matrix technique ID or host cron (T1053.003)"
-        )]
-        technique: Option<String>,
-        /// Confirmed malicious OCI manifest digest from an independent investigation (repeatable)
-        #[arg(long, value_name = "SHA256_DIGEST")]
-        malicious_image: Vec<String>,
-        /// Show connected multi-stage behavior chains derived from observed mappings
-        #[arg(long, conflicts_with_all = ["technique", "matrix"])]
-        chains: bool,
-        /// Write a standalone Containers Matrix HTML report with all evidence in the selected scope
-        #[arg(long,value_name="NEW_HTML_FILE",conflicts_with_all=["technique","chains","json","limit","offset","serve"])]
-        matrix: Option<PathBuf>,
-        /// Serve an interactive read-only Containers Matrix web dashboard on loopback (default 127.0.0.1:8787)
-        #[arg(long, value_name = "BIND_ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:8787", conflicts_with_all = ["technique", "chains", "json", "limit", "offset", "matrix"])]
-        serve: Option<String>,
-        /// Render pre-exported attack.json and chains.json from the output directory (requires --matrix or --serve)
-        #[arg(long)]
-        from_saved: bool,
-        /// Independently trusted SHA-256 of attack.json and chains.json bytes, in that order (for archives without the original evidence pack)
-        #[arg(
-            long,
-            requires = "from_saved",
-            value_delimiter = ',',
-            value_name = "ATTACK_HASH,CHAINS_HASH"
-        )]
-        saved_digests: Vec<String>,
-    },
     /// Cross-layer semantic evidence chains (runtime -> FD -> socket/conntrack -> peer / dead-pod RAM)
     #[command(visible_alias = "chain")]
     Chains {
@@ -552,12 +510,6 @@ fn distribute_manifests_to_nodes(cmd: &AnalyzeCmd) -> Result<Vec<NodeInputSpec>>
     Ok(specs)
 }
 
-fn parse_image_digest(value: &str) -> std::result::Result<String, String> {
-    rrudrok_storage::attack::validate_image_digest(value)
-        .map(str::to_owned)
-        .ok_or_else(|| "Expected sha256: followed by 64 lowercase hexadecimal digits".to_owned())
-}
-
 fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer) -> Result<()> {
     let t0 = Instant::now();
     let mut progress = analysis_progress::AnalysisProgress::new(
@@ -614,13 +566,8 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer
     let scope = workspace::case_scope(case.as_ref(), &specs)?;
     let outcome = (|| -> Result<()> {
         if specs.len() == 1 {
-            let sum = analyze_single_node_with_indicators(
-                &specs[0],
-                &cmd.out,
-                None,
-                &progress.reporter,
-                &cmd.malicious_image,
-            )?;
+            let sum =
+                analyze_single_node_with_progress(&specs[0], &cmd.out, None, &progress.reporter)?;
             let finalizing = progress
                 .reporter
                 .start("finalize", "save case / timing records");
@@ -660,12 +607,8 @@ fn handle_analyze(cmd: &AnalyzeCmd, json_out: bool, quiet: bool, col: &Colorizer
                 render_single_analyze(&sum, elapsed_ms, col);
             }
         } else {
-            let sum = analyze_cluster_with_indicators(
-                &specs,
-                &cmd.out,
-                &progress.reporter,
-                &cmd.malicious_image,
-            )?;
+            let sum =
+                analyze_and_write_cluster_with_progress(&specs, &cmd.out, &progress.reporter)?;
             let finalizing = progress
                 .reporter
                 .start("finalize", "save case / timing records");
@@ -963,145 +906,6 @@ fn handle_show(cmd: &ShowCmd, json_out: bool, col: &Colorizer) -> Result<()> {
                 render_between(&data, col);
             }
         }
-        ShowView::Attack {
-            technique,
-            chains,
-            matrix,
-            serve,
-            malicious_image,
-            from_saved,
-            saved_digests,
-        } => {
-            if *from_saved {
-                anyhow::ensure!(
-                    matrix.is_some() || serve.is_some(),
-                    "--from-saved requires --matrix or --serve"
-                );
-                anyhow::ensure!(
-                    technique.is_none()
-                        && !*chains
-                        && malicious_image.is_empty()
-                        && cmd.node.is_none()
-                        && cmd.pod.is_none()
-                        && cmd.pid.is_none()
-                        && cmd.target_id.is_none() && cmd.offset==0 && cmd.limit.is_none(),
-                    "--from-saved renders pre-exported attack.json/chains.json and cannot combine with --malicious-image or scope/pagination filters"
-                );
-            }
-            let record_source = if *from_saved {
-                "saved_export"
-            } else {
-                "analysis_db"
-            };
-            let load_dashboard = || -> Result<_> {
-                let f = QueryFilter {
-                    all: true,
-                    offset: 0,
-                    detail: true,
-                    ..base_filter.clone()
-                };
-                let diagnostics = reader.diagnostics(&f)?;
-                let run_id =
-                    reader
-                        .conn
-                        .query_row("SELECT run_id FROM analysis_runs LIMIT 1", [], |r| {
-                            r.get::<_, String>(0)
-                        })?;
-                let mut nodes: Vec<String> = if reader.caps.has_table("capture_nodes") {
-                    reader
-                        .conn
-                        .prepare("SELECT DISTINCT node_name FROM capture_nodes ORDER BY node_name")?
-                        .query_map([], |r| r.get::<_, String>(0))?
-                        .collect::<std::result::Result<Vec<_>, _>>()?
-                } else {
-                    Vec::new()
-                };
-                if let Some(query) = &f.node {
-                    nodes.retain(|name| name.to_lowercase().contains(&query.to_lowercase()));
-                }
-                if f.pod.is_some() || f.pid.is_some() || f.target_id.is_some() {
-                    nodes.clear();
-                }
-                if *from_saved {
-                    let (data, chain_rows) = attack_report::load_saved(&reader, saved_digests)?;
-                    Ok((data, chain_rows, diagnostics, run_id, nodes))
-                } else {
-                    let data = reader.attack_mappings_with_images(&f, None, malicious_image)?;
-                    let chain_rows = reader.attack_chains(&f, malicious_image)?;
-                    Ok((data, chain_rows, diagnostics, run_id, nodes))
-                }
-            };
-            if *chains {
-                let chain_rows = read_list_page(&base_filter, json_out, |f| {
-                    reader.attack_chains(f, malicious_image)
-                })?;
-                if json_out {
-                    println!("{}", serde_json::to_string_pretty(&chain_rows)?);
-                } else {
-                    render::render_attack_chains(&chain_rows, col);
-                }
-                return Ok(());
-            }
-            if let Some(bind_addr) = serve {
-                let listener = attack_server::bind_loopback(bind_addr)?;
-                let (data, chain_rows, diagnostics, fallback_run, fallback_nodes) =
-                    load_dashboard()?;
-                let html = attack_report::render_html(
-                    &data,
-                    &chain_rows,
-                    base_filter.pod.as_deref(),
-                    record_source,
-                    &diagnostics,
-                    &fallback_run,
-                    &fallback_nodes,
-                )?;
-                let json = serde_json::to_string_pretty(&attack_report::build_payload(
-                    &data,
-                    &chain_rows,
-                    base_filter.pod.as_deref(),
-                    record_source,
-                    &diagnostics,
-                    &fallback_run,
-                    &fallback_nodes,
-                )?)?;
-                return attack_server::serve_listener(
-                    listener,
-                    std::sync::Arc::new(attack_server::ServerPayload { html, json }),
-                );
-            }
-            if let Some(path) = matrix {
-                let (data, chain_rows, diagnostics, fallback_run, fallback_nodes) =
-                    load_dashboard()?;
-                attack_report::write(
-                    path,
-                    &data,
-                    &chain_rows,
-                    base_filter.pod.as_deref(),
-                    record_source,
-                    &diagnostics,
-                    &fallback_run,
-                    &fallback_nodes,
-                )?;
-                println!("Wrote Containers Matrix report to {}", path.display());
-                return Ok(());
-            }
-            let data = read_list_page(&base_filter, json_out, |f| {
-                reader.attack_mappings_with_images(f, technique.as_deref(), malicious_image)
-            })?;
-            if json_out {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else {
-                render::render_attack(&data, col);
-                if technique.is_none() {
-                    {
-                        let chain_rows = reader.attack_chains(&base_filter, malicious_image)?;
-                        if !chain_rows.is_empty() {
-                            render::render_attack_chain_summary(&chain_rows, col);
-                        }
-                    }
-                }
-            }
-        }
         ShowView::Chains { query, kind, scope } => {
             let f = QueryFilter {
                 query: query.clone(),
@@ -1290,11 +1094,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Replay {
-            observations,
-            out,
-            malicious_image,
-        } => {
+        Commands::Replay { observations, out } => {
             let t0 = Instant::now();
             let mut progress = analysis_progress::AnalysisProgress::new(
                 !cli.quiet && !cli.json,
@@ -1310,12 +1110,7 @@ fn main() -> Result<()> {
                 verify_hashes = nodes.iter().any(|(_, v)| *v);
                 progress.configure_replay(&nodes);
                 stage.finish("complete");
-                rrudrok_storage::observations::replay_with_indicators(
-                    observations,
-                    out,
-                    &progress.reporter,
-                    malicious_image,
-                )?;
+                rrudrok_storage::observations::replay(observations, out, &progress.reporter)?;
                 let fin = progress.reporter.start("finalize", "save timing records");
                 fin.finish("complete");
                 Ok(())

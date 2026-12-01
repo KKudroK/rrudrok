@@ -1074,7 +1074,7 @@ pub struct AnalysisReader {
     pub conn: Connection,
     pub caps: DbCapabilities,
     pub sub_nodes: Vec<SubNodeHandle>,
-    require_attack_evaluation: bool,
+    require_final_publication: bool,
 }
 
 fn decode_be_u64_blob(blob: Option<Vec<u8>>) -> Option<String> {
@@ -1305,20 +1305,19 @@ impl AnalysisReader {
         Self::open_with_policy(out_dir, true)
     }
 
-    /// Open a completed analysis for a read-only dashboard without requiring
-    /// the independent ATT&CK evaluation to have finished.
+    /// Open published read-only dashboard views while final analysis is still running.
     pub fn open_for_dashboard(out_dir: &Path) -> Result<Self> {
         Self::open_with_policy(out_dir, false)
     }
 
-    fn open_with_policy(out_dir: &Path, require_attack_evaluation: bool) -> Result<Self> {
+    fn open_with_policy(out_dir: &Path, require_final_publication: bool) -> Result<Self> {
         let directory =
             if out_dir.file_name().is_some_and(|n| n == "analysis.db") && out_dir.is_file() {
                 out_dir.parent().unwrap_or_else(|| Path::new("."))
             } else {
                 out_dir
             };
-        Self::open_catalog_with_policy(directory, true, require_attack_evaluation)
+        Self::open_catalog_with_policy(directory, true, require_final_publication)
     }
 
     pub(crate) fn open_catalog(out_dir: &Path, require_complete: bool) -> Result<Self> {
@@ -1328,7 +1327,7 @@ impl AnalysisReader {
     fn open_catalog_with_policy(
         out_dir: &Path,
         require_complete: bool,
-        require_attack_evaluation: bool,
+        require_final_publication: bool,
     ) -> Result<Self> {
         let db_path = out_dir.join("analysis.db");
         anyhow::ensure!(
@@ -1345,14 +1344,14 @@ impl AnalysisReader {
             "Analysis incomplete: catalog initialization in progress"
         );
         crate::evidence::bind_reader(&conn, &caps)?;
-        if require_complete && !require_attack_evaluation && caps.user_version >= 10 {
+        if require_complete && !require_final_publication && caps.user_version >= 10 {
             anyhow::ensure!(
                 caps.has_table("pod_dossiers"),
                 "Analysis incomplete: dashboard views are missing"
             );
         }
         if require_complete && caps.has_table("pod_dossiers") {
-            let state_key = if !require_attack_evaluation && caps.user_version >= 10 {
+            let state_key = if !require_final_publication && caps.user_version >= 10 {
                 "dashboard_view_state"
             } else {
                 "view_state"
@@ -1384,13 +1383,6 @@ impl AnalysisReader {
             anyhow::ensure!(ready, "Analysis incomplete: stored views are not ready");
         }
 
-        if require_attack_evaluation && caps.user_version >= 10 {
-            let complete:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM attack_evaluations WHERE evaluation_status='complete')",[],|r|r.get(0))?;
-            anyhow::ensure!(
-                complete,
-                "Analysis incomplete: ATT&CK evaluation is not ready"
-            );
-        }
         let mut sub_nodes = Vec::new();
         if caps.has_table("capture_nodes") && caps.has_col("capture_nodes", "sub_output_dir") {
             if let Ok(mut stmt) = conn.prepare(
@@ -1431,7 +1423,7 @@ impl AnalysisReader {
             conn,
             caps,
             sub_nodes,
-            require_attack_evaluation,
+            require_final_publication,
         })
     }
 
@@ -1825,7 +1817,7 @@ impl AnalysisReader {
                 .iter()
                 .find(|n| n.node_id == slug)
                 .context("Missing target source")?;
-            return Self::open_with_policy(&source.dir, self.require_attack_evaluation)?.pods(
+            return Self::open_with_policy(&source.dir, self.require_final_publication)?.pods(
                 &QueryFilter {
                     target_id: Some(raw.to_owned()),
                     ..filter.clone()
@@ -6142,7 +6134,7 @@ pub fn materialize_schema_v9_views(out_dir: &Path, conn: &mut Connection) -> Res
         }
     }
 
-    // Publish dashboard views independently of the ATT&CK evaluation on v10.
+    // Publish dashboard views after their source records have been committed.
     if version < 10 {
         tx.execute_batch("INSERT OR REPLACE INTO storage_state(key,value) VALUES ('view_state','complete'),('catalog_complete','1')")?;
     } else {

@@ -2,7 +2,6 @@
 
 pub mod account_chain;
 pub mod api_usage;
-pub mod attack;
 mod attribution;
 mod captured_file;
 pub mod cluster;
@@ -28,8 +27,7 @@ pub(crate) mod target_filter;
 pub mod writer;
 
 pub use cluster::{
-    analyze_and_write_cluster, analyze_and_write_cluster_with_progress,
-    analyze_cluster_with_indicators, analyze_single_node, analyze_single_node_with_indicators,
+    analyze_and_write_cluster, analyze_and_write_cluster_with_progress, analyze_single_node,
     analyze_single_node_with_progress, correlate_existing_node_dirs, correlate_nodes,
     ClusterWriteSummary, ConntrackRow, CorrelatedRelation, NodeInputSpec, NodeNetworkEvidence,
     NodeRunSummary, PodRow, SocketRow, TimewaitRow,

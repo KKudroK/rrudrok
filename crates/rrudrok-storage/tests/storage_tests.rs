@@ -61,7 +61,7 @@ fn store_fixture_views(dir: &std::path::Path, comparisons: bool) {
     }
     rrudrok_storage::materialize_schema_v9_views(dir, &mut db).unwrap();
     if comparisons {
-        rrudrok_storage::attack::materialize_attack_results(dir, &mut db, &[]).unwrap();
+        db.execute_batch("INSERT OR REPLACE INTO storage_state(key,value) VALUES ('view_state','complete'),('catalog_complete','1')").unwrap();
     }
 }
 
@@ -3023,16 +3023,6 @@ fn pod_core_verified_ciphertext_recovers_locked_file_when_dcache_extents_empty()
         serde_json::to_value(same).unwrap(),
         serde_json::to_value(locked).unwrap()
     );
-    assert_eq!(
-        stored
-            .attack_mappings(&QueryFilter::default(), None)
-            .unwrap()
-            .len(),
-        reader
-            .attack_mappings(&QueryFilter::default(), None)
-            .unwrap()
-            .len()
-    );
     let full_result: serde_json::Value =
         serde_json::from_slice(&fs::read(out_dir.join("details/result.json")).unwrap()).unwrap();
     assert_eq!(full_result["aead_core_scan"], json!("enabled"));
@@ -3826,7 +3816,7 @@ fn target_scope_exact_chain_ids_and_historical_pids_use_stored_evidence() {
 }
 
 #[test]
-fn dashboard_reader_opens_published_views_before_attack_evaluation() {
+fn dashboard_reader_opens_published_views_before_final_publication() {
     use rrudrok_storage::writer::{SCHEMA_V10, SCHEMA_V9};
     let dir = TestDir::new("dashboard_views");
     let mut db = open_initialized_v4_db(&dir.path.join("analysis.db"));
@@ -3837,6 +3827,14 @@ fn dashboard_reader_opens_published_views_before_attack_evaluation() {
         VALUES('run','0','complete','boot','node')",
     )
     .unwrap();
+    let removed_tables: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name LIKE 'attack_%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(removed_tables, 0);
     assert!(AnalysisReader::open_for_dashboard(&dir.path).is_err());
     rrudrok_storage::materialize_schema_v9_views(&dir.path, &mut db).unwrap();
     assert!(AnalysisReader::open_for_dashboard(&dir.path).is_ok());
@@ -3852,64 +3850,6 @@ fn dashboard_reader_opens_published_views_before_attack_evaluation() {
         [],
     )
     .unwrap();
-    rrudrok_storage::attack::materialize_attack_results(&dir.path, &mut db, &[]).unwrap();
+    db.execute_batch("INSERT OR REPLACE INTO storage_state(key,value) VALUES ('view_state','complete'),('catalog_complete','1')").unwrap();
     assert!(AnalysisReader::open(&dir.path).is_ok());
-}
-
-#[test]
-fn saved_attack_results_are_visible_only_after_publication() {
-    let dir = TestDir::new("saved_attack");
-    let path = dir.path.join("analysis.db");
-    std::fs::File::create_new(&path).unwrap();
-    assert!(AnalysisReader::open(&path).is_err());
-    let db = open_initialized_v4_db(&path);
-    db.execute_batch(rrudrok_storage::writer::SCHEMA_V10)
-        .unwrap();
-    db.execute_batch("INSERT INTO analysis_runs(run_id,started_at,overall_status,boot_id,node_name) VALUES('r','start','complete','boot','node-a');
-        INSERT INTO attack_evaluations VALUES('r','v20',printf('%064d',0),'[]','building',NULL);
-        INSERT INTO attack_techniques VALUES('T1613','Stored technique','1.1','https://attack.mitre.org/');
-        INSERT INTO attack_findings(finding_id,analysis_run_id,technique_id,verdict,node_name,behavior,interpretation_limit)
-        VALUES(1,'r','T1613','observed','node-a','Stored behavior','Stored limit'),
-              (2,'r','T1613','insufficient_evidence','node-b','Unmet condition','Stored limit');
-        INSERT INTO attack_finding_evidence VALUES(1,1,'second'),(1,0,'first');
-        INSERT INTO attack_condition_checks VALUES(1,0,'uid','Compare Pod UID',1,'uid == recorded','evaluated','[]');").unwrap();
-    assert!(AnalysisReader::open(&path).is_err());
-    db.execute(
-        "UPDATE attack_evaluations SET evaluation_status='complete'",
-        [],
-    )
-    .unwrap();
-    let reader = AnalysisReader::open(&path).unwrap();
-    let findings = reader
-        .attack_mappings(&QueryFilter::default(), None)
-        .unwrap();
-    assert_eq!(findings.len(), 1);
-    assert_eq!(findings[0].behavior, "Stored behavior");
-    assert_eq!(findings[0].evidence_ids, ["first", "second"]);
-    let historical_name: &'static str = findings[0].technique.name;
-    assert_eq!(historical_name, "Stored technique");
-    let details = QueryFilter {
-        detail: true,
-        ..Default::default()
-    };
-    assert_eq!(
-        reader
-            .attack_mappings(&details, Some("t1613"))
-            .unwrap()
-            .len(),
-        2
-    );
-    let registry_digest = format!("sha256:{}", "a".repeat(64));
-    assert!(reader
-        .attack_mappings_with_images(&details, None, &[registry_digest])
-        .is_err());
-    assert!(reader.attack_chains(&details, &[]).unwrap().is_empty());
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
-            .get::<_, i64>(
-            0
-        ))
-        .unwrap(),
-        0
-    );
 }

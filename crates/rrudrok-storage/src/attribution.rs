@@ -10,8 +10,6 @@ mod operations;
 mod pool;
 mod web_response;
 pub(crate) use audit::uuid as audit_uuid;
-pub(crate) use operations::path_matches as operation_path;
-pub(crate) use web_response::public_ipv4;
 
 use crate::captured_file::CapturedFile;
 use crate::evidence::events::{self, Producer};

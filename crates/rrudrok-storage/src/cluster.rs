@@ -169,17 +169,7 @@ pub fn analyze_single_node_with_progress(
     run_id: Option<&str>,
     progress: &Reporter,
 ) -> Result<SingleNodeWriteSummary> {
-    analyze_single_node_with_indicators(spec, out_dir, run_id, progress, &[])
-}
-pub fn analyze_single_node_with_indicators(
-    spec: &NodeInputSpec,
-    out_dir: &Path,
-    run_id: Option<&str>,
-    progress: &Reporter,
-    malicious_images: &[String],
-) -> Result<SingleNodeWriteSummary> {
-    analyze_single_node_inner(spec, out_dir, run_id, None, progress, malicious_images)
-        .map(|(summary, _)| summary)
+    analyze_single_node_inner(spec, out_dir, run_id, None, progress).map(|(summary, _)| summary)
 }
 
 fn analyze_single_node_inner(
@@ -188,7 +178,6 @@ fn analyze_single_node_inner(
     run_id: Option<&str>,
     preloaded_isf: Option<(PathBuf, Arc<Isf>)>,
     progress: &Reporter,
-    malicious_images: &[String],
 ) -> Result<(SingleNodeWriteSummary, Connection)> {
     let started_at = Utc::now().to_rfc3339();
     let rid = run_id.map(str::to_string).unwrap_or_else(new_run_id);
@@ -324,7 +313,6 @@ fn analyze_single_node_inner(
         spec.skip_aead_core_scan,
         crate::observations::Inputs::Capture,
         out_dir,
-        malicious_images,
         &spec.snapshot_pod_ips,
     )?;
     drop(kernel_report);
@@ -345,14 +333,6 @@ pub fn analyze_and_write_cluster_with_progress(
     node_specs: &[NodeInputSpec],
     out_dir: &Path,
     progress: &Reporter,
-) -> Result<ClusterWriteSummary> {
-    analyze_cluster_with_indicators(node_specs, out_dir, progress, &[])
-}
-pub fn analyze_cluster_with_indicators(
-    node_specs: &[NodeInputSpec],
-    out_dir: &Path,
-    progress: &Reporter,
-    malicious_images: &[String],
 ) -> Result<ClusterWriteSummary> {
     anyhow::ensure!(
         !node_specs.is_empty(),
@@ -434,7 +414,6 @@ pub fn analyze_cluster_with_indicators(
                 Some(&cluster_run_id),
                 isf_opt.clone(),
                 &progress.for_node(slug),
-                malicious_images,
             )?;
             Ok(NodeProjection {
                 slug: slug.clone(),
@@ -445,14 +424,8 @@ pub fn analyze_cluster_with_indicators(
         .collect::<Result<Vec<_>>>()?;
 
     let stage = progress.start("cluster", "merge nodes / cross-node evidence chains");
-    let result = merge_projections_with_finish(
-        out_dir,
-        &cluster_run_id,
-        &started_at,
-        None,
-        &node_results,
-        malicious_images,
-    )?;
+    let result =
+        merge_projections_with_finish(out_dir, &cluster_run_id, &started_at, None, &node_results)?;
     stage.finish("complete");
     Ok(result)
 }
@@ -1523,7 +1496,7 @@ pub(crate) fn merge_projections(
     started_at: &str,
     node_dirs: &[NodeProjection],
 ) -> Result<ClusterWriteSummary> {
-    merge_projections_with_finish(out_dir, cluster_run_id, started_at, None, node_dirs, &[])
+    merge_projections_with_finish(out_dir, cluster_run_id, started_at, None, node_dirs)
 }
 
 pub(crate) fn merge_projections_with_finish(
@@ -1532,7 +1505,6 @@ pub(crate) fn merge_projections_with_finish(
     started_at: &str,
     fixed_finished_at: Option<&str>,
     node_dirs: &[NodeProjection],
-    malicious_images: &[String],
 ) -> Result<ClusterWriteSummary> {
     let mut evidences = Vec::with_capacity(node_dirs.len());
     for node in node_dirs {
@@ -2321,7 +2293,7 @@ pub(crate) fn merge_projections_with_finish(
         crate::result_store::merge_node(&mut conn, &node.slug, &node.dir)?;
     }
     crate::reader::materialize_schema_v9_views(out_dir, &mut conn)?;
-    crate::attack::materialize_attack_results(out_dir, &mut conn, malicious_images)?;
+    conn.execute_batch("INSERT OR REPLACE INTO storage_state(key,value) VALUES ('view_state','complete'),('catalog_complete','1')")?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
 
     Ok(ClusterWriteSummary {

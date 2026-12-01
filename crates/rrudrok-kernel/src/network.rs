@@ -1562,6 +1562,22 @@ fn extract_cri_hints(
     (pod_uid, pod_name, pod_ns, None)
 }
 
+fn arp_nud_state_name(state: Option<u8>) -> &'static str {
+    // Linux include/uapi/linux/neighbour.h.
+    match state {
+        Some(0x00) => "NONE",
+        Some(0x01) => "INCOMPLETE",
+        Some(0x02) => "REACHABLE",
+        Some(0x04) => "STALE",
+        Some(0x08) => "DELAY",
+        Some(0x10) => "PROBE",
+        Some(0x20) => "FAILED",
+        Some(0x40) => "NOARP",
+        Some(0x80) => "PERMANENT",
+        _ => "OTHER",
+    }
+}
+
 fn scan_arp_table(kernel: &LinuxKernel) -> Result<Vec<KernelArpRecord>> {
     let arp_va = match kernel.symbol_va("arp_tbl") {
         Some(va) => va,
@@ -1592,10 +1608,7 @@ fn scan_arp_table(kernel: &LinuxKernel) -> Result<Vec<KernelArpRecord>> {
     }
 
     let next_off = kernel.isf.field_offset("neighbour", "next").unwrap_or(0);
-    let nud_state_off = kernel
-        .isf
-        .field_offset("neighbour", "nud_state")
-        .unwrap_or(0);
+    let nud_state_off = kernel.isf.field_offset("neighbour", "nud_state");
     let ha_off = kernel.isf.field_offset("neighbour", "ha").unwrap_or(0);
     let primary_key_off = kernel
         .isf
@@ -1616,7 +1629,7 @@ fn scan_arp_table(kernel: &LinuxKernel) -> Result<Vec<KernelArpRecord>> {
             if !is_kvaddr(cur) || !seen.insert(cur) {
                 break;
             }
-            let nud = kernel.layer.read_u8(cur + nud_state_off).unwrap_or(0);
+            let nud = nud_state_off.and_then(|off| kernel.layer.read_u8(cur + off).ok());
             let ip_raw = kernel.layer.read_u32(cur + primary_key_off).unwrap_or(0);
             let ip = Ipv4Addr::from(u32::from_be(ip_raw)).to_string();
             let ha = kernel
@@ -1634,21 +1647,11 @@ fn scan_arp_table(kernel: &LinuxKernel) -> Result<Vec<KernelArpRecord>> {
                 None
             };
 
-            let nud_str = match nud {
-                0x02 => "REACHABLE",
-                0x04 => "STALE",
-                0x08 => "DELAY",
-                0x10 => "PROBE",
-                0x40 => "PERMANENT",
-                _ => "OTHER",
-            }
-            .to_string();
-
             out.push(KernelArpRecord {
                 neighbour_address: format!("{cur:#x}"),
                 ip_address: ip,
                 mac_address: mac,
-                nud_state: nud_str,
+                nud_state: arp_nud_state_name(nud).to_string(),
                 interface: iface,
             });
 
@@ -1657,4 +1660,28 @@ fn scan_arp_table(kernel: &LinuxKernel) -> Result<Vec<KernelArpRecord>> {
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::arp_nud_state_name;
+
+    #[test]
+    fn decodes_linux_arp_neighbour_states() {
+        for (state, expected) in [
+            (Some(0x00), "NONE"),
+            (Some(0x01), "INCOMPLETE"),
+            (Some(0x02), "REACHABLE"),
+            (Some(0x04), "STALE"),
+            (Some(0x08), "DELAY"),
+            (Some(0x10), "PROBE"),
+            (Some(0x20), "FAILED"),
+            (Some(0x40), "NOARP"),
+            (Some(0x80), "PERMANENT"),
+            (Some(0xff), "OTHER"),
+            (None, "OTHER"),
+        ] {
+            assert_eq!(arp_nud_state_name(state), expected, "state {state:?}");
+        }
+    }
 }

@@ -187,15 +187,14 @@ pub(crate) fn merge_node(db: &mut Connection, slug: &str, dir: &Path) -> Result<
             .query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let tx = db.transaction()?;
         for name in names {
-            if name.starts_with("attack_")
-                || matches!(
-                    name.as_str(),
-                    "node_reader_tables"
-                        | "evidence_pack_chunks"
-                        | "cached_file_extents"
-                        | "recovered_content"
-                        | "indicator_evidence"
-                )
+            if matches!(
+                name.as_str(),
+                "node_reader_tables"
+                    | "evidence_pack_chunks"
+                    | "cached_file_extents"
+                    | "recovered_content"
+                    | "indicator_evidence"
+            )
             {
                 continue;
             }

@@ -95,7 +95,6 @@ pub(super) fn project(
     out: &Path,
     published_dir: &Path,
     progress: &Reporter,
-    malicious_images: &[String],
 ) -> Result<(SingleNodeWriteSummary, Connection)> {
     super::seal::verify(db)?;
     let case = Arc::new(case(db, h)?);
@@ -200,7 +199,6 @@ pub(super) fn project(
         h.skip_aead_core_scan,
         Inputs::observations(db, &cores),
         published_dir,
-        malicious_images,
         &std::collections::BTreeMap::new(),
     )
     .context("Project stored node observations")

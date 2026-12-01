@@ -109,6 +109,20 @@ fn cli_help_commands_work_and_standalone_commands_are_removed() {
         .output()
         .unwrap();
     let show_text = String::from_utf8_lossy(&show_help.stdout);
+    assert!(!show_text.contains("\n  attack "));
+    assert!(!Command::new(bin())
+        .args(["show", "attack", "--help"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    for command in ["analyze", "replay"] {
+        let help = Command::new(bin())
+            .args([command, "--help"])
+            .output()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&help.stdout).contains("--malicious-image"));
+    }
     for expected in [
         "summary",
         "nodes",
@@ -696,7 +710,7 @@ fn show_diff_and_orthogonal_filters_work_end_to_end() {
     }
     let mut conn = conn;
     rrudrok_storage::materialize_schema_v9_views(&out_dir, &mut conn).unwrap();
-    rrudrok_storage::attack::materialize_attack_results(&out_dir, &mut conn, &[]).unwrap();
+    conn.execute_batch("INSERT OR REPLACE INTO storage_state(key,value) VALUES ('view_state','complete'),('catalog_complete','1')").unwrap();
     drop(conn);
 
     let run = |args: &[&str]| {
