@@ -103,7 +103,13 @@ fn split_host_port(host_hdr: &str) -> (Option<String>, Option<i64>) {
 fn format_ep(ip: Option<&str>, port: Option<i64>) -> Option<String> {
     let ip = ip?;
     match port {
-        Some(p) if p > 0 => Some(format!("{ip}:{p}")),
+        Some(p) if p > 0 => {
+            if ip.contains(':') && !ip.starts_with('[') {
+                Some(format!("[{ip}]:{p}"))
+            } else {
+                Some(format!("{ip}:{p}"))
+            }
+        }
         _ => Some(ip.to_string()),
     }
 }
@@ -1086,12 +1092,18 @@ pub(crate) fn populate_sessions_and_bindings_v13(
             let local_ep = matched.and_then(|s| format_ep(s.src_ip.as_deref(), s.src_port));
             let remote_ep = matched.and_then(|s| format_ep(s.dst_ip.as_deref(), s.dst_port));
             let sock_blob = matched.map(|s| addr_to_blob(s.sock_addr));
-            let preview = format!(
-                "{} {} host={}",
-                v["method"].as_str().unwrap_or("-"),
-                v["uri"].as_str().unwrap_or("-"),
-                v["host"].as_str().unwrap_or("-")
-            );
+            let preview = match v["host"].as_str().filter(|h| !h.is_empty()) {
+                Some(h) => format!(
+                    "{} {} host={h}",
+                    v["method"].as_str().unwrap_or("-"),
+                    v["uri"].as_str().unwrap_or("-"),
+                ),
+                None => format!(
+                    "{} {}",
+                    v["method"].as_str().unwrap_or("-"),
+                    v["uri"].as_str().unwrap_or("-"),
+                ),
+            };
 
             sess_seq += 1;
             stmt_sess.execute(params![
@@ -1212,22 +1224,61 @@ pub(crate) fn populate_sessions_and_bindings_v13(
                     hdr_parts.push(format!("{hk}: {hv_str}"));
                 }
             }
-            let preview_raw = format!(
-                "{} {} host={} sni={} cipher={} {}",
-                method_s.unwrap_or(v["record_kind"].as_str().unwrap_or("CLIENT")),
-                url_s.or(remote_ep.as_deref()).unwrap_or("-"),
-                host_s.unwrap_or("-"),
-                sni.unwrap_or("-"),
-                cipher.unwrap_or("-"),
-                hdr_parts.join(" | "),
-            );
-            let corr = extract_correlation_ids(&preview_raw);
+            let has_request_content =
+                method_s.is_some() || url_s.is_some() || !hdr_parts.is_empty();
+            let mut preview_parts: Vec<String> = Vec::new();
+            if let Some(m) = method_s {
+                preview_parts.push(m.to_string());
+            } else if has_request_content {
+                preview_parts.push(
+                    v["record_kind"]
+                        .as_str()
+                        .unwrap_or("http_client")
+                        .to_string(),
+                );
+            }
+            if let Some(target) = url_s {
+                preview_parts.push(target.to_string());
+            } else if has_request_content {
+                if let Some(ep) = remote_ep.as_deref() {
+                    preview_parts.push(ep.to_string());
+                }
+            }
+            if let Some(h) = host_s {
+                preview_parts.push(format!("host={h}"));
+            }
+            if let Some(s) = sni {
+                preview_parts.push(format!("sni={s}"));
+            }
+            if let Some(c) = cipher {
+                preview_parts.push(format!("cipher={c}"));
+            }
+            if !hdr_parts.is_empty() {
+                preview_parts.push(hdr_parts.join(" | "));
+            }
+            let preview_raw = preview_parts.join(" ");
+            let corr = if preview_raw.is_empty() {
+                Vec::new()
+            } else {
+                extract_correlation_ids(&preview_raw)
+            };
             let mut detail = v.clone();
             detail["correlation_ids"] = json!(corr);
             detail["peer_pod_uid"] = json!(peer_pod.map(|p| p.pod_uid.as_str()));
             detail["peer_pod_name"] = json!(peer_pod.and_then(|p| p.pod_name.as_deref()));
             let sock_blob = matched.map(|s| addr_to_blob(s.sock_addr));
-            let content_sha = blobs.put_bytes(db, preview_raw.as_bytes())?;
+            // Only materialize recovered HTTP request bytes into `content_blobs`; an idle keep-alive
+            // `http.persistConn` with no attached request/headers has no payload bytes to store.
+            let content_sha = (has_request_content && !preview_raw.is_empty())
+                .then(|| blobs.put_bytes(db, preview_raw.as_bytes()))
+                .transpose()?;
+            let stored_byte_len = if content_sha.is_some() {
+                preview_raw.len() as i64
+            } else {
+                0i64
+            };
+            let stored_preview =
+                (!preview_raw.is_empty()).then(|| clean_preview(&preview_raw, 800));
 
             sess_seq += 1;
             stmt_sess.execute(params![
@@ -1252,16 +1303,16 @@ pub(crate) fn populate_sessions_and_bindings_v13(
                 sock_blob.as_ref().map(|b| &b[..]),
                 local_ep,
                 remote_ep,
-                method_s.or_else(|| v.get("record_kind").and_then(Value::as_str)),
+                method_s,
                 host_s,
                 url_s,
                 Option::<i64>::None,
                 sni,
                 cipher,
                 0i64,
-                preview_raw.len() as i64,
-                &content_sha[..],
-                clean_preview(&preview_raw, 800),
+                stored_byte_len,
+                content_sha.as_ref().map(|b| &b[..]),
+                stored_preview,
                 detail.to_string(),
             ])?;
             if let (Some(p), Some(s), Some(f)) = (pmeta, matched, fd) {

@@ -110,6 +110,87 @@ pub(crate) fn materialize_v13(db: &Connection) -> Result<usize> {
         }
     }
 
+    // 2b. Remote IPs from kernel conntrack (`nf_conn`), capturing short-lived outbound connections
+    //     (e.g., payload downloads whose sockets closed before capture).
+    let mut unique_pod_by_ip: std::collections::HashMap<(String, String), String> =
+        std::collections::HashMap::new();
+    {
+        let mut counts: std::collections::HashMap<(String, String), usize> =
+            std::collections::HashMap::new();
+        let mut raw_pods: Vec<(String, String, String)> = Vec::new();
+        let mut stmt = db.prepare(
+            "SELECT node_id, pod_uid, pod_ip FROM pods WHERE pod_ip IS NOT NULL AND pod_ip != ''",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let nid: String = r.get(0)?;
+            let uid: String = r.get(1)?;
+            let ip: String = r.get(2)?;
+            if let Ok(parsed) = ip.parse::<IpAddr>() {
+                let norm = parsed.to_canonical().to_string();
+                *counts.entry((nid.clone(), norm.clone())).or_default() += 1;
+                raw_pods.push((nid, norm, uid));
+            }
+        }
+        for (nid, ip, uid) in raw_pods {
+            if counts.get(&(nid.clone(), ip.clone())) == Some(&1) {
+                unique_pod_by_ip.insert((nid, ip), uid);
+            }
+        }
+    }
+    let mut ins_ct = db.prepare_cached(
+        "INSERT INTO indicators(
+            indicator_kind, indicator_value, node_id, pod_uid, process_key, host_pid,
+            source_table, source_key
+         ) VALUES ('ip', ?1, ?2, ?3, NULL, NULL, 'conntrack', ?4)",
+    )?;
+    let mut ct_rows = Vec::new();
+    {
+        let mut stmt = db.prepare(
+            "SELECT node_id, hex(ct_addr_be), orig_src_ip, orig_dst_ip, reply_src_ip
+             FROM conntrack
+             WHERE orig_dst_ip IS NOT NULL OR reply_src_ip IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            ct_rows.push((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ));
+        }
+    }
+    for (nid, ct_hex, orig_src, orig_dst, reply_src) in ct_rows {
+        let pod_uid = orig_src
+            .as_deref()
+            .and_then(|s| s.parse::<IpAddr>().ok())
+            .and_then(|ip| unique_pod_by_ip.get(&(nid.clone(), ip.to_canonical().to_string())))
+            .cloned();
+        let mut seen_ct_ips: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for cand in [orig_dst.as_deref(), reply_src.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(ip) = cand.parse::<IpAddr>() {
+                let canonical = ip.to_canonical();
+                if !canonical.is_unspecified() && !canonical.is_loopback() {
+                    let ip_str = canonical.to_string();
+                    if seen_ct_ips.insert(ip_str.clone()) {
+                        ins_ct.execute(params![
+                            ip_str,
+                            nid,
+                            pod_uid,
+                            format!("0x{}", ct_hex.to_ascii_lowercase()),
+                        ])?;
+                        inserted += 1;
+                    }
+                }
+            }
+        }
+    }
+
     // 3. Domains, IPs, and URLs from sessions (host_header, tls_sni, path_or_uri).
     let mut ins_sess = db.prepare_cached(
         "INSERT INTO indicators(

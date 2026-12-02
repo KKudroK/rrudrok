@@ -110,6 +110,68 @@ struct SockMeta {
     owners: Vec<(String, i64, Option<String>)>, // (process_key, fd, pod_uid)
 }
 
+fn format_proto_endpoint(protocol: &str, ip: &str, port: Option<i64>) -> String {
+    let proto = protocol.to_ascii_lowercase();
+    match port {
+        Some(p) if p > 0 => {
+            if ip.contains(':') && !ip.starts_with('[') {
+                format!("{proto}:[{ip}]:{p}")
+            } else {
+                format!("{proto}:{ip}:{p}")
+            }
+        }
+        _ => format!("{proto}:{ip}"),
+    }
+}
+
+fn is_valid_session_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.len() <= 5
+        && !port.starts_with('0')
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p >= 1)
+}
+
+fn is_valid_session_host(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 255 || s.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return false;
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        let Some((ip, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return tail.is_empty() || tail.strip_prefix(':').is_some_and(is_valid_session_port);
+    }
+    let host = if let Some((h, p)) = s.split_once(':') {
+        if p.contains(':') || !is_valid_session_port(p) {
+            return false;
+        }
+        h
+    } else {
+        s
+    };
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) && host.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
 impl SockMeta {
     fn local_label(&self) -> String {
         if let Some(ref up) = self.unix_path {
@@ -118,10 +180,7 @@ impl SockMeta {
             }
         }
         let ip = self.src_ip.as_deref().unwrap_or("*");
-        match self.src_port {
-            Some(p) if p > 0 => format!("{}:{ip}:{p}", self.protocol.to_ascii_lowercase()),
-            _ => format!("{}:{ip}", self.protocol.to_ascii_lowercase()),
-        }
+        format_proto_endpoint(&self.protocol, ip, self.src_port)
     }
 
     fn remote_label(&self) -> String {
@@ -131,10 +190,7 @@ impl SockMeta {
             }
         }
         let ip = self.dst_ip.as_deref().unwrap_or("0.0.0.0");
-        match self.dst_port {
-            Some(p) if p > 0 => format!("{}:{ip}:{p}", self.protocol.to_ascii_lowercase()),
-            _ => format!("{}:{ip}", self.protocol.to_ascii_lowercase()),
-        }
+        format_proto_endpoint(&self.protocol, ip, self.dst_port)
     }
 }
 
@@ -3179,6 +3235,17 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                             Some(of.path.clone()),
                         );
                     }
+                    if of.path.starts_with("pipe:") {
+                        return (
+                            "pipe",
+                            of.path.clone(),
+                            of.path.clone(),
+                            pm.pod_uid.clone(),
+                            None,
+                            None,
+                            Some(of.path.clone()),
+                        );
+                    }
                     return (
                         "file",
                         of.path.clone(),
@@ -5406,6 +5473,17 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 }
             }
 
+            let valid_host_hdr = host_hdr.as_deref().filter(|h| is_valid_session_host(h));
+            let detail_remote = sess_detail_val.as_ref().and_then(|v| {
+                v.get("request_remote")
+                    .and_then(Value::as_str)
+                    .filter(|s| is_valid_session_host(s))
+                    .or_else(|| {
+                        v.get("remote_endpoint")
+                            .and_then(Value::as_str)
+                            .filter(|s| is_valid_session_host(s))
+                    })
+            });
             let (okind, oid, olbl, opod, dnid) = if let Some(sk) = sock_opt {
                 resolve_sock_peer(sk)
             } else if let Some(ref rep) = remote_ep {
@@ -5425,16 +5503,33 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 } else {
                     ("endpoint", rep.clone(), rep.clone(), None, None)
                 }
-            } else if let Some(ref h) = host_hdr {
-                ("endpoint", h.clone(), h.clone(), None, None)
+            } else if let Some(h) = valid_host_hdr {
+                ("endpoint", h.to_string(), h.to_string(), None, None)
+            } else if let Some(drep) = detail_remote {
+                let (rip, _) = parse_endpoint_ip_port(drep);
+                if let Some((pnid, p_uid, p_name)) = rip.and_then(|ip| pod_by_ip.get(&ip)) {
+                    let lbl = p_name
+                        .as_deref()
+                        .map(|n| format!("pod:{n} ({drep})"))
+                        .unwrap_or_else(|| format!("pod:{p_uid} ({drep})"));
+                    (
+                        "pod",
+                        p_uid.clone(),
+                        lbl,
+                        Some(p_uid.clone()),
+                        Some(pnid.clone()),
+                    )
+                } else {
+                    ("endpoint", drep.to_string(), drep.to_string(), None, None)
+                }
             } else {
                 let fallback = local_ep.clone().unwrap_or_else(|| format!("{proto}:{sid}"));
                 ("endpoint", fallback.clone(), fallback, None, None)
             };
 
             let summary_preview = prev.or_else(|| {
-                let m = method.as_deref().unwrap_or(proto.as_str());
-                let u = path_uri.as_deref().unwrap_or("");
+                let m = method.as_deref()?;
+                let u = path_uri.as_deref()?;
                 Some(format!("{m} {u}").trim().to_string())
             });
             emitted.push(ActivitySpec {
@@ -5808,6 +5903,159 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 content_sha256: None,
                 data_bytes: None,
                 data_preview: None,
+                detail_json: Value::Object(d).to_string(),
+                evidence: ev,
+            });
+        }
+    }
+
+    // Third pass: Residual kernel `conntrack` (`nf_conn`) TCP connections originating from a unique
+    // non-hostNetwork Pod IP whose socket already closed before capture (e.g., short-lived curl/wget
+    // payload downloads). Only emitted on the Pod's own node when not already covered by a live socket.
+    {
+        let mut live_sock_4tuples: HashSet<(String, String, String, i64, String, i64)> =
+            HashSet::new();
+        for sk in &sockets {
+            if let (Some(ref si), Some(sp), Some(ref di), Some(dp)) =
+                (&sk.src_ip, sk.src_port, &sk.dst_ip, sk.dst_port)
+            {
+                live_sock_4tuples.insert((
+                    sk.node_id.clone(),
+                    sk.protocol.to_ascii_lowercase(),
+                    si.clone(),
+                    sp,
+                    di.clone(),
+                    dp,
+                ));
+            }
+        }
+        let mut s = db.prepare(
+            "SELECT node_id, ct_addr_be, protocol, orig_src_ip, orig_src_port,
+                    orig_dst_ip, orig_dst_port, reply_src_ip, reply_src_port,
+                    reply_dst_ip, reply_dst_port, status_bits, translated
+             FROM conntrack
+             WHERE lower(protocol) = 'tcp'
+               AND orig_src_ip IS NOT NULL AND orig_src_port IS NOT NULL
+               AND orig_dst_ip IS NOT NULL AND orig_dst_port IS NOT NULL",
+        )?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            let nid: String = r.get(0)?;
+            let ct_be: Vec<u8> = r.get(1)?;
+            let proto: String = r.get(2)?;
+            let src_ip_raw: String = r.get(3)?;
+            let src_port: i64 = r.get(4)?;
+            let dst_ip_raw: String = r.get(5)?;
+            let dst_port: i64 = r.get(6)?;
+            let reply_src_ip: Option<String> = r.get(7)?;
+            let reply_src_port: Option<i64> = r.get(8)?;
+            let reply_dst_ip: Option<String> = r.get(9)?;
+            let reply_dst_port: Option<i64> = r.get(10)?;
+            let status_bits: Option<i64> = r.get(11)?;
+            let translated: Option<i64> = r.get(12)?;
+
+            let (Some(src_ip), Some(dst_ip)) = (
+                normalize_ip(Some(&src_ip_raw)),
+                normalize_ip(Some(&dst_ip_raw)),
+            ) else {
+                continue;
+            };
+            if dst_port <= 0 || is_loopback_or_unspecified(Some(&dst_ip)) {
+                continue;
+            }
+            let Some((pnid, puid, pname)) = pod_by_ip.get(&src_ip) else {
+                continue;
+            };
+            if pnid != &nid {
+                continue;
+            }
+            let proto_l = proto.to_ascii_lowercase();
+            if live_sock_4tuples.contains(&(
+                nid.clone(),
+                proto_l.clone(),
+                src_ip.clone(),
+                src_port,
+                dst_ip.clone(),
+                dst_port,
+            )) {
+                continue;
+            }
+            let Some(ct_addr) = blob_to_addr(&ct_be) else {
+                continue;
+            };
+            let subj_lbl = pname
+                .as_deref()
+                .map(|n| format!("pod:{n} ({src_ip})"))
+                .unwrap_or_else(|| format!("pod:{puid} ({src_ip})"));
+            let dst_ep = format_proto_endpoint(&proto_l, &dst_ip, Some(dst_port));
+            let src_ep = format_proto_endpoint(&proto_l, &src_ip, Some(src_port));
+            let (okind, oid, olbl, opod, dnid) =
+                if let Some((dpnid, dpuid, dpname)) = pod_by_ip.get(&dst_ip) {
+                    let lbl = dpname
+                        .as_deref()
+                        .map(|n| format!("pod:{n} ({dst_ep})"))
+                        .unwrap_or_else(|| format!("pod:{dpuid} ({dst_ep})"));
+                    (
+                        "pod",
+                        dpuid.clone(),
+                        lbl,
+                        Some(dpuid.clone()),
+                        Some(dpnid.clone()),
+                    )
+                } else {
+                    ("endpoint", dst_ep.clone(), dst_ep.clone(), None, None)
+                };
+            let cap_ns = node_capture_ns.get(&nid).copied().flatten();
+            let ev = vec![EvidenceItem {
+                source_table: "conntrack",
+                source_key: format!("{ct_addr:#x}"),
+                node_id: nid.clone(),
+                input_id: Some("lime:primary".to_string()),
+                address_be: Some(ct_be),
+                file_offset: None,
+                byte_length: None,
+            }];
+            let mut d = Map::new();
+            d.insert("protocol".into(), json!(proto_l));
+            d.insert("ct_address".into(), json!(format!("{ct_addr:#x}")));
+            d.insert("orig_src".into(), json!(src_ep));
+            d.insert("orig_dst".into(), json!(dst_ep));
+            if let (Some(ref rs), Some(rp)) = (&reply_src_ip, reply_src_port) {
+                d.insert(
+                    "reply_src".into(),
+                    json!(format_proto_endpoint(&proto_l, rs, Some(rp))),
+                );
+            }
+            if let (Some(ref rd), Some(rp)) = (&reply_dst_ip, reply_dst_port) {
+                d.insert(
+                    "reply_dst".into(),
+                    json!(format_proto_endpoint(&proto_l, rd, Some(rp))),
+                );
+            }
+            d.insert("status_bits".into(), json!(status_bits));
+            d.insert("translated".into(), json!(translated));
+            emitted.push(ActivitySpec {
+                node_id: nid.clone(),
+                dst_node_id: dnid,
+                subject_kind: "unknown",
+                subject_id: format!("pod:{puid}"),
+                subject_label: subj_lbl,
+                subject_pod_uid: Some(puid.clone()),
+                verb: "connect",
+                object_kind: okind,
+                object_id: oid,
+                object_label: olbl,
+                object_pod_uid: opod,
+                temporal_state: "residual",
+                certainty: "observed",
+                basis: "residual_conntrack_flow".to_string(),
+                order_ns: cap_ns,
+                time_basis: Some("capture_started_ns"),
+                data_buffer_id: None,
+                session_id: None,
+                content_sha256: None,
+                data_bytes: None,
+                data_preview: Some(format!("{src_ep} -> {dst_ep} [conntrack residual]")),
                 detail_json: Value::Object(d).to_string(),
                 evidence: ev,
             });
@@ -6938,5 +7186,111 @@ mod tests {
             )
             .unwrap();
         assert_eq!(del_label, "/dev/shm/kdmtmpflush (deleted)");
+    }
+
+    #[test]
+    fn ipv6_brackets_invalid_http_host_fallback_and_residual_conntrack_flow() {
+        let (db, _bw) = setup_db();
+        db.execute(
+            "INSERT INTO pods(node_id, pod_uid, pod_name, pod_namespace, pod_ip, state, confidence, live_proc_count, dead_proc_count, target_count, open_socket_count, secret_count, drift_count, activity_count, containers_json, sources_json, basis_json)
+             VALUES ('n1', 'pod-pay-1', 'payment-dispatcher', 'prod', '10.244.3.4', 'Running', 'high', 1, 0, 0, 1, 0, 0, 0, '[]', '[]', '{}')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO processes(node_id, process_key, lifecycle, host_pid, comm, pod_uid, pod_name, starttime_ticks, task_addr_be, mm_addr_be)
+             VALUES ('n1', '2458:100', 'live', 2458, 'payment-dispatc', 'pod-pay-1', 'payment-dispatcher', 100, X'FFFF888000002458', X'FFFF888000002460')",
+            [],
+        )
+        .unwrap();
+        // 1. IPv6 wildcard listener + accepted peer -> must format as `tcp:[::]:8080`, never `tcp::::8080`
+        db.execute(
+            "INSERT INTO sockets(node_id, sock_addr_be, family, protocol, state, src_ip, src_port, netns_inum, is_timewait, has_ktls)
+             VALUES ('n1', X'FFFF888000008080', 'AF_INET6', 'TCP', 'LISTEN', '::', 8080, 4026532000, 0, 0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO socket_owners(node_id, sock_addr_be, process_key, host_pid, fd, pod_uid)
+             VALUES ('n1', X'FFFF888000008080', '2458:100', 2458, 7, 'pod-pay-1')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sockets(node_id, sock_addr_be, family, protocol, state, src_ip, src_port, dst_ip, dst_port, netns_inum, bytes_received, is_timewait, has_ktls)
+             VALUES ('n1', X'FFFF888000008081', 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.3.4', 8080, '10.244.3.2', 41320, 4026532000, 128, 0, 0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO socket_owners(node_id, sock_addr_be, process_key, host_pid, fd, pod_uid)
+             VALUES ('n1', X'FFFF888000008081', '2458:100', 2458, 8, 'pod-pay-1')",
+            [],
+        )
+        .unwrap();
+        // 2. Corrupt host_header (timestamp & >65535 port) must NOT become object_label; falls back to request_remote
+        db.execute(
+            "INSERT INTO sessions(session_id, node_id, process_key, pod_uid, source_kind, protocol, direction, temporal_state, host_header, method, path_or_uri, decrypted, byte_length, detail_json)
+             VALUES ('s_ts', 'n1', '2458:100', 'pod-pay-1', 'go_http_request', 'http', 'inbound', 'in_progress',
+                     '2026-12-01T17:45:34Z', 'GET', '/api/v1/catalog', 0, 0,
+                     '{\"request_remote\":\"198.51.100.22:38553\",\"remote_endpoint\":\"198.51.100.15:35779\"}')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sessions(session_id, node_id, process_key, pod_uid, source_kind, protocol, direction, temporal_state, host_header, method, path_or_uri, decrypted, byte_length, detail_json)
+             VALUES ('s_port', 'n1', '2458:100', 'pod-pay-1', 'go_http_request', 'http', 'inbound', 'in_progress',
+                     '198.51.100.17:575270', 'GET', '/api/v1/home', 0, 0,
+                     '{\"request_remote\":\"198.51.100.13:40699\"}')",
+            [],
+        )
+        .unwrap();
+        // 3. Residual conntrack TCP flow (closed curl download) -> emits residual connect activity
+        db.execute(
+            "INSERT INTO conntrack(node_id, ct_addr_be, netns_inum, zone_id, protocol, orig_src_ip, orig_src_port, orig_dst_ip, orig_dst_port, reply_src_ip, reply_src_port, reply_dst_ip, reply_dst_port, status_bits, translated)
+             VALUES ('n1', X'FFFF8F180413D800', 4026531840, 0, 'tcp', '10.244.3.4', 45142, '45.9.150.36', 80, '45.9.150.36', 80, '192.168.76.12', 34122, 414, 1)",
+            [],
+        )
+        .unwrap();
+
+        materialize_activities_v13(&db).unwrap();
+
+        let listen_lbl: String = db
+            .query_row(
+                "SELECT object_label FROM activities WHERE verb = 'listen'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(listen_lbl, "tcp:[::]:8080");
+
+        let ts_lbl: String = db
+            .query_row(
+                "SELECT object_label FROM activities WHERE session_id = 's_ts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ts_lbl, "198.51.100.22:38553");
+
+        let port_lbl: String = db
+            .query_row(
+                "SELECT object_label FROM activities WHERE session_id = 's_port'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(port_lbl, "198.51.100.13:40699");
+
+        let (ct_subj, ct_obj, ct_state): (String, String, String) = db
+            .query_row(
+                "SELECT subject_label, object_label, temporal_state FROM activities WHERE basis = 'residual_conntrack_flow'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(ct_subj, "pod:payment-dispatcher (10.244.3.4)");
+        assert_eq!(ct_obj, "tcp:45.9.150.36:80");
+        assert_eq!(ct_state, "residual");
     }
 }

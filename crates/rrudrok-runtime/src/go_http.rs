@@ -741,6 +741,74 @@ pub(super) fn recover_all_with_live_heap(
     }
 }
 
+fn is_valid_tcp_port_str(port: &str) -> bool {
+    !port.is_empty()
+        && port.len() <= 5
+        && !port.starts_with('0')
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p >= 1)
+}
+
+/// Validate an HTTP `Host` header (`host` or `host:port`) per RFC 9110/3986.
+/// Rejects overwritten heap strings such as ISO-8601 timestamps (`2026-12-01T17:45:34Z`)
+/// and impossible TCP ports (`198.51.100.17:575270`).
+pub(crate) fn is_valid_http_host(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 255 || s.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return false;
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        let Some((ip, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return tail.is_empty() || tail.strip_prefix(':').is_some_and(is_valid_tcp_port_str);
+    }
+    let host = if let Some((h, p)) = s.split_once(':') {
+        if p.contains(':') || !is_valid_tcp_port_str(p) {
+            return false;
+        }
+        h
+    } else {
+        s
+    };
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let labels_ok = host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    labels_ok && host.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+/// Validate a Go `http.Request.RemoteAddr` (`ip:port` or `[ipv6]:port`).
+pub(crate) fn is_valid_ip_port(raw: &str) -> bool {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        let Some((ip, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        return ip.parse::<std::net::Ipv6Addr>().is_ok()
+            && tail.strip_prefix(':').is_some_and(is_valid_tcp_port_str);
+    }
+    let Some((ip, port)) = s.split_once(':') else {
+        return false;
+    };
+    !port.contains(':') && ip.parse::<std::net::Ipv4Addr>().is_ok() && is_valid_tcp_port_str(port)
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn recover(
     core: &ElfCore,
@@ -859,7 +927,7 @@ fn recover_server_requests(
             "request_address":format!("{:#x}",req.addr),"response_address":format!("{:#x}",response.addr),
             "connection_address":format!("{:#x}",conn.addr),"current_response":current.map(|a|format!("{a:#x}")),
             "request_state":if active {"current"} else {"not_current"},"method":method,"uri":uri,
-            "host":string(core,cat,req,"Host"),"protocol":proto,"request_remote":string(core,cat,req,"RemoteAddr"),
+            "host":string(core,cat,req,"Host").filter(|h| is_valid_http_host(h)),"protocol":proto,"request_remote":string(core,cat,req,"RemoteAddr").filter(|r| is_valid_ip_port(r)),
             "fd":if active {fd} else {None},"observed_fd":fd,"local_endpoint":local,"remote_endpoint":remote,
             "goid":goid,"stack_references":refs,
             "goroutine_basis":"unique active-stack references to both request and response; not execution history or GC pointer-map proof",
@@ -981,7 +1049,7 @@ fn recover_http_clients(
                     matched_reqs.insert(rc.addr);
                     let m = string(core, cat, rc, "Method");
                     let u = extract_request_url(core, cat, rc);
-                    let h = string(core, cat, rc, "Host");
+                    let h = string(core, cat, rc, "Host").filter(|h| is_valid_http_host(h));
                     let hdrs = decode_http_headers(core, cat, rc);
                     (
                         m,
@@ -1046,7 +1114,7 @@ fn recover_http_clients(
         let goid = (req_stacks.len() == 1).then(|| req_stacks[0].0);
         let hdrs = decode_http_headers(core, cat, rc);
         let url_str = extract_request_url(core, cat, rc);
-        let host = string(core, cat, rc, "Host");
+        let host = string(core, cat, rc, "Host").filter(|h| is_valid_http_host(h));
         let method = string(core, cat, rc, "Method");
         out.push(json!({
             "record_kind": "http_client_request",
@@ -3000,5 +3068,30 @@ mod tests {
             recs[0].plaintext,
             b"GET /secret-tls HTTP/1.1\r\nHost: vault.internal\r\n\r\n"
         );
+    }
+
+    #[test]
+    fn http_host_and_remote_validation_rejects_overwritten_heap_strings() {
+        assert!(is_valid_http_host("198.51.100.201:30080"));
+        assert!(is_valid_http_host("10.96.0.1:443"));
+        assert!(is_valid_http_host("[::1]:8080"));
+        assert!(is_valid_http_host(
+            "product-catalog.commerce-prod.svc.cluster.local:8080"
+        ));
+        assert!(is_valid_http_host("localhost:3000"));
+        assert!(is_valid_http_host("example.com"));
+
+        assert!(!is_valid_http_host("2026-12-01T17:45:34Z"));
+        assert!(!is_valid_http_host("198.51.100.17:575270"));
+        assert!(!is_valid_http_host("2026-12-01"));
+        assert!(!is_valid_http_host("198.51.100.17:0"));
+        assert!(!is_valid_http_host(":8080"));
+        assert!(!is_valid_http_host("bad host:80"));
+        assert!(!is_valid_http_host(""));
+
+        assert!(is_valid_ip_port("198.51.100.22:38553"));
+        assert!(is_valid_ip_port("[2001:db8::1]:443"));
+        assert!(!is_valid_ip_port("2026-12-01T17:45:34Z"));
+        assert!(!is_valid_ip_port("198.51.100.17:575270"));
     }
 }

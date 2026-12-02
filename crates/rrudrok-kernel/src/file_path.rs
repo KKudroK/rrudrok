@@ -100,57 +100,110 @@ pub fn special_dentry(
     }
     Some((|| {
         if kernel.symbol_va("sockfs_dname") == Some(callback) {
-            let inode = kernel.layer.read_u64(
-                dentry
-                    + kernel
-                        .isf
-                        .field_offset("dentry", "d_inode")
-                        .context("Missing d_inode")?,
-            )?;
-            ensure!(inode != 0, "Socket dentry has no inode");
-            let mode = kernel.layer.read_u16(
-                inode
-                    + kernel
-                        .isf
-                        .field_offset("inode", "i_mode")
-                        .context("Missing i_mode")?,
-            )?;
-            let number = kernel.layer.read_u64(
-                inode
-                    + kernel
-                        .isf
-                        .field_offset("inode", "i_ino")
-                        .context("Missing i_ino")?,
-            )?;
+            let (mode, number) = read_inode_mode_ino(kernel, dentry)?;
             return socket_label(mode, number);
+        }
+        if kernel.symbol_va("pipefs_dname") == Some(callback) {
+            let (mode, number) = read_inode_mode_ino(kernel, dentry)?;
+            return pipe_label(mode, number);
+        }
+        if kernel.symbol_va("anon_inodefs_dname") == Some(callback) {
+            let value = read_dentry_name(kernel, dentry)?;
+            return anon_inode_label(&value);
+        }
+        if kernel.symbol_va("ns_dname") == Some(callback) {
+            let (_, number) = read_inode_mode_ino(kernel, dentry)?;
+            ensure!(number > 0, "Invalid namespace inode");
+            let ns_name = read_ns_ops_name(kernel, dentry);
+            return Ok(match ns_name {
+                Some(name) => format!("{name}:[{number}]"),
+                None => format!("ns:[{number}]"),
+            });
+        }
+        if kernel.symbol_va("dmabuffs_dname") == Some(callback) {
+            let (_, number) = read_inode_mode_ino(kernel, dentry)?;
+            ensure!(number > 0, "Invalid dmabuf inode");
+            return match read_dentry_name(kernel, dentry) {
+                Ok(name) if !name.is_empty() => Ok(format!("dmabuf:{name}:[{number}]")),
+                _ => Ok(format!("dmabuf:[{number}]")),
+            };
         }
         ensure!(
             kernel.symbol_va("simple_dname") == Some(callback),
             "Unsupported d_dname callback"
         );
-        let name = kernel.layer.read_u64(
-            dentry
-                + kernel
-                    .isf
-                    .nested_offset("dentry", "d_name.name")
-                    .context("Missing d_name.name")?,
-        )?;
-        let length = kernel.layer.read_u32(
-            dentry
-                + kernel
-                    .isf
-                    .nested_offset("dentry", "d_name.len")
-                    .context("Missing d_name.len")?,
-        )?;
-        ensure!(
-            (1..=4096).contains(&length),
-            "Invalid synthetic name length"
-        );
-        let bytes = kernel.layer.read(name, length as usize)?;
-        ensure!(!bytes.contains(&0), "Embedded NUL in synthetic name");
-        let value = String::from_utf8_lossy(&bytes);
+        let value = read_dentry_name(kernel, dentry)?;
         Ok(format!("/{value} (deleted)"))
     })())
+}
+
+fn read_inode_mode_ino(kernel: &LinuxKernel, dentry: u64) -> Result<(u16, u64)> {
+    let inode = kernel.layer.read_u64(
+        dentry
+            + kernel
+                .isf
+                .field_offset("dentry", "d_inode")
+                .context("Missing d_inode")?,
+    )?;
+    ensure!(inode != 0, "Special dentry has no inode");
+    let mode = kernel.layer.read_u16(
+        inode
+            + kernel
+                .isf
+                .field_offset("inode", "i_mode")
+                .context("Missing i_mode")?,
+    )?;
+    let number = kernel.layer.read_u64(
+        inode
+            + kernel
+                .isf
+                .field_offset("inode", "i_ino")
+                .context("Missing i_ino")?,
+    )?;
+    Ok((mode, number))
+}
+
+fn read_dentry_name(kernel: &LinuxKernel, dentry: u64) -> Result<String> {
+    let name = kernel.layer.read_u64(
+        dentry
+            + kernel
+                .isf
+                .nested_offset("dentry", "d_name.name")
+                .context("Missing d_name.name")?,
+    )?;
+    let length = kernel.layer.read_u32(
+        dentry
+            + kernel
+                .isf
+                .nested_offset("dentry", "d_name.len")
+                .context("Missing d_name.len")?,
+    )?;
+    ensure!(
+        (1..=4096).contains(&length),
+        "Invalid synthetic name length"
+    );
+    let bytes = kernel.layer.read(name, length as usize)?;
+    ensure!(!bytes.contains(&0), "Embedded NUL in synthetic name");
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn read_ns_ops_name(kernel: &LinuxKernel, dentry: u64) -> Option<String> {
+    let fsdata = kernel
+        .layer
+        .read_u64(dentry + kernel.isf.field_offset("dentry", "d_fsdata")?)
+        .ok()?;
+    if fsdata < 0xffff_8000_0000_0000 {
+        return None;
+    }
+    let name_ptr = kernel
+        .layer
+        .read_u64(fsdata + kernel.isf.field_offset("proc_ns_operations", "name")?)
+        .ok()?;
+    if name_ptr < 0xffff_8000_0000_0000 {
+        return None;
+    }
+    let s = kernel.layer.read_cstring(name_ptr, 32).ok()?;
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).then_some(s)
 }
 
 fn socket_label(mode: u16, number: u64) -> Result<String> {
@@ -159,6 +212,19 @@ fn socket_label(mode: u16, number: u64) -> Result<String> {
         "Invalid socket inode"
     );
     Ok(format!("socket:[{number}]"))
+}
+
+fn pipe_label(mode: u16, number: u64) -> Result<String> {
+    ensure!(
+        mode & 0o170000 == 0o010000 && number > 0,
+        "Invalid pipe inode"
+    );
+    Ok(format!("pipe:[{number}]"))
+}
+
+fn anon_inode_label(name: &str) -> Result<String> {
+    ensure!(!name.is_empty(), "Empty anon_inode name");
+    Ok(format!("anon_inode:{name}"))
 }
 
 #[cfg(test)]
@@ -191,5 +257,17 @@ mod tests {
         assert_eq!(socket_label(0o140777, 12345).unwrap(), "socket:[12345]");
         assert!(socket_label(0o100644, 12345).is_err());
         assert!(socket_label(0o140777, 0).is_err());
+    }
+    #[test]
+    fn pipe_and_anon_inode_names_match_procfs_format() {
+        assert_eq!(pipe_label(0o010600, 4242).unwrap(), "pipe:[4242]");
+        assert!(pipe_label(0o100644, 4242).is_err());
+        assert!(pipe_label(0o010600, 0).is_err());
+        assert_eq!(
+            anon_inode_label("[eventpoll]").unwrap(),
+            "anon_inode:[eventpoll]"
+        );
+        assert_eq!(anon_inode_label("inotify").unwrap(), "anon_inode:inotify");
+        assert!(anon_inode_label("").is_err());
     }
 }
