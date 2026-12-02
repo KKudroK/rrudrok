@@ -1426,20 +1426,43 @@ pub fn render_indicators(page: &Page<IndicatorView>, col: Colorizer) {
 pub fn render_activities(page: &Page<ActivityView>, col: Colorizer) {
     page_header("ACTIVITIES", page, col);
     for a in &page.items {
-        let data_chip = if let Some(ref p) = a.data_preview {
-            format!("  data=\"{}\"", trunc(p, 72))
-        } else if let Some(n) = a.data_bytes {
-            format!("  data={n}B")
-        } else {
+        let mut data_parts = Vec::new();
+        if let Some(n) = a.data_bytes.filter(|&v| v > 0) {
+            data_parts.push(format!("{n}B"));
+        }
+        if let Some(p) = a
+            .data_preview
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            data_parts.push(format!("\"{}\"", trunc(p, 120)));
+        }
+        if let Some(ref sha) = a.content_sha256 {
+            let short = if sha.len() > 12 {
+                &sha[..12]
+            } else {
+                sha.as_str()
+            };
+            data_parts.push(format!("sha256:{short}"));
+        }
+        let data_chip = if data_parts.is_empty() {
             String::new()
+        } else {
+            format!("  data=[{}]", data_parts.join(" "))
+        };
+        let arrow = if a.verb == "receive" {
+            format!("<--[{}]--", col.cyan(&a.verb))
+        } else {
+            format!("--[{}]-->", col.cyan(&a.verb))
         };
         terminal::line(format_args!(
-            "  #{} [{} {}]  {} --[{}]--> {}  ({}){}",
+            "  #{} [{} {}]  {} {} {}  ({}){}",
             a.activity_id,
             a.temporal_state,
             a.certainty,
             a.subject_label,
-            col.cyan(&a.verb),
+            arrow,
             a.object_label,
             a.basis,
             data_chip

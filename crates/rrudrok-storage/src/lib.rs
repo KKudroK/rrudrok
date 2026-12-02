@@ -1,4 +1,4 @@
-//! Schema v13 storage, single-pass cluster orchestration, 17-verb provenance activity
+//! Schema v13 storage, single-pass cluster orchestration, KAIROS 9-verb provenance activity
 //! materialization, strictly read-only queries (`AnalysisReader`), and standalone file recovery.
 
 pub mod activities;

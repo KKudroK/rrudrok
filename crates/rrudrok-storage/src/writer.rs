@@ -2340,7 +2340,7 @@ pub(crate) fn ingest_node_into_v13(
 }
 
 /// Finalize the unified v13 `analysis.db` (single-node or cluster):
-/// cross-node AEAD, cluster-wide secret lineage summary, replica diffs, 17-verb provenance
+/// cross-node AEAD, cluster-wide secret lineage summary, replica diffs, KAIROS 9-verb provenance
 /// activities, indicators, precomputed pod counts, and atomic `view_state = 'complete'`.
 pub(crate) fn finalize_v13_database(
     db: &Connection,
@@ -2352,7 +2352,7 @@ pub(crate) fn finalize_v13_database(
 ) -> Result<()> {
     let stage = progress.start(
         "finalize",
-        "cross-node AEAD / secrets / replica diff / 17-verb activities",
+        "cross-node AEAD / secrets / replica diff / KAIROS 9-verb activities",
     );
     {
         let s = progress.start("finalize_step", "populate_cluster_aead_decryption_v13");

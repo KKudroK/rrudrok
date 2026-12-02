@@ -1712,12 +1712,12 @@ fn host_containerd_w1_three_tier_attribution_and_negative_controls() {
         .items;
     assert!(
         acts.iter()
-            .any(|a| a.verb == "spawn" && a.subject_id == "p:301" && a.object_id == "p:302"),
-        "expected spawn activity p:301 -> p:302"
+            .any(|a| a.verb == "clone" && a.subject_id == "p:301" && a.object_id == "p:302"),
+        "expected clone activity p:301 -> p:302"
     );
     assert!(
         acts.iter()
-            .any(|a| (a.verb == "delete" || a.verb == "write")
+            .any(|a| (a.verb == "exec" || a.verb == "write")
                 && a.object_label.contains("/memfd:stage2")),
         "expected unlinked/memfd activity for /memfd:stage2 (got {acts:?})"
     );

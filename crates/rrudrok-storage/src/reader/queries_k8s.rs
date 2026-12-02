@@ -2,7 +2,7 @@
 //! - Pods & single-pod dossier
 //! - Secrets & secret sightings (raw unmasked values)
 //! - Sessions, 4-tier peer relations, drift files, replica differences
-//! - Indicators, 17-verb fundamental activities + activity evidence, and chronological timeline
+//! - Indicators, KAIROS 9-verb provenance activities + activity evidence, and chronological timeline
 
 use super::{
     append_limit_offset, opt_addr_hex, opt_sha_hex, parse_json_or_empty_arr,
@@ -652,7 +652,7 @@ impl AnalysisReader {
     }
 
     // =========================================================================
-    // Group 9: Indicators, 17-Verb Activities, Activity Evidence & Timeline
+    // Group 9: Indicators, KAIROS 9-Verb Activities, Activity Evidence & Timeline
     // =========================================================================
 
     pub fn indicators(

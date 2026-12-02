@@ -55,7 +55,7 @@ impl StructuredCliError {
 
 #[derive(Args)]
 #[command(
-    about = "Query saved Schema v13 memory evidence and 17-verb provenance (strictly read-only)",
+    about = "Query saved Schema v13 memory evidence and KAIROS 9-verb provenance (strictly read-only)",
     after_help = "Discovery : capabilities, find <QUERY>, entity <KIND> <ID>\nMetadata  : summary, nodes, inputs, coverage, diagnostics\nKubernetes: pods, pod <SEL>, host-accesses, secrets, between, drift, diff\nProcess   : processes, threads, vmas, anomalies, namespaces\nI/O & Net : open-files, files, pipes, sockets, conntrack, neighbors, buffers, log, carved\nRuntime   : code, flow, goroutines, objects, roots, links, bindings\nMemory/ISF: memory, structure, bytes\nProvenance: sessions, indicators, activities, timeline"
 )]
 pub struct ShowCmd {
@@ -624,11 +624,11 @@ pub enum ShowView {
         value: Option<String>,
     },
 
-    /// Materialized 17-verb fundamental Subject -> Verb(+Data) -> Object provenance records
+    /// Materialized KAIROS 9-verb Subject -> Verb(+Data) -> Object provenance records
     Activities {
         #[arg(
             long,
-            help = "Filter by fundamental verb (spawn, execute, load, open, read, write, listen, connect, accept, send, receive, attach, trace, change_identity, enter, modify, delete)"
+            help = "Filter by KAIROS verb (start, close, clone, open, exec, read, write, send, receive)"
         )]
         verb: Option<String>,
         #[arg(long, help = "Filter by subject_id or subject_label substring")]

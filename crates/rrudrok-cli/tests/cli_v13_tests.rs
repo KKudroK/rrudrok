@@ -257,7 +257,7 @@ fn seed_cli_v13_db(dir: &Path) -> (String, String) {
     // One activity unrelated to u:orphan
     conn.execute(
         "INSERT INTO activities(node_id, subject_kind, subject_id, subject_label, subject_pod_uid, verb, object_kind, object_id, object_label, object_pod_uid, temporal_state, certainty, basis)
-         VALUES ('node:w1', 'process', '10:1', 'web (pid=10)', 'pod-1', 'spawn', 'process', '11:2', 'helper (pid=11)', 'pod-1', 'residual', 'observed', 'exited_slab_ppid')",
+         VALUES ('node:w1', 'process', '10:1', 'web (pid=10)', 'pod-1', 'clone', 'process', '11:2', 'helper (pid=11)', 'pod-1', 'residual', 'observed', 'exited_slab_ppid')",
         [],
     )
     .unwrap();
@@ -310,7 +310,7 @@ fn capabilities_works_without_output_dir_and_covers_all_51_tables() {
     assert_eq!(v["schema"], "capabilities/v1");
     assert_eq!(v["item"]["schema_version"], 13);
     assert_eq!(v["item"]["total_tables"], 51);
-    assert_eq!(v["item"]["fundamental_verbs"].as_array().unwrap().len(), 17);
+    assert_eq!(v["item"]["fundamental_verbs"].as_array().unwrap().len(), 9);
     assert_eq!(v["item"]["table_coverage"].as_object().unwrap().len(), 51);
     assert_eq!(
         v["item"]["schema_variants"]["flow"]["<FUNCTION>"],

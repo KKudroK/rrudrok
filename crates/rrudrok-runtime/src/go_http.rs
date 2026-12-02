@@ -663,6 +663,97 @@ fn decode_http_headers(core: &ElfCore, cat: &TypeCatalog, req: Cursor) -> Map<St
     out
 }
 
+fn decode_http_body(
+    core: &ElfCore,
+    cat: &TypeCatalog,
+    req: Cursor,
+) -> Option<(String, String, usize)> {
+    let mut cur = field(core, cat, req, "Body")?;
+    for _ in 0..6 {
+        let resolved = resolve(core, cat, cur)?;
+        let ty = cat.types.get(&resolved.typ)?;
+        let tname = ty.name.as_str();
+        if tname == "bytes.Buffer" || tname.ends_with("/bytes.Buffer") {
+            let slice_f = field(core, cat, resolved, "buf")?;
+            if cat.types.get(&slice_f.typ)?.kind != KIND_SLICE {
+                return None;
+            }
+            let ptr = core.read_u64(slice_f.addr)?;
+            let len = core.read_u64(slice_f.addr + 8)?;
+            let cap = core.read_u64(slice_f.addr + 16)?;
+            let off = field(core, cat, resolved, "off")
+                .and_then(|f| core.read_u64(f.addr))
+                .unwrap_or(0);
+            let total = len.max(off);
+            if ptr == 0 || total == 0 || total > cap || cap > 262_144 {
+                return None;
+            }
+            let bytes = core.read_virt(ptr, (total as usize).min(16_384))?;
+            if bytes.iter().all(|&b| b == 0) {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).into_owned();
+            return Some((text, tname.to_string(), total as usize));
+        }
+        if tname == "bytes.Reader" || tname.ends_with("/bytes.Reader") {
+            let slice_f = field(core, cat, resolved, "s")?;
+            if cat.types.get(&slice_f.typ)?.kind != KIND_SLICE {
+                return None;
+            }
+            let ptr = core.read_u64(slice_f.addr)?;
+            let len = core.read_u64(slice_f.addr + 8)?;
+            if ptr == 0 || len == 0 || len > 262_144 {
+                return None;
+            }
+            let bytes = core.read_virt(ptr, (len as usize).min(16_384))?;
+            if bytes.iter().all(|&b| b == 0) {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).into_owned();
+            return Some((text, tname.to_string(), len as usize));
+        }
+        if tname == "strings.Reader" || tname.ends_with("/strings.Reader") {
+            let s = string(core, cat, resolved, "s").filter(|s| !s.is_empty())?;
+            let total = s.len();
+            let text = if total > 4096 {
+                s.chars().take(4096).collect()
+            } else {
+                s
+            };
+            return Some((text, tname.to_string(), total));
+        }
+        if tname == "bufio.Reader" || tname.ends_with("/bufio.Reader") {
+            let slice_f = field(core, cat, resolved, "buf")?;
+            if cat.types.get(&slice_f.typ)?.kind != KIND_SLICE {
+                return None;
+            }
+            let ptr = core.read_u64(slice_f.addr)?;
+            let len = core.read_u64(slice_f.addr + 8)?;
+            let r = field(core, cat, resolved, "r")
+                .and_then(|f| core.read_u64(f.addr))
+                .unwrap_or(0);
+            let w = field(core, cat, resolved, "w")
+                .and_then(|f| core.read_u64(f.addr))
+                .unwrap_or(0);
+            if ptr == 0 || w == 0 || r >= w || w > len || len > 262_144 {
+                return None;
+            }
+            let avail = (w - r) as usize;
+            let bytes = core.read_virt(ptr.checked_add(r)?, avail.min(16_384))?;
+            if bytes.iter().all(|&b| b == 0) {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).into_owned();
+            return Some((text, tname.to_string(), avail));
+        }
+        let next = ["Reader", "R", "src", "body", "r"]
+            .iter()
+            .find_map(|fname| field(core, cat, resolved, fname));
+        cur = next?;
+    }
+    None
+}
+
 fn extract_request_url(core: &ElfCore, cat: &TypeCatalog, req: Cursor) -> Option<String> {
     let url_cur = field(core, cat, req, "URL").and_then(|c| resolve(core, cat, c))?;
     let scheme = string(core, cat, url_cur, "Scheme").unwrap_or_default();
@@ -923,17 +1014,25 @@ fn recover_server_requests(
             }
         }
         let goid = (refs.len() == 1).then(|| refs[0]["goid"].clone());
+        let hdrs = decode_http_headers(core, cat, req);
+        let body_info = decode_http_body(core, cat, req);
         let mut rec = json!({
             "request_address":format!("{:#x}",req.addr),"response_address":format!("{:#x}",response.addr),
             "connection_address":format!("{:#x}",conn.addr),"current_response":current.map(|a|format!("{a:#x}")),
             "request_state":if active {"current"} else {"not_current"},"method":method,"uri":uri,
             "host":string(core,cat,req,"Host").filter(|h| is_valid_http_host(h)),"protocol":proto,"request_remote":string(core,cat,req,"RemoteAddr").filter(|r| is_valid_ip_port(r)),
+            "headers": if hdrs.is_empty() { Value::Null } else { Value::Object(hdrs) },
             "fd":if active {fd} else {None},"observed_fd":fd,"local_endpoint":local,"remote_endpoint":remote,
             "goid":goid,"stack_references":refs,
             "goroutine_basis":"unique active-stack references to both request and response; not execution history or GC pointer-map proof",
             "basis":"abi.Type field offsets: http.response.req/conn -> http.conn.curReq.v/rwc -> (optional tls.Conn) -> net.TCPConn/UnixConn.conn.fd -> net.netFD.pfd.Sysfd/laddr/raddr",
             "execution_history":false
         });
+        if let Some((body_text, body_src, body_len)) = body_info {
+            rec["body"] = json!(body_text);
+            rec["body_source"] = json!(body_src);
+            rec["body_bytes"] = json!(body_len);
+        }
         if let Some(t) = tls {
             rec["tls"] = t;
         }
@@ -1044,13 +1143,14 @@ fn recover_http_clients(
                     break;
                 }
             }
-            let (method, url_str, host, headers, req_addr, goid, state) =
+            let (method, url_str, host, headers, body_info, req_addr, goid, state) =
                 if let Some((rc, rg)) = linked_req {
                     matched_reqs.insert(rc.addr);
                     let m = string(core, cat, rc, "Method");
                     let u = extract_request_url(core, cat, rc);
                     let h = string(core, cat, rc, "Host").filter(|h| is_valid_http_host(h));
                     let hdrs = decode_http_headers(core, cat, rc);
+                    let body = decode_http_body(core, cat, rc);
                     (
                         m,
                         u,
@@ -1060,12 +1160,13 @@ fn recover_http_clients(
                         } else {
                             Some(Value::Object(hdrs))
                         },
+                        body,
                         Some(format!("{:#x}", rc.addr)),
                         rg.or(persist_goid),
                         "current",
                     )
                 } else {
-                    (None, None, None, None, None, persist_goid, "retained")
+                    (None, None, None, None, None, None, persist_goid, "retained")
                 };
 
             let tls_state = field(core, cat, pcur, "tlsState")
@@ -1096,6 +1197,11 @@ fn recover_http_clients(
                 "basis": "net/http.persistConn.conn -> (optional tls.Conn) -> net.TCPConn/UnixConn.conn.fd",
                 "execution_history": false,
             });
+            if let Some((body_text, body_src, body_len)) = body_info {
+                rec["body"] = json!(body_text);
+                rec["body_source"] = json!(body_src);
+                rec["body_bytes"] = json!(body_len);
+            }
             if rec["tls"].is_null() {
                 if let Some(obj) = rec.as_object_mut() {
                     obj.remove("tls");
@@ -1113,10 +1219,11 @@ fn recover_http_clients(
         let req_stacks = find_stack_refs(core, stacks, &[rc.addr]);
         let goid = (req_stacks.len() == 1).then(|| req_stacks[0].0);
         let hdrs = decode_http_headers(core, cat, rc);
+        let body_info = decode_http_body(core, cat, rc);
         let url_str = extract_request_url(core, cat, rc);
         let host = string(core, cat, rc, "Host").filter(|h| is_valid_http_host(h));
         let method = string(core, cat, rc, "Method");
-        out.push(json!({
+        let mut rec = json!({
             "record_kind": "http_client_request",
             "connection_address": Value::Null,
             "request_address": format!("{:#x}", rc.addr),
@@ -1132,7 +1239,13 @@ fn recover_http_clients(
             "goid": goid,
             "basis": "net/http.Request outbound client struct + URL/Header map decode",
             "execution_history": false,
-        }));
+        });
+        if let Some((body_text, body_src, body_len)) = body_info {
+            rec["body"] = json!(body_text);
+            rec["body_source"] = json!(body_src);
+            rec["body_bytes"] = json!(body_len);
+        }
+        out.push(rec);
     }
 
     // Standalone active `tls.Conn` client/custom TLS sessions not already covered above

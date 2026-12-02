@@ -123,7 +123,7 @@
 |---|---|---|
 | `show sessions` | `sessions` (평문 HTTP, 128비트 인증 태그 검증 TLS/AEAD 복호화 세션, CRI gRPC/HTTP2, DB, SSH) | `--protocol`, `--source-kind`, `--direction`, `--state`, `--decrypted-only`, `--search` |
 | `show indicators` | `indicators` (구체화된 사실 지표: `sha256`, `ip`, `domain`, `url`) | `--kind`, `--value` |
-| `show activities` | `activities`, `activity_evidence` (객관적 저수준 근거로 기록된 17개 기본 동사 `[Subject] -> Verb(+Data) -> [Object]` 행위와 근거 체인) | `--verb`, `--subject`, `--object`, `--subject-kind`, `--object-kind`, `--state`, `--certainty`, `--with-data-only`, `--evidence` |
+| `show activities` | `activities`, `activity_evidence` (KAIROS 9종 기본 동사 `start`, `close`, `clone`, `open`, `exec`, `read`, `write`, `send`, `receive` 기준 `[Subject] -> Verb(+Data) -> [Object]` 행위와 근거 체인) | `--verb`, `--subject`, `--object`, `--subject-kind`, `--object-kind`, `--state`, `--certainty`, `--with-data-only`, `--evidence` |
 | `show timeline` | `activities`, `kernel_log` (`residual` → `retained` → `in_progress` 시간순 이벤트 흐름) | `--state`, `--include-log` |
 
 ---

@@ -1,4 +1,10 @@
-//! Materialized 17-Verb Provenance Activity Engine (`activities` + `activity_evidence`).
+//! Materialized KAIROS 9-Verb Provenance Activity Engine (`activities` + `activity_evidence`).
+//!
+//! Strictly implements the 9 system provenance relationships defined in KAIROS
+//! (Cheng et al., IEEE S&P 2024, Table 1) without arbitrary custom verbs:
+//!   - Process -> Process : `start`, `close`, `clone`
+//!   - Process -> File    : `open`, `exec`, `read`, `write`
+//!   - Process -> Socket  : `send`, `receive`
 //!
 //! Runs exclusively during `rrudrok analyze` over Schema v13 tables, recording only
 //! tool-independent, low-level Kernel and Language-Runtime (Native / Rust / Go) structural
@@ -14,7 +20,7 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::blob_store::{addr_to_blob, blob_to_addr, blob_to_hex, parse_hex_addr};
+use crate::blob_store::{addr_to_blob, blob_to_addr, blob_to_hex, parse_hex_addr, read_blob_bytes};
 use crate::net::{is_loopback_or_unspecified, is_pseudo_fs_path, normalize_ip, normalize_pod_uid};
 
 #[derive(Clone, Debug)]
@@ -26,31 +32,19 @@ struct ProcMeta {
     host_pid: i64,
     ppid: Option<i64>,
     parent_process_key: Option<String>,
-    tracer_pid: Option<i64>,
     comm: String,
     exe_path: Option<String>,
     exe_inode_addr_be: Option<Vec<u8>>,
     exe_unlinked: bool,
     spoofed_comm: bool,
     mm_addr_be: Option<Vec<u8>>,
-    cred_addr_be: Option<Vec<u8>>,
-    real_cred_addr_be: Option<Vec<u8>>,
     starttime_ticks: Option<i64>,
     start_boottime_ns: Option<i64>,
     task_addr_be: Option<Vec<u8>>,
-    cred_differs: bool,
-    uid: Option<i64>,
-    euid: Option<i64>,
-    cap_effective: Option<i64>,
     pod_uid: Option<String>,
     pod_name: Option<String>,
     container_id: Option<String>,
-    netns_inum: Option<i64>,
-    mntns_inum: Option<i64>,
     pidns_inum: Option<i64>,
-    ipcns_inum: Option<i64>,
-    utsns_inum: Option<i64>,
-    cgroupns_inum: Option<i64>,
     is_shim_exec_child: bool,
     delta_ticks_after_sandbox: Option<i64>,
     exit_status: Option<i64>,
@@ -173,16 +167,6 @@ fn is_valid_session_host(raw: &str) -> bool {
 }
 
 impl SockMeta {
-    fn local_label(&self) -> String {
-        if let Some(ref up) = self.unix_path {
-            if !up.is_empty() {
-                return format!("unix:{up}");
-            }
-        }
-        let ip = self.src_ip.as_deref().unwrap_or("*");
-        format_proto_endpoint(&self.protocol, ip, self.src_port)
-    }
-
     fn remote_label(&self) -> String {
         if let Some(ref up) = self.unix_path {
             if !up.is_empty() {
@@ -435,11 +419,6 @@ struct RuntimeChainIndex {
     code_units_sorted: HashMap<(String, String), Vec<CodeUnitEntry>>,
     code_unit_by_id: HashMap<(String, String, String), usize>,
     code_edges_by_caller: HashMap<(String, String, String), Vec<CodeEdgeEntry>>,
-
-    // Quick membership indices for socket activity qualification
-    active_stack_sock_addrs: HashSet<(String, u64)>,
-    active_listen_sock_addrs: HashSet<(String, u64)>,
-    typed_handle_sock_addrs: HashSet<(String, u64)>,
 }
 
 impl RuntimeChainIndex {
@@ -463,7 +442,6 @@ impl RuntimeChainIndex {
         let mut bindings_by_proc_path: HashMap<(String, String, String), Vec<usize>> =
             HashMap::new();
         let mut tls_bindings_by_proc: HashMap<(String, String), Vec<usize>> = HashMap::new();
-        let mut typed_handle_sock_addrs: HashSet<(String, u64)> = HashSet::new();
         {
             let mut s = db.prepare(
                 "SELECT binding_id, node_id, target_id, process_key, runtime_family, object_id,
@@ -493,13 +471,6 @@ impl RuntimeChainIndex {
                         .entry((nid.clone(), sa))
                         .or_default()
                         .push(idx);
-                    if bkind != "process_socket_fd"
-                        && bkind != "process_data_fd"
-                        && bkind != "process_pipe_fd"
-                        && htype != "kernel_fd"
-                    {
-                        typed_handle_sock_addrs.insert((nid.clone(), sa));
-                    }
                 }
                 if let Some(ref p) = fpath {
                     if !p.is_empty() && !p.starts_with('[') {
@@ -872,7 +843,7 @@ impl RuntimeChainIndex {
             edges.sort_by_key(|e| e.pc);
         }
 
-        let mut idx = Self {
+        let idx = Self {
             bindings,
             bindings_by_proc_fd,
             bindings_by_sock,
@@ -893,92 +864,9 @@ impl RuntimeChainIndex {
             code_units_sorted,
             code_unit_by_id,
             code_edges_by_caller,
-            active_stack_sock_addrs: HashSet::new(),
-            active_listen_sock_addrs: HashSet::new(),
-            typed_handle_sock_addrs,
         };
 
-        // Precompute which sockets are actively referenced by a live goroutine / stack root
-        let sock_keys: Vec<(String, u64)> = idx.bindings_by_sock.keys().cloned().collect();
-        for (nid, sa) in sock_keys {
-            let Some(b_indices) = idx.bindings_by_sock.get(&(nid.clone(), sa)) else {
-                continue;
-            };
-            let mut has_stack = false;
-            let mut has_listen_stack = false;
-            for &bi in b_indices {
-                let b = &idx.bindings[bi];
-                if b.handle_type == "kernel_fd" {
-                    continue;
-                }
-                let reached =
-                    idx.walk_linked_objects(&nid, &b.target_id, std::slice::from_ref(&b.object_id));
-                for oid in &reached.0 {
-                    if let Some(r_indices) =
-                        idx.roots_by_obj
-                            .get(&(nid.clone(), b.target_id.clone(), oid.clone()))
-                    {
-                        for &ri in r_indices {
-                            let rt = &idx.roots[ri];
-                            if rt.goroutine_addr.is_some() {
-                                has_stack = true;
-                                if rt
-                                    .func_name
-                                    .as_deref()
-                                    .is_some_and(is_accept_or_listen_func)
-                                    || b.handle_type.contains("Listener")
-                                {
-                                    has_listen_stack = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                if b.handle_type.contains("Listener") {
-                    // Check if any goroutine in the same target has an accept/listen root on any object
-                    if idx.target_has_listen_stack(&nid, &b.target_id) {
-                        has_listen_stack = true;
-                        has_stack = true;
-                    }
-                }
-            }
-            if has_stack {
-                idx.active_stack_sock_addrs.insert((nid.clone(), sa));
-            }
-            if has_listen_stack {
-                idx.active_listen_sock_addrs.insert((nid, sa));
-            }
-        }
-
         Ok(idx)
-    }
-
-    fn target_has_listen_stack(&self, node_id: &str, target_id: &str) -> bool {
-        for ((nid, tid, _), r_indices) in &self.roots_by_obj {
-            if nid != node_id || tid != target_id {
-                continue;
-            }
-            for &ri in r_indices {
-                let rt = &self.roots[ri];
-                if rt.goroutine_addr.is_some()
-                    && rt
-                        .func_name
-                        .as_deref()
-                        .is_some_and(is_accept_or_listen_func)
-                {
-                    return true;
-                }
-            }
-        }
-        if let Some(frames) = self
-            .unwound_frames_by_target
-            .get(&(node_id.to_string(), target_id.to_string()))
-        {
-            if frames.iter().any(|f| is_accept_or_listen_func(&f.function)) {
-                return true;
-            }
-        }
-        false
     }
 
     fn find_code_unit(&self, node_id: &str, target_id: &str, pc: u64) -> Option<&CodeUnitEntry> {
@@ -1027,28 +915,6 @@ impl RuntimeChainIndex {
         }
         let cand = &edges[pos - 1];
         (pc.saturating_sub(cand.pc) <= 16).then_some(cand)
-    }
-
-    fn find_code_units_in_range(
-        &self,
-        node_id: &str,
-        target_id: &str,
-        start_va: u64,
-        end_va: u64,
-        limit: usize,
-    ) -> Vec<&CodeUnitEntry> {
-        let Some(vec) = self
-            .code_units_sorted
-            .get(&(node_id.to_string(), target_id.to_string()))
-        else {
-            return Vec::new();
-        };
-        let pos = vec.partition_point(|u| u.start_addr < start_va);
-        vec[pos..]
-            .iter()
-            .take_while(|u| u.start_addr < end_va)
-            .take(limit)
-            .collect()
     }
 
     /// Bidirectional BFS across `runtime_links` (up to depth 4, bounded) to collect
@@ -1621,43 +1487,22 @@ fn x86_64_syscall_name(nr: i64) -> Option<&'static str> {
         18 => Some("pwrite64"),
         19 => Some("readv"),
         20 => Some("writev"),
-        42 => Some("connect"),
-        43 => Some("accept"),
         44 => Some("sendto"),
         45 => Some("recvfrom"),
         46 => Some("sendmsg"),
         47 => Some("recvmsg"),
-        50 => Some("listen"),
         56 => Some("clone"),
         57 => Some("fork"),
         58 => Some("vfork"),
         59 => Some("execve"),
-        84 => Some("rmdir"),
+        60 => Some("exit"),
         85 => Some("creat"),
-        87 => Some("unlink"),
-        101 => Some("ptrace"),
-        105 => Some("setuid"),
-        106 => Some("setgid"),
-        113 => Some("setreuid"),
-        114 => Some("setregid"),
-        117 => Some("setresuid"),
-        119 => Some("setresgid"),
-        122 => Some("setfsuid"),
-        123 => Some("setfsgid"),
-        126 => Some("capset"),
-        165 => Some("mount"),
+        231 => Some("exit_group"),
         257 => Some("openat"),
-        263 => Some("unlinkat"),
-        272 => Some("unshare"),
-        288 => Some("accept4"),
         295 => Some("preadv"),
         296 => Some("pwritev"),
         299 => Some("recvmmsg"),
         307 => Some("sendmmsg"),
-        308 => Some("setns"),
-        310 => Some("process_vm_readv"),
-        311 => Some("process_vm_writev"),
-        321 => Some("bpf"),
         322 => Some("execveat"),
         327 => Some("preadv2"),
         328 => Some("pwritev2"),
@@ -1678,29 +1523,17 @@ fn parse_reg_i64(regs: Option<&Value>, key: &str) -> Option<i64> {
     v.as_str().and_then(parse_hex_addr).map(|u| u as i64)
 }
 
-fn is_accept_or_listen_func(name: &str) -> bool {
-    name.contains("TCPListener).Accept")
-        || name.contains("TCPListener).accept")
-        || name.contains("netFD).accept")
-        || name.contains("UnixListener).Accept")
-        || name.contains("TcpListener::accept")
-        || name.contains("TcpListener>::accept")
-        || matches!(
-            name,
-            "accept" | "accept4" | "__libc_accept" | "listen" | "net.Listen"
-        )
-}
-
 /// Classify a low-level function currently executing on a live thread/goroutine call stack
-/// into its canonical provenance verb (strictly exact libc/syscall/Rust-std/Go-std primitives).
+/// strictly into its KAIROS 9-verb canonical relationship (exact libc/syscall/Rust-std/Go-std primitives).
 fn classify_live_stack_call(name: &str) -> Option<&'static str> {
     if matches!(
         name,
         "execve" | "execveat" | "execv" | "execvp" | "execvpe" | "syscall.Exec"
-    ) || name.contains("os/exec.(*Cmd).Start")
-        || name.contains("std::process::Command::spawn")
-    {
-        return Some("execute");
+    ) {
+        return Some("exec");
+    }
+    if name.contains("os/exec.(*Cmd).Start") || name.contains("std::process::Command::spawn") {
+        return Some("start");
     }
     if matches!(
         name,
@@ -1711,29 +1544,61 @@ fn classify_live_stack_call(name: &str) -> Option<&'static str> {
     {
         return Some("open");
     }
-    if matches!(name, "unlink" | "unlinkat" | "rmdir" | "os.Remove")
-        || name.contains("std::fs::remove_file")
-    {
-        return Some("delete");
-    }
-    if matches!(
-        name,
-        "connect" | "__libc_connect" | "syscall.connect" | "net.(*Dialer).DialContext"
-    ) || name.contains("TcpStream::connect")
-        || name.contains("TcpStream>::connect")
-    {
-        return Some("connect");
-    }
-    if matches!(name, "ptrace" | "process_vm_readv" | "process_vm_writev") {
-        return Some("trace");
-    }
-    if matches!(name, "setns" | "unshare") {
-        return Some("enter");
-    }
-    if matches!(name, "bpf" | "mount") {
-        return Some("attach");
-    }
     None
+}
+
+fn format_blob_preview(bytes: &[u8], max_chars: usize) -> Option<String> {
+    let trimmed = bytes
+        .iter()
+        .rposition(|&b| b != 0)
+        .map(|end| &bytes[..=end])
+        .unwrap_or(&[]);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sample = &trimmed[..trimmed.len().min(512)];
+    let is_elf = sample.starts_with(b"\x7fELF");
+    if !is_elf {
+        let printable = sample
+            .iter()
+            .filter(|&&b| (0x20..=0x7e).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'))
+            .count();
+        if printable * 100 >= sample.len() * 65 {
+            let lossy = String::from_utf8_lossy(&trimmed[..trimmed.len().min(2048)]);
+            let mut out = String::with_capacity(max_chars.min(lossy.len()));
+            let mut prev_space = false;
+            for ch in lossy.chars() {
+                if out.chars().count() >= max_chars {
+                    break;
+                }
+                if ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ' {
+                    if !prev_space && !out.is_empty() {
+                        out.push(' ');
+                    }
+                    prev_space = true;
+                } else if ch.is_control() {
+                    out.push('.');
+                    prev_space = false;
+                } else {
+                    out.push(ch);
+                    prev_space = false;
+                }
+            }
+            let s = out.trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    let hex_n = trimmed.len().min(24);
+    let hex_part = trimmed[..hex_n]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let prefix = if is_elf { "[ELF] " } else { "[binary] " };
+    let suffix = if trimmed.len() > hex_n { " ..." } else { "" };
+    Some(format!("{prefix}{hex_part}{suffix}"))
 }
 
 fn is_tty_path(path: &str) -> bool {
@@ -1763,16 +1628,6 @@ fn is_noise_open_path(path: &str) -> bool {
         return true;
     }
     is_pseudo_fs_path(path) && !path.contains("memfd:")
-}
-
-fn is_pseudo_vma_path(path: &str) -> bool {
-    path.is_empty()
-        || path == "[vdso]"
-        || path == "[vsyscall]"
-        || path == "[vvar]"
-        || path == "[stack]"
-        || path == "[heap]"
-        || path.starts_with("[anon:")
 }
 
 fn is_residual_tcp_state(state: &str, is_timewait: bool) -> bool {
@@ -1819,8 +1674,9 @@ fn extract_hex_addr_field(v: &Value, ptr: &str) -> Option<u64> {
     f.as_u64()
 }
 
-/// Materialize all 17 provenance verbs into `activities` and `activity_evidence` across all nodes
-/// in the unified Schema v13 database using strictly objective kernel & runtime evidence.
+/// Materialize all 9 KAIROS provenance verbs (`start`, `close`, `clone`, `open`, `exec`, `read`,
+/// `write`, `send`, `receive`) into `activities` and `activity_evidence` across all nodes in the
+/// unified Schema v13 database using strictly objective kernel & runtime evidence.
 pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
     db.execute("DELETE FROM activity_evidence", [])?;
     db.execute("DELETE FROM activities", [])?;
@@ -1839,7 +1695,6 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
         }
     }
 
-    let mut pod_name_by_uid: HashMap<String, String> = HashMap::new();
     let mut pod_by_ip: HashMap<String, (String, String, Option<String>)> = HashMap::new();
     let mut pod_ip_counts: HashMap<String, usize> = HashMap::new();
     let mut raw_pods: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
@@ -1851,13 +1706,6 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
             let uid: String = r.get(1)?;
             let pname: Option<String> = r.get(2)?;
             let pip = normalize_ip(r.get::<_, Option<String>>(3)?.as_deref());
-            if let Some(ref n) = pname {
-                if !n.is_empty() {
-                    pod_name_by_uid
-                        .entry(uid.clone())
-                        .or_insert_with(|| n.clone());
-                }
-            }
             if let Some(ref ip) = pip {
                 if !is_loopback_or_unspecified(Some(ip)) {
                     *pod_ip_counts.entry(ip.clone()).or_default() += 1;
@@ -1874,6 +1722,58 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
         }
     }
 
+    // Load recovered initial-stack command-line `argv` vectors from Core `runtime_objects`
+    #[derive(Clone)]
+    struct ProcArgvVec {
+        object_id: String,
+        argv: Vec<String>,
+        stack_va_be: Option<Vec<u8>>,
+    }
+    let mut proc_argv_by_target: HashMap<(String, String), ProcArgvVec> = HashMap::new();
+    {
+        let mut s = db.prepare(
+            "SELECT node_id, target_id, object_id, fields_json
+             FROM runtime_objects
+             WHERE object_kind = 'native_process_vector' AND fields_json IS NOT NULL",
+        )?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            let nid: String = r.get(0)?;
+            let tid: String = r.get(1)?;
+            let oid: String = r.get(2)?;
+            let fjson: String = r.get(3)?;
+            let Ok(val) = serde_json::from_str::<Value>(&fjson) else {
+                continue;
+            };
+            let argv: Vec<String> = val
+                .get("argv")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if argv.is_empty() {
+                continue;
+            }
+            let stack_va_be = val
+                .get("stack_vaddr")
+                .and_then(Value::as_str)
+                .and_then(parse_hex_addr)
+                .map(|a| addr_to_blob(a).to_vec());
+            proc_argv_by_target
+                .entry((nid, tid))
+                .or_insert(ProcArgvVec {
+                    object_id: oid,
+                    argv,
+                    stack_va_be,
+                });
+        }
+    }
+
     let mut procs: Vec<ProcMeta> = Vec::new();
     let mut proc_by_key: HashMap<(String, String), usize> = HashMap::new();
     let mut proc_by_target: HashMap<(String, String), usize> = HashMap::new();
@@ -1881,11 +1781,9 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
     {
         let mut s = db.prepare(
             "SELECT node_id, process_key, lifecycle, target_id, host_pid, ppid, parent_process_key,
-                    tracer_pid, comm, exe_path, exe_inode_addr_be, exe_unlinked, spoofed_comm,
-                    mm_addr_be, cred_addr_be, real_cred_addr_be, starttime_ticks, start_boottime_ns,
-                    task_addr_be, cred_differs, uid, euid, cap_effective,
-                    pod_uid, pod_name, container_id, netns_inum, mntns_inum, pidns_inum,
-                    ipcns_inum, utsns_inum, cgroupns_inum, is_shim_exec_child,
+                    comm, exe_path, exe_inode_addr_be, exe_unlinked, spoofed_comm,
+                    mm_addr_be, starttime_ticks, start_boottime_ns, task_addr_be,
+                    pod_uid, pod_name, container_id, pidns_inum, is_shim_exec_child,
                     delta_ticks_after_sandbox, exit_status, term_signal, argv_json
              FROM processes
              ORDER BY node_id, host_pid, process_key",
@@ -1905,36 +1803,24 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 host_pid: pid,
                 ppid: r.get(5)?,
                 parent_process_key: r.get(6)?,
-                tracer_pid: r.get(7)?,
-                comm: r.get(8)?,
-                exe_path: r.get(9)?,
-                exe_inode_addr_be: r.get(10)?,
-                exe_unlinked: r.get::<_, i64>(11)? != 0,
-                spoofed_comm: r.get::<_, i64>(12)? != 0,
-                mm_addr_be: r.get(13)?,
-                cred_addr_be: r.get(14)?,
-                real_cred_addr_be: r.get(15)?,
-                starttime_ticks: r.get(16)?,
-                start_boottime_ns: r.get(17)?,
-                task_addr_be: r.get(18)?,
-                cred_differs: r.get::<_, i64>(19)? != 0,
-                uid: r.get(20)?,
-                euid: r.get(21)?,
-                cap_effective: r.get(22)?,
-                pod_uid: normalize_pod_uid(r.get::<_, Option<String>>(23)?.as_deref()),
-                pod_name: r.get(24)?,
-                container_id: r.get(25)?,
-                netns_inum: r.get(26)?,
-                mntns_inum: r.get(27)?,
-                pidns_inum: r.get(28)?,
-                ipcns_inum: r.get(29)?,
-                utsns_inum: r.get(30)?,
-                cgroupns_inum: r.get(31)?,
-                is_shim_exec_child: r.get::<_, i64>(32)? != 0,
-                delta_ticks_after_sandbox: r.get(33)?,
-                exit_status: r.get(34)?,
-                term_signal: r.get(35)?,
-                argv_json: r.get(36)?,
+                comm: r.get(7)?,
+                exe_path: r.get(8)?,
+                exe_inode_addr_be: r.get(9)?,
+                exe_unlinked: r.get::<_, i64>(10)? != 0,
+                spoofed_comm: r.get::<_, i64>(11)? != 0,
+                mm_addr_be: r.get(12)?,
+                starttime_ticks: r.get(13)?,
+                start_boottime_ns: r.get(14)?,
+                task_addr_be: r.get(15)?,
+                pod_uid: normalize_pod_uid(r.get::<_, Option<String>>(16)?.as_deref()),
+                pod_name: r.get(17)?,
+                container_id: r.get(18)?,
+                pidns_inum: r.get(19)?,
+                is_shim_exec_child: r.get::<_, i64>(20)? != 0,
+                delta_ticks_after_sandbox: r.get(21)?,
+                exit_status: r.get(22)?,
+                term_signal: r.get(23)?,
+                argv_json: r.get(24)?,
             };
             proc_by_key.insert((nid.clone(), pkey), idx);
             if let Some(t) = tid {
@@ -1953,8 +1839,10 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
             .or_else(|| list.first().map(|&i| &procs[i]))
     };
 
-    // File inode & content lookup
+    // File inode & content lookup (indexed by BOTH `(node_id, inode_addr_be)` and `(node_id, path)`
+    // so mount-relative `files.path` still matches full VFS `open_files.path` via exact kernel inode!)
     let mut file_inode_by_id: HashMap<(String, String), Vec<u8>> = HashMap::new();
+    let mut file_blob_by_inode: HashMap<(String, Vec<u8>), FileBlobMeta> = HashMap::new();
     let mut file_blob_by_path: HashMap<(String, String), FileBlobMeta> = HashMap::new();
     {
         let mut s = db.prepare(
@@ -1979,27 +1867,43 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 file_inode_by_id.insert((nid.clone(), fid.clone()), ino.clone());
             }
             if sha.is_some() || ino_be.is_some() {
+                let meta = FileBlobMeta {
+                    file_id: fid.clone(),
+                    inode_addr_be: ino_be.clone(),
+                    content_sha256: sha,
+                    source_file_offset: soff,
+                    phys_addr_be: paddr,
+                    byte_length: cached_b.max(blen.unwrap_or(0)),
+                    preview_text: None,
+                    source_table: if blen.is_some() {
+                        "file_extents"
+                    } else {
+                        "files"
+                    },
+                    source_key: if blen.is_some() {
+                        format!("{fid}:0")
+                    } else {
+                        fid
+                    },
+                };
+                if let Some(ref ino) = ino_be {
+                    file_blob_by_inode
+                        .entry((nid.clone(), ino.clone()))
+                        .and_modify(|existing| {
+                            if existing.content_sha256.is_none() && meta.content_sha256.is_some() {
+                                *existing = meta.clone();
+                            }
+                        })
+                        .or_insert_with(|| meta.clone());
+                }
                 file_blob_by_path
                     .entry((nid, path))
-                    .or_insert_with(|| FileBlobMeta {
-                        file_id: fid.clone(),
-                        inode_addr_be: ino_be,
-                        content_sha256: sha,
-                        source_file_offset: soff,
-                        phys_addr_be: paddr,
-                        byte_length: cached_b.max(blen.unwrap_or(0)),
-                        preview_text: None,
-                        source_table: if blen.is_some() {
-                            "file_extents"
-                        } else {
-                            "files"
-                        },
-                        source_key: if blen.is_some() {
-                            format!("{fid}:0")
-                        } else {
-                            fid
-                        },
-                    });
+                    .and_modify(|existing| {
+                        if existing.content_sha256.is_none() && meta.content_sha256.is_some() {
+                            *existing = meta.clone();
+                        }
+                    })
+                    .or_insert(meta);
             }
         }
     }
@@ -2022,22 +1926,30 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
             let sha: Option<Vec<u8>> = r.get(5)?;
             let prev: Option<String> = r.get(6)?;
             let ino = file_inode_by_id.get(&(nid.clone(), fid)).cloned();
-            file_blob_by_path.insert(
-                (nid, path),
-                FileBlobMeta {
-                    file_id: did.clone(),
-                    inode_addr_be: ino.clone(),
-                    content_sha256: sha,
-                    source_file_offset: None,
-                    phys_addr_be: ino,
-                    byte_length: rec_b,
-                    preview_text: prev,
-                    source_table: "drift_files",
-                    source_key: did,
-                },
-            );
+            let meta = FileBlobMeta {
+                file_id: did.clone(),
+                inode_addr_be: ino.clone(),
+                content_sha256: sha,
+                source_file_offset: None,
+                phys_addr_be: ino.clone(),
+                byte_length: rec_b,
+                preview_text: prev,
+                source_table: "drift_files",
+                source_key: did,
+            };
+            if let Some(ref ino_b) = ino {
+                file_blob_by_inode.insert((nid.clone(), ino_b.clone()), meta.clone());
+            }
+            file_blob_by_path.insert((nid, path), meta);
         }
     }
+
+    let lookup_file_blob =
+        |nid: &str, inode_be: Option<&[u8]>, path: &str| -> Option<&FileBlobMeta> {
+            inode_be
+                .and_then(|ino| file_blob_by_inode.get(&(nid.to_string(), ino.to_vec())))
+                .or_else(|| file_blob_by_path.get(&(nid.to_string(), path.to_string())))
+        };
 
     // Open files index
     let mut open_files: Vec<(String, OpenFileMeta)> = Vec::new();
@@ -2119,10 +2031,8 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
 
     let mut sockets: Vec<SockMeta> = Vec::new();
     let mut sock_by_node_addr: HashMap<(String, u64), usize> = HashMap::new();
-    let mut listen_ports: HashSet<(String, Option<i64>, String, i64)> = HashSet::new();
     let mut sock_by_5tuple: HashMap<(String, String, i64, String, i64), Vec<usize>> =
         HashMap::new();
-    let mut sock_by_node_endpoints: HashMap<(String, String, String), u64> = HashMap::new();
     {
         let mut s = db.prepare(
             "SELECT node_id, sock_addr_be, protocol, state, netns_inum, src_ip, src_port,
@@ -2148,11 +2058,6 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
             let owners = sock_owners_map
                 .remove(&(nid.clone(), sa))
                 .unwrap_or_default();
-            if state == "LISTEN" {
-                if let Some(p) = sp.filter(|&v| v > 0) {
-                    listen_ports.insert((nid.clone(), netns, proto.to_ascii_lowercase(), p));
-                }
-            }
             let idx = sockets.len();
             sock_by_node_addr.insert((nid.clone(), sa), idx);
             if let (Some(ref si), Some(p1), Some(ref di), Some(p2)) = (&sip, sp, &dip, dp) {
@@ -2161,10 +2066,6 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                         .entry((proto.to_ascii_lowercase(), si.clone(), p1, di.clone(), p2))
                         .or_default()
                         .push(idx);
-                    sock_by_node_endpoints.insert(
-                        (nid.clone(), format!("{si}:{p1}"), format!("{di}:{p2}")),
-                        sa,
-                    );
                 }
             }
             sockets.push(SockMeta {
@@ -2185,35 +2086,6 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 is_timewait: r.get::<_, i64>(13)? != 0,
                 owners,
             });
-        }
-    }
-
-    // Precompute sockets that have concrete BPF filters, socket_skb buffers, or grounded sessions
-    let mut filter_socks: HashSet<(String, u64)> = HashSet::new();
-    {
-        let mut s = db.prepare("SELECT node_id, sock_addr_be FROM socket_filters")?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            let nid: String = r.get(0)?;
-            let sb: Vec<u8> = r.get(1)?;
-            if let Some(sa) = blob_to_addr(&sb) {
-                filter_socks.insert((nid, sa));
-            }
-        }
-    }
-    let mut skb_socks: HashSet<(String, u64)> = HashSet::new();
-    {
-        let mut s = db.prepare(
-            "SELECT node_id, sock_addr_be FROM data_buffers
-             WHERE buffer_kind IN ('socket_skb', 'control_socket') AND sock_addr_be IS NOT NULL",
-        )?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            let nid: String = r.get(0)?;
-            let sb: Vec<u8> = r.get(1)?;
-            if let Some(sa) = blob_to_addr(&sb) {
-                skb_socks.insert((nid, sa));
-            }
         }
     }
 
@@ -2302,110 +2174,6 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
             ("endpoint", ep.clone(), ep, None, None)
         };
 
-    // Host-init namespaces & Pod-owned namespaces index
-    let mut host_init_ns: HashSet<(String, String, i64)> = HashSet::new();
-    let mut ns_addr_map: HashMap<(String, String, i64), Option<Vec<u8>>> = HashMap::new();
-    {
-        let mut s = db.prepare(
-            "SELECT node_id, ns_kind, ns_inum, ns_addr_be, is_host_init FROM namespaces",
-        )?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            let nid: String = r.get(0)?;
-            let kind: String = r.get(1)?;
-            let inum: i64 = r.get(2)?;
-            let addr: Option<Vec<u8>> = r.get(3)?;
-            let is_host = r.get::<_, i64>(4)? != 0;
-            if is_host {
-                host_init_ns.insert((nid.clone(), kind.clone(), inum));
-            }
-            ns_addr_map.insert((nid, kind, inum), addr);
-        }
-    }
-    let mut pod_ns_owner: HashMap<(String, String, i64), String> = HashMap::new();
-    {
-        let mut s = db.prepare("SELECT node_id, pod_uid, netns_inum, mntns_inum FROM pods")?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            let nid: String = r.get(0)?;
-            let uid: String = r.get(1)?;
-            if let Some(ni) = r.get::<_, Option<i64>>(2)? {
-                pod_ns_owner
-                    .entry((nid.clone(), "net".to_string(), ni))
-                    .or_insert_with(|| uid.clone());
-            }
-            if let Some(mi) = r.get::<_, Option<i64>>(3)? {
-                pod_ns_owner
-                    .entry((nid, "mnt".to_string(), mi))
-                    .or_insert(uid);
-            }
-        }
-    }
-
-    // ELF file mappings (executable mappings per Core target) for Native / Rust / Go `load`
-    #[derive(Clone)]
-    struct ElfMapRow {
-        input_id: String,
-        mapping_index: i64,
-        start_va: u64,
-        end_va: u64,
-        start_va_be: Vec<u8>,
-        end_va_be: Vec<u8>,
-        perms: Option<String>,
-        path: String,
-    }
-    let mut elf_exec_maps_by_target_path: HashMap<(String, String, String), ElfMapRow> =
-        HashMap::new();
-    let mut elf_exec_maps_all: Vec<(String, String, ElfMapRow)> = Vec::new();
-    {
-        let mut target_by_input: HashMap<(String, String), String> = HashMap::new();
-        let mut st = db.prepare(
-            "SELECT node_id, input_id, target_id FROM inputs WHERE target_id IS NOT NULL",
-        )?;
-        let mut rws = st.query([])?;
-        while let Some(r) = rws.next()? {
-            target_by_input.insert((r.get(0)?, r.get(1)?), r.get(2)?);
-        }
-        let mut s = db.prepare(
-            "SELECT node_id, input_id, mapping_index, start_va_be, end_va_be, perms, path
-             FROM elf_file_mappings
-             WHERE path IS NOT NULL AND perms LIKE '%x%'",
-        )?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            let nid: String = r.get(0)?;
-            let iid: String = r.get(1)?;
-            let tid = target_by_input
-                .get(&(nid.clone(), iid.clone()))
-                .cloned()
-                .or_else(|| iid.strip_prefix("core:").map(str::to_string))
-                .unwrap_or_else(|| iid.clone());
-            let sva_be: Vec<u8> = r.get(3)?;
-            let eva_be: Vec<u8> = r.get(4)?;
-            let (Some(sva), Some(eva)) = (blob_to_addr(&sva_be), blob_to_addr(&eva_be)) else {
-                continue;
-            };
-            let path: String = r.get(6)?;
-            if is_pseudo_vma_path(&path) {
-                continue;
-            }
-            let row = ElfMapRow {
-                input_id: iid,
-                mapping_index: r.get(2)?,
-                start_va: sva,
-                end_va: eva,
-                start_va_be: sva_be,
-                end_va_be: eva_be,
-                perms: r.get(5)?,
-                path: path.clone(),
-            };
-            elf_exec_maps_by_target_path
-                .entry((nid.clone(), tid.clone(), path))
-                .or_insert_with(|| row.clone());
-            elf_exec_maps_all.push((nid, tid, row));
-        }
-    }
-
     // Syscall buffers by (node_id, process_key, tid)
     #[derive(Clone)]
     struct SysBufInfo {
@@ -2449,25 +2217,43 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
     let mut emitted: Vec<ActivitySpec> = Vec::new();
     let mut send_covered_socks: HashSet<(String, String, u64)> = HashSet::new();
     let mut recv_covered_socks: HashSet<(String, String, u64)> = HashSet::new();
-    let mut session_active_socks: HashSet<(String, u64)> = HashSet::new();
     let mut skb_payload_dedup: HashSet<(String, u64, Vec<u8>)> = HashSet::new();
-    let mut peer_rel_covered: HashSet<(String, String, String)> = HashSet::new();
     let mut kernel_syscall_tids: HashSet<(String, String, i64)> = HashSet::new();
-    let mut active_accept_ports: HashSet<(String, Option<i64>, String, i64)> = HashSet::new();
 
     // =========================================================================
-    // 1. PROCESS-LEVEL STRUCTURAL FACTS: SPAWN, TRACE, CHANGE_IDENTITY, ENTER, DELETE
-    //    (NO mere-existence `execute` from `processes`!)
+    // 1. PROCESS-LEVEL KAIROS FACTS: START, CLONE, CLOSE, EXEC
+    //    (Strictly grounded in kernel `task_struct`/`mm->exe_file` invariants and
+    //     typed runtime subprocess structs; NO mere-existence rows!)
     // =========================================================================
+    type ArgvRtObjRef = (String, Option<Vec<u8>>);
+    let resolve_proc_argv = |pm: &ProcMeta| -> (Option<String>, Option<ArgvRtObjRef>) {
+        if let Ok(v) = serde_json::from_str::<Vec<String>>(&pm.argv_json) {
+            if !v.is_empty() {
+                return (Some(v.join(" ")), None);
+            }
+        }
+        if let Some(ref tid) = pm.target_id {
+            if let Some(vec_info) = proc_argv_by_target.get(&(pm.node_id.clone(), tid.clone())) {
+                return (
+                    Some(vec_info.argv.join(" ")),
+                    Some((vec_info.object_id.clone(), vec_info.stack_va_be.clone())),
+                );
+            }
+        }
+        (None, None)
+    };
+
     for pm in &procs {
         let (ord_ns, tbasis) = pm.order_time();
         let proc_state = match pm.lifecycle.as_str() {
             "live" | "core_only" => "retained",
             _ => "residual",
         };
+        let (argv_preview, argv_rtobj) = resolve_proc_argv(pm);
 
-        // 1a. SPAWN (user-space parent -> child via direct `task_struct.real_parent` or
+        // 1a. START / CLONE (user-space parent -> child via direct `task_struct.real_parent` or
         //     monotonic `starttime_ticks`-verified `ppid`)
+        let mut resolved_direct_parent: Option<&ProcMeta> = None;
         if pm.host_pid > 1 && pm.is_userspace_task() {
             let direct_parent = pm
                 .parent_process_key
@@ -2477,6 +2263,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 .filter(|parent| {
                     parent.process_key != pm.process_key && parent.is_userspace_task()
                 });
+            resolved_direct_parent = direct_parent;
 
             let ppid_parent = if direct_parent.is_none() {
                 pm.ppid
@@ -2494,33 +2281,73 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 None
             };
 
-            if let Some((parent, cert, basis_name)) = direct_parent
+            if let Some((parent, cert, raw_basis)) = direct_parent
                 .map(|p| (p, "observed", "task_real_parent"))
                 .or_else(|| ppid_parent.map(|p| (p, "derived", "process_ppid")))
             {
-                let mut ev = vec![EvidenceItem {
-                    source_table: "processes",
-                    source_key: pm.process_key.clone(),
-                    node_id: pm.node_id.clone(),
-                    input_id: Some("lime:primary".to_string()),
-                    address_be: pm.task_addr_be.clone(),
-                    file_offset: None,
-                    byte_length: None,
-                }];
-                ev.push(EvidenceItem {
-                    source_table: "processes",
-                    source_key: parent.process_key.clone(),
-                    node_id: parent.node_id.clone(),
-                    input_id: Some("lime:primary".to_string()),
-                    address_be: parent.task_addr_be.clone(),
-                    file_offset: None,
-                    byte_length: None,
-                });
-                let argv_preview: String = serde_json::from_str::<Vec<String>>(&pm.argv_json)
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .map(|v| v.join(" "))
-                    .unwrap_or_default();
+                let cross_pidns = parent
+                    .pidns_inum
+                    .zip(pm.pidns_inum)
+                    .is_some_and(|(pp, cp)| pp != cp);
+                let is_container_start = cross_pidns || pm.is_shim_exec_child;
+                let (verb, basis_name) = if is_container_start {
+                    (
+                        "start",
+                        if pm.is_shim_exec_child {
+                            "shim_exec_start"
+                        } else {
+                            "container_namespace_start"
+                        },
+                    )
+                } else {
+                    ("clone", raw_basis)
+                };
+
+                let mut ev = vec![
+                    EvidenceItem {
+                        source_table: "processes",
+                        source_key: pm.process_key.clone(),
+                        node_id: pm.node_id.clone(),
+                        input_id: Some("lime:primary".to_string()),
+                        address_be: pm.task_addr_be.clone(),
+                        file_offset: None,
+                        byte_length: None,
+                    },
+                    EvidenceItem {
+                        source_table: "processes",
+                        source_key: parent.process_key.clone(),
+                        node_id: parent.node_id.clone(),
+                        input_id: Some("lime:primary".to_string()),
+                        address_be: parent.task_addr_be.clone(),
+                        file_offset: None,
+                        byte_length: None,
+                    },
+                ];
+                if let (Some(ref tid), Some((ref oid, ref sva))) = (&pm.target_id, &argv_rtobj) {
+                    ev.push(EvidenceItem {
+                        source_table: "runtime_objects",
+                        source_key: format!("{tid}:{oid}"),
+                        node_id: pm.node_id.clone(),
+                        input_id: Some(format!("core:{tid}")),
+                        address_be: sva.clone(),
+                        file_offset: None,
+                        byte_length: None,
+                    });
+                }
+                let mut d = Map::new();
+                d.insert("child_lifecycle".into(), json!(pm.lifecycle));
+                d.insert("child_exe_path".into(), json!(pm.exe_path));
+                d.insert("is_shim_exec_child".into(), json!(pm.is_shim_exec_child));
+                d.insert("cross_pidns".into(), json!(cross_pidns));
+                d.insert(
+                    "delta_ticks_after_sandbox".into(),
+                    json!(pm.delta_ticks_after_sandbox),
+                );
+                d.insert("exit_status".into(), json!(pm.exit_status));
+                d.insert("term_signal".into(), json!(pm.term_signal));
+                if let Some(ref cmdline) = argv_preview {
+                    d.insert("argv".into(), json!(cmdline));
+                }
                 emitted.push(ActivitySpec {
                     node_id: pm.node_id.clone(),
                     dst_node_id: None,
@@ -2528,7 +2355,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                     subject_id: parent.process_key.clone(),
                     subject_label: parent.label(),
                     subject_pod_uid: parent.pod_uid.clone(),
-                    verb: "spawn",
+                    verb,
                     object_kind: "process",
                     object_id: pm.process_key.clone(),
                     object_label: pm.label(),
@@ -2541,104 +2368,27 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                     data_buffer_id: None,
                     session_id: None,
                     content_sha256: None,
-                    data_bytes: None,
-                    data_preview: (!argv_preview.is_empty()).then_some(argv_preview),
-                    detail_json: json!({
-                        "child_lifecycle": pm.lifecycle,
-                        "is_shim_exec_child": pm.is_shim_exec_child,
-                        "delta_ticks_after_sandbox": pm.delta_ticks_after_sandbox,
-                        "exit_status": pm.exit_status,
-                        "term_signal": pm.term_signal,
-                    })
-                    .to_string(),
+                    data_bytes: argv_preview.as_ref().map(|s| s.len() as i64),
+                    data_preview: argv_preview.clone().or_else(|| pm.exe_path.clone()),
+                    detail_json: Value::Object(d).to_string(),
                     evidence: ev,
                 });
-
-                // CHANGE_IDENTITY: strictly require direct `task_struct.real_parent` (never
-                // ambiguous `ppid`) for same-mntns parent -> child credential/capability gain
-                if direct_parent.is_some()
-                    && pm.mntns_inum.is_some()
-                    && pm.mntns_inum == parent.mntns_inum
-                {
-                    let uid_gain = parent.euid.is_some_and(|pu| pu > 0) && pm.euid == Some(0);
-                    let cap_gain = match (parent.cap_effective, pm.cap_effective) {
-                        (Some(pc), Some(cc)) => ((cc as u64) & !(pc as u64)) != 0,
-                        _ => false,
-                    };
-                    if uid_gain || cap_gain {
-                        emitted.push(ActivitySpec {
-                            node_id: pm.node_id.clone(),
-                            dst_node_id: None,
-                            subject_kind: "process",
-                            subject_id: pm.process_key.clone(),
-                            subject_label: pm.label(),
-                            subject_pod_uid: pm.pod_uid.clone(),
-                            verb: "change_identity",
-                            object_kind: "process",
-                            object_id: pm.process_key.clone(),
-                            object_label: pm.label(),
-                            object_pod_uid: pm.pod_uid.clone(),
-                            temporal_state: proc_state,
-                            certainty: "derived",
-                            basis: "same_mntns_privilege_gain".to_string(),
-                            order_ns: ord_ns,
-                            time_basis: tbasis,
-                            data_buffer_id: None,
-                            session_id: None,
-                            content_sha256: None,
-                            data_bytes: None,
-                            data_preview: Some(format!(
-                                "parent_euid={:?}->euid={:?} parent_cap={:?}->cap={:?}",
-                                parent.euid, pm.euid, parent.cap_effective, pm.cap_effective
-                            )),
-                            detail_json: json!({
-                                "parent_process_key": parent.process_key,
-                                "parent_euid": parent.euid,
-                                "child_euid": pm.euid,
-                                "parent_cap_effective": parent.cap_effective,
-                                "child_cap_effective": pm.cap_effective,
-                                "parent_cred_addr": parent.cred_addr_be.as_deref().and_then(blob_to_hex),
-                                "child_cred_addr": pm.cred_addr_be.as_deref().and_then(blob_to_hex),
-                                "mntns_inum": pm.mntns_inum,
-                            })
-                            .to_string(),
-                            evidence: vec![
-                                EvidenceItem {
-                                    source_table: "processes",
-                                    source_key: pm.process_key.clone(),
-                                    node_id: pm.node_id.clone(),
-                                    input_id: Some("lime:primary".to_string()),
-                                    address_be: pm
-                                        .cred_addr_be
-                                        .clone()
-                                        .or_else(|| pm.task_addr_be.clone()),
-                                    file_offset: None,
-                                    byte_length: None,
-                                },
-                                EvidenceItem {
-                                    source_table: "processes",
-                                    source_key: parent.process_key.clone(),
-                                    node_id: parent.node_id.clone(),
-                                    input_id: Some("lime:primary".to_string()),
-                                    address_be: parent
-                                        .cred_addr_be
-                                        .clone()
-                                        .or_else(|| parent.task_addr_be.clone()),
-                                    file_offset: None,
-                                    byte_length: None,
-                                },
-                            ],
-                        });
-                    }
-                }
             }
         }
 
-        // DELETE: physical kernel invariant `mm->exe_file->f_inode->i_nlink == 0`
-        if pm.exe_unlinked {
+        // 1b. EXEC (Process -> File): objective Linux kernel `mm->exe_file` replacement invariant.
+        //     Only emitted when `exe_path` is present AND either `mm_addr_be` confirms userland `mm`
+        //     with `direct_parent`'s `exe_path` differing (proving `execve` replaced the binary image
+        //     after `clone`), `is_shim_exec_child` is set, or `exe_unlinked` (`i_nlink == 0`) is observed.
+        if pm.mm_addr_be.is_some() || pm.exe_unlinked || pm.is_shim_exec_child {
             if let Some(ref exe) = pm.exe_path {
-                if !exe.is_empty() {
-                    let fb = file_blob_by_path.get(&(pm.node_id.clone(), exe.clone()));
+                let differs_from_parent = pm.mm_addr_be.is_some()
+                    && resolved_direct_parent
+                        .is_some_and(|parent| parent.exe_path.as_deref() != Some(exe.as_str()));
+                if !exe.is_empty()
+                    && (differs_from_parent || pm.exe_unlinked || pm.is_shim_exec_child)
+                {
+                    let fb = lookup_file_blob(&pm.node_id, pm.exe_inode_addr_be.as_deref(), exe);
                     let mut ev = vec![EvidenceItem {
                         source_table: "processes",
                         source_key: pm.process_key.clone(),
@@ -2647,10 +2397,23 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                         address_be: pm
                             .exe_inode_addr_be
                             .clone()
+                            .or_else(|| pm.mm_addr_be.clone())
                             .or_else(|| pm.task_addr_be.clone()),
                         file_offset: None,
                         byte_length: None,
                     }];
+                    if let (Some(ref tid), Some((ref oid, ref sva))) = (&pm.target_id, &argv_rtobj)
+                    {
+                        ev.push(EvidenceItem {
+                            source_table: "runtime_objects",
+                            source_key: format!("{tid}:{oid}"),
+                            node_id: pm.node_id.clone(),
+                            input_id: Some(format!("core:{tid}")),
+                            address_be: sva.clone(),
+                            file_offset: None,
+                            byte_length: None,
+                        });
+                    }
                     if let Some(f) = fb {
                         ev.push(EvidenceItem {
                             source_table: f.source_table,
@@ -2662,127 +2425,22 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                             byte_length: Some(f.byte_length),
                         });
                     }
-                    emitted.push(ActivitySpec {
-                        node_id: pm.node_id.clone(),
-                        dst_node_id: None,
-                        subject_kind: "unknown",
-                        subject_id: "unknown".to_string(),
-                        subject_label: "unknown".to_string(),
-                        subject_pod_uid: pm.pod_uid.clone(),
-                        verb: "delete",
-                        object_kind: "file",
-                        object_id: exe.clone(),
-                        object_label: deleted_label(exe),
-                        object_pod_uid: pm.pod_uid.clone(),
-                        temporal_state: "residual",
-                        certainty: "observed",
-                        basis: "unlinked_process_executable".to_string(),
-                        order_ns: ord_ns,
-                        time_basis: tbasis,
-                        data_buffer_id: None,
-                        session_id: None,
-                        content_sha256: fb.and_then(|f| f.content_sha256.clone()),
-                        data_bytes: fb.map(|f| f.byte_length),
-                        data_preview: fb.and_then(|f| f.preview_text.clone()).or_else(|| {
-                            Some(format!(
-                                "still executing as {} (pid={})",
-                                pm.comm, pm.host_pid
-                            ))
-                        }),
-                        detail_json: json!({
-                            "observed_via_process_key": pm.process_key,
-                            "observed_via_pid": pm.host_pid,
-                            "observed_via_comm": pm.comm,
-                            "exe_inode_addr": pm.exe_inode_addr_be.as_deref().and_then(blob_to_hex),
-                        })
-                        .to_string(),
-                        evidence: ev,
-                    });
-                }
-            }
-        }
-
-        // TRACE: direct kernel `task_struct.parent != task_struct.real_parent` (`tracer_pid > 0`)
-        if let Some(tpid) = pm.tracer_pid.filter(|&v| v > 0) {
-            let tracer_opt = resolve_pid(&pm.node_id, tpid);
-            let (subj_id, subj_lbl, subj_pod) = if let Some(tracer) = tracer_opt {
-                (
-                    tracer.process_key.clone(),
-                    tracer.label(),
-                    tracer.pod_uid.clone(),
-                )
-            } else {
-                (format!("pid:{tpid}"), format!("pid={tpid}"), None)
-            };
-            let mut ev = vec![EvidenceItem {
-                source_table: "processes",
-                source_key: pm.process_key.clone(),
-                node_id: pm.node_id.clone(),
-                input_id: Some("lime:primary".to_string()),
-                address_be: pm.task_addr_be.clone(),
-                file_offset: None,
-                byte_length: None,
-            }];
-            if let Some(tracer) = tracer_opt {
-                ev.push(EvidenceItem {
-                    source_table: "processes",
-                    source_key: tracer.process_key.clone(),
-                    node_id: tracer.node_id.clone(),
-                    input_id: Some("lime:primary".to_string()),
-                    address_be: tracer.task_addr_be.clone(),
-                    file_offset: None,
-                    byte_length: None,
-                });
-            }
-            emitted.push(ActivitySpec {
-                node_id: pm.node_id.clone(),
-                dst_node_id: None,
-                subject_kind: "process",
-                subject_id: subj_id,
-                subject_label: subj_lbl,
-                subject_pod_uid: subj_pod,
-                verb: "trace",
-                object_kind: "process",
-                object_id: pm.process_key.clone(),
-                object_label: pm.label(),
-                object_pod_uid: pm.pod_uid.clone(),
-                temporal_state: proc_state,
-                certainty: "observed",
-                basis: "task_parent_ptrace".to_string(),
-                order_ns: ord_ns,
-                time_basis: tbasis,
-                data_buffer_id: None,
-                session_id: None,
-                content_sha256: None,
-                data_bytes: None,
-                data_preview: Some(format!("tracer_pid={tpid} tracing pid={}", pm.host_pid)),
-                detail_json: json!({ "tracer_pid": tpid, "target_pid": pm.host_pid }).to_string(),
-                evidence: ev,
-            });
-        }
-
-        // CHANGE_IDENTITY: direct kernel `task_struct->comm != basename(mm->exe_file)`
-        // (recorded objectively via `processes.spoofed_comm` when `mm->exe_file` is present).
-        if pm.spoofed_comm {
-            if let Some(ref exe) = pm.exe_path {
-                if !exe.is_empty() {
-                    let mut ev = vec![EvidenceItem {
-                        source_table: "processes",
-                        source_key: pm.process_key.clone(),
-                        node_id: pm.node_id.clone(),
-                        input_id: Some("lime:primary".to_string()),
-                        address_be: pm.task_addr_be.clone(),
-                        file_offset: None,
-                        byte_length: None,
-                    }];
-                    let mut d = serde_json::Map::new();
-                    d.insert("comm".into(), json!(pm.comm));
+                    let mut d = Map::new();
                     d.insert("exe_path".into(), json!(exe));
+                    d.insert("exe_unlinked".into(), json!(pm.exe_unlinked));
+                    d.insert("spoofed_comm".into(), json!(pm.spoofed_comm));
+                    d.insert("comm".into(), json!(pm.comm));
                     d.insert(
                         "exe_inode_addr".into(),
                         json!(pm.exe_inode_addr_be.as_deref().and_then(blob_to_hex)),
                     );
-                    d.insert("exe_unlinked".into(), json!(pm.exe_unlinked));
+                    if let Some(parent) = resolved_direct_parent {
+                        d.insert("parent_process_key".into(), json!(parent.process_key));
+                        d.insert("parent_exe_path".into(), json!(parent.exe_path));
+                    }
+                    if let Some(ref cmdline) = argv_preview {
+                        d.insert("argv".into(), json!(cmdline));
+                    }
                     rt_chain.enrich_activity(
                         &ChainQuery {
                             node_id: &pm.node_id,
@@ -2794,6 +2452,25 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                         &mut ev,
                         &mut d,
                     );
+                    let exec_label = if pm.exe_unlinked {
+                        deleted_label(exe)
+                    } else {
+                        exe.clone()
+                    };
+                    let exec_basis = if pm.exe_unlinked {
+                        "unlinked_exe_image"
+                    } else if pm.is_shim_exec_child {
+                        "shim_exec_image"
+                    } else {
+                        "mm_exe_differs_from_parent"
+                    };
+                    let exec_preview = argv_preview.clone().or_else(|| {
+                        if pm.spoofed_comm {
+                            Some(format!("{} (comm='{}' != exe)", exec_label, pm.comm))
+                        } else {
+                            Some(exec_label.clone())
+                        }
+                    });
                     emitted.push(ActivitySpec {
                         node_id: pm.node_id.clone(),
                         dst_node_id: None,
@@ -2801,21 +2478,27 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                         subject_id: pm.process_key.clone(),
                         subject_label: pm.label(),
                         subject_pod_uid: pm.pod_uid.clone(),
-                        verb: "change_identity",
-                        object_kind: "process",
-                        object_id: pm.process_key.clone(),
-                        object_label: format!("{} (exe={exe})", pm.label()),
+                        verb: "exec",
+                        object_kind: "file",
+                        object_id: exe.clone(),
+                        object_label: exec_label,
                         object_pod_uid: pm.pod_uid.clone(),
-                        temporal_state: proc_state,
+                        temporal_state: if pm.exe_unlinked {
+                            "residual"
+                        } else {
+                            proc_state
+                        },
                         certainty: "observed",
-                        basis: "task_comm_differs_from_exe".to_string(),
+                        basis: exec_basis.to_string(),
                         order_ns: ord_ns,
                         time_basis: tbasis,
                         data_buffer_id: None,
                         session_id: None,
-                        content_sha256: None,
-                        data_bytes: None,
-                        data_preview: Some(format!("comm='{}' differs from exe='{exe}'", pm.comm)),
+                        content_sha256: fb.and_then(|f| f.content_sha256.clone()),
+                        data_bytes: fb
+                            .map(|f| f.byte_length)
+                            .or_else(|| exec_preview.as_ref().map(|s| s.len() as i64)),
+                        data_preview: exec_preview,
                         detail_json: Value::Object(d).to_string(),
                         evidence: ev,
                     });
@@ -2823,13 +2506,37 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
             }
         }
 
-        // CHANGE_IDENTITY: direct kernel `task_struct.cred != real_cred` or `cred->euid != uid`
-        if pm.cred_differs || (pm.uid.is_some() && pm.euid.is_some() && pm.uid != pm.euid) {
-            let basis = if pm.cred_differs {
-                "task_cred_differs_from_real_cred"
+        // 1c. CLOSE (Process -> Process): terminated process recovered from kernel `task_struct`
+        //     slab (`lifecycle == 'exited_slab'`) or carrying a kernel `exit_status` / `term_signal`.
+        if pm.lifecycle == "exited_slab" || pm.exit_status.is_some() || pm.term_signal.is_some() {
+            let mut status_parts = Vec::new();
+            if let Some(es) = pm.exit_status {
+                status_parts.push(format!("exit_status={es}"));
+            }
+            if let Some(sig) = pm.term_signal {
+                status_parts.push(format!("term_signal={sig}"));
+            }
+            if let Some(ref exe) = pm.exe_path {
+                status_parts.push(format!("exe={exe}"));
+            }
+            if let Some(ref cmdline) = argv_preview {
+                status_parts.push(format!("argv={cmdline}"));
+            }
+            let close_preview = if status_parts.is_empty() {
+                format!("exited task {} (pid={})", pm.comm, pm.host_pid)
             } else {
-                "euid_differs_from_uid"
+                format!("{} ({})", status_parts.join(" "), pm.comm)
             };
+            let mut d = Map::new();
+            d.insert("lifecycle".into(), json!(pm.lifecycle));
+            d.insert("comm".into(), json!(pm.comm));
+            d.insert("host_pid".into(), json!(pm.host_pid));
+            d.insert("exit_status".into(), json!(pm.exit_status));
+            d.insert("term_signal".into(), json!(pm.term_signal));
+            d.insert("parent_process_key".into(), json!(pm.parent_process_key));
+            if let Some(ref exe) = pm.exe_path {
+                d.insert("exe_path".into(), json!(exe));
+            }
             emitted.push(ActivitySpec {
                 node_id: pm.node_id.clone(),
                 dst_node_id: None,
@@ -2837,143 +2544,36 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 subject_id: pm.process_key.clone(),
                 subject_label: pm.label(),
                 subject_pod_uid: pm.pod_uid.clone(),
-                verb: "change_identity",
+                verb: "close",
                 object_kind: "process",
                 object_id: pm.process_key.clone(),
                 object_label: pm.label(),
                 object_pod_uid: pm.pod_uid.clone(),
-                temporal_state: proc_state,
+                temporal_state: "residual",
                 certainty: "observed",
-                basis: basis.to_string(),
+                basis: "exited_task_slab".to_string(),
                 order_ns: ord_ns,
                 time_basis: tbasis,
                 data_buffer_id: None,
                 session_id: None,
                 content_sha256: None,
-                data_bytes: None,
-                data_preview: Some(format!(
-                    "uid={:?} euid={:?} cred_differs={}",
-                    pm.uid, pm.euid, pm.cred_differs
-                )),
-                detail_json: json!({
-                    "uid": pm.uid,
-                    "euid": pm.euid,
-                    "cred_differs": pm.cred_differs,
-                    "cred_addr": pm.cred_addr_be.as_deref().and_then(blob_to_hex),
-                    "real_cred_addr": pm.real_cred_addr_be.as_deref().and_then(blob_to_hex),
-                    "cap_effective": pm.cap_effective,
-                })
-                .to_string(),
+                data_bytes: Some(close_preview.len() as i64),
+                data_preview: Some(close_preview),
+                detail_json: Value::Object(d).to_string(),
                 evidence: vec![EvidenceItem {
                     source_table: "processes",
                     source_key: pm.process_key.clone(),
                     node_id: pm.node_id.clone(),
                     input_id: Some("lime:primary".to_string()),
-                    address_be: pm.cred_addr_be.clone().or_else(|| pm.task_addr_be.clone()),
+                    address_be: pm.task_addr_be.clone(),
                     file_offset: None,
                     byte_length: None,
                 }],
             });
         }
-
-        // ENTER: containerized process whose kernel `nsproxy` matches host init_task or foreign Pod
-        if pm.is_containerized() && pm.lifecycle == "live" {
-            let ns_pairs: [(&str, Option<i64>); 6] = [
-                ("net", pm.netns_inum),
-                ("mnt", pm.mntns_inum),
-                ("pid", pm.pidns_inum),
-                ("ipc", pm.ipcns_inum),
-                ("uts", pm.utsns_inum),
-                ("cgroup", pm.cgroupns_inum),
-            ];
-            for (kind, inum_opt) in ns_pairs {
-                let Some(inum) = inum_opt else { continue };
-                let is_host = host_init_ns.contains(&(pm.node_id.clone(), kind.to_string(), inum));
-                let foreign_pod = if !is_host {
-                    pod_ns_owner
-                        .get(&(pm.node_id.clone(), kind.to_string(), inum))
-                        .filter(|owner_uid| pm.pod_uid.as_deref() != Some(owner_uid.as_str()))
-                        .cloned()
-                } else {
-                    None
-                };
-                if is_host || foreign_pod.is_some() {
-                    let ns_id = format!("{kind}:{inum}");
-                    let ns_label = if is_host {
-                        format!("host {kind}ns:{inum}")
-                    } else {
-                        format!(
-                            "pod {} {kind}ns:{inum}",
-                            foreign_pod
-                                .as_deref()
-                                .and_then(|u| pod_name_by_uid.get(u).map(String::as_str))
-                                .unwrap_or("foreign")
-                        )
-                    };
-                    let ns_addr = ns_addr_map
-                        .get(&(pm.node_id.clone(), kind.to_string(), inum))
-                        .cloned()
-                        .flatten();
-                    emitted.push(ActivitySpec {
-                        node_id: pm.node_id.clone(),
-                        dst_node_id: None,
-                        subject_kind: "process",
-                        subject_id: pm.process_key.clone(),
-                        subject_label: pm.label(),
-                        subject_pod_uid: pm.pod_uid.clone(),
-                        verb: "enter",
-                        object_kind: "namespace",
-                        object_id: ns_id.clone(),
-                        object_label: ns_label,
-                        object_pod_uid: foreign_pod.clone(),
-                        temporal_state: "retained",
-                        certainty: if is_host { "observed" } else { "derived" },
-                        basis: if is_host {
-                            "container_in_host_init_namespace".to_string()
-                        } else {
-                            "foreign_pod_namespace_membership".to_string()
-                        },
-                        order_ns: ord_ns,
-                        time_basis: tbasis,
-                        data_buffer_id: None,
-                        session_id: None,
-                        content_sha256: None,
-                        data_bytes: None,
-                        data_preview: Some(ns_id.clone()),
-                        detail_json: json!({
-                            "ns_kind": kind,
-                            "ns_inum": inum,
-                            "is_host_init": is_host,
-                            "foreign_pod_uid": foreign_pod,
-                        })
-                        .to_string(),
-                        evidence: vec![
-                            EvidenceItem {
-                                source_table: "namespaces",
-                                source_key: format!("{kind}:{inum}"),
-                                node_id: pm.node_id.clone(),
-                                input_id: Some("lime:primary".to_string()),
-                                address_be: ns_addr,
-                                file_offset: None,
-                                byte_length: None,
-                            },
-                            EvidenceItem {
-                                source_table: "processes",
-                                source_key: pm.process_key.clone(),
-                                node_id: pm.node_id.clone(),
-                                input_id: Some("lime:primary".to_string()),
-                                address_be: pm.task_addr_be.clone(),
-                                file_offset: None,
-                                byte_length: None,
-                            },
-                        ],
-                    });
-                }
-            }
-        }
     }
 
-    // 1b. SPAWN from typed runtime subprocess structs (`go_exec_cmd` / `exec.Cmd` / `rust_process_child`)
+    // 1d. START (+ EXEC) from typed runtime subprocess structs (`go_exec_cmd` / `exec.Cmd` / `rust_process_child`)
     {
         let mut s = db.prepare(
             "SELECT node_id, target_id, object_id, addr_be, type_name, fields_json
@@ -3103,6 +2703,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 &mut ev,
                 &mut detail_map,
             );
+            let detail_str = Value::Object(detail_map).to_string();
             emitted.push(ActivitySpec {
                 node_id: nid.clone(),
                 dst_node_id: None,
@@ -3110,7 +2711,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 subject_id: parent.process_key.clone(),
                 subject_label: parent.label(),
                 subject_pod_uid: parent.pod_uid.clone(),
-                verb: "spawn",
+                verb: "start",
                 object_kind: "process",
                 object_id: obj_id,
                 object_label: obj_lbl,
@@ -3123,11 +2724,38 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 data_buffer_id: None,
                 session_id: None,
                 content_sha256: None,
-                data_bytes: None,
-                data_preview: args_preview,
-                detail_json: Value::Object(detail_map).to_string(),
-                evidence: ev,
+                data_bytes: args_preview.as_ref().map(|s| s.len() as i64),
+                data_preview: args_preview.clone(),
+                detail_json: detail_str.clone(),
+                evidence: ev.clone(),
             });
+            if let Some(bin_path) = cpath {
+                emitted.push(ActivitySpec {
+                    node_id: nid.clone(),
+                    dst_node_id: None,
+                    subject_kind: "process",
+                    subject_id: parent.process_key.clone(),
+                    subject_label: parent.label(),
+                    subject_pod_uid: parent.pod_uid.clone(),
+                    verb: "exec",
+                    object_kind: "file",
+                    object_id: bin_path.to_string(),
+                    object_label: bin_path.to_string(),
+                    object_pod_uid: parent.pod_uid.clone(),
+                    temporal_state: state,
+                    certainty: "observed",
+                    basis: format!("runtime_subprocess_exec:{tname}"),
+                    order_ns: node_capture_ns.get(&nid).copied().flatten(),
+                    time_basis: Some("capture_started_ns"),
+                    data_buffer_id: None,
+                    session_id: None,
+                    content_sha256: None,
+                    data_bytes: args_preview.as_ref().map(|s| s.len() as i64),
+                    data_preview: args_preview,
+                    detail_json: detail_str,
+                    evidence: ev,
+                });
+            }
         }
     }
 
@@ -3141,12 +2769,10 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
          tid: i64,
          sys: &str,
          arg0: Option<i64>,
-         arg1: Option<i64>,
          arg2: Option<i64>,
          rip: Option<u64>,
          path_arg: Option<String>,
          argv_json: Option<String>,
-         sockaddr_arg: Option<String>,
          basis_prefix: &str,
          mut base_ev: Vec<EvidenceItem>| {
             let cap_ns = node_capture_ns.get(nid).copied().flatten();
@@ -3332,7 +2958,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                     d.insert("tid".into(), json!(tid));
                     d.insert("syscall".into(), json!(sys));
                     finish_and_push(
-                        "spawn",
+                        "clone",
                         "process",
                         format!("pending_child:{}:{tid}", pm.process_key),
                         format!("child ({sys})"),
@@ -3343,6 +2969,30 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                         None,
                         None,
                         Some(format!("tid={tid} {sys}")),
+                        None,
+                        None,
+                        None,
+                        d,
+                        base_ev,
+                    );
+                }
+                "exit" | "exit_group" => {
+                    let mut d = Map::new();
+                    d.insert("tid".into(), json!(tid));
+                    d.insert("syscall".into(), json!(sys));
+                    d.insert("exit_code".into(), json!(arg0));
+                    finish_and_push(
+                        "close",
+                        "process",
+                        pm.process_key.clone(),
+                        pm.label(),
+                        pm.pod_uid.clone(),
+                        None,
+                        format!("{basis_prefix}:{sys}"),
+                        None,
+                        None,
+                        None,
+                        Some(format!("{sys}(code={arg0:?})")),
                         None,
                         None,
                         None,
@@ -3363,7 +3013,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                     d.insert("syscall".into(), json!(sys));
                     d.insert("path".into(), json!(target_path));
                     finish_and_push(
-                        "execute",
+                        "exec",
                         "file",
                         target_path.clone(),
                         target_path.clone(),
@@ -3372,7 +3022,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                         format!("{basis_prefix}:{sys}"),
                         None,
                         None,
-                        None,
+                        prev.as_ref().map(|s| s.len() as i64),
                         prev,
                         None,
                         None,
@@ -3493,119 +3143,6 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                         base_ev,
                     );
                 }
-                "listen" => {
-                    let fd = arg0.unwrap_or(-1);
-                    let sock_a = (fd >= 0)
-                        .then(|| {
-                            open_file_by_key_fd.get(&(nid.to_string(), pm.process_key.clone(), fd))
-                        })
-                        .flatten()
-                        .and_then(|&i| open_files[i].1.sk_addr);
-                    let ep = sock_a
-                        .and_then(|sa| sock_by_node_addr.get(&(nid.to_string(), sa)))
-                        .map(|&si| sockets[si].local_label())
-                        .unwrap_or_else(|| format!("listen_fd:{fd}"));
-                    let mut d = Map::new();
-                    d.insert("tid".into(), json!(tid));
-                    d.insert("syscall".into(), json!(sys));
-                    d.insert("fd".into(), json!(fd));
-                    finish_and_push(
-                        "listen",
-                        "endpoint",
-                        ep.clone(),
-                        ep,
-                        pm.pod_uid.clone(),
-                        None,
-                        format!("{basis_prefix}:listen"),
-                        None,
-                        None,
-                        None,
-                        None,
-                        (fd >= 0).then_some(fd),
-                        sock_a,
-                        None,
-                        d,
-                        base_ev,
-                    );
-                }
-                "connect" => {
-                    let fd = arg0.unwrap_or(-1);
-                    let (_, _, _, _, _, sock_a, _) = if fd >= 0 {
-                        resolve_fd_target(fd, &mut base_ev)
-                    } else {
-                        (
-                            "endpoint",
-                            String::new(),
-                            String::new(),
-                            None,
-                            None,
-                            None,
-                            None,
-                        )
-                    };
-                    let ep = sockaddr_arg.unwrap_or_else(|| format!("fd:{fd}"));
-                    let mut d = Map::new();
-                    d.insert("tid".into(), json!(tid));
-                    d.insert("syscall".into(), json!(sys));
-                    d.insert("fd".into(), json!(arg0));
-                    finish_and_push(
-                        "connect",
-                        "endpoint",
-                        ep.clone(),
-                        ep,
-                        None,
-                        None,
-                        format!("{basis_prefix}:connect"),
-                        None,
-                        None,
-                        None,
-                        None,
-                        (fd >= 0).then_some(fd),
-                        sock_a,
-                        None,
-                        d,
-                        base_ev,
-                    );
-                }
-                "accept" | "accept4" => {
-                    let fd = arg0.unwrap_or(-1);
-                    let (_, _, _, _, _, sock_a, _) = if fd >= 0 {
-                        resolve_fd_target(fd, &mut base_ev)
-                    } else {
-                        (
-                            "endpoint",
-                            String::new(),
-                            String::new(),
-                            None,
-                            None,
-                            None,
-                            None,
-                        )
-                    };
-                    let ep = sockaddr_arg.unwrap_or_else(|| format!("listen_fd:{fd}"));
-                    let mut d = Map::new();
-                    d.insert("tid".into(), json!(tid));
-                    d.insert("syscall".into(), json!(sys));
-                    d.insert("fd".into(), json!(arg0));
-                    finish_and_push(
-                        "accept",
-                        "endpoint",
-                        ep.clone(),
-                        ep,
-                        None,
-                        None,
-                        format!("{basis_prefix}:{sys}"),
-                        None,
-                        None,
-                        None,
-                        None,
-                        (fd >= 0).then_some(fd),
-                        sock_a,
-                        None,
-                        d,
-                        base_ev,
-                    );
-                }
                 "sendto" | "sendmsg" | "sendmmsg" => {
                     let fd = arg0.unwrap_or(-1);
                     let (okind, oid, olbl, opod, dnid, sock_a, fp) =
@@ -3666,143 +3203,6 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                         base_ev,
                     );
                 }
-                "ptrace" | "process_vm_readv" | "process_vm_writev" => {
-                    let target_pid = if sys == "ptrace" { arg1 } else { arg0 }.unwrap_or(-1);
-                    let (oid, olbl, opod) = if let Some(tp) = resolve_pid(nid, target_pid) {
-                        (tp.process_key.clone(), tp.label(), tp.pod_uid.clone())
-                    } else {
-                        (
-                            format!("pid:{target_pid}"),
-                            format!("pid={target_pid}"),
-                            None,
-                        )
-                    };
-                    let mut d = Map::new();
-                    d.insert("tid".into(), json!(tid));
-                    d.insert("syscall".into(), json!(sys));
-                    d.insert("target_pid".into(), json!(target_pid));
-                    finish_and_push(
-                        "trace",
-                        "process",
-                        oid,
-                        olbl,
-                        opod,
-                        None,
-                        format!("{basis_prefix}:{sys}"),
-                        None,
-                        None,
-                        None,
-                        Some(format!("{sys}(target_pid={target_pid})")),
-                        None,
-                        None,
-                        None,
-                        d,
-                        base_ev,
-                    );
-                }
-                "setuid" | "setgid" | "setreuid" | "setregid" | "setresuid" | "setresgid"
-                | "setfsuid" | "setfsgid" | "capset" => {
-                    let mut d = Map::new();
-                    d.insert("tid".into(), json!(tid));
-                    d.insert("syscall".into(), json!(sys));
-                    d.insert("arg0".into(), json!(arg0));
-                    finish_and_push(
-                        "change_identity",
-                        "process",
-                        pm.process_key.clone(),
-                        pm.label(),
-                        pm.pod_uid.clone(),
-                        None,
-                        format!("{basis_prefix}:{sys}"),
-                        None,
-                        None,
-                        None,
-                        Some(format!("{sys}(arg0={arg0:?})")),
-                        None,
-                        None,
-                        None,
-                        d,
-                        base_ev,
-                    );
-                }
-                "setns" | "unshare" => {
-                    let ns_obj = format!("{sys}:arg0={arg0:?}:arg1={arg1:?}");
-                    let mut d = Map::new();
-                    d.insert("tid".into(), json!(tid));
-                    d.insert("syscall".into(), json!(sys));
-                    d.insert("arg0".into(), json!(arg0));
-                    d.insert("arg1".into(), json!(arg1));
-                    finish_and_push(
-                        "enter",
-                        "namespace",
-                        ns_obj.clone(),
-                        ns_obj,
-                        None,
-                        None,
-                        format!("{basis_prefix}:{sys}"),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        d,
-                        base_ev,
-                    );
-                }
-                "bpf" | "mount" => {
-                    let obj = path_arg
-                        .clone()
-                        .unwrap_or_else(|| format!("{sys}:arg0={arg0:?}"));
-                    let mut d = Map::new();
-                    d.insert("tid".into(), json!(tid));
-                    d.insert("syscall".into(), json!(sys));
-                    d.insert("arg0".into(), json!(arg0));
-                    finish_and_push(
-                        "attach",
-                        if sys == "mount" { "file" } else { "socket" },
-                        obj.clone(),
-                        obj,
-                        pm.pod_uid.clone(),
-                        None,
-                        format!("{basis_prefix}:{sys}"),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        path_arg,
-                        d,
-                        base_ev,
-                    );
-                }
-                "unlink" | "unlinkat" | "rmdir" => {
-                    let target = path_arg.unwrap_or_else(|| "unknown".to_string());
-                    let mut d = Map::new();
-                    d.insert("tid".into(), json!(tid));
-                    d.insert("syscall".into(), json!(sys));
-                    d.insert("path".into(), json!(target));
-                    finish_and_push(
-                        "delete",
-                        "file",
-                        target.clone(),
-                        target.clone(),
-                        pm.pod_uid.clone(),
-                        None,
-                        format!("{basis_prefix}:{sys}"),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        Some(target),
-                        d,
-                        base_ev,
-                    );
-                }
                 _ => {}
             }
         };
@@ -3811,7 +3211,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
     {
         let mut s = db.prepare(
             "SELECT node_id, process_key, tid, task_addr_be, syscall_name,
-                    arg0, arg1, arg2, rip_be, path_arg, argv_args_json, sockaddr_arg
+                    arg0, arg2, rip_be, path_arg, argv_args_json
              FROM threads
              WHERE syscall_name IS NOT NULL",
         )?;
@@ -3823,13 +3223,11 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
             let taddr: Option<Vec<u8>> = r.get(3)?;
             let sys: String = r.get(4)?;
             let arg0: Option<i64> = r.get(5)?;
-            let arg1: Option<i64> = r.get(6)?;
-            let arg2: Option<i64> = r.get(7)?;
-            let rip_be: Option<Vec<u8>> = r.get(8)?;
+            let arg2: Option<i64> = r.get(6)?;
+            let rip_be: Option<Vec<u8>> = r.get(7)?;
             let rip = rip_be.as_deref().and_then(blob_to_addr);
-            let path_arg: Option<String> = r.get(9)?;
-            let argv_json: Option<String> = r.get(10)?;
-            let sockaddr_arg: Option<String> = r.get(11)?;
+            let path_arg: Option<String> = r.get(8)?;
+            let argv_json: Option<String> = r.get(9)?;
             let Some(&pidx) = proc_by_key.get(&(nid.clone(), pk.clone())) else {
                 continue;
             };
@@ -3850,12 +3248,10 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 tid,
                 &sys,
                 arg0,
-                arg1,
                 arg2,
                 rip,
                 path_arg,
                 argv_json,
-                sockaddr_arg,
                 "active_syscall",
                 base_ev,
             );
@@ -3877,10 +3273,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
             continue;
         }
         let arg0 = parse_reg_i64(et.regs.as_ref(), "rdi");
-        let arg1 = parse_reg_i64(et.regs.as_ref(), "rsi");
         let arg2 = parse_reg_i64(et.regs.as_ref(), "rdx");
-        // For path-based syscalls (`open*`, `execve*`, `unlink*`) we only emit from `elf_threads`
-        // if an FD/path/call-stack target can be established; FD/network/process syscalls have direct regs.
         let base_ev = vec![EvidenceItem {
             source_table: "elf_threads",
             source_key: format!("{}:{}", et.input_id, et.thread_index),
@@ -3896,10 +3289,8 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
             et.tid,
             sys,
             arg0,
-            arg1,
             arg2,
             et.rip,
-            None,
             None,
             None,
             "elf_thread_syscall",
@@ -3972,10 +3363,8 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                     &mut d,
                 );
                 let okind = match verb {
-                    "execute" | "open" | "delete" => "file",
-                    "connect" => "endpoint",
-                    "trace" => "process",
-                    "enter" => "namespace",
+                    "exec" | "open" => "file",
+                    "start" | "clone" | "close" => "process",
                     _ => "socket",
                 };
                 emitted.push(ActivitySpec {
@@ -4069,10 +3458,8 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                     &mut d,
                 );
                 let okind = match verb {
-                    "execute" | "open" | "delete" => "file",
-                    "connect" => "endpoint",
-                    "trace" => "process",
-                    "enter" => "namespace",
+                    "exec" | "open" => "file",
+                    "start" | "clone" | "close" => "process",
                     _ => "socket",
                 };
                 emitted.push(ActivitySpec {
@@ -4111,213 +3498,18 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
     }
 
     // =========================================================================
-    // 3. LOAD (executable file-backed VMAs + Core `elf_file_mappings` != exe_path)
-    // =========================================================================
-    {
-        let mut seen_load: HashSet<(String, String, String)> = HashSet::new();
-        let mut s = db.prepare(
-            "SELECT node_id, process_key, start_va_be, end_va_be, perms, path, inode_addr_be, unlinked
-             FROM vmas
-             WHERE is_exec = 1 AND is_anonymous = 0 AND path IS NOT NULL",
-        )?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            let nid: String = r.get(0)?;
-            let pk: String = r.get(1)?;
-            let sva: Vec<u8> = r.get(2)?;
-            let eva: Vec<u8> = r.get(3)?;
-            let perms: String = r.get(4)?;
-            let path: String = r.get(5)?;
-            let ino_be: Option<Vec<u8>> = r.get(6)?;
-            let unlinked = r.get::<_, i64>(7)? != 0;
-            if is_pseudo_vma_path(&path) {
-                continue;
-            }
-            let Some(&pidx) = proc_by_key.get(&(nid.clone(), pk.clone())) else {
-                continue;
-            };
-            let pm = &procs[pidx];
-            if pm.exe_path.as_deref() == Some(path.as_str()) {
-                continue;
-            }
-            if !seen_load.insert((nid.clone(), pk.clone(), path.clone())) {
-                continue;
-            }
-            let (ord_ns, tbasis) = pm.order_time();
-            let mut ev = vec![EvidenceItem {
-                source_table: "vmas",
-                source_key: format!("{pk}:{}", blob_to_hex(&sva).unwrap_or_default()),
-                node_id: nid.clone(),
-                input_id: Some("lime:primary".to_string()),
-                address_be: Some(sva.clone()),
-                file_offset: None,
-                byte_length: blob_to_addr(&sva)
-                    .zip(blob_to_addr(&eva))
-                    .map(|(a, b)| b.saturating_sub(a) as i64),
-            }];
-            let mut detail_map = Map::new();
-            detail_map.insert("start_va".into(), json!(blob_to_hex(&sva)));
-            detail_map.insert("end_va".into(), json!(blob_to_hex(&eva)));
-            detail_map.insert("perms".into(), json!(perms));
-            detail_map.insert("unlinked".into(), json!(unlinked));
-            if let Some(ref ino) = ino_be {
-                detail_map.insert("inode_addr".into(), json!(blob_to_hex(ino)));
-            }
-            if let Some(ref tid) = pm.target_id {
-                if let Some(em) =
-                    elf_exec_maps_by_target_path.get(&(nid.clone(), tid.clone(), path.clone()))
-                {
-                    ev.push(EvidenceItem {
-                        source_table: "elf_file_mappings",
-                        source_key: format!("{}:{}", em.input_id, em.mapping_index),
-                        node_id: nid.clone(),
-                        input_id: Some(em.input_id.clone()),
-                        address_be: Some(em.start_va_be.clone()),
-                        file_offset: None,
-                        byte_length: Some(em.end_va.saturating_sub(em.start_va) as i64),
-                    });
-                    detail_map.insert("elf_mapping_index".into(), json!(em.mapping_index));
-                }
-                if let (Some(a), Some(b)) = (blob_to_addr(&sva), blob_to_addr(&eva)) {
-                    let units = rt_chain.find_code_units_in_range(&nid, tid, a, b, 4);
-                    if !units.is_empty() {
-                        let mut cu_arr = Vec::new();
-                        for cu in units {
-                            ev.push(EvidenceItem {
-                                source_table: "code_units",
-                                source_key: format!("{tid}:{}", cu.unit_id),
-                                node_id: nid.clone(),
-                                input_id: Some(format!("core:{tid}")),
-                                address_be: Some(cu.start_addr_be.clone()),
-                                file_offset: None,
-                                byte_length: Some(cu.end_addr.saturating_sub(cu.start_addr) as i64),
-                            });
-                            cu_arr.push(json!({
-                                "unit_id": cu.unit_id,
-                                "name": cu.name,
-                                "dialect": cu.dialect,
-                                "start_addr": format!("{:#x}", cu.start_addr),
-                            }));
-                        }
-                        detail_map.insert("code_units".into(), Value::Array(cu_arr));
-                    }
-                }
-            }
-            emitted.push(ActivitySpec {
-                node_id: nid,
-                dst_node_id: None,
-                subject_kind: "process",
-                subject_id: pm.process_key.clone(),
-                subject_label: pm.label(),
-                subject_pod_uid: pm.pod_uid.clone(),
-                verb: "load",
-                object_kind: "library",
-                object_id: path.clone(),
-                object_label: path,
-                object_pod_uid: pm.pod_uid.clone(),
-                temporal_state: "retained",
-                certainty: "observed",
-                basis: "exec_file_vma".to_string(),
-                order_ns: ord_ns,
-                time_basis: tbasis,
-                data_buffer_id: None,
-                session_id: None,
-                content_sha256: None,
-                data_bytes: None,
-                data_preview: None,
-                detail_json: Value::Object(detail_map).to_string(),
-                evidence: ev,
-            });
-        }
-
-        // Core-only executable `elf_file_mappings` (Native / Rust / Go) not already covered by `vmas`
-        for (nid, tid, em) in &elf_exec_maps_all {
-            let Some(&pidx) = proc_by_target.get(&(nid.clone(), tid.clone())) else {
-                continue;
-            };
-            let pm = &procs[pidx];
-            if pm.exe_path.as_deref() == Some(em.path.as_str()) {
-                continue;
-            }
-            if !seen_load.insert((nid.clone(), pm.process_key.clone(), em.path.clone())) {
-                continue;
-            }
-            let (ord_ns, tbasis) = pm.order_time();
-            let mut ev = vec![EvidenceItem {
-                source_table: "elf_file_mappings",
-                source_key: format!("{}:{}", em.input_id, em.mapping_index),
-                node_id: nid.clone(),
-                input_id: Some(em.input_id.clone()),
-                address_be: Some(em.start_va_be.clone()),
-                file_offset: None,
-                byte_length: Some(em.end_va.saturating_sub(em.start_va) as i64),
-            }];
-            let mut detail_map = Map::new();
-            detail_map.insert("start_va".into(), json!(blob_to_hex(&em.start_va_be)));
-            detail_map.insert("end_va".into(), json!(blob_to_hex(&em.end_va_be)));
-            detail_map.insert("perms".into(), json!(em.perms));
-            let units = rt_chain.find_code_units_in_range(nid, tid, em.start_va, em.end_va, 4);
-            if !units.is_empty() {
-                let mut cu_arr = Vec::new();
-                for cu in units {
-                    ev.push(EvidenceItem {
-                        source_table: "code_units",
-                        source_key: format!("{tid}:{}", cu.unit_id),
-                        node_id: nid.clone(),
-                        input_id: Some(format!("core:{tid}")),
-                        address_be: Some(cu.start_addr_be.clone()),
-                        file_offset: None,
-                        byte_length: Some(cu.end_addr.saturating_sub(cu.start_addr) as i64),
-                    });
-                    cu_arr.push(json!({
-                        "unit_id": cu.unit_id,
-                        "name": cu.name,
-                        "dialect": cu.dialect,
-                        "start_addr": format!("{:#x}", cu.start_addr),
-                    }));
-                }
-                detail_map.insert("code_units".into(), Value::Array(cu_arr));
-            }
-            emitted.push(ActivitySpec {
-                node_id: nid.clone(),
-                dst_node_id: None,
-                subject_kind: "process",
-                subject_id: pm.process_key.clone(),
-                subject_label: pm.label(),
-                subject_pod_uid: pm.pod_uid.clone(),
-                verb: "load",
-                object_kind: "library",
-                object_id: em.path.clone(),
-                object_label: em.path.clone(),
-                object_pod_uid: pm.pod_uid.clone(),
-                temporal_state: "retained",
-                certainty: "observed",
-                basis: "elf_exec_file_mapping".to_string(),
-                order_ns: ord_ns,
-                time_basis: tbasis,
-                data_buffer_id: None,
-                session_id: None,
-                content_sha256: None,
-                data_bytes: None,
-                data_preview: None,
-                detail_json: Value::Object(detail_map).to_string(),
-                evidence: ev,
-            });
-        }
-    }
-
-    // =========================================================================
-    // 4, 5, 6. READ / WRITE / OPEN / DELETE
+    // 3. FILE & STREAM I/O: OPEN, READ, WRITE
     //    - NO bare `open_file_descriptor` (mere open state excluded!)
-    //    - `open_files`: ONLY unidirectional FMODE_READ (`(f_mode & 3) == 1`) / FMODE_WRITE
-    //      (`(f_mode & 3) == 2`) with `f_pos > 0`, plus `unlinked = 1` (`i_nlink == 0`)
+    //    - `open_files`: unidirectional FMODE_READ (`(f_mode & 3) == 1`) -> `read`,
+    //      FMODE_WRITE (`(f_mode & 3) == 2`) -> `write` with `f_pos > 0`, and
+    //      FMODE_RDWR (`(f_mode & 3) == 3`) with `f_pos > 0` + cached page blob -> `open`
+    //      (file blobs matched by exact kernel `(node_id, inode_addr_be)` first, then path!)
     //    - Closed Go `os.File` (`Sysfd == -1`) -> residual `open`
     //    - Physical container image drift (`drift_files` `writable_container_artifact` / `memfd_fileless`
     //      backed by `file_id` + `process_key` + `inode_addr_be`) -> `write`
     //    - Pipe / stdio / TTY `data_buffers` -> `read` / `write`
     // =========================================================================
     let mut written_drift_paths: HashSet<(String, String, String)> = HashSet::new();
-    let mut seen_deleted_paths: HashSet<(String, String)> = HashSet::new();
 
     for (nid, of) in &open_files {
         let Some(&pidx) = proc_by_key.get(&(nid.clone(), of.process_key.clone())) else {
@@ -4325,67 +3517,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
         };
         let pm = &procs[pidx];
         let (ord_ns, tbasis) = pm.order_time();
-        let fb = file_blob_by_path.get(&(nid.clone(), of.path.clone()));
-
-        if of.unlinked
-            && !is_noise_open_path(&of.path)
-            && seen_deleted_paths.insert((nid.clone(), of.path.clone()))
-        {
-            let mut ev = vec![EvidenceItem {
-                source_table: "open_files",
-                source_key: format!("{}:{}", of.process_key, of.fd),
-                node_id: nid.clone(),
-                input_id: Some("lime:primary".to_string()),
-                address_be: of.file_addr_be.clone().or_else(|| of.inode_addr_be.clone()),
-                file_offset: None,
-                byte_length: None,
-            }];
-            let mut d = Map::new();
-            d.insert("held_by_process_key".into(), json!(pm.process_key));
-            d.insert("held_by_pid".into(), json!(pm.host_pid));
-            d.insert("fd".into(), json!(of.fd));
-            d.insert(
-                "inode_addr".into(),
-                json!(of.inode_addr_be.as_deref().and_then(blob_to_hex)),
-            );
-            rt_chain.enrich_activity(
-                &ChainQuery {
-                    node_id: nid,
-                    process_key: &pm.process_key,
-                    target_id: pm.target_id.as_deref(),
-                    fd: Some(of.fd),
-                    file_path: Some(&of.path),
-                    ..Default::default()
-                },
-                &mut ev,
-                &mut d,
-            );
-            emitted.push(ActivitySpec {
-                node_id: nid.clone(),
-                dst_node_id: None,
-                subject_kind: "unknown",
-                subject_id: "unknown".to_string(),
-                subject_label: "unknown".to_string(),
-                subject_pod_uid: pm.pod_uid.clone(),
-                verb: "delete",
-                object_kind: "file",
-                object_id: of.path.clone(),
-                object_label: deleted_label(&of.path),
-                object_pod_uid: pm.pod_uid.clone(),
-                temporal_state: "residual",
-                certainty: "observed",
-                basis: "unlinked_open_file".to_string(),
-                order_ns: ord_ns,
-                time_basis: tbasis,
-                data_buffer_id: None,
-                session_id: None,
-                content_sha256: fb.and_then(|f| f.content_sha256.clone()),
-                data_bytes: fb.map(|f| f.byte_length),
-                data_preview: fb.and_then(|f| f.preview_text.clone()),
-                detail_json: Value::Object(d).to_string(),
-                evidence: ev,
-            });
-        }
+        let fb = lookup_file_blob(nid, of.inode_addr_be.as_deref(), &of.path);
 
         if of.sk_addr.is_some() || of.pipe_addr.is_some() || is_noise_open_path(&of.path) {
             continue;
@@ -4393,10 +3525,12 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
         let obj_kind = if is_tty_path(&of.path) { "tty" } else { "file" };
         let rw_bits = of.f_mode.unwrap_or(0) & 0x3;
         let pos = of.f_pos.unwrap_or(0);
+        let has_cached_blob = fb.and_then(|f| f.content_sha256.as_ref()).is_some();
 
-        // Strictly unidirectional FMODE_READ (0x1) or FMODE_WRITE (0x2) with physical VFS f_pos > 0.
-        // Bare open FDs (`f_pos == 0`) and ambiguous O_RDWR (`0x3`) are excluded.
-        if pos <= 0 || (rw_bits != 0x1 && rw_bits != 0x2) {
+        // Strictly unidirectional FMODE_READ (0x1) or FMODE_WRITE (0x2) with physical VFS f_pos > 0,
+        // OR FMODE_RDWR (0x3) with f_pos > 0 backed by a recovered page-cache content blob (`open`).
+        // Bare open FDs (`f_pos == 0`) and uncached ambiguous O_RDWR (`0x3`) are excluded.
+        if pos <= 0 || (rw_bits != 0x1 && rw_bits != 0x2 && !(rw_bits == 0x3 && has_cached_blob)) {
             continue;
         }
 
@@ -4441,8 +3575,15 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
         let (verb, basis) = if rw_bits == 0x2 {
             written_drift_paths.insert((nid.clone(), of.process_key.clone(), of.path.clone()));
             ("write", "open_file_wronly_fpos_gt_0")
-        } else {
+        } else if rw_bits == 0x1 {
             ("read", "open_file_rdonly_fpos_gt_0")
+        } else {
+            ("open", "open_file_rdwr_cached_fpos_gt_0")
+        };
+        let label = if of.unlinked {
+            deleted_label(&of.path)
+        } else {
+            of.path.clone()
         };
         emitted.push(ActivitySpec {
             node_id: nid.clone(),
@@ -4454,10 +3595,14 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
             verb,
             object_kind: obj_kind,
             object_id: of.path.clone(),
-            object_label: of.path.clone(),
+            object_label: label,
             object_pod_uid: pm.pod_uid.clone(),
-            temporal_state: "retained",
-            certainty: "derived",
+            temporal_state: if of.unlinked { "residual" } else { "retained" },
+            certainty: if has_cached_blob {
+                "observed"
+            } else {
+                "derived"
+            },
             basis: basis.to_string(),
             order_ns: ord_ns,
             time_basis: tbasis,
@@ -4686,70 +3831,6 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 data_preview: prev,
                 detail_json: Value::Object(d).to_string(),
                 evidence: ev,
-            });
-        }
-    }
-
-    // Direct kernel `files.unlinked = 1` (`inode->i_nlink == 0`) -> `delete`
-    {
-        let mut s = db.prepare(
-            "SELECT f.node_id, f.file_id, f.path, f.inode_addr_be, f.cached_bytes,
-                    fe.content_sha256, fe.source_file_offset, fe.phys_addr_be
-             FROM files f
-             LEFT JOIN file_extents fe
-               ON fe.node_id = f.node_id AND fe.file_id = f.file_id AND fe.file_offset = 0
-             WHERE f.unlinked = 1",
-        )?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            let nid: String = r.get(0)?;
-            let fid: String = r.get(1)?;
-            let path: String = r.get(2)?;
-            if is_noise_open_path(&path) || !seen_deleted_paths.insert((nid.clone(), path.clone()))
-            {
-                continue;
-            }
-            let ino_be: Option<Vec<u8>> = r.get(3)?;
-            let cached_b: i64 = r.get(4)?;
-            let sha: Option<Vec<u8>> = r.get(5)?;
-            let soff: Option<i64> = r.get(6)?;
-            let paddr: Option<Vec<u8>> = r.get(7)?;
-            emitted.push(ActivitySpec {
-                node_id: nid.clone(),
-                dst_node_id: None,
-                subject_kind: "unknown",
-                subject_id: "unknown".to_string(),
-                subject_label: "unknown".to_string(),
-                subject_pod_uid: None,
-                verb: "delete",
-                object_kind: "file",
-                object_id: path.clone(),
-                object_label: deleted_label(&path),
-                object_pod_uid: None,
-                temporal_state: "residual",
-                certainty: "observed",
-                basis: "unlinked_file_in_page_cache".to_string(),
-                order_ns: node_capture_ns.get(&nid).copied().flatten(),
-                time_basis: Some("capture_started_ns"),
-                data_buffer_id: None,
-                session_id: None,
-                content_sha256: sha,
-                data_bytes: (cached_b > 0).then_some(cached_b),
-                data_preview: None,
-                detail_json: json!({
-                    "file_id": fid,
-                    "inode_addr": ino_be.as_deref().and_then(blob_to_hex),
-                })
-                .to_string(),
-                evidence: vec![EvidenceItem {
-                    source_table: "files",
-                    source_key: fid,
-                    node_id: nid,
-                    input_id: Some("lime:primary".to_string()),
-                    address_be: paddr.or(ino_be),
-                    file_offset: soff,
-                    byte_length: Some(cached_b),
-                }],
             });
         }
     }
@@ -5101,165 +4182,10 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
     }
 
     // =========================================================================
-    // 7, 8, 9, 10, 11. CONNECT, SEND, RECEIVE, ACCEPT, LISTEN
-    //                  (from `peer_relations`, grounded `sessions`, active `sockets`)
+    // 4. SOCKET DATA FLOW: SEND, RECEIVE
+    //    (from objectively grounded `sessions`, kernel `tcp_sock` counters, and
+    //     confirmed residual `conntrack` flows)
     // =========================================================================
-
-    // Peer relations (cross-verified kernel `nf_conn` / bidirectional 5-tuple / TIME_WAIT) -> `connect`
-    {
-        let mut s = db.prepare(
-            "SELECT relation_id, relation_kind, tier, src_node_id, src_pod_uid, src_process_key,
-                    src_pid, src_endpoint, dst_node_id, dst_pod_uid, dst_pod_name, dst_process_key,
-                    dst_pid, dst_endpoint, service_vip, protocol, state
-             FROM peer_relations",
-        )?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            let rid: String = r.get(0)?;
-            let rkind: String = r.get(1)?;
-            let tier: String = r.get(2)?;
-            // Only project kernel-verified socket/conntrack tiers; exclude RAM-token-only heuristics
-            if rkind == "peer_ram_payload" {
-                continue;
-            }
-            let snid: String = r.get(3)?;
-            let spuid = normalize_pod_uid(r.get::<_, Option<String>>(4)?.as_deref());
-            let spk_opt: Option<String> = r.get(5)?;
-            let spid: Option<i64> = r.get(6)?;
-            let sep: String = r.get(7)?;
-            let dnid: String = r.get(8)?;
-            let dpuid = normalize_pod_uid(r.get::<_, Option<String>>(9)?.as_deref());
-            let dpname: Option<String> = r.get(10)?;
-            let dpk_opt: Option<String> = r.get(11)?;
-            let dpid: Option<i64> = r.get(12)?;
-            let dep: String = r.get(13)?;
-            let vip: Option<String> = r.get(14)?;
-            let proto: String = r.get(15)?;
-            let state: Option<String> = r.get(16)?;
-
-            let src_proc = spk_opt
-                .as_deref()
-                .and_then(|pk| proc_by_key.get(&(snid.clone(), pk.to_string())))
-                .map(|&i| &procs[i])
-                .or_else(|| spid.and_then(|p| resolve_pid(&snid, p)));
-            let Some(spm) = src_proc else { continue };
-
-            let dst_proc = dpk_opt
-                .as_deref()
-                .and_then(|pk| proc_by_key.get(&(dnid.clone(), pk.to_string())))
-                .map(|&i| &procs[i])
-                .or_else(|| dpid.and_then(|p| resolve_pid(&dnid, p)));
-
-            let (okind, oid, olbl) = if let Some(dpm) = dst_proc {
-                ("process", dpm.process_key.clone(), dpm.label())
-            } else if let Some(ref du) = dpuid {
-                let name = dpname
-                    .as_deref()
-                    .or_else(|| pod_name_by_uid.get(du).map(String::as_str))
-                    .unwrap_or(du.as_str());
-                ("pod", du.clone(), format!("pod:{name} ({dep})"))
-            } else {
-                ("endpoint", dep.clone(), dep.clone())
-            };
-
-            let tstate = if state.as_deref() == Some("SYN_SENT") {
-                "in_progress"
-            } else if rkind.contains("timewait")
-                || state
-                    .as_deref()
-                    .is_some_and(|st| is_residual_tcp_state(st, false))
-            {
-                "residual"
-            } else {
-                "retained"
-            };
-            let matched_sock_addr = sock_by_node_endpoints
-                .get(&(snid.clone(), sep.clone(), dep.clone()))
-                .copied()
-                .or_else(|| {
-                    vip.as_ref().and_then(|v| {
-                        sock_by_node_endpoints
-                            .get(&(snid.clone(), sep.clone(), v.clone()))
-                            .copied()
-                    })
-                });
-            let sock_be = matched_sock_addr
-                .and_then(|sa| sock_by_node_addr.get(&(snid.clone(), sa)))
-                .map(|&si| sockets[si].sock_be.clone());
-
-            let mut ev = vec![EvidenceItem {
-                source_table: "peer_relations",
-                source_key: rid.clone(),
-                node_id: snid.clone(),
-                input_id: Some("lime:primary".to_string()),
-                address_be: sock_be.clone(),
-                file_offset: None,
-                byte_length: None,
-            }];
-            if let (Some(sa), Some(ref sb)) = (matched_sock_addr, &sock_be) {
-                ev.push(EvidenceItem {
-                    source_table: "sockets",
-                    source_key: format!("{sa:#x}"),
-                    node_id: snid.clone(),
-                    input_id: Some("lime:primary".to_string()),
-                    address_be: Some(sb.clone()),
-                    file_offset: None,
-                    byte_length: None,
-                });
-            }
-            let mut d = Map::new();
-            d.insert("relation_id".into(), json!(rid));
-            d.insert("protocol".into(), json!(proto));
-            d.insert("src_endpoint".into(), json!(sep));
-            d.insert("dst_endpoint".into(), json!(dep));
-            d.insert("service_vip".into(), json!(vip));
-            d.insert("state".into(), json!(state));
-            rt_chain.enrich_activity(
-                &ChainQuery {
-                    node_id: &snid,
-                    process_key: &spm.process_key,
-                    target_id: spm.target_id.as_deref(),
-                    sock_addr: matched_sock_addr,
-                    ..Default::default()
-                },
-                &mut ev,
-                &mut d,
-            );
-            peer_rel_covered.insert((snid.clone(), spm.process_key.clone(), dep.clone()));
-            emitted.push(ActivitySpec {
-                node_id: snid.clone(),
-                dst_node_id: Some(dnid),
-                subject_kind: "process",
-                subject_id: spm.process_key.clone(),
-                subject_label: spm.label(),
-                subject_pod_uid: spm.pod_uid.clone().or(spuid),
-                verb: "connect",
-                object_kind: okind,
-                object_id: oid,
-                object_label: olbl,
-                object_pod_uid: dpuid,
-                temporal_state: tstate,
-                certainty: if rkind == "conntrack_only" {
-                    "derived"
-                } else {
-                    "observed"
-                },
-                basis: format!("peer_relation:{rkind}:{tier}"),
-                order_ns: node_capture_ns.get(&snid).copied().flatten(),
-                time_basis: Some("capture_started_ns"),
-                data_buffer_id: None,
-                session_id: None,
-                content_sha256: None,
-                data_bytes: None,
-                data_preview: Some(match vip {
-                    Some(ref v) => format!("{sep} -> {dep} (vip={v})"),
-                    None => format!("{sep} -> {dep}"),
-                }),
-                detail_json: Value::Object(d).to_string(),
-                evidence: ev,
-            });
-        }
-    }
 
     // Objectively grounded `sessions` -> `send` / `receive`
     // Grounding requirement (MUST satisfy at least one):
@@ -5349,6 +4275,19 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                         })
                     }));
             if !is_grounded {
+                continue;
+            }
+            // Skip idle keep-alive `http.persistConn` pool rows with no recovered HTTP request,
+            // TLS metadata, or payload bytes (actual socket byte traffic is still captured via
+            // kernel `tcp_sock.bytes_sent` / `bytes_received`).
+            if skind == "go_http_client"
+                && !decrypted
+                && method.is_none()
+                && path_uri.is_none()
+                && sha.is_none()
+                && prev.as_deref().is_none_or(|s| s.trim().is_empty())
+                && tls_sni.is_none()
+            {
                 continue;
             }
 
@@ -5474,7 +4413,6 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                     .map(|&i| &sockets[i])
             });
             if let Some(sk) = sock_opt {
-                session_active_socks.insert((nid.clone(), sk.sock_addr));
                 if is_send {
                     send_covered_socks.insert((nid.clone(), pk.clone(), sk.sock_addr));
                 } else {
@@ -5575,11 +4513,9 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
         }
     }
 
-    // Active `sockets` -> `accept`, `connect`, `send`/`receive` (TCP counters), and qualified `listen`.
-    // Idle bare sockets (0 bytes sent/received, no sk_buff, no session, no filter, no active
-    // runtime handle/stack, not SYN_SENT/SYN_RECV) are EXCLUDED (they remain in `sockets`).
-    // First pass: non-LISTEN sockets (`accept`, `connect`, `send`, `receive`) so we know which
-    // listening ports have active accepted connections.
+    // Active `sockets` -> `send` / `receive` strictly when kernel `tcp_sock.bytes_sent > 0` or
+    // `tcp_sock.bytes_received > 0` (and not already covered by a richer payload on that socket).
+    // Idle bare sockets (0 bytes sent/received) are EXCLUDED (they remain queryable in `sockets`).
     for sk in &sockets {
         if sk.state == "LISTEN" {
             continue;
@@ -5589,49 +4525,15 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
         if !has_remote {
             continue;
         }
-
-        let has_bytes = sk.bytes_sent.unwrap_or(0) > 0 || sk.bytes_received.unwrap_or(0) > 0;
-        let has_handshake = matches!(sk.state.as_str(), "SYN_SENT" | "SYN_RECV" | "NEW_SYN_RECV");
-        let sock_key = (sk.node_id.clone(), sk.sock_addr);
-        let has_concrete_activity = has_bytes
-            || has_handshake
-            || skb_socks.contains(&sock_key)
-            || session_active_socks.contains(&sock_key)
-            || filter_socks.contains(&sock_key)
-            || rt_chain.active_stack_sock_addrs.contains(&sock_key)
-            || rt_chain.typed_handle_sock_addrs.contains(&sock_key);
-        if !has_concrete_activity {
+        let has_sent = sk.bytes_sent.unwrap_or(0) > 0;
+        let has_recv = sk.bytes_received.unwrap_or(0) > 0;
+        if !has_sent && !has_recv {
             continue;
         }
 
         let cap_ns = node_capture_ns.get(&sk.node_id).copied().flatten();
-        let is_unix = sk.protocol.eq_ignore_ascii_case("unix");
-        let is_server_side = if is_unix {
-            sk.unix_path.as_deref().is_some_and(|u| !u.is_empty())
-        } else {
-            matches!(sk.state.as_str(), "SYN_RECV" | "NEW_SYN_RECV")
-                || sk.src_port.is_some_and(|sp| {
-                    listen_ports.contains(&(
-                        sk.node_id.clone(),
-                        sk.netns_inum,
-                        sk.protocol.to_ascii_lowercase(),
-                        sp,
-                    ))
-                })
-        };
-        if is_server_side {
-            if let Some(sp) = sk.src_port.filter(|&p| p > 0) {
-                active_accept_ports.insert((
-                    sk.node_id.clone(),
-                    sk.netns_inum,
-                    sk.protocol.to_ascii_lowercase(),
-                    sp,
-                ));
-            }
-        }
-
         let (okind, oid, olbl, opod, dnid) = resolve_sock_peer(sk);
-        let sock_tstate = if has_handshake {
+        let sock_tstate = if matches!(sk.state.as_str(), "SYN_SENT" | "SYN_RECV" | "NEW_SYN_RECV") {
             "in_progress"
         } else if is_residual_tcp_state(&sk.state, sk.is_timewait) {
             "residual"
@@ -5675,92 +4577,6 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 &mut base_sk_ev,
                 &mut base_detail,
             );
-
-            if is_server_side {
-                emitted.push(ActivitySpec {
-                    node_id: sk.node_id.clone(),
-                    dst_node_id: dnid.clone(),
-                    subject_kind: "process",
-                    subject_id: pm.process_key.clone(),
-                    subject_label: pm.label(),
-                    subject_pod_uid: pm.pod_uid.clone(),
-                    verb: "accept",
-                    object_kind: okind,
-                    object_id: oid.clone(),
-                    object_label: olbl.clone(),
-                    object_pod_uid: opod.clone(),
-                    temporal_state: sock_tstate,
-                    certainty: "observed",
-                    basis: if is_unix {
-                        "unix_bound_peer_socket"
-                    } else {
-                        "tcp_server_socket_matches_listener"
-                    }
-                    .to_string(),
-                    order_ns: cap_ns,
-                    time_basis: Some("capture_started_ns"),
-                    data_buffer_id: None,
-                    session_id: None,
-                    content_sha256: None,
-                    data_bytes: None,
-                    data_preview: Some(format!(
-                        "{} <- {} [{}]",
-                        sk.local_label(),
-                        sk.remote_label(),
-                        sk.state
-                    )),
-                    detail_json: Value::Object(base_detail.clone()).to_string(),
-                    evidence: base_sk_ev.clone(),
-                });
-            } else {
-                let raw_dst_ep = sk
-                    .dst_ip
-                    .as_deref()
-                    .zip(sk.dst_port)
-                    .map(|(ip, p)| format!("{ip}:{p}"))
-                    .unwrap_or_else(|| sk.remote_label());
-                if !peer_rel_covered.contains(&(
-                    sk.node_id.clone(),
-                    pm.process_key.clone(),
-                    raw_dst_ep,
-                )) {
-                    emitted.push(ActivitySpec {
-                        node_id: sk.node_id.clone(),
-                        dst_node_id: dnid.clone(),
-                        subject_kind: "process",
-                        subject_id: pm.process_key.clone(),
-                        subject_label: pm.label(),
-                        subject_pod_uid: pm.pod_uid.clone(),
-                        verb: "connect",
-                        object_kind: okind,
-                        object_id: oid.clone(),
-                        object_label: olbl.clone(),
-                        object_pod_uid: opod.clone(),
-                        temporal_state: sock_tstate,
-                        certainty: "observed",
-                        basis: if is_unix {
-                            "unix_client_peer_socket"
-                        } else {
-                            "kernel_client_socket"
-                        }
-                        .to_string(),
-                        order_ns: cap_ns,
-                        time_basis: Some("capture_started_ns"),
-                        data_buffer_id: None,
-                        session_id: None,
-                        content_sha256: None,
-                        data_bytes: None,
-                        data_preview: Some(format!(
-                            "{} -> {} [{}]",
-                            sk.local_label(),
-                            sk.remote_label(),
-                            sk.state
-                        )),
-                        detail_json: Value::Object(base_detail.clone()).to_string(),
-                        evidence: base_sk_ev.clone(),
-                    });
-                }
-            }
 
             // Direct kernel `tcp_sock.bytes_sent` / `bytes_received` (> 0)
             if let Some(bs) = sk.bytes_sent.filter(|&v| v > 0) {
@@ -5834,99 +4650,9 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
         }
     }
 
-    // Second pass: LISTEN sockets ONLY when backed by an active accept/listen runtime stack OR
-    // active accepted peer connections on `(netns_inum, src_port)`. Idle bare LISTEN sockets are excluded!
-    for sk in &sockets {
-        if sk.state != "LISTEN" {
-            continue;
-        }
-        let sock_key = (sk.node_id.clone(), sk.sock_addr);
-        let has_listen_stack = rt_chain.active_listen_sock_addrs.contains(&sock_key);
-        let has_accepted_peers = sk.src_port.is_some_and(|sp| {
-            active_accept_ports.contains(&(
-                sk.node_id.clone(),
-                sk.netns_inum,
-                sk.protocol.to_ascii_lowercase(),
-                sp,
-            ))
-        });
-        if !has_listen_stack && !has_accepted_peers {
-            continue;
-        }
-        let cap_ns = node_capture_ns.get(&sk.node_id).copied().flatten();
-        let basis = if has_listen_stack {
-            "runtime_stack_socket_listen"
-        } else {
-            "kernel_listen_socket_with_peers"
-        };
-        let ep = sk.local_label();
-        for (opk, ofd, _opod) in &sk.owners {
-            let Some(&pidx) = proc_by_key.get(&(sk.node_id.clone(), opk.clone())) else {
-                continue;
-            };
-            let pm = &procs[pidx];
-            let mut ev = vec![EvidenceItem {
-                source_table: "sockets",
-                source_key: format!("{:#x}", sk.sock_addr),
-                node_id: sk.node_id.clone(),
-                input_id: Some("lime:primary".to_string()),
-                address_be: Some(sk.sock_be.clone()),
-                file_offset: None,
-                byte_length: None,
-            }];
-            let mut d = Map::new();
-            d.insert("fd".into(), json!(ofd));
-            d.insert("protocol".into(), json!(sk.protocol));
-            d.insert("sock_address".into(), json!(format!("{:#x}", sk.sock_addr)));
-            d.insert("has_listen_stack".into(), json!(has_listen_stack));
-            d.insert("has_accepted_peers".into(), json!(has_accepted_peers));
-            rt_chain.enrich_activity(
-                &ChainQuery {
-                    node_id: &sk.node_id,
-                    process_key: &pm.process_key,
-                    target_id: pm.target_id.as_deref(),
-                    fd: Some(*ofd),
-                    sock_addr: Some(sk.sock_addr),
-                    ..Default::default()
-                },
-                &mut ev,
-                &mut d,
-            );
-            emitted.push(ActivitySpec {
-                node_id: sk.node_id.clone(),
-                dst_node_id: None,
-                subject_kind: "process",
-                subject_id: pm.process_key.clone(),
-                subject_label: pm.label(),
-                subject_pod_uid: pm.pod_uid.clone(),
-                verb: "listen",
-                object_kind: "endpoint",
-                object_id: ep.clone(),
-                object_label: ep.clone(),
-                object_pod_uid: pm.pod_uid.clone(),
-                temporal_state: if has_listen_stack {
-                    "in_progress"
-                } else {
-                    "retained"
-                },
-                certainty: "observed",
-                basis: basis.to_string(),
-                order_ns: cap_ns,
-                time_basis: Some("capture_started_ns"),
-                data_buffer_id: None,
-                session_id: None,
-                content_sha256: None,
-                data_bytes: None,
-                data_preview: None,
-                detail_json: Value::Object(d).to_string(),
-                evidence: ev,
-            });
-        }
-    }
-
-    // Third pass: Residual kernel `conntrack` (`nf_conn`) TCP connections originating from a unique
-    // non-hostNetwork Pod IP whose socket already closed before capture (e.g., short-lived curl/wget
-    // payload downloads). Only emitted on the Pod's own node when not already covered by a live socket.
+    // Residual kernel `conntrack` (`nf_conn`) TCP flows originating from a unique non-hostNetwork
+    // Pod IP with kernel-confirmed traffic (`IPS_SEEN_REPLY` 0x2 or `IPS_CONFIRMED` 0x8) whose
+    // socket already closed before capture (e.g., short-lived curl/wget payload downloads) -> `send`.
     {
         let mut live_sock_4tuples: HashSet<(String, String, String, i64, String, i64)> =
             HashSet::new();
@@ -5969,6 +4695,10 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
             let status_bits: Option<i64> = r.get(11)?;
             let translated: Option<i64> = r.get(12)?;
 
+            // Require kernel netfilter IPS_SEEN_REPLY (0x2) or IPS_CONFIRMED (0x8)
+            if !status_bits.is_some_and(|bits| (bits & 0x0a) != 0) {
+                continue;
+            }
             let (Some(src_ip), Some(dst_ip)) = (
                 normalize_ip(Some(&src_ip_raw)),
                 normalize_ip(Some(&dst_ip_raw)),
@@ -6030,6 +4760,18 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 file_offset: None,
                 byte_length: None,
             }];
+            let seen_reply = status_bits.is_some_and(|b| (b & 0x02) != 0);
+            let assured = status_bits.is_some_and(|b| (b & 0x04) != 0);
+            let mut flags = Vec::new();
+            if seen_reply {
+                flags.push("IPS_SEEN_REPLY");
+            }
+            if assured {
+                flags.push("IPS_ASSURED");
+            }
+            if flags.is_empty() {
+                flags.push("IPS_CONFIRMED");
+            }
             let mut d = Map::new();
             d.insert("protocol".into(), json!(proto_l));
             d.insert("ct_address".into(), json!(format!("{ct_addr:#x}")));
@@ -6048,6 +4790,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 );
             }
             d.insert("status_bits".into(), json!(status_bits));
+            d.insert("status_flags".into(), json!(flags));
             d.insert("translated".into(), json!(translated));
             emitted.push(ActivitySpec {
                 node_id: nid.clone(),
@@ -6056,7 +4799,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 subject_id: format!("pod:{puid}"),
                 subject_label: subj_lbl,
                 subject_pod_uid: Some(puid.clone()),
-                verb: "connect",
+                verb: "send",
                 object_kind: okind,
                 object_id: oid,
                 object_label: olbl,
@@ -6070,249 +4813,10 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 session_id: None,
                 content_sha256: None,
                 data_bytes: None,
-                data_preview: Some(format!("{src_ep} -> {dst_ep} [conntrack residual]")),
-                detail_json: Value::Object(d).to_string(),
-                evidence: ev,
-            });
-        }
-    }
-
-    // =========================================================================
-    // 12. ATTACH (physical BPF socket filters from `socket_filters`)
-    // =========================================================================
-    {
-        let mut s = db.prepare(
-            "SELECT sf.node_id, sf.sock_addr_be, sf.filter_index, sf.prog_addr_be,
-                    sf.filter_kind, sf.insn_count, sf.summary, sf.content_sha256
-             FROM socket_filters sf",
-        )?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            let nid: String = r.get(0)?;
-            let sb: Vec<u8> = r.get(1)?;
-            let fidx: i64 = r.get(2)?;
-            let prog_be: Option<Vec<u8>> = r.get(3)?;
-            let fkind: String = r.get(4)?;
-            let insns: i64 = r.get(5)?;
-            let summary: Option<String> = r.get(6)?;
-            let sha: Option<Vec<u8>> = r.get(7)?;
-            let Some(sa) = blob_to_addr(&sb) else {
-                continue;
-            };
-            let Some(&sidx) = sock_by_node_addr.get(&(nid.clone(), sa)) else {
-                continue;
-            };
-            let sk = &sockets[sidx];
-            let cap_ns = node_capture_ns.get(&nid).copied().flatten();
-            let sock_label = format!("sock:{sa:#x} ({})", sk.local_label());
-            let base_ev = vec![
-                EvidenceItem {
-                    source_table: "socket_filters",
-                    source_key: format!("{sa:#x}:{fidx}"),
-                    node_id: nid.clone(),
-                    input_id: Some("lime:primary".to_string()),
-                    address_be: prog_be.clone().or_else(|| Some(sb.clone())),
-                    file_offset: None,
-                    byte_length: Some(insns * 8),
-                },
-                EvidenceItem {
-                    source_table: "sockets",
-                    source_key: format!("{sa:#x}"),
-                    node_id: nid.clone(),
-                    input_id: Some("lime:primary".to_string()),
-                    address_be: Some(sb.clone()),
-                    file_offset: None,
-                    byte_length: None,
-                },
-            ];
-            if sk.owners.is_empty() {
-                emitted.push(ActivitySpec {
-                    node_id: nid.clone(),
-                    dst_node_id: None,
-                    subject_kind: "unknown",
-                    subject_id: "unknown".to_string(),
-                    subject_label: "unknown".to_string(),
-                    subject_pod_uid: None,
-                    verb: "attach",
-                    object_kind: "socket",
-                    object_id: format!("sock:{sa:#x}"),
-                    object_label: sock_label,
-                    object_pod_uid: None,
-                    temporal_state: "retained",
-                    certainty: "observed",
-                    basis: format!("socket_sk_filter:{fkind}"),
-                    order_ns: cap_ns,
-                    time_basis: Some("capture_started_ns"),
-                    data_buffer_id: None,
-                    session_id: None,
-                    content_sha256: sha,
-                    data_bytes: Some(insns * 8),
-                    data_preview: summary,
-                    detail_json: json!({
-                        "filter_kind": fkind,
-                        "insn_count": insns,
-                        "sock_address": format!("{sa:#x}"),
-                        "prog_address": prog_be.as_deref().and_then(blob_to_hex),
-                    })
-                    .to_string(),
-                    evidence: base_ev,
-                });
-            } else {
-                for (opk, ofd, _) in &sk.owners {
-                    if let Some(&pidx) = proc_by_key.get(&(nid.clone(), opk.clone())) {
-                        let pm = &procs[pidx];
-                        let mut ev = base_ev.clone();
-                        let mut d = Map::new();
-                        d.insert("filter_kind".into(), json!(fkind));
-                        d.insert("insn_count".into(), json!(insns));
-                        d.insert("sock_address".into(), json!(format!("{sa:#x}")));
-                        d.insert(
-                            "prog_address".into(),
-                            json!(prog_be.as_deref().and_then(blob_to_hex)),
-                        );
-                        d.insert("fd".into(), json!(ofd));
-                        rt_chain.enrich_activity(
-                            &ChainQuery {
-                                node_id: &nid,
-                                process_key: &pm.process_key,
-                                target_id: pm.target_id.as_deref(),
-                                fd: Some(*ofd),
-                                sock_addr: Some(sa),
-                                ..Default::default()
-                            },
-                            &mut ev,
-                            &mut d,
-                        );
-                        emitted.push(ActivitySpec {
-                            node_id: nid.clone(),
-                            dst_node_id: None,
-                            subject_kind: "process",
-                            subject_id: pm.process_key.clone(),
-                            subject_label: pm.label(),
-                            subject_pod_uid: pm.pod_uid.clone(),
-                            verb: "attach",
-                            object_kind: "socket",
-                            object_id: format!("sock:{sa:#x}"),
-                            object_label: sock_label.clone(),
-                            object_pod_uid: pm.pod_uid.clone(),
-                            temporal_state: "retained",
-                            certainty: "observed",
-                            basis: format!("socket_sk_filter:{fkind}"),
-                            order_ns: cap_ns,
-                            time_basis: Some("capture_started_ns"),
-                            data_buffer_id: None,
-                            session_id: None,
-                            content_sha256: sha.clone(),
-                            data_bytes: Some(insns * 8),
-                            data_preview: summary.clone(),
-                            detail_json: Value::Object(d).to_string(),
-                            evidence: ev,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // =========================================================================
-    // 16. MODIFY (physical executable page anomalies from `code_anomalies`)
-    // =========================================================================
-    {
-        let mut s = db.prepare(
-            "SELECT anomaly_id, node_id, process_key, vma_start_va_be, page_va_be, phys_addr_be,
-                    anomaly_kind, backing_path, byte_length, diff_bytes, content_sha256
-             FROM code_anomalies",
-        )?;
-        let mut rows = s.query([])?;
-        while let Some(r) = rows.next()? {
-            let aid: i64 = r.get(0)?;
-            let nid: String = r.get(1)?;
-            let pk: String = r.get(2)?;
-            let vma_be: Vec<u8> = r.get(3)?;
-            let page_be: Vec<u8> = r.get(4)?;
-            let phys_be: Option<Vec<u8>> = r.get(5)?;
-            let akind: String = r.get(6)?;
-            let bpath: Option<String> = r.get(7)?;
-            let blen: i64 = r.get(8)?;
-            let dbytes: i64 = r.get(9)?;
-            let sha: Option<Vec<u8>> = r.get(10)?;
-            let Some(&pidx) = proc_by_key.get(&(nid.clone(), pk.clone())) else {
-                continue;
-            };
-            let pm = &procs[pidx];
-            let page_hex = blob_to_hex(&page_be).unwrap_or_else(|| "0x0".to_string());
-            let region_id = format!("{}@{page_hex}", bpath.as_deref().unwrap_or("anon_exec"));
-            let mut ev = vec![EvidenceItem {
-                source_table: "code_anomalies",
-                source_key: aid.to_string(),
-                node_id: nid.clone(),
-                input_id: Some("lime:primary".to_string()),
-                address_be: phys_be.clone().or_else(|| Some(page_be.clone())),
-                file_offset: None,
-                byte_length: Some(blen),
-            }];
-            let mut d = Map::new();
-            d.insert("anomaly_id".into(), json!(aid));
-            d.insert("anomaly_kind".into(), json!(akind));
-            d.insert("vma_start".into(), json!(blob_to_hex(&vma_be)));
-            d.insert("page_va".into(), json!(page_hex));
-            d.insert(
-                "phys_addr".into(),
-                json!(phys_be.as_deref().and_then(blob_to_hex)),
-            );
-            d.insert("diff_bytes".into(), json!(dbytes));
-            if let (Some(ref tid), Some(pva)) = (&pm.target_id, blob_to_addr(&page_be)) {
-                let units = rt_chain.find_code_units_in_range(
-                    &nid,
-                    tid,
-                    pva,
-                    pva.saturating_add(blen.max(4096) as u64),
-                    4,
-                );
-                if !units.is_empty() {
-                    let mut cu_arr = Vec::new();
-                    for cu in units {
-                        ev.push(EvidenceItem {
-                            source_table: "code_units",
-                            source_key: format!("{tid}:{}", cu.unit_id),
-                            node_id: nid.clone(),
-                            input_id: Some(format!("core:{tid}")),
-                            address_be: Some(cu.start_addr_be.clone()),
-                            file_offset: None,
-                            byte_length: Some(cu.end_addr.saturating_sub(cu.start_addr) as i64),
-                        });
-                        cu_arr.push(json!({
-                            "unit_id": cu.unit_id,
-                            "name": cu.name,
-                            "dialect": cu.dialect,
-                            "start_addr": format!("{:#x}", cu.start_addr),
-                        }));
-                    }
-                    d.insert("code_units".into(), Value::Array(cu_arr));
-                }
-            }
-            emitted.push(ActivitySpec {
-                node_id: nid.clone(),
-                dst_node_id: None,
-                subject_kind: "process",
-                subject_id: pm.process_key.clone(),
-                subject_label: pm.label(),
-                subject_pod_uid: pm.pod_uid.clone(),
-                verb: "modify",
-                object_kind: "code_region",
-                object_id: region_id.clone(),
-                object_label: region_id,
-                object_pod_uid: pm.pod_uid.clone(),
-                temporal_state: "retained",
-                certainty: "observed",
-                basis: format!("code_anomaly:{akind}"),
-                order_ns: node_capture_ns.get(&nid).copied().flatten(),
-                time_basis: Some("capture_started_ns"),
-                data_buffer_id: None,
-                session_id: None,
-                content_sha256: sha,
-                data_bytes: (blen > 0).then_some(blen),
-                data_preview: Some(format!("{akind} at {page_hex} (diff={dbytes}B)")),
+                data_preview: Some(format!(
+                    "{src_ep} -> {dst_ep} [conntrack: {}]",
+                    flags.join("|")
+                )),
                 detail_json: Value::Object(d).to_string(),
                 evidence: ev,
             });
@@ -6321,6 +4825,7 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
 
     // =========================================================================
     // Insert all materialized activities & evidence rows
+    // (automatically hydrating UTF-8/hex previews for any content_blobs-backed activity)
     // =========================================================================
     let mut ins_act = db.prepare_cached(
         "INSERT INTO activities(
@@ -6351,8 +4856,9 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
         Option<i64>,
         Option<String>,
     )> = HashSet::new();
+    let mut blob_preview_cache: HashMap<Vec<u8>, (Option<String>, Option<i64>)> = HashMap::new();
     let mut count = 0usize;
-    for act in emitted {
+    for mut act in emitted {
         let dedup_key = (
             act.node_id.clone(),
             act.subject_id.clone(),
@@ -6365,6 +4871,28 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
         );
         if !seen_act.insert(dedup_key) {
             continue;
+        }
+        if let Some(ref sha) = act.content_sha256 {
+            let needs_preview = act
+                .data_preview
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty());
+            let needs_bytes = act.data_bytes.is_none_or(|n| n <= 0);
+            if needs_preview || needs_bytes {
+                let (cached_prev, cached_len) = blob_preview_cache
+                    .entry(sha.clone())
+                    .or_insert_with(|| match read_blob_bytes(db, sha) {
+                        Ok(Some(raw)) => (format_blob_preview(&raw, 320), Some(raw.len() as i64)),
+                        _ => (None, None),
+                    })
+                    .clone();
+                if needs_preview {
+                    act.data_preview = cached_prev;
+                }
+                if needs_bytes {
+                    act.data_bytes = cached_len;
+                }
+            }
         }
         ins_act.execute(params![
             act.node_id,
@@ -6450,34 +4978,34 @@ mod tests {
     }
 
     #[test]
-    fn all_17_verbs_positive_and_negative_controls() {
+    fn all_9_kairos_verbs_positive_and_negative_controls() {
         let (db, mut blobs) = setup_db();
         let b_hello = blobs.put_bytes(&db, b"hello world").unwrap();
-        let b_bpf = blobs
-            .put_bytes(&db, &[0x06, 0, 0, 0, 0xff, 0xff, 0, 0])
-            .unwrap();
-        let b_code = blobs.put_bytes(&db, &[0x90, 0x90, 0xcc, 0xc3]).unwrap();
+        let b_log = blobs.put_bytes(&db, b"audit line: secret write\n").unwrap();
 
         // Processes:
-        // - p1 -> p2 via direct `parent_process_key` (`task_real_parent` spawn + privilege gain)
-        // - p2 has `exe_unlinked=1`, `cred_differs=1`, `tracer_pid=100`, host `netns`
-        // - p_clean is an ordinary live process with an idle open FD (f_pos=0) and idle socket -> MUST emit ZERO noise!
+        // - p_shim (host pidns) -> p1 (pod pidns): cross-pidns `start` + `exec` (`/app/parent`)
+        // - p1 -> p2 (same pod pidns): `clone` + `exec` (`/tmp/payload (deleted)`)
+        // - p_exited (exited_slab, exit_status=0): `close`
+        // - p_clean: ordinary live process with idle open FD (f_pos=0), uncached O_RDWR, and idle sockets -> ZERO noise!
         db.execute(
             "INSERT INTO processes(
                 node_id, process_key, lifecycle, host_pid, ppid, parent_process_key, comm, exe_path,
                 exe_unlinked, starttime_ticks, start_boottime_ns, task_addr_be, mm_addr_be,
                 cred_addr_be, uid, euid, cap_effective, cred_differs, pod_uid, pod_name,
-                netns_inum, mntns_inum, tracer_pid
+                netns_inum, mntns_inum, pidns_inum, exit_status
              ) VALUES
-             ('n1', 'p1', 'live', 100, 1, NULL, 'parent', '/app/parent', 0, 100, 1000, X'FFFF888000010000', X'FFFF888000011000', X'FFFF888000012000', 1000, 1000, 0, 0, 'pod-a', 'app-a', 4026532100, 4026532101, NULL),
-             ('n1', 'p2', 'live', 101, 100, 'p1', 'child', '/tmp/payload', 1, 200, 2000, X'FFFF888000020000', X'FFFF888000021000', X'FFFF888000022000', 1000, 0, 1, 1, 'pod-a', 'app-a', 4026531992, 4026532101, 100),
-             ('n1', 'p3', 'live', 200, 1, NULL, 'server', '/app/server', 0, 150, 1500, X'FFFF888000030000', X'FFFF888000031000', X'FFFF888000032000', 1000, 1000, 0, 0, 'pod-b', 'app-b', 4026532200, 4026532201, NULL),
-             ('n1', 'p_clean', 'live', 300, 1, NULL, 'clean', '/app/clean', 0, 160, 1600, X'FFFF888000040000', X'FFFF888000041000', X'FFFF888000042000', 1000, 1000, 0, 0, 'pod-b', 'app-b', 4026532200, 4026532201, NULL)",
+             ('n1', 'p_shim', 'live', 50, 1, NULL, 'containerd-shim', '/usr/bin/containerd-shim-runc-v2', 0, 50, 500, X'FFFF888000009000', X'FFFF888000009100', X'FFFF888000009200', 0, 0, 0, 0, NULL, NULL, 4026531992, 4026531840, 4026531836, NULL),
+             ('n1', 'p1', 'live', 100, 50, 'p_shim', 'parent', '/app/parent', 0, 100, 1000, X'FFFF888000010000', X'FFFF888000011000', X'FFFF888000012000', 1000, 1000, 0, 0, 'pod-a', 'app-a', 4026532100, 4026532101, 4026532102, NULL),
+             ('n1', 'p2', 'live', 101, 100, 'p1', 'child', '/tmp/payload', 1, 200, 2000, X'FFFF888000020000', X'FFFF888000021000', X'FFFF888000022000', 1000, 0, 1, 1, 'pod-a', 'app-a', 4026531992, 4026532101, 4026532102, NULL),
+             ('n1', 'p_exited', 'exited_slab', 105, 100, 'p1', 'curl', NULL, 0, 210, 2100, X'FFFF888000025000', NULL, NULL, 1000, 1000, 0, 0, 'pod-a', 'app-a', 4026532100, 4026532101, 4026532102, 0),
+             ('n1', 'p3', 'live', 200, 1, NULL, 'server', '/app/server', 0, 150, 1500, X'FFFF888000030000', X'FFFF888000031000', X'FFFF888000032000', 1000, 1000, 0, 0, 'pod-b', 'app-b', 4026532200, 4026532201, 4026532202, NULL),
+             ('n1', 'p_clean', 'live', 300, 1, NULL, 'clean', '/app/clean', 0, 160, 1600, X'FFFF888000040000', X'FFFF888000041000', X'FFFF888000042000', 1000, 1000, 0, 0, 'pod-b', 'app-b', 4026532200, 4026532201, 4026532202, NULL)",
             [],
         )
         .unwrap();
 
-        // Active syscalls for `execute` (`execve`) and `open` (`openat`) — since bare process/FD rows no longer fabricate them!
+        // Active syscalls for `exec` (`execve`) and `open` (`openat`)
         db.execute(
             "INSERT INTO threads(node_id, process_key, tid, task_addr_be, comm, state, syscall_name, path_arg, argv_args_json) VALUES
              ('n1', 'p2', 101, X'FFFF888000020000', 'child', 'R', 'execve', '/tmp/payload', '[\"/tmp/payload\",\"--run\"]'),
@@ -6486,43 +5014,35 @@ mod tests {
         )
         .unwrap();
 
-        // Load: shared library VMA (plus negative control [vdso] & own exe)
+        // Cached file with mount-relative path matching `open_files` via exact kernel inode_addr_be!
+        let log_ino = addr_to_blob(0xffff888000077777);
         db.execute(
-            "INSERT INTO vmas(node_id, process_key, start_va_be, end_va_be, perms, path, is_exec, is_anonymous) VALUES
-             ('n1', 'p2', ?1, ?2, 'r-xp', '/lib/x86_64-linux-gnu/libc.so.6', 1, 0),
-             ('n1', 'p2', ?3, ?4, 'r-xp', '[vdso]', 1, 0),
-             ('n1', 'p2', ?5, ?6, 'r-xp', '/tmp/payload', 1, 0)",
-            params![
-                &addr_to_blob(0x7f000000)[..],
-                &addr_to_blob(0x7f010000)[..],
-                &addr_to_blob(0x7fff0000)[..],
-                &addr_to_blob(0x7fff1000)[..],
-                &addr_to_blob(0x400000)[..],
-                &addr_to_blob(0x410000)[..],
-            ],
+            "INSERT INTO files(node_id, file_id, path, fs_type, inode_addr_be, cached_bytes, unlinked, status)
+             VALUES ('n1', 'f_out', '/out.bin', 'ext4', ?1, 25, 0, 'complete')",
+            params![&log_ino[..]],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO file_extents(node_id, file_id, file_offset, phys_addr_be, byte_length, content_sha256)
+             VALUES ('n1', 'f_out', 0, X'0000000000004000', 25, ?1)",
+            params![&b_log[..]],
         )
         .unwrap();
 
-        // Read (O_RDONLY f_mode=1, f_pos>0), Write (O_WRONLY f_mode=2, f_pos>0),
-        // Negative controls:
-        // - `/etc/opened_only` (f_pos=0) -> MUST NOT emit `open` or `read`!
-        // - `/tmp/ambiguous_rdwr` (f_mode=3 O_RDWR, f_pos=128) -> MUST NOT emit `read` or `write`!
-        // - `/dev/null` on p_clean -> MUST NOT emit anything!
+        // Read (O_RDONLY f_mode=1, f_pos>0), Write (O_WRONLY f_mode=2, f_pos>0, matched by inode to cached blob)
+        // Negative controls on p_clean: f_pos=0, uncached O_RDWR, /dev/null -> ZERO rows!
         db.execute(
-            "INSERT INTO open_files(node_id, process_key, fd, file_addr_be, kind, path, f_pos, f_mode, unlinked) VALUES
-             ('n1', 'p_clean', 3, X'FFFF888000050000', 'file', '/etc/opened_only', 0, 1, 0),
-             ('n1', 'p_clean', 4, X'FFFF888000050100', 'file', '/tmp/ambiguous_rdwr', 128, 3, 0),
-             ('n1', 'p_clean', 5, X'FFFF888000050200', 'file', '/dev/null', 0, 3, 0),
-             ('n1', 'p2', 4, X'FFFF888000050300', 'file', '/var/secret.txt', 128, 1, 0),
-             ('n1', 'p2', 5, X'FFFF888000050400', 'file', '/tmp/out.bin', 64, 2, 0)",
-            [],
+            "INSERT INTO open_files(node_id, process_key, fd, file_addr_be, kind, path, inode_addr_be, f_pos, f_mode, unlinked) VALUES
+             ('n1', 'p_clean', 3, X'FFFF888000050000', 'file', '/etc/opened_only', NULL, 0, 1, 0),
+             ('n1', 'p_clean', 4, X'FFFF888000050100', 'file', '/tmp/ambiguous_rdwr', NULL, 128, 3, 0),
+             ('n1', 'p_clean', 5, X'FFFF888000050200', 'file', '/dev/null', NULL, 0, 3, 0),
+             ('n1', 'p2', 4, X'FFFF888000050300', 'file', '/var/secret.txt', NULL, 128, 1, 0),
+             ('n1', 'p2', 5, X'FFFF888000050400', 'file', '/tmp/out.bin', ?1, 64, 2, 0)",
+            params![&log_ino[..]],
         )
         .unwrap();
 
-        // Sockets:
-        // - Active listener (p3:8080) WITH accepted peer (p3:8080 <- p2:45000, bytes_received=11)
-        // - Active client (p2:45000 -> p3:8080, bytes_sent=11) + sk_buff + BPF socket_filter
-        // - Negative controls on p_clean: idle bare LISTEN (port 9999, 0 peers, 0 stacks) & idle ESTABLISHED (0 bytes, 0 buffers, 0 sessions) -> MUST NOT emit!
+        // Sockets: active send/receive vs idle LISTEN & idle ESTABLISHED (0 bytes) on p_clean
         let s_listen = addr_to_blob(0xffff888000001000);
         let s_srv = addr_to_blob(0xffff888000002000);
         let s_cli = addr_to_blob(0xffff888000003000);
@@ -6555,23 +5075,9 @@ mod tests {
             params![&s_cli[..], &b_hello[..], &s_srv[..]],
         )
         .unwrap();
-        db.execute(
-            "INSERT INTO socket_filters(node_id, sock_addr_be, filter_index, prog_addr_be, filter_kind, insn_count, summary, content_sha256)
-             VALUES ('n1', ?1, 0, X'FFFF8880000A0000', 'cbpf', 1, 'ret #0xffff', ?2)",
-            params![&s_srv[..], &b_bpf[..]],
-        )
-        .unwrap();
-
-        // Modify: code_anomalies
-        db.execute(
-            "INSERT INTO code_anomalies(node_id, process_key, vma_start_va_be, page_va_be, phys_addr_be, anomaly_kind, backing_path, byte_length, diff_bytes, content_sha256)
-             VALUES ('n1', 'p2', ?1, ?1, X'0000000100400000', 'modified_text_page', '/tmp/payload', 4096, 4, ?2)",
-            params![&addr_to_blob(0x400000)[..], &b_code[..]],
-        )
-        .unwrap();
 
         let total = materialize_activities_v13(&db).unwrap();
-        assert!(total >= 17);
+        assert!(total >= 9);
 
         let verbs: HashSet<String> = db
             .prepare("SELECT DISTINCT verb FROM activities")
@@ -6581,34 +5087,25 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
 
-        let expected = [
-            "spawn",
-            "execute",
-            "load",
-            "open",
-            "read",
-            "write",
-            "listen",
-            "connect",
-            "accept",
-            "send",
-            "receive",
-            "attach",
-            "trace",
-            "change_identity",
-            "enter",
-            "modify",
-            "delete",
-        ];
-        for v in expected {
-            assert!(
-                verbs.contains(v),
-                "Missing expected verb '{v}' (got {verbs:?})"
-            );
-        }
+        let expected: HashSet<String> = [
+            "start", "close", "clone", "open", "exec", "read", "write", "send", "receive",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(verbs, expected, "Must emit exact KAIROS 9-verb set");
 
-        // Negative controls: p_clean has NO activities at all (no mere-existence execute,
-        // no f_pos==0 open, no ambiguous O_RDWR read/write, no idle LISTEN, no idle ESTABLISHED!)
+        // Inode-matched `/tmp/out.bin` write activity must hydrate real UTF-8 preview from content_blobs!
+        let write_prev: Option<String> = db
+            .query_row(
+                "SELECT data_preview FROM activities WHERE verb = 'write' AND object_id = '/tmp/out.bin'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(write_prev.as_deref(), Some("audit line: secret write"));
+
+        // Negative controls: p_clean has NO activities at all
         let clean_acts: i64 = db
             .query_row(
                 "SELECT count(*) FROM activities WHERE subject_id = 'p_clean'",
@@ -6621,18 +5118,7 @@ mod tests {
             "p_clean should emit ZERO activities for bare process / idle FD / O_RDWR / idle sockets"
         );
 
-        // [vdso] and own exe must NOT appear in `load`
-        let bad_loads: i64 = db
-            .query_row(
-                "SELECT count(*) FROM activities
-                 WHERE verb = 'load' AND object_id IN ('[vdso]', '/tmp/payload')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(bad_loads, 0);
-
-        // Every activity must have >= 1 activity_evidence row with non-null address_be
+        // Every activity must have >= 1 activity_evidence row
         let orphan_acts: i64 = db
             .query_row(
                 "SELECT count(*) FROM activities a
@@ -6912,22 +5398,32 @@ mod tests {
 
         materialize_activities_v13(&db).unwrap();
 
-        // 1) Rust `spawn` from `rust_process_child` carries runtime_objects + elf_threads + code_units
-        let spawn_ev_tables: HashSet<String> = db
+        // 1) Rust `start` from `rust_process_child` carries runtime_objects + elf_threads + code_units
+        let start_ev_tables: HashSet<String> = db
             .prepare(
                 "SELECT DISTINCT e.source_table FROM activities a
                  JOIN activity_evidence e ON e.activity_id = a.activity_id
-                 WHERE a.subject_id = '2393:8481' AND a.verb = 'spawn'",
+                 WHERE a.subject_id = '2393:8481' AND a.verb = 'start'",
             )
             .unwrap()
             .query_map([], |r| r.get(0))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert!(spawn_ev_tables.contains("runtime_objects"));
-        assert!(spawn_ev_tables.contains("elf_threads"));
-        assert!(spawn_ev_tables.contains("code_units"));
-        assert!(spawn_ev_tables.contains("code_edges"));
+        assert!(start_ev_tables.contains("runtime_objects"));
+        assert!(start_ev_tables.contains("elf_threads"));
+        assert!(start_ev_tables.contains("code_units"));
+        assert!(start_ev_tables.contains("code_edges"));
+
+        // 1b) Rust `exec` from `rust_process_child` records target binary `/bin/sh` with args
+        let exec_cnt: i64 = db
+            .query_row(
+                "SELECT count(*) FROM activities WHERE subject_id = '2393:8481' AND verb = 'exec' AND object_id = '/bin/sh'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exec_cnt, 1);
 
         // 2) Rust live stack call `std::fs::File::open` emits `open`
         let open_cnt: i64 = db
@@ -6939,7 +5435,7 @@ mod tests {
             .unwrap();
         assert_eq!(open_cnt, 1);
 
-        // 3) Rust `connect` + `send` carry TcpStream runtime_object + resource_bindings + sockets
+        // 3) Rust `send` carries TcpStream runtime_object + resource_bindings + sockets
         let send_ev_tables: HashSet<String> = db
             .prepare(
                 "SELECT DISTINCT e.source_table FROM activities a
@@ -7063,15 +5559,15 @@ mod tests {
             );
         }
 
-        // Native core-only `elf_file_mappings` emits `load` for libcrypto.so.3
-        let load_cnt: i64 = db
+        // Non-KAIROS `load` must NOT be emitted into `activities` (library mappings remain in `vmas`/`elf_file_mappings`)
+        let non_kairos_cnt: i64 = db
             .query_row(
-                "SELECT count(*) FROM activities WHERE subject_id = '2200:4769' AND verb = 'load' AND object_id = '/lib/x86_64-linux-gnu/libcrypto.so.3'",
+                "SELECT count(*) FROM activities WHERE verb NOT IN ('start','close','clone','open','exec','read','write','send','receive')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(load_cnt, 1);
+        assert_eq!(non_kairos_cnt, 0);
     }
 
     #[test]
@@ -7141,15 +5637,15 @@ mod tests {
             .unwrap();
         assert_eq!(bad_kworker_link, 0);
 
-        // PID-reused parent (starttime 500 > child 200) must NOT emit spawn
-        let bad_reuse_spawn: i64 = db
+        // PID-reused parent (starttime 500 > child 200) must NOT emit clone/start
+        let bad_reuse_clone: i64 = db
             .query_row(
-                "SELECT count(*) FROM activities WHERE subject_id = '9999:500' AND verb = 'spawn'",
+                "SELECT count(*) FROM activities WHERE subject_id = '9999:500' AND verb IN ('clone', 'start')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(bad_reuse_spawn, 0);
+        assert_eq!(bad_reuse_clone, 0);
 
         // Ungrounded sessions must NOT emit send/receive
         let bad_sess: i64 = db
@@ -7161,46 +5657,50 @@ mod tests {
             .unwrap();
         assert_eq!(bad_sess, 0);
 
-        // Host /etc dcache drift, carved page residuals, and host_accesses bind mount must NOT emit write/attach
-        let bad_write_or_attach: i64 = db
+        // Host /etc dcache drift and carved page residuals must NOT emit write
+        let bad_write: i64 = db
             .query_row(
-                "SELECT count(*) FROM activities WHERE verb IN ('write', 'attach')",
+                "SELECT count(*) FROM activities WHERE verb = 'write'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(bad_write_or_attach, 0);
+        assert_eq!(bad_write, 0);
     }
 
     #[test]
-    fn spoofed_comm_emits_objective_change_identity_and_single_deleted_suffix() {
+    fn unlinked_exe_emits_exec_with_single_deleted_suffix_and_argv_vector() {
         let (db, _bw) = setup_db();
+        insert_core_input(&db, "2200:4769");
         db.execute(
-            "INSERT INTO processes(node_id, process_key, lifecycle, host_pid, comm, exe_path, exe_unlinked, spoofed_comm, starttime_ticks, task_addr_be, mm_addr_be)
-             VALUES ('n1', '2200:4769', 'live', 2200, 'kworker/u8:2', '/dev/shm/kdmtmpflush (deleted)', 1, 1, 4769, X'FFFF888000002200', X'FFFF888000002210')",
+            "INSERT INTO processes(node_id, process_key, lifecycle, target_id, host_pid, comm, exe_path, exe_unlinked, spoofed_comm, starttime_ticks, task_addr_be, mm_addr_be)
+             VALUES ('n1', '2200:4769', 'live', '2200:4769', 2200, 'kworker/u8:2', '/dev/shm/kdmtmpflush (deleted)', 1, 1, 4769, X'FFFF888000002200', X'FFFF888000002210')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO runtime_objects(node_id, target_id, object_id, input_id, type_name, object_kind, status, fields_json)
+             VALUES ('n1', '2200:4769', 'proc_vec:0', 'core:2200:4769', 'native_process_vector', 'native_process_vector', 'observed',
+                     '{\"argc\":3,\"argv\":[\"/dev/shm/kdmtmpflush\",\"-c\",\"198.51.100.77\"],\"stack_vaddr\":\"0x7ffc12340000\"}')",
             [],
         )
         .unwrap();
 
         materialize_activities_v13(&db).unwrap();
 
-        let ci_basis: String = db
+        let (exec_basis, exec_label, exec_prev): (String, String, Option<String>) = db
             .query_row(
-                "SELECT basis FROM activities WHERE verb = 'change_identity' AND subject_id = '2200:4769'",
+                "SELECT basis, object_label, data_preview FROM activities WHERE verb = 'exec' AND subject_id = '2200:4769'",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!(ci_basis, "task_comm_differs_from_exe");
-
-        let del_label: String = db
-            .query_row(
-                "SELECT object_label FROM activities WHERE verb = 'delete' AND basis = 'unlinked_process_executable'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(del_label, "/dev/shm/kdmtmpflush (deleted)");
+        assert_eq!(exec_basis, "unlinked_exe_image");
+        assert_eq!(exec_label, "/dev/shm/kdmtmpflush (deleted)");
+        assert_eq!(
+            exec_prev.as_deref(),
+            Some("/dev/shm/kdmtmpflush -c 198.51.100.77")
+        );
     }
 
     #[test]
@@ -7218,28 +5718,16 @@ mod tests {
             [],
         )
         .unwrap();
-        // 1. IPv6 wildcard listener + accepted peer -> must format as `tcp:[::]:8080`, never `tcp::::8080`
+        // 1. IPv6 peer socket with bytes_sent > 0 -> must format as `tcp:[2001:db8::1]:8443`, never unbracketed
         db.execute(
-            "INSERT INTO sockets(node_id, sock_addr_be, family, protocol, state, src_ip, src_port, netns_inum, is_timewait, has_ktls)
-             VALUES ('n1', X'FFFF888000008080', 'AF_INET6', 'TCP', 'LISTEN', '::', 8080, 4026532000, 0, 0)",
+            "INSERT INTO sockets(node_id, sock_addr_be, family, protocol, state, src_ip, src_port, dst_ip, dst_port, netns_inum, bytes_sent, is_timewait, has_ktls)
+             VALUES ('n1', X'FFFF888000008080', 'AF_INET6', 'TCP', 'ESTABLISHED', '::1', 42000, '2001:db8::1', 8443, 4026532000, 64, 0, 0)",
             [],
         )
         .unwrap();
         db.execute(
             "INSERT INTO socket_owners(node_id, sock_addr_be, process_key, host_pid, fd, pod_uid)
              VALUES ('n1', X'FFFF888000008080', '2458:100', 2458, 7, 'pod-pay-1')",
-            [],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO sockets(node_id, sock_addr_be, family, protocol, state, src_ip, src_port, dst_ip, dst_port, netns_inum, bytes_received, is_timewait, has_ktls)
-             VALUES ('n1', X'FFFF888000008081', 'AF_INET', 'TCP', 'ESTABLISHED', '10.244.3.4', 8080, '10.244.3.2', 41320, 4026532000, 128, 0, 0)",
-            [],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO socket_owners(node_id, sock_addr_be, process_key, host_pid, fd, pod_uid)
-             VALUES ('n1', X'FFFF888000008081', '2458:100', 2458, 8, 'pod-pay-1')",
             [],
         )
         .unwrap();
@@ -7269,7 +5757,7 @@ mod tests {
             [],
         )
         .unwrap();
-        // 3. Residual conntrack TCP flow (closed curl download) -> emits residual connect activity
+        // 3. Residual conntrack TCP flow with IPS_SEEN_REPLY|IPS_CONFIRMED (414) -> emits residual `send`
         db.execute(
             "INSERT INTO conntrack(node_id, ct_addr_be, netns_inum, zone_id, protocol, orig_src_ip, orig_src_port, orig_dst_ip, orig_dst_port, reply_src_ip, reply_src_port, reply_dst_ip, reply_dst_port, status_bits, translated)
              VALUES ('n1', X'FFFF8F180413D800', 4026531840, 0, 'tcp', '10.244.3.4', 45142, '45.9.150.36', 80, '45.9.150.36', 80, '192.168.76.12', 34122, 414, 1)",
@@ -7279,14 +5767,14 @@ mod tests {
 
         materialize_activities_v13(&db).unwrap();
 
-        let listen_lbl: String = db
+        let ipv6_lbl: String = db
             .query_row(
-                "SELECT object_label FROM activities WHERE verb = 'listen'",
+                "SELECT object_label FROM activities WHERE verb = 'send' AND basis = 'tcp_sock_bytes_sent'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(listen_lbl, "tcp:[::]:8080");
+        assert_eq!(ipv6_lbl, "tcp:[2001:db8::1]:8443");
 
         let ts_lbl: String = db
             .query_row(
@@ -7315,13 +5803,14 @@ mod tests {
             .unwrap();
         assert_eq!(inb_lbl, "10.244.3.2:41320");
 
-        let (ct_subj, ct_obj, ct_state): (String, String, String) = db
+        let (ct_verb, ct_subj, ct_obj, ct_state): (String, String, String, String) = db
             .query_row(
-                "SELECT subject_label, object_label, temporal_state FROM activities WHERE basis = 'residual_conntrack_flow'",
+                "SELECT verb, subject_label, object_label, temporal_state FROM activities WHERE basis = 'residual_conntrack_flow'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
+        assert_eq!(ct_verb, "send");
         assert_eq!(ct_subj, "pod:payment-dispatcher (10.244.3.4)");
         assert_eq!(ct_obj, "tcp:45.9.150.36:80");
         assert_eq!(ct_state, "residual");

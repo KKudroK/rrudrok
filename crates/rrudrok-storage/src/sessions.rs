@@ -1092,18 +1092,55 @@ pub(crate) fn populate_sessions_and_bindings_v13(
             let local_ep = matched.and_then(|s| format_ep(s.src_ip.as_deref(), s.src_port));
             let remote_ep = matched.and_then(|s| format_ep(s.dst_ip.as_deref(), s.dst_port));
             let sock_blob = matched.map(|s| addr_to_blob(s.sock_addr));
-            let preview = match v["host"].as_str().filter(|h| !h.is_empty()) {
-                Some(h) => format!(
-                    "{} {} host={h}",
-                    v["method"].as_str().unwrap_or("-"),
-                    v["uri"].as_str().unwrap_or("-"),
-                ),
-                None => format!(
-                    "{} {}",
-                    v["method"].as_str().unwrap_or("-"),
-                    v["uri"].as_str().unwrap_or("-"),
-                ),
+            let req_method = v["method"].as_str().unwrap_or("-");
+            let req_uri = v["uri"].as_str().unwrap_or("-");
+            let req_proto = v["protocol"].as_str().unwrap_or("HTTP/1.1");
+            let req_host = v["host"].as_str().filter(|h| !h.is_empty());
+            let req_body = v
+                .get("body")
+                .and_then(Value::as_str)
+                .filter(|b| !b.is_empty());
+            let mut hdr_lines: Vec<String> = Vec::new();
+            if let Some(obj) = v.get("headers").and_then(Value::as_object) {
+                for (hk, hv) in obj {
+                    let hv_str = hv
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| hv.to_string());
+                    hdr_lines.push(format!("{hk}: {hv_str}"));
+                }
+            }
+            let mut raw_lines = vec![format!("{req_method} {req_uri} {req_proto}")];
+            if let Some(h) = req_host {
+                raw_lines.push(format!("Host: {h}"));
+            }
+            for hl in &hdr_lines {
+                raw_lines.push(hl.clone());
+            }
+            let mut full_raw = raw_lines.join("\r\n");
+            if let Some(body) = req_body {
+                full_raw.push_str("\r\n\r\n");
+                full_raw.push_str(body);
+            }
+            let req_sha = (!full_raw.is_empty())
+                .then(|| blobs.put_bytes(db, full_raw.as_bytes()))
+                .transpose()?;
+            let req_byte_len = if req_sha.is_some() {
+                full_raw.len() as i64
+            } else {
+                0i64
             };
+            let mut prev_parts = vec![format!("{req_method} {req_uri}")];
+            if let Some(h) = req_host {
+                prev_parts.push(format!("host={h}"));
+            }
+            if !hdr_lines.is_empty() {
+                prev_parts.push(hdr_lines.join(" | "));
+            }
+            if let Some(body) = req_body {
+                prev_parts.push(format!("body={body}"));
+            }
+            let preview = prev_parts.join(" ");
 
             sess_seq += 1;
             stmt_sess.execute(params![
@@ -1131,9 +1168,9 @@ pub(crate) fn populate_sessions_and_bindings_v13(
                 Option::<String>::None,
                 Option::<String>::None,
                 0i64,
-                0i64,
-                Option::<&[u8]>::None,
-                clean_preview(&preview, 400),
+                req_byte_len,
+                req_sha.as_ref().map(|b| &b[..]),
+                clean_preview(&preview, 800),
                 detail.to_string(),
             ])?;
             if let (Some(p), Some(s), Some(f)) = (pmeta, matched, fd) {
@@ -1224,8 +1261,12 @@ pub(crate) fn populate_sessions_and_bindings_v13(
                     hdr_parts.push(format!("{hk}: {hv_str}"));
                 }
             }
+            let body_s = v
+                .get("body")
+                .and_then(Value::as_str)
+                .filter(|b| !b.is_empty());
             let has_request_content =
-                method_s.is_some() || url_s.is_some() || !hdr_parts.is_empty();
+                method_s.is_some() || url_s.is_some() || !hdr_parts.is_empty() || body_s.is_some();
             let mut preview_parts: Vec<String> = Vec::new();
             if let Some(m) = method_s {
                 preview_parts.push(m.to_string());
@@ -1256,7 +1297,44 @@ pub(crate) fn populate_sessions_and_bindings_v13(
             if !hdr_parts.is_empty() {
                 preview_parts.push(hdr_parts.join(" | "));
             }
+            if let Some(body) = body_s {
+                preview_parts.push(format!("body={body}"));
+            }
             let preview_raw = preview_parts.join(" ");
+            let blob_raw = if has_request_content {
+                let mut lines = Vec::new();
+                let req_head = match (method_s, url_s.or(remote_ep.as_deref())) {
+                    (Some(m), Some(u)) => format!("{m} {u}"),
+                    (Some(m), None) => m.to_string(),
+                    (None, Some(u)) => u.to_string(),
+                    (None, None) => String::new(),
+                };
+                if !req_head.is_empty() {
+                    lines.push(req_head);
+                }
+                if let Some(h) = host_s {
+                    lines.push(format!("Host: {h}"));
+                }
+                if let Some(s) = sni {
+                    lines.push(format!("TLS-SNI: {s}"));
+                }
+                if let Some(c) = cipher {
+                    lines.push(format!("TLS-Cipher: {c}"));
+                }
+                for hp in &hdr_parts {
+                    lines.push(hp.clone());
+                }
+                let mut text = lines.join("\r\n");
+                if let Some(body) = body_s {
+                    if !text.is_empty() {
+                        text.push_str("\r\n\r\n");
+                    }
+                    text.push_str(body);
+                }
+                text
+            } else {
+                String::new()
+            };
             let corr = if preview_raw.is_empty() {
                 Vec::new()
             } else {
@@ -1268,12 +1346,12 @@ pub(crate) fn populate_sessions_and_bindings_v13(
             detail["peer_pod_name"] = json!(peer_pod.and_then(|p| p.pod_name.as_deref()));
             let sock_blob = matched.map(|s| addr_to_blob(s.sock_addr));
             // Only materialize recovered HTTP request bytes into `content_blobs`; an idle keep-alive
-            // `http.persistConn` with no attached request/headers has no payload bytes to store.
-            let content_sha = (has_request_content && !preview_raw.is_empty())
-                .then(|| blobs.put_bytes(db, preview_raw.as_bytes()))
+            // `http.persistConn` with no attached request/headers/body has no payload bytes to store.
+            let content_sha = (has_request_content && !blob_raw.is_empty())
+                .then(|| blobs.put_bytes(db, blob_raw.as_bytes()))
                 .transpose()?;
             let stored_byte_len = if content_sha.is_some() {
-                preview_raw.len() as i64
+                blob_raw.len() as i64
             } else {
                 0i64
             };

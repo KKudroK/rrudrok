@@ -831,7 +831,7 @@ fn scenario_1_w1_live_lineage_three_tiers_and_benign_controls() {
         "missing memfd drift with sha256={memfd_sha}: {drifts:?}"
     );
 
-    // Verify 17-verb provenance activities connect spawn (301 -> 302) and physical container drift
+    // Verify KAIROS 9-verb provenance activities connect clone (301 -> 302) and physical container drift
     // write (tier1_open.enc), without fabricating bare `open_file_descriptor` or `mm_exe_file` rows.
     let acts = reader
         .activities(&f, None, None, None, None, None, None, None, false, true)
@@ -839,8 +839,8 @@ fn scenario_1_w1_live_lineage_three_tiers_and_benign_controls() {
         .items;
     assert!(
         acts.iter()
-            .any(|a| a.verb == "spawn" && a.subject_id == "p:301" && a.object_id == "p:302"),
-        "expected spawn activity p:301 -> p:302"
+            .any(|a| a.verb == "clone" && a.subject_id == "p:301" && a.object_id == "p:302"),
+        "expected clone activity p:301 -> p:302"
     );
     assert!(
         acts.iter().any(|a| a.verb == "write"

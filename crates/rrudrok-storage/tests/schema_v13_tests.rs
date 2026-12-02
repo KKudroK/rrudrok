@@ -486,7 +486,7 @@ fn seed_full_v13_catalog(db_path: &Path, node_id: &str, node_name: &str, pod_ip:
     .unwrap();
     conn.execute(
         "INSERT INTO activities(node_id, subject_kind, subject_id, subject_label, subject_pod_uid, verb, object_kind, object_id, object_label, object_pod_uid, temporal_state, certainty, basis, order_ns, time_basis)
-         VALUES (?1, 'process', '100:1', 'server (pid=100, pod=api-0)', ?2, 'spawn', 'process', '200:2', 'worker (pid=200, pod=api-0)', ?2, 'residual', 'observed', 'exited_slab_ppid', 2000000000, 'start_boottime_ns')",
+         VALUES (?1, 'process', '100:1', 'server (pid=100, pod=api-0)', ?2, 'clone', 'process', '200:2', 'worker (pid=200, pod=api-0)', ?2, 'residual', 'observed', 'exited_slab_ppid', 2000000000, 'start_boottime_ns')",
         params![node_id, &pod_uid],
     )
     .unwrap();

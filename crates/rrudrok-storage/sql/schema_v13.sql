@@ -992,12 +992,12 @@ CREATE TABLE activities (
     subject_label TEXT NOT NULL,
     subject_pod_uid TEXT,
     verb TEXT NOT NULL CHECK(verb IN (
-        'spawn', 'execute', 'load', 'open', 'read', 'write',
-        'listen', 'connect', 'accept', 'send', 'receive',
-        'attach', 'trace', 'change_identity', 'enter', 'modify', 'delete'
+        'start', 'close', 'clone',
+        'open', 'exec', 'read', 'write',
+        'send', 'receive'
     )),
     object_kind TEXT NOT NULL CHECK(object_kind IN (
-        'process', 'pod', 'file', 'library', 'pipe', 'socket', 'endpoint', 'namespace', 'code_region', 'tty'
+        'process', 'pod', 'file', 'pipe', 'socket', 'endpoint', 'tty'
     )),
     object_id TEXT NOT NULL,
     object_label TEXT NOT NULL,
