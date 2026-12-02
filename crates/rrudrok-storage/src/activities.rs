@@ -5439,7 +5439,35 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 &mut d,
             );
 
-            let eff_sock_addr = sock_addr_direct.or(chain_summary.resolved_sock_addr);
+            let valid_host_hdr = host_hdr.as_deref().filter(|h| is_valid_session_host(h));
+            let detail_remote = sess_detail_val.as_ref().and_then(|v| {
+                v.get("request_remote")
+                    .and_then(Value::as_str)
+                    .filter(|s| is_valid_session_host(s))
+                    .or_else(|| {
+                        v.get("remote_endpoint")
+                            .and_then(Value::as_str)
+                            .filter(|s| is_valid_session_host(s))
+                    })
+            });
+            let detail_remote_ip = detail_remote.and_then(|r| parse_endpoint_ip_port(r).0);
+
+            let eff_sock_addr = sock_addr_direct.or_else(|| {
+                let cand = chain_summary.resolved_sock_addr?;
+                if !is_send {
+                    if let Some(ref want_ip) = detail_remote_ip {
+                        if let Some(sk) = sock_by_node_addr
+                            .get(&(nid.clone(), cand))
+                            .map(|&i| &sockets[i])
+                        {
+                            if sk.dst_ip.as_deref() != Some(want_ip.as_str()) {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                Some(cand)
+            });
             let sock_opt = eff_sock_addr.and_then(|sa| {
                 sock_by_node_addr
                     .get(&(nid.clone(), sa))
@@ -5473,26 +5501,13 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                 }
             }
 
-            let valid_host_hdr = host_hdr.as_deref().filter(|h| is_valid_session_host(h));
-            let detail_remote = sess_detail_val.as_ref().and_then(|v| {
-                v.get("request_remote")
-                    .and_then(Value::as_str)
-                    .filter(|s| is_valid_session_host(s))
-                    .or_else(|| {
-                        v.get("remote_endpoint")
-                            .and_then(Value::as_str)
-                            .filter(|s| is_valid_session_host(s))
-                    })
-            });
-            let (okind, oid, olbl, opod, dnid) = if let Some(sk) = sock_opt {
-                resolve_sock_peer(sk)
-            } else if let Some(ref rep) = remote_ep {
-                let (rip, _) = parse_endpoint_ip_port(rep);
+            let resolve_endpoint_to_pod = |ep: &str| {
+                let (rip, _) = parse_endpoint_ip_port(ep);
                 if let Some((pnid, p_uid, p_name)) = rip.and_then(|ip| pod_by_ip.get(&ip)) {
                     let lbl = p_name
                         .as_deref()
-                        .map(|n| format!("pod:{n} ({rep})"))
-                        .unwrap_or_else(|| format!("pod:{p_uid} ({rep})"));
+                        .map(|n| format!("pod:{n} ({ep})"))
+                        .unwrap_or_else(|| format!("pod:{p_uid} ({ep})"));
                     (
                         "pod",
                         p_uid.clone(),
@@ -5501,27 +5516,27 @@ pub(crate) fn materialize_activities_v13(db: &Connection) -> Result<usize> {
                         Some(pnid.clone()),
                     )
                 } else {
-                    ("endpoint", rep.clone(), rep.clone(), None, None)
+                    ("endpoint", ep.to_string(), ep.to_string(), None, None)
+                }
+            };
+            let (okind, oid, olbl, opod, dnid) = if let Some(sk) = sock_opt {
+                resolve_sock_peer(sk)
+            } else if let Some(ref rep) = remote_ep {
+                resolve_endpoint_to_pod(rep)
+            } else if !is_send {
+                // On inbound HTTP requests, Host is the server's own address; the actual peer is request_remote.
+                if let Some(drep) = detail_remote {
+                    resolve_endpoint_to_pod(drep)
+                } else if let Some(h) = valid_host_hdr {
+                    ("endpoint", h.to_string(), h.to_string(), None, None)
+                } else {
+                    let fallback = local_ep.clone().unwrap_or_else(|| format!("{proto}:{sid}"));
+                    ("endpoint", fallback.clone(), fallback, None, None)
                 }
             } else if let Some(h) = valid_host_hdr {
                 ("endpoint", h.to_string(), h.to_string(), None, None)
             } else if let Some(drep) = detail_remote {
-                let (rip, _) = parse_endpoint_ip_port(drep);
-                if let Some((pnid, p_uid, p_name)) = rip.and_then(|ip| pod_by_ip.get(&ip)) {
-                    let lbl = p_name
-                        .as_deref()
-                        .map(|n| format!("pod:{n} ({drep})"))
-                        .unwrap_or_else(|| format!("pod:{p_uid} ({drep})"));
-                    (
-                        "pod",
-                        p_uid.clone(),
-                        lbl,
-                        Some(p_uid.clone()),
-                        Some(pnid.clone()),
-                    )
-                } else {
-                    ("endpoint", drep.to_string(), drep.to_string(), None, None)
-                }
+                resolve_endpoint_to_pod(drep)
             } else {
                 let fallback = local_ep.clone().unwrap_or_else(|| format!("{proto}:{sid}"));
                 ("endpoint", fallback.clone(), fallback, None, None)
@@ -7245,6 +7260,15 @@ mod tests {
             [],
         )
         .unwrap();
+        // 2b. Inbound go_http_request with valid server Host header must prefer actual caller request_remote (not self Host)
+        db.execute(
+            "INSERT INTO sessions(session_id, node_id, process_key, pod_uid, source_kind, protocol, direction, temporal_state, host_header, method, path_or_uri, decrypted, byte_length, detail_json)
+             VALUES ('s_inb', 'n1', '2458:100', 'pod-pay-1', 'go_http_request', 'http', 'inbound', 'retained',
+                     'payment-dispatcher.commerce-prod.svc.cluster.local:8080', 'POST', '/internal/authorize', 0, 0,
+                     '{\"request_remote\":\"10.244.3.2:41320\"}')",
+            [],
+        )
+        .unwrap();
         // 3. Residual conntrack TCP flow (closed curl download) -> emits residual connect activity
         db.execute(
             "INSERT INTO conntrack(node_id, ct_addr_be, netns_inum, zone_id, protocol, orig_src_ip, orig_src_port, orig_dst_ip, orig_dst_port, reply_src_ip, reply_src_port, reply_dst_ip, reply_dst_port, status_bits, translated)
@@ -7281,6 +7305,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(port_lbl, "198.51.100.13:40699");
+
+        let inb_lbl: String = db
+            .query_row(
+                "SELECT object_label FROM activities WHERE session_id = 's_inb'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inb_lbl, "10.244.3.2:41320");
 
         let (ct_subj, ct_obj, ct_state): (String, String, String) = db
             .query_row(
