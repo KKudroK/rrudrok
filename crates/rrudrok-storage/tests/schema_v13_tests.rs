@@ -12,8 +12,8 @@
 
 use rrudrok_storage::{
     addr_to_blob, build_capabilities_catalog, correlate_existing_node_dirs, save_file_with_limit,
-    set_blob_compression, AnalysisReader, FunctionFlowArgument, FunctionFlowBlock,
-    FunctionFlowCall, FunctionFlowEdge, QueryFilter, StoredFunctionFlow, SCHEMA_V13,
+    AnalysisReader, FunctionFlowArgument, FunctionFlowBlock, FunctionFlowCall, FunctionFlowEdge,
+    QueryFilter, StoredFunctionFlow, SCHEMA_V13,
 };
 use rusqlite::{params, Connection};
 use serde_json::json;
@@ -960,9 +960,4 @@ fn two_node_cluster_with_identical_pids_and_addrs_merges_without_collision() {
             .total
             >= 1
     );
-
-    // Confirm raw vs lz4 toggle still roundtrips cleanly.
-    set_blob_compression(false);
-    let _ = reader.summary().unwrap();
-    set_blob_compression(true);
 }

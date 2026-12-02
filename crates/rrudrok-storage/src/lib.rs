@@ -25,8 +25,8 @@ pub(crate) mod sessions;
 pub mod writer;
 
 pub use blob_store::{
-    addr_to_blob, blob_compression_enabled, blob_to_addr, blob_to_hex, parse_hex_addr,
-    read_blob_by_hex, read_blob_bytes, set_blob_compression, SCHEMA_V13, SCHEMA_VERSION,
+    addr_to_blob, blob_to_addr, blob_to_hex, parse_hex_addr, read_blob_by_hex, read_blob_bytes,
+    SCHEMA_V13, SCHEMA_VERSION,
 };
 pub use cluster::{
     analyze_and_write_cluster, analyze_and_write_cluster_with_progress, analyze_single_node,

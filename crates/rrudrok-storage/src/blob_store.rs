@@ -6,28 +6,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const SCHEMA_V13: &str = include_str!("../sql/schema_v13.sql");
 pub const SCHEMA_VERSION: i64 = 13;
-
-static ENABLE_LZ4: AtomicBool = AtomicBool::new(true);
-
-/// Internal benchmark hook only (never exposed as a CLI option).
-pub fn set_blob_compression(enabled: bool) {
-    ENABLE_LZ4.store(enabled, Ordering::Relaxed);
-}
-
-/// Returns true unless `RRUDROK_INTERNAL_NO_COMPRESS=1` (or `set_blob_compression(false)`) is set.
-pub fn blob_compression_enabled() -> bool {
-    if let Ok(v) = std::env::var("RRUDROK_INTERNAL_NO_COMPRESS") {
-        let lower = v.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "1" | "true" | "yes" | "on") {
-            return false;
-        }
-    }
-    ENABLE_LZ4.load(Ordering::Relaxed)
-}
 
 #[inline]
 pub fn addr_to_blob(addr: u64) -> [u8; 8] {
@@ -135,7 +116,7 @@ pub fn is_all_zero(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn pack_payload(raw: &[u8]) -> (&'static str, Vec<u8>) {
-    if !blob_compression_enabled() || raw.len() < 64 {
+    if raw.len() < 64 {
         return ("raw", raw.to_vec());
     }
     let compressed = crate::lz4_block::compress(raw);
