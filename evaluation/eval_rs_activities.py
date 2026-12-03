@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluate Schema v13 17-verb fundamental provenance activities against RS01-RS10 answer keys.
+"""Evaluate Schema v13 KAIROS 9-verb provenance activities against RS01-RS10 answer keys.
 
 Scoring is strictly read-only against analysis.db (never alters rrudrok behavior).
 For any missed expected action, the script inspects Layer 1-3 raw evidence tables
